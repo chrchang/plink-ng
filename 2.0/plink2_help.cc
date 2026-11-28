@@ -165,7 +165,15 @@ PglErr DispHelp(const char* const* argvk, uint32_t param_ct) {
 "      In all of these cases, hardcalls are regenerated from scratch from the\n"
 "      dosages.  As a consequence, variants with no GT field can now be\n"
 "      imported; they will be assumed to contain only diploid calls when HDS is\n"
-"      also absent.\n\n"
+"      also absent.\n"
+"      For multiallelic variants, DS has one entry per ALT allele, HDS lists\n"
+"      the first haplotype's ALT dosages followed by the second's, and GP has\n"
+"      one probability per genotype (VCF order); REF gets the remaining\n"
+"      dosage.  (DS/HDS ALT sums may exceed the maximum by up to 0.005 per ALT\n"
+"      allele, to tolerate rounding.)  With a phased heterozygous GT a|b and a\n"
+"      DS or GP dosage, a phased dosage is inferred: with x and y the dosages\n"
+"      of a and b, the haplotypes differ by min(x, y) in each of those two\n"
+"      alleles' dosages (as with biallelic variants), and agree elsewhere.\n\n"
               );
     HelpPrint("data\0gen\0bgen\0sample\0haps\0legend\0", &help_ctrl, 1,
 "  --data <filename prefix> <REF/ALT mode> ['gzs']\n"
