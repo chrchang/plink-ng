@@ -383,6 +383,11 @@ cd TEST_VCF_BCF_PARITY
 cd ..
 echo "TEST_VCF_BCF_PARITY passed."
 
+cd TEST_GTLESS_DOSAGE_LINE
+./run_tests.sh $d $2 $3 > TEST_GTLESS_DOSAGE_LINE.log
+cd ..
+echo "TEST_GTLESS_DOSAGE_LINE passed."
+
 cd TEST_VCF_GT_PREFIX_PHASING
 ./run_tests.sh $d $2 $3 > TEST_VCF_GT_PREFIX_PHASING.log
 cd ..
