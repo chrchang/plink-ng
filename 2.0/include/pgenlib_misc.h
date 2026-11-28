@@ -280,6 +280,17 @@ void CopyGenomatchSubset(const uintptr_t* __restrict raw_bitarr, const uintptr_t
 
 void ExpandBytearrFromGenoarr(const void* __restrict compact_bitarr, const uintptr_t* __restrict genoarr, uintptr_t match_word, uint32_t genoword_ct, uint32_t expand_size, uint32_t read_start_bit, uintptr_t* __restrict target);
 
+// Nyparray analogue of ExpandBytearr(): the compact_nyparr entries are
+// deposited, in order, at the positions of expand_mask's set bits.
+// ExpandNyparr() zeroes the other positions of target, while
+// ExpandNyparrClobber() leaves them unchanged.  target_word_ct is the number
+// of target words (i.e. NypCtToWordCt(<expand_mask bit count>)), and the
+// number of compact_nyparr entries read is the popcount of expand_mask over
+// that range; compact_nyparr entries past that may be garbage.
+void ExpandNyparr(const uintptr_t* __restrict compact_nyparr, const uintptr_t* __restrict expand_mask, uint32_t target_word_ct, uintptr_t* __restrict target);
+
+void ExpandNyparrClobber(const uintptr_t* __restrict compact_nyparr, const uintptr_t* __restrict expand_mask, uint32_t target_word_ct, uintptr_t* __restrict target);
+
 
 // These functions are "unsafe" since they assume trailing bits of last
 // genovec/genoarr word are zeroed out.
