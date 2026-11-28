@@ -10664,11 +10664,12 @@ PglErr MakePgenJoin(const uintptr_t* sample_include, const uint32_t* new_sample_
     if (make_plink2_flags & kfMakePgenErasePhase) {
       read_gflags &= ~(kfPgenGlobalHardcallPhasePresent | kfPgenGlobalDosagePhasePresent);
     }
-    // erase-dosage + --hard-call-threshold: the dosages are read, joined,
-    // and used to call hardcalls, then thrown away.
+    const uint32_t fill_missing_from_dosage = (make_plink2_flags & kfMakePgenFillMissingFromDosage) && (read_gflags & kfPgenGlobalDosagePresent);
+    // erase-dosage + --hard-call-threshold/'fill-missing-from-dosage': the
+    // dosages are read, joined, and used to call hardcalls, then thrown away.
     uint32_t late_dosage_erase = 0;
     if (make_plink2_flags & kfMakePgenEraseDosage) {
-      if (hard_call_thresh == UINT32_MAX) {
+      if ((hard_call_thresh == UINT32_MAX) && (!fill_missing_from_dosage)) {
         read_gflags &= ~(kfPgenGlobalDosagePresent | kfPgenGlobalDosagePhasePresent);
       } else {
         late_dosage_erase = 1;
@@ -10682,18 +10683,19 @@ PglErr MakePgenJoin(const uintptr_t* sample_include, const uint32_t* new_sample_
     const uint32_t read_phase_present = !!(read_gflags & (kfPgenGlobalHardcallPhasePresent | kfPgenGlobalDosagePhasePresent));
     const uint32_t read_dosage_present = (read_gflags / kfPgenGlobalDosagePresent) & 1;
     const uint32_t read_dphase_present = (read_gflags / kfPgenGlobalDosagePhasePresent) & 1;
-    // --hard-call-threshold and --dosage-erase-threshold are applied to each
-    // joined variant, as if it had been read that way.
+    // --hard-call-threshold, 'fill-missing-from-dosage', and
+    // --dosage-erase-threshold are applied to each joined variant, as if it
+    // had been read that way.
     const uint32_t hard_call_halfdist = ((hard_call_thresh == UINT32_MAX) || (!read_dosage_present))? 0 : (kDosage4th - hard_call_thresh);
     const uint32_t dosage_erase_halfdist = (late_dosage_erase || (!read_dosage_present))? kDosage4th : (kDosage4th - dosage_erase_thresh);
-    const uint32_t call_ops = hard_call_halfdist || (dosage_erase_halfdist < kDosage4th);
+    const uint32_t call_ops = hard_call_halfdist || fill_missing_from_dosage || (dosage_erase_halfdist < kDosage4th);
     PgenGlobalFlags write_gflags = read_gflags;
     if (read_dosage_present) {
       // Joined dosage-phase values can come from phased hardcalls and
       // implicit dosage-phase.
       if (read_phase_present) {
         write_gflags |= kfPgenGlobalDosagePhasePresent;
-        if (hard_call_halfdist) {
+        if (hard_call_halfdist || fill_missing_from_dosage) {
           // new phased hardcalls can come from dosage-phase values
           write_gflags |= kfPgenGlobalHardcallPhasePresent;
         }
@@ -11201,14 +11203,14 @@ PglErr MakePgenJoin(const uintptr_t* sample_include, const uint32_t* new_sample_
             AlleleCode* cur_patch_10_vals = write_patch_10_vals;
             RareAltList empty_list;
             memset(&empty_list, 0, sizeof(RareAltList));
-            ApplyMultiallelicDosageCallOps(&write_md, write_dphase_ct? (&write_mdp) : (&empty_list), sample_ct, hard_call_halfdist? hard_call_thresh : UINT32_MAX, 0, (dosage_erase_halfdist < kDosage4th)? dosage_erase_thresh : UINT32_MAX, &call_ops_bufs, write_genovec, &cur_patch_01_set, &cur_patch_01_vals, &cur_patch_10_set, &cur_patch_10_vals, &patch_01_ct, &patch_10_ct, write_phasepresent, write_phaseinfo, write_dosage_present, write_dosage_main, &write_dosage_ct, write_dphase_present, write_dphase_delta, &write_dphase_ct);
+            ApplyMultiallelicDosageCallOps(&write_md, write_dphase_ct? (&write_mdp) : (&empty_list), sample_ct, hard_call_halfdist? hard_call_thresh : UINT32_MAX, fill_missing_from_dosage, (dosage_erase_halfdist < kDosage4th)? dosage_erase_thresh : UINT32_MAX, &call_ops_bufs, write_genovec, &cur_patch_01_set, &cur_patch_01_vals, &cur_patch_10_set, &cur_patch_10_vals, &patch_01_ct, &patch_10_ct, write_phasepresent, write_phaseinfo, write_dosage_present, write_dosage_main, &write_dosage_ct, write_dphase_present, write_dphase_delta, &write_dphase_ct);
             // drop the rare-alt entries of samples whose dosage (or
             // dosage-phase value) was erased
             FilterRareAlt(write_dosage_present, sample_ct, &write_md);
             FilterRareAlt(write_dphase_ct? write_dphase_present : nullptr, sample_ct, &write_mdp);
           } else {
             uint32_t is_hphase = phased_het_found;
-            ApplyBiallelicDosageCallOps(sample_ct, hard_call_halfdist, 0, dosage_erase_halfdist, write_genovec, write_phasepresent, write_phaseinfo, write_dosage_present, write_dosage_main, write_dphase_present, write_dphase_delta, tmp_dphase_delta, &is_hphase, &write_dosage_ct, &write_dphase_ct);
+            ApplyBiallelicDosageCallOps(sample_ct, hard_call_halfdist, fill_missing_from_dosage, dosage_erase_halfdist, write_genovec, write_phasepresent, write_phaseinfo, write_dosage_present, write_dosage_main, write_dphase_present, write_dphase_delta, tmp_dphase_delta, &is_hphase, &write_dosage_ct, &write_dphase_ct);
           }
           phased_het_found = !AllWordsAreZero(write_phasepresent, sample_ctl);
           if (late_dosage_erase) {
