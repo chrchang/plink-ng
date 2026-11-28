@@ -406,6 +406,196 @@ PglErr GparseFlush(const GparseRecord* grp, const uintptr_t* allele_idx_offsets,
   return reterr;
 }
 
+// Largest-remainder rounding of numers[0..ct-1], which sum to numer_tot, to
+// integers summing to target.  Ties go to the lower index.  An entry rounds up
+// only if it has a nonzero remainder, so zeros stay zero.
+static void LargestRemainderRound(const uint64_t* numers, uint32_t ct, uint64_t numer_tot, uint32_t target, int32_t* results) {
+  int64_t rems[kPglMaxAlleleCt];
+  uint32_t deficit = target;
+  for (uint32_t uii = 0; uii != ct; ++uii) {
+    const uint64_t scaled = numers[uii] * target;
+    const uint32_t quotient = scaled / numer_tot;
+    results[uii] = quotient;
+    rems[uii] = scaled - quotient * numer_tot;
+    deficit -= quotient;
+  }
+  for (; deficit; --deficit) {
+    uint32_t best_idx = 0;
+    for (uint32_t uii = 1; uii != ct; ++uii) {
+      if (rems[uii] > rems[best_idx]) {
+        best_idx = uii;
+      }
+    }
+    results[best_idx] += 1;
+    rems[best_idx] = -1;
+  }
+}
+
+// Stored record contents for one sample of a multiallelic variant, from its
+// per-allele dosages (SampleAlleleVals) via the --hard-call-threshold /
+// --dosage-erase-threshold rules (see plink2_help.cc).  a1 == a2 ==
+// kMissingAlleleCode for a missing hardcall.
+typedef struct MultiallelicImportCallStruct {
+  uint32_t a1;
+  uint32_t a2;
+  uint32_t phased;
+  uint32_t phaseinfo_bit;  // a2 on the first haplotype
+  uint32_t keep_dosage;
+  uint32_t has_dphase;  // savp->d[] is a known nonzero haplotype split
+} MultiallelicImportCall;
+
+HEADER_INLINE void MultiallelicImportCallSetMissing(MultiallelicImportCall* callp) {
+  callp->a1 = kMissingAlleleCode;
+  callp->a2 = kMissingAlleleCode;
+  callp->phased = 0;
+  callp->phaseinfo_bit = 0;
+  callp->keep_dosage = 0;
+  callp->has_dphase = 0;
+}
+
+// hc_thresh and erase_thresh are in dosage units (16384 = one copy).
+static void MultiallelicImportCallFromVals(const SampleAlleleVals* savp, uint32_t has_dphase, uint32_t hc_thresh, uint32_t erase_thresh, MultiallelicImportCall* callp) {
+  uint32_t a1;
+  uint32_t a2;
+  const uint32_t dist_x2 = RoundAlleleVals(savp, &a1, &a2);
+  if (dist_x2 > 2 * hc_thresh) {
+    a1 = kMissingAlleleCode;
+    a2 = kMissingAlleleCode;
+  }
+  callp->a1 = a1;
+  callp->a2 = a2;
+  callp->phased = 0;
+  callp->phaseinfo_bit = 0;
+  if (has_dphase && (a1 != a2) && (a1 != kMissingAlleleCode)) {
+    callp->phased = MultiallelicHetPhased(savp, a1, a2, &callp->phaseinfo_bit);
+  }
+  callp->keep_dosage = !MultiallelicDosageErasable(savp, has_dphase, erase_thresh);
+  callp->has_dphase = has_dphase;
+}
+
+// Fills a multiallelic record's sparse hardcalls, hardcall phase, dosages,
+// rare-alt dosages, and dosage-phase values into a PgenVariant's buffers, one
+// sample at a time in increasing sample order.
+typedef struct MultiallelicRecordFillerStruct {
+  PgenVariant* pgvp;
+  AlleleCode* patch_01_vals_iter;
+  AlleleCode* patch_10_vals_iter;
+  Dosage* dosage_main_iter;
+  unsigned char* multidosage_cts_iter;
+  AlleleCode* multidosage_codes_iter;
+  uint16_t* multidosage_vals_iter;
+  SDosage* dphase_delta_iter;
+  unsigned char* multidphase_cts_iter;
+  AlleleCode* multidphase_codes_iter;
+  int16_t* multidphase_delta_iter;
+  uint32_t phasepresent_ct;
+} MultiallelicRecordFiller;
+
+static void MultiallelicRecordFillInit(uint32_t sample_ct, PgenVariant* pgvp, MultiallelicRecordFiller* mrfp) {
+  const uint32_t sample_ctl = BitCtToWordCt(sample_ct);
+  ZeroWArr(NypCtToWordCt(sample_ct), pgvp->genovec);
+  ZeroWArr(sample_ctl, pgvp->patch_01_set);
+  ZeroWArr(sample_ctl, pgvp->patch_10_set);
+  ZeroWArr(sample_ctl, pgvp->phasepresent);
+  ZeroWArr(sample_ctl, pgvp->phaseinfo);
+  ZeroWArr(sample_ctl, pgvp->dosage_present);
+  ZeroWArr(sample_ctl, pgvp->multidosage_present);
+  ZeroWArr(sample_ctl, pgvp->dphase_present);
+  ZeroWArr(sample_ctl, pgvp->multidphase_present);
+  mrfp->pgvp = pgvp;
+  mrfp->patch_01_vals_iter = pgvp->patch_01_vals;
+  mrfp->patch_10_vals_iter = pgvp->patch_10_vals;
+  mrfp->dosage_main_iter = pgvp->dosage_main;
+  mrfp->multidosage_cts_iter = pgvp->multidosage_cts;
+  mrfp->multidosage_codes_iter = pgvp->multidosage_codes;
+  mrfp->multidosage_vals_iter = pgvp->multidosage_vals;
+  mrfp->dphase_delta_iter = pgvp->dphase_delta;
+  mrfp->multidphase_cts_iter = pgvp->multidphase_cts;
+  mrfp->multidphase_codes_iter = pgvp->multidphase_codes;
+  mrfp->multidphase_delta_iter = pgvp->multidphase_delta;
+  mrfp->phasepresent_ct = 0;
+}
+
+// Every sample must be filled, since genovec starts out all-hom-REF.  savp is
+// only read if callp->keep_dosage is set; its codes must be increasing.
+static void MultiallelicRecordFillSample(uint32_t sample_idx, const MultiallelicImportCall* callp, const SampleAlleleVals* savp, MultiallelicRecordFiller* mrfp) {
+  PgenVariant* pgvp = mrfp->pgvp;
+  const uint32_t a1 = callp->a1;
+  const uint32_t a2 = callp->a2;
+  uintptr_t cur_geno;
+  if (a1 == kMissingAlleleCode) {
+    cur_geno = 3;
+  } else if (!a1) {
+    cur_geno = (a2 != 0);
+    if (a2 > 1) {
+      SetBit(sample_idx, pgvp->patch_01_set);
+      *(mrfp->patch_01_vals_iter)++ = a2;
+    }
+  } else {
+    cur_geno = 2;
+    if (a2 > 1) {
+      SetBit(sample_idx, pgvp->patch_10_set);
+      *(mrfp->patch_10_vals_iter)++ = a1;
+      *(mrfp->patch_10_vals_iter)++ = a2;
+    }
+  }
+  pgvp->genovec[sample_idx / kBitsPerWordD2] |= cur_geno << (2 * (sample_idx % kBitsPerWordD2));
+  if (callp->phased) {
+    SetBit(sample_idx, pgvp->phasepresent);
+    if (callp->phaseinfo_bit) {
+      SetBit(sample_idx, pgvp->phaseinfo);
+    }
+    mrfp->phasepresent_ct += 1;
+  }
+  if (!callp->keep_dosage) {
+    return;
+  }
+  SetBit(sample_idx, pgvp->dosage_present);
+  const uint32_t ref_present = (savp->codes[0] == 0);
+  *(mrfp->dosage_main_iter)++ = kDosageMax - (ref_present? savp->u[0] : 0);
+  uint32_t rare_start = 0;
+  while ((rare_start != savp->ct) && (savp->codes[rare_start] < 2)) {
+    ++rare_start;
+  }
+  if (rare_start != savp->ct) {
+    SetBit(sample_idx, pgvp->multidosage_present);
+    *(mrfp->multidosage_cts_iter)++ = savp->ct - rare_start;
+    for (uint32_t uii = rare_start; uii != savp->ct; ++uii) {
+      *(mrfp->multidosage_codes_iter)++ = savp->codes[uii];
+      *(mrfp->multidosage_vals_iter)++ = savp->u[uii];
+    }
+  }
+  if (callp->has_dphase) {
+    SetBit(sample_idx, pgvp->dphase_present);
+    // alt-sum delta
+    *(mrfp->dphase_delta_iter)++ = ref_present? (-savp->d[0]) : 0;
+    uint32_t rare_dphase_ct = 0;
+    for (uint32_t uii = rare_start; uii != savp->ct; ++uii) {
+      if (savp->d[uii]) {
+        *(mrfp->multidphase_codes_iter)++ = savp->codes[uii];
+        *(mrfp->multidphase_delta_iter)++ = savp->d[uii];
+        ++rare_dphase_ct;
+      }
+    }
+    if (rare_dphase_ct) {
+      SetBit(sample_idx, pgvp->multidphase_present);
+      *(mrfp->multidphase_cts_iter)++ = rare_dphase_ct;
+    }
+  }
+}
+
+static void MultiallelicRecordFillFinish(MultiallelicRecordFiller* mrfp) {
+  PgenVariant* pgvp = mrfp->pgvp;
+  pgvp->patch_01_ct = mrfp->patch_01_vals_iter - pgvp->patch_01_vals;
+  pgvp->patch_10_ct = S_CAST(uintptr_t, mrfp->patch_10_vals_iter - pgvp->patch_10_vals) / 2;
+  pgvp->phasepresent_ct = mrfp->phasepresent_ct;
+  pgvp->dosage_ct = mrfp->dosage_main_iter - pgvp->dosage_main;
+  pgvp->multidosage_sample_ct = mrfp->multidosage_cts_iter - pgvp->multidosage_cts;
+  pgvp->dphase_ct = mrfp->dphase_delta_iter - pgvp->dphase_delta;
+  pgvp->multidphase_sample_ct = mrfp->multidphase_cts_iter - pgvp->multidphase_cts;
+}
+
+
 
 // AlwaysOmit: always present, always zero, could be either 2 or 3 input fields
 // OmitWhenPresent: --iid-sid, FID always 0 when present
@@ -1139,7 +1329,9 @@ ENUM_U31_DEF_START()
   kDosageParseOk,
   kDosageParsePolyploid,
   kDosageParseMissing,
-  kDosageParseForceMissing
+  kDosageParseForceMissing,
+  // only returned by the multiallelic parsers
+  kDosageParseInvalid
 ENUM_U31_DEF_END(DosageParseResult);
 
 // --dosage-erase-threshold for a phased dosage whose haplotype dosages are
@@ -2953,6 +3145,580 @@ VcfParseErr VcfConvertPhasedMultiallelicLine(const VcfImportBaseContext* vibcp, 
   return kVcfParseOk;
 }
 
+// ***** Multiallelic dosage import (VCF/BCF) *****
+//
+// Per-sample input forms, with K alleles:
+//   DS: K-1 ALT dosages, on a 0..2 scale for diploid calls and 0..1 for
+//       haploid ones (as indicated by GT; diploid without GT).
+//   HDS: K-1 ALT dosages (0..1) per haplotype: the first haplotype's, then
+//        the second's.  K-1 values indicates a haploid call.
+//   GP: genotype probabilities, K(K+1)/2 of them (colex order) for diploid
+//       calls and K for haploid ones.
+// The REF dosage is the remainder (see RoundAltsRemainder()).  Since DS/HDS
+// values are usually rounded to a few decimal places, ALT sums are allowed to
+// slightly exceed the maximum (by up to kMdDosageSumTol per ALT allele).  GP
+// values are normalized by their sum, as in the biallelic case.
+
+// 1/200: tolerates DS/HDS rounded to two decimal places.
+static const double kMdDosageSumTol = 0.005;
+
+// Largest-remainder rounding of nonnegative vals[0..ct-1] (which sum to
+// target, up to floating-point error) to integers summing to target.  Ties go
+// to the lower index.
+static void LargestRemainderRoundD(const double* vals, uint32_t ct, uint32_t target, int32_t* results) {
+  double rems[kPglMaxAlleleCt];
+  int32_t deficit = target;
+  for (uint32_t uii = 0; uii != ct; ++uii) {
+    double floor_val = floor(vals[uii]);
+    if (floor_val < 0.0) {
+      floor_val = 0.0;
+    }
+    int32_t quotient = S_CAST(int32_t, floor_val);
+    if (quotient > S_CAST(int32_t, target)) {
+      quotient = target;
+    }
+    results[uii] = quotient;
+    rems[uii] = vals[uii] - floor_val;
+    deficit -= quotient;
+  }
+  // Floating-point error can only make the floors' sum exceed target by
+  // flooring a value just above an integer; take any excess from the largest
+  // entries.
+  while (deficit < 0) {
+    uint32_t best_idx = 0;
+    for (uint32_t uii = 1; uii != ct; ++uii) {
+      if (results[uii] > results[best_idx]) {
+        best_idx = uii;
+      }
+    }
+    results[best_idx] -= 1;
+    ++deficit;
+  }
+  for (; deficit; --deficit) {
+    uint32_t best_idx = 0;
+    for (uint32_t uii = 1; uii != ct; ++uii) {
+      if (rems[uii] > rems[best_idx]) {
+        best_idx = uii;
+      }
+    }
+    results[best_idx] += 1;
+    rems[best_idx] = -1.0;
+  }
+}
+
+// Rounds scaled[1..ct-1] (ALT dosages; scaled[0] is REF, and the entries sum
+// to target up to floating-point error and input rounding, or a bit more
+// when the ALT values overshoot) to the nearest integer (ties up), as the
+// biallelic code does, and gives REF the remainder.  This makes text values
+// that were printed from integer dosages round-trip exactly.  If the rounded
+// ALT values exceed target, falls back to largest-remainder rounding of the
+// values rescaled to sum to target.
+static void RoundAltsRemainder(const double* scaled, uint32_t ct, uint32_t target, int32_t* results) {
+  int32_t alt_sum = 0;
+  for (uint32_t uii = 1; uii != ct; ++uii) {
+    const int32_t cur_val = S_CAST(int32_t, scaled[uii] + 0.5);
+    results[uii] = cur_val;
+    alt_sum += cur_val;
+  }
+  if (alt_sum <= S_CAST(int32_t, target)) {
+    results[0] = target - alt_sum;
+    return;
+  }
+  double tot = 0.0;
+  for (uint32_t uii = 0; uii != ct; ++uii) {
+    tot += scaled[uii];
+  }
+  double rescaled[kPglMaxAlleleCt];
+  const double mult = u31tod(target) / tot;
+  for (uint32_t uii = 0; uii != ct; ++uii) {
+    rescaled[uii] = scaled[uii] * mult;
+  }
+  LargestRemainderRoundD(rescaled, ct, target, results);
+}
+
+// Largest genotype probability of the maximal-heterozygosity genotype
+// distribution for the given allele dosages (in copies, summing to 2): one
+// haplotype takes the highest-dosage alleles up to one copy, the other the
+// rest, independently.  (This is how --import-dosage-certainty treats
+// dosages without genotype probabilities; it reduces to the biallelic rule.)
+static double MaxHetGenotypeProb(const double* copies, uint32_t allele_ct) {
+  double sorted[kPglMaxAlleleCt];
+  uint32_t nz_ct = 0;
+  for (uint32_t allele_idx = 0; allele_idx != allele_ct; ++allele_idx) {
+    const double cur_copies = copies[allele_idx];
+    if (cur_copies <= 0.0) {
+      continue;
+    }
+    uint32_t insert_idx = nz_ct;
+    for (; insert_idx && (sorted[insert_idx - 1] < cur_copies); --insert_idx) {
+      sorted[insert_idx] = sorted[insert_idx - 1];
+    }
+    sorted[insert_idx] = cur_copies;
+    ++nz_ct;
+  }
+  double hap1[kPglMaxAlleleCt];
+  double hap2[kPglMaxAlleleCt];
+  double cap = 1.0;
+  for (uint32_t uii = 0; uii != nz_ct; ++uii) {
+    const double take = MINV(sorted[uii], cap);
+    hap1[uii] = take;
+    hap2[uii] = sorted[uii] - take;
+    cap -= take;
+  }
+  double max_prob = 0.0;
+  for (uint32_t uii = 0; uii != nz_ct; ++uii) {
+    const double hom_prob = hap1[uii] * hap2[uii];
+    if (hom_prob > max_prob) {
+      max_prob = hom_prob;
+    }
+    for (uint32_t ujj = uii + 1; ujj != nz_ct; ++ujj) {
+      const double het_prob = hap1[uii] * hap2[ujj] + hap1[ujj] * hap2[uii];
+      if (het_prob > max_prob) {
+        max_prob = het_prob;
+      }
+    }
+  }
+  return max_prob;
+}
+
+// Nonzero-dosage entries of dense u[]/d[], in increasing allele order.
+static void SampleAlleleValsFromDense(const int32_t* u, const int32_t* d, uint32_t allele_ct, SampleAlleleVals* savp) {
+  uint32_t nz_ct = 0;
+  for (uint32_t allele_idx = 0; allele_idx != allele_ct; ++allele_idx) {
+    if (u[allele_idx]) {
+      savp->codes[nz_ct] = allele_idx;
+      savp->u[nz_ct] = u[allele_idx];
+      savp->d[nz_ct] = d? d[allele_idx] : 0;
+      ++nz_ct;
+    }
+  }
+  savp->ct = nz_ct;
+}
+
+// Converts parsed multiallelic dosage values to SampleAlleleVals, applying
+// --import-dosage-certainty (import_dosage_certainty has already been
+// multiplied by (1 - epsilon)).  Shared by VCF and BCF import.
+//   vals: the parsed values, val_ct of them.
+//   form: 0 = DS, 1 = HDS, 2 = GP.
+//   is_haploid: for DS and GP, whether GT indicates a haploid call.
+// Returns kDosageParseOk, kDosageParseForceMissing (--import-dosage-certainty,
+// or an all-zero GP), kDosageParsePolyploid, or kDosageParseInvalid.
+ENUM_U31_DEF_START()
+  kMdFormDs,
+  kMdFormHds,
+  kMdFormGp
+ENUM_U31_DEF_END(MdForm);
+
+static DosageParseResult MdValsToSampleAlleleVals(const double* vals, uint32_t val_ct, MdForm form, uint32_t allele_ct, uint32_t is_haploid, double import_dosage_certainty, SampleAlleleVals* savp, uint32_t* has_dphase_ptr) {
+  const uint32_t alt_ct = allele_ct - 1;
+  double scaled[kPglMaxAlleleCt];
+  int32_t u[kPglMaxAlleleCt];
+  *has_dphase_ptr = 0;
+  for (uint32_t uii = 0; uii != val_ct; ++uii) {
+    // written to be true on NaN
+    if (!(vals[uii] >= 0.0)) {
+      return kDosageParseInvalid;
+    }
+  }
+  if (form == kMdFormGp) {
+    const uint32_t geno_ct = is_haploid? allele_ct : ((allele_ct * (allele_ct + 1)) / 2);
+    if (val_ct != geno_ct) {
+      return kDosageParseInvalid;
+    }
+    double denom = 0.0;
+    double max_prob = 0.0;
+    for (uint32_t uii = 0; uii != val_ct; ++uii) {
+      const double cur_prob = vals[uii];
+      if (cur_prob > 1.0) {
+        return kDosageParseInvalid;
+      }
+      denom += cur_prob;
+      if (cur_prob > max_prob) {
+        max_prob = cur_prob;
+      }
+    }
+    // (An all-zero GP is force-missing even without
+    // --import-dosage-certainty, as in the biallelic case.)
+    if (max_prob <= import_dosage_certainty) {
+      return kDosageParseForceMissing;
+    }
+    const double mult = (is_haploid? 32768.0 : 16384.0) / denom;
+    if (is_haploid) {
+      for (uint32_t allele_idx = 0; allele_idx != allele_ct; ++allele_idx) {
+        scaled[allele_idx] = vals[allele_idx] * mult;
+      }
+    } else {
+      for (uint32_t allele_idx = 0; allele_idx != allele_ct; ++allele_idx) {
+        scaled[allele_idx] = 0.0;
+      }
+      uint32_t geno_idx = 0;
+      for (uint32_t allele_k = 0; allele_k != allele_ct; ++allele_k) {
+        for (uint32_t allele_j = 0; allele_j <= allele_k; ++allele_j, ++geno_idx) {
+          const double cur_val = vals[geno_idx] * mult;
+          scaled[allele_j] += cur_val;
+          scaled[allele_k] += cur_val;
+        }
+      }
+    }
+    RoundAltsRemainder(scaled, allele_ct, 32768, u);
+    SampleAlleleValsFromDense(u, nullptr, allele_ct, savp);
+    return kDosageParseOk;
+  }
+  uint32_t hap_ct;
+  if (form == kMdFormHds) {
+    if (val_ct == alt_ct) {
+      hap_ct = 1;
+    } else if (val_ct == 2 * alt_ct) {
+      hap_ct = 2;
+    } else if (!(val_ct % alt_ct)) {
+      return kDosageParsePolyploid;
+    } else {
+      return kDosageParseInvalid;
+    }
+  } else {
+    if (val_ct != alt_ct) {
+      return kDosageParseInvalid;
+    }
+    hap_ct = is_haploid? 1 : 2;
+  }
+  // per-haplotype (or whole-call, for DS) allele dosages in copies, REF first
+  double copies[2][kPglMaxAlleleCt];
+  const uint32_t vec_ct = (form == kMdFormHds)? hap_ct : 1;
+  // maximum ALT-dosage sum of one vector
+  const double vec_max = (form == kMdFormHds)? 1.0 : u31tod(hap_ct);
+  for (uint32_t vec_idx = 0; vec_idx != vec_ct; ++vec_idx) {
+    const double* cur_vals = &(vals[vec_idx * alt_ct]);
+    double* cur_copies = copies[vec_idx];
+    double alt_sum = 0.0;
+    for (uint32_t alt_idx = 0; alt_idx != alt_ct; ++alt_idx) {
+      const double cur_val = cur_vals[alt_idx];
+      if (cur_val > vec_max) {
+        return kDosageParseInvalid;
+      }
+      cur_copies[alt_idx + 1] = cur_val;
+      alt_sum += cur_val;
+    }
+    if (alt_sum > vec_max + kMdDosageSumTol * alt_ct) {
+      return kDosageParseInvalid;
+    }
+    // On overshoot, the ALT values are left alone (rescaling would break
+    // round trips of exported values); see RoundAltsRemainder().
+    cur_copies[0] = (alt_sum <= vec_max)? (vec_max - alt_sum) : 0.0;
+  }
+  if (import_dosage_certainty != 0.0) {
+    double max_prob;
+    if (hap_ct == 1) {
+      max_prob = 0.0;
+      for (uint32_t allele_idx = 0; allele_idx != allele_ct; ++allele_idx) {
+        if (copies[0][allele_idx] > max_prob) {
+          max_prob = copies[0][allele_idx];
+        }
+      }
+    } else {
+      double summed[kPglMaxAlleleCt];
+      for (uint32_t allele_idx = 0; allele_idx != allele_ct; ++allele_idx) {
+        summed[allele_idx] = (vec_ct == 2)? (copies[0][allele_idx] + copies[1][allele_idx]) : copies[0][allele_idx];
+      }
+      max_prob = MaxHetGenotypeProb(summed, allele_ct);
+    }
+    if (max_prob <= import_dosage_certainty) {
+      return kDosageParseForceMissing;
+    }
+  }
+  if (vec_ct == 1) {
+    // DS, or haploid HDS: one vector summing to hap_ct copies
+    const double mult = 32768.0 / u31tod(hap_ct);
+    for (uint32_t allele_idx = 0; allele_idx != allele_ct; ++allele_idx) {
+      scaled[allele_idx] = copies[0][allele_idx] * mult;
+    }
+    RoundAltsRemainder(scaled, allele_ct, 32768, u);
+    SampleAlleleValsFromDense(u, nullptr, allele_ct, savp);
+    return kDosageParseOk;
+  }
+  // diploid HDS
+  int32_t hap1[kPglMaxAlleleCt];
+  int32_t hap2[kPglMaxAlleleCt];
+  for (uint32_t allele_idx = 0; allele_idx != allele_ct; ++allele_idx) {
+    scaled[allele_idx] = copies[0][allele_idx] * 16384.0;
+  }
+  RoundAltsRemainder(scaled, allele_ct, 16384, hap1);
+  for (uint32_t allele_idx = 0; allele_idx != allele_ct; ++allele_idx) {
+    scaled[allele_idx] = copies[1][allele_idx] * 16384.0;
+  }
+  RoundAltsRemainder(scaled, allele_ct, 16384, hap2);
+  int32_t d[kPglMaxAlleleCt];
+  uint32_t has_dphase = 0;
+  for (uint32_t allele_idx = 0; allele_idx != allele_ct; ++allele_idx) {
+    u[allele_idx] = hap1[allele_idx] + hap2[allele_idx];
+    d[allele_idx] = hap1[allele_idx] - hap2[allele_idx];
+    has_dphase |= (d[allele_idx] != 0);
+  }
+  SampleAlleleValsFromDense(u, d, allele_ct, savp);
+  *has_dphase_ptr = has_dphase;
+  return kDosageParseOk;
+}
+
+// Size of the parsed-value buffer needed for allele_ct alleles: GP has
+// allele_ct * (allele_ct + 1) / 2 values, and HDS is scanned up to
+// 3 * (allele_ct - 1) to detect polyploidy; one more for overflow detection.
+HEADER_INLINE uint32_t MdValsMaxCt(uint32_t allele_ct) {
+  return MAXV((allele_ct * (allele_ct + 1)) / 2, 3 * (allele_ct - 1)) + 1;
+}
+
+// Parses up to max_ct comma-separated doubles from a VCF FORMAT subfield.
+// Returns the number parsed (max_ct + 1 if there are more), 0 if the field is
+// missing ('.' or '?' not followed by a digit), or UINT32_MAX on a parse
+// error.
+static uint32_t ScanVcfDoubles(const char* field_iter, uint32_t max_ct, double* vals) {
+  if ((field_iter[0] == '?') || ((field_iter[0] == '.') && (ctou32(field_iter[1]) - 48 >= 10))) {
+    return 0;
+  }
+  uint32_t ct = 0;
+  while (1) {
+    if (ct == max_ct) {
+      return max_ct + 1;
+    }
+    field_iter = ScanadvDouble(field_iter, &(vals[ct]));
+    if (!field_iter) {
+      return UINT32_MAX;
+    }
+    ++ct;
+    if (*field_iter != ',') {
+      return ct;
+    }
+    ++field_iter;
+  }
+}
+
+// One sample's multiallelic dosage from VCF text (HDS first when present,
+// then the dosage field).  *hds_used_ptr is set when HDS supplied it.
+// vals must have room for MdValsMaxCt(allele_ct) entries.
+static DosageParseResult ParseVcfMultiallelicDosage(const char* gtext_iter, const char* gtext_end, uint32_t dosage_field_idx, uint32_t hds_field_idx, uint32_t allele_ct, uint32_t is_haploid, uint32_t dosage_is_gp, double import_dosage_certainty, double* vals, SampleAlleleVals* savp, uint32_t* has_dphase_ptr, uint32_t* hds_used_ptr) {
+  const uint32_t alt_ct = allele_ct - 1;
+  *hds_used_ptr = 0;
+  if (hds_field_idx != UINT32_MAX) {
+    const char* hds_iter = gtext_iter;
+    if (hds_field_idx) {
+      hds_iter = AdvToNthDelimChecked(gtext_iter, gtext_end, hds_field_idx, ':');
+      if (hds_iter) {
+        ++hds_iter;
+      }
+    }
+    if (hds_iter) {
+      const uint32_t val_ct = ScanVcfDoubles(hds_iter, 3 * alt_ct, vals);
+      if (val_ct == UINT32_MAX) {
+        return kDosageParseInvalid;
+      }
+      if (val_ct) {
+        if (val_ct > 2 * alt_ct) {
+          return kDosageParsePolyploid;
+        }
+        *hds_used_ptr = 1;
+        return MdValsToSampleAlleleVals(vals, val_ct, kMdFormHds, allele_ct, 0, import_dosage_certainty, savp, has_dphase_ptr);
+      }
+    }
+    if (dosage_field_idx == UINT32_MAX) {
+      return kDosageParseMissing;
+    }
+  }
+  const char* dosage_iter = gtext_iter;
+  if (dosage_field_idx) {
+    dosage_iter = AdvToNthDelimChecked(gtext_iter, gtext_end, dosage_field_idx, ':');
+    if (!dosage_iter) {
+      return kDosageParseMissing;
+    }
+    ++dosage_iter;
+  }
+  const uint32_t max_ct = dosage_is_gp? (is_haploid? allele_ct : ((allele_ct * (allele_ct + 1)) / 2)) : alt_ct;
+  const uint32_t val_ct = ScanVcfDoubles(dosage_iter, max_ct, vals);
+  if ((val_ct == UINT32_MAX) || (val_ct > max_ct)) {
+    return kDosageParseInvalid;
+  }
+  if (!val_ct) {
+    return kDosageParseMissing;
+  }
+  return MdValsToSampleAlleleVals(vals, val_ct, dosage_is_gp? kMdFormGp : kMdFormDs, allele_ct, is_haploid, import_dosage_certainty, savp, has_dphase_ptr);
+}
+
+// Stored record contents for one sample with a parsed multiallelic dosage.
+// Hardcalls are regenerated from the dosage.  When the dosage carries no
+// phase (DS or GP) but GT is a phased heterozygous call a|b, an explicit
+// dosage-phase value is synthesized, generalizing the biallelic implicit
+// one: with x and y the two GT alleles' dosages (summing to at most 2
+// copies), the left allele gets haplotype difference +min(x, y), the right
+// one -min(x, y), and the other alleles 0.  (So the phase survives iff
+// min(x, y) > 0.5, and the per-haplotype erase rule applies.)
+// gt_a1/gt_a2: GT alleles (gt_a1 <= gt_a2); gt_phased/gt_phaseinfo_bit: GT
+// phase (gt_phaseinfo_bit set iff gt_a2 is on the left).
+static void MdCallFromDosage(uint32_t has_dphase, uint32_t hds_used, uint32_t gt_a1, uint32_t gt_a2, uint32_t gt_phased, uint32_t gt_phaseinfo_bit, uint32_t hc_thresh, uint32_t erase_thresh, SampleAlleleVals* savp, MultiallelicImportCall* callp) {
+  if ((!hds_used) && gt_phased && (gt_a1 != gt_a2)) {
+    uint32_t idx1 = UINT32_MAX;
+    uint32_t idx2 = UINT32_MAX;
+    for (uint32_t uii = 0; uii != savp->ct; ++uii) {
+      const uint32_t code = savp->codes[uii];
+      if (code == gt_a1) {
+        idx1 = uii;
+      } else if (code == gt_a2) {
+        idx2 = uii;
+      }
+    }
+    // both dosages must be nonzero
+    if ((idx1 != UINT32_MAX) && (idx2 != UINT32_MAX)) {
+      const int32_t min_dosage = MINV(savp->u[idx1], savp->u[idx2]);
+      const int32_t delta1 = gt_phaseinfo_bit? (-min_dosage) : min_dosage;
+      savp->d[idx1] = delta1;
+      savp->d[idx2] = -delta1;
+      has_dphase = 1;
+    }
+  }
+  MultiallelicImportCallFromVals(savp, has_dphase, hc_thresh, erase_thresh, callp);
+}
+
+// Per-thread scratch for multiallelic dosage conversion.
+typedef struct MdLineScratchStruct {
+  AlleleCode* wide_codes;  // 2 * sample_ct
+  uintptr_t* gt_phasepresent;  // sample_ctl words
+  uintptr_t* gt_phaseinfo;
+  double* vals;  // MdValsMaxCt(max_allele_ct)
+  uintptr_t* qual_fail;  // BCF: sample_ctl2 words
+} MdLineScratch;
+
+HEADER_INLINE uintptr_t MdLineScratchByteCt(uint32_t sample_ct, uint32_t max_allele_ct) {
+  return RoundUpPow2(2 * sample_ct * sizeof(AlleleCode), kBytesPerVec) + 2 * BitCtToVecCt(sample_ct) * kBytesPerVec + RoundUpPow2(MdValsMaxCt(max_allele_ct) * sizeof(double), kBytesPerVec) + NypCtToVecCt(sample_ct) * kBytesPerVec;
+}
+
+static void MdLineScratchInit(unsigned char* buf, uint32_t sample_ct, MdLineScratch* mlsp) {
+  mlsp->wide_codes = R_CAST(AlleleCode*, buf);
+  buf = &(buf[RoundUpPow2(2 * sample_ct * sizeof(AlleleCode), kBytesPerVec)]);
+  mlsp->gt_phasepresent = R_CAST(uintptr_t*, buf);
+  buf = &(buf[BitCtToVecCt(sample_ct) * kBytesPerVec]);
+  mlsp->gt_phaseinfo = R_CAST(uintptr_t*, buf);
+  buf = &(buf[BitCtToVecCt(sample_ct) * kBytesPerVec]);
+  mlsp->vals = R_CAST(double*, buf);
+}
+
+static void MdLineScratchInitBcf(unsigned char* buf, uint32_t sample_ct, uint32_t max_allele_ct, MdLineScratch* mlsp) {
+  MdLineScratchInit(buf, sample_ct, mlsp);
+  mlsp->qual_fail = R_CAST(uintptr_t*, &(R_CAST(unsigned char*, mlsp->vals)[RoundUpPow2(MdValsMaxCt(max_allele_ct) * sizeof(double), kBytesPerVec)]));
+}
+
+// Copies a filled multiallelic dosage record (parsed form) to a GparseRecord
+// buffer with the same layout.
+static void CopyMdRecord(const PgenVariant* src, uint32_t sample_ct, uint32_t allele_ct, GparseFlags flags, unsigned char* record_start) {
+  PgenVariant dst;
+  GparseGetPgv(record_start, sample_ct, allele_ct, flags, &dst);
+  const uint32_t sample_ctl = BitCtToWordCt(sample_ct);
+  memcpy(dst.genovec, src->genovec, NypCtToWordCt(sample_ct) * sizeof(intptr_t));
+  memcpy(dst.patch_01_set, src->patch_01_set, sample_ctl * sizeof(intptr_t));
+  memcpy(dst.patch_01_vals, src->patch_01_vals, src->patch_01_ct * sizeof(AlleleCode));
+  memcpy(dst.patch_10_set, src->patch_10_set, sample_ctl * sizeof(intptr_t));
+  memcpy(dst.patch_10_vals, src->patch_10_vals, src->patch_10_ct * 2 * sizeof(AlleleCode));
+  memcpy(dst.phasepresent, src->phasepresent, sample_ctl * sizeof(intptr_t));
+  memcpy(dst.phaseinfo, src->phaseinfo, sample_ctl * sizeof(intptr_t));
+  memcpy(dst.dosage_present, src->dosage_present, sample_ctl * sizeof(intptr_t));
+  memcpy(dst.dosage_main, src->dosage_main, src->dosage_ct * sizeof(Dosage));
+  memcpy(dst.multidosage_present, src->multidosage_present, sample_ctl * sizeof(intptr_t));
+  memcpy(dst.multidosage_cts, src->multidosage_cts, src->multidosage_sample_ct);
+  uintptr_t entry_ct = 0;
+  for (uint32_t uii = 0; uii != src->multidosage_sample_ct; ++uii) {
+    entry_ct += src->multidosage_cts[uii];
+  }
+  memcpy(dst.multidosage_codes, src->multidosage_codes, entry_ct * sizeof(AlleleCode));
+  memcpy(dst.multidosage_vals, src->multidosage_vals, entry_ct * sizeof(uint16_t));
+  if (flags & kfGparseDphase) {
+    memcpy(dst.dphase_present, src->dphase_present, sample_ctl * sizeof(intptr_t));
+    memcpy(dst.dphase_delta, src->dphase_delta, src->dphase_ct * sizeof(SDosage));
+    memcpy(dst.multidphase_present, src->multidphase_present, sample_ctl * sizeof(intptr_t));
+    memcpy(dst.multidphase_cts, src->multidphase_cts, src->multidphase_sample_ct);
+    entry_ct = 0;
+    for (uint32_t uii = 0; uii != src->multidphase_sample_ct; ++uii) {
+      entry_ct += src->multidphase_cts[uii];
+    }
+    memcpy(dst.multidphase_codes, src->multidphase_codes, entry_ct * sizeof(AlleleCode));
+    memcpy(dst.multidphase_delta, src->multidphase_delta, entry_ct * sizeof(int16_t));
+  }
+}
+
+// Converts a multiallelic VCF line with a dosage and/or HDS field.  Samples
+// without a dosage keep their GT hardcall (parsed by
+// VcfConvertPhasedMultiallelicLine()).  pgvp's buffers must be laid out by
+// GparseGetPgv().
+VcfParseErr VcfConvertMultiallelicDosageLine(const VcfImportContext* vicp, const char* linebuf_iter, uint32_t allele_ct, uint32_t hc_thresh, uint32_t erase_thresh, MdLineScratch* mlsp, PgenVariant* pgvp) {
+  const uint32_t sample_ct = vicp->vibc.sample_ct;
+  const uint32_t sample_ctl = BitCtToWordCt(sample_ct);
+  const uint32_t gt_exists = vicp->vibc.gt_exists;
+  AlleleCode* wide_codes = mlsp->wide_codes;
+  if (gt_exists) {
+    uint32_t patch_01_ct;
+    uint32_t patch_10_ct;
+    const VcfParseErr gt_err = VcfConvertPhasedMultiallelicLine(&(vicp->vibc), linebuf_iter, allele_ct, &patch_01_ct, &patch_10_ct, pgvp->genovec, pgvp->patch_01_set, pgvp->patch_01_vals, pgvp->patch_10_set, pgvp->patch_10_vals, pgvp->phasepresent, pgvp->phaseinfo);
+    if (gt_err) {
+      return gt_err;
+    }
+    PglMultiallelicSparseToDense(pgvp->genovec, pgvp->patch_01_set, pgvp->patch_01_vals, pgvp->patch_10_set, pgvp->patch_10_vals, nullptr, sample_ct, patch_01_ct, patch_10_ct, nullptr, wide_codes);
+    memcpy(mlsp->gt_phasepresent, pgvp->phasepresent, sample_ctl * sizeof(intptr_t));
+    memcpy(mlsp->gt_phaseinfo, pgvp->phaseinfo, sample_ctl * sizeof(intptr_t));
+  }
+  const uint32_t error_on_polyploid = vicp->vibc.error_on_polyploid;
+  STD_ARRAY_KREF(uint32_t, 2) qual_field_skips = vicp->vibc.qual_field_skips;
+  STD_ARRAY_KREF(int32_t, 2) qual_line_mins = vicp->vibc.qual_line_mins;
+  STD_ARRAY_KREF(int32_t, 2) qual_line_maxs = vicp->vibc.qual_line_maxs;
+  const uint32_t qual_ad_sum_slot = vicp->vibc.qual_ad_sum_slot;
+  const int32_t qual_ad_sum_hap_min = vicp->vibc.qual_ad_sum_hap_min;
+  const uint32_t qual_field_ct = vicp->vibc.qual_field_ct;
+  const uint32_t dosage_is_gp = vicp->dosage_is_gp;
+  const double import_dosage_certainty = vicp->import_dosage_certainty;
+  const uint32_t dosage_field_idx = vicp->dosage_field_idx;
+  const uint32_t hds_field_idx = vicp->hds_field_idx;
+  MultiallelicRecordFiller mrf;
+  MultiallelicRecordFillInit(sample_ct, pgvp, &mrf);
+  SampleAlleleVals sav;
+  MultiallelicImportCall call;
+  for (uint32_t sample_idx = 0; sample_idx != sample_ct; ++sample_idx) {
+    const char* cur_gtext_end = FirstPrespace(linebuf_iter);
+    if (unlikely((*cur_gtext_end == '\t') != (sample_idx + 1 != sample_ct))) {
+      return (*cur_gtext_end == '\t')? kVcfParseExtraTokens : kVcfParseMissingTokens;
+    }
+    MultiallelicImportCallSetMissing(&call);
+    // (allele indexes may have multiple digits)
+    const uint32_t is_haploid = gt_exists && VcfGtIsHaploidLong(linebuf_iter);
+    if (!(qual_field_ct && VcfCheckQuals(qual_field_skips, qual_line_mins, qual_line_maxs, linebuf_iter, cur_gtext_end, qual_field_ct, qual_ad_sum_slot, qual_ad_sum_hap_min, is_haploid))) {
+      uint32_t gt_a1 = kMissingAlleleCode;
+      uint32_t gt_a2 = kMissingAlleleCode;
+      uint32_t gt_phased = 0;
+      uint32_t gt_phaseinfo_bit = 0;
+      if (gt_exists) {
+        gt_a1 = wide_codes[2 * sample_idx];
+        gt_a2 = wide_codes[2 * sample_idx + 1];
+        gt_phased = IsSet(mlsp->gt_phasepresent, sample_idx);
+        gt_phaseinfo_bit = IsSet(mlsp->gt_phaseinfo, sample_idx);
+      }
+      uint32_t has_dphase;
+      uint32_t hds_used;
+      const DosageParseResult dpr = ParseVcfMultiallelicDosage(linebuf_iter, cur_gtext_end, dosage_field_idx, hds_field_idx, allele_ct, is_haploid, dosage_is_gp, import_dosage_certainty, mlsp->vals, &sav, &has_dphase, &hds_used);
+      if (dpr == kDosageParseOk) {
+        MdCallFromDosage(has_dphase, hds_used, gt_a1, gt_a2, gt_phased, gt_phaseinfo_bit, hc_thresh, erase_thresh, &sav, &call);
+      } else if (unlikely(dpr == kDosageParseInvalid)) {
+        return kVcfParseInvalidDosage;
+      } else if (dpr == kDosageParsePolyploid) {
+        if (unlikely(error_on_polyploid)) {
+          return kVcfParsePolyploidError;
+        }
+      } else if (dpr == kDosageParseMissing) {
+        call.a1 = gt_a1;
+        call.a2 = gt_a2;
+        call.phased = gt_phased;
+        call.phaseinfo_bit = gt_phaseinfo_bit;
+      }
+      // kDosageParseForceMissing: missing, GT ignored
+    }
+    MultiallelicRecordFillSample(sample_idx, &call, &sav, &mrf);
+    linebuf_iter = &(cur_gtext_end[1]);
+  }
+  MultiallelicRecordFillFinish(&mrf);
+  return kVcfParseOk;
+}
+
 uintptr_t VcfScanLongallelicLine(const VcfImportBaseContext* vibcp, const char* format_end, char** line_iter_ptr) {
   const VcfHalfCall halfcall_mode = vibcp->halfcall_mode;
   STD_ARRAY_KREF(uint32_t, 2) qual_field_skips = vibcp->qual_field_skips;
@@ -3038,6 +3804,8 @@ typedef struct VcfGenoToPgenCtxStruct {
   STD_ARRAY_DECL(int32_t, 2, qual_mins);
   STD_ARRAY_DECL(int32_t, 2, qual_maxs);
   uint32_t dp_is_ad_sum;
+  // nonzero iff multiallelic dosages may be present
+  uint32_t md_scratch_byte_ct;
 
   unsigned char** thread_wkspaces;
 
@@ -3084,6 +3852,13 @@ THREAD_FUNC_DECL VcfGenoToPgenThread(void* raw_arg) {
   SDosage* dphase_delta = nullptr;
   SDosage* tmp_dphase_delta = R_CAST(SDosage*, thread_wkspace);
   thread_wkspace = &(thread_wkspace[RoundUpPow2(sample_ct * sizeof(SDosage), kBytesPerVec)]);
+  MdLineScratch mls;
+  if (ctx->md_scratch_byte_ct) {
+    MdLineScratchInit(thread_wkspace, sample_ct, &mls);
+    thread_wkspace = &(thread_wkspace[ctx->md_scratch_byte_ct]);
+  }
+  const uint32_t hc_thresh = kDosage4th - hard_call_halfdist;
+  const uint32_t erase_thresh = kDosage4th - ctx->dosage_erase_halfdist;
   uintptr_t* write_patch_01_set = nullptr;
   AlleleCode* write_patch_01_vals = nullptr;
   uintptr_t* write_patch_10_set = nullptr;
@@ -3166,8 +3941,20 @@ THREAD_FUNC_DECL VcfGenoToPgenThread(void* raw_arg) {
           if (cur_allele_ct == 2) {
             vcf_parse_err = VcfConvertPhasedBiallelicDosageLine(&vic, genotext_start, genovec, phasepresent, phaseinfo, dosage_present, dphase_present, &dosage_main_iter, &dphase_delta_iter);
           } else {
-            // multiallelic dosage: shouldn't be possible to get here yet
-            exit(S_CAST(int32_t, kPglRetInternalError));
+            PgenVariant pgv;
+            GparseGetPgv(thread_wkspace, sample_ct, cur_allele_ct, gparse_flags, &pgv);
+            vcf_parse_err = VcfConvertMultiallelicDosageLine(&vic, genotext_start, cur_allele_ct, hc_thresh, erase_thresh, &mls, &pgv);
+            if (!vcf_parse_err) {
+              CopyMdRecord(&pgv, sample_ct, cur_allele_ct, gparse_flags, grp->record_start);
+              grp->metadata.write.patch_01_ct = pgv.patch_01_ct;
+              grp->metadata.write.patch_10_ct = pgv.patch_10_ct;
+              grp->metadata.write.phasepresent_exists = (pgv.phasepresent_ct != 0);
+              grp->metadata.write.dosage_ct = pgv.dosage_ct;
+              grp->metadata.write.multiallelic_dosage_ct = pgv.multidosage_sample_ct;
+              grp->metadata.write.dphase_ct = pgv.dphase_ct;
+              grp->metadata.write.multiallelic_dphase_ct = pgv.multidphase_sample_ct;
+              continue;
+            }
           }
           if (unlikely(vcf_parse_err)) {
             // VCFv4.4+ GT prefix phasing?  See above.  Here, a prefix can
@@ -3823,10 +4610,9 @@ PglErr VcfToPgen(const char* vcfname, const char* preexisting_psamname, const ch
           if (alt_ct == 1) {
             vcf_parse_err = VcfScanBiallelicHdsLine(&vic, format_end, &phase_or_dosage_found, &line_iter);
           } else {
-            putc_unlocked('\n', stdout);
-            logerrputs("Error: --vcf multiallelic dosage import is under development.\n");
-            reterr = kPglRetNotYetSupported;
-            goto VcfToPgen_ret_1;
+            // Output flags are already determined by the dosage field's
+            // existence; the conversion pass validates the values.
+            phase_or_dosage_found = 1;
           }
           if (unlikely(vcf_parse_err)) {
             goto VcfToPgen_ret_PARSE;
@@ -3997,6 +4783,9 @@ PglErr VcfToPgen(const char* vcfname, const char* preexisting_psamname, const ch
         // thanks to automatic --hard-call-threshold, we may need to save
         // dosage-phase even when there's no HDS field
         phase_dosage_gflags = kfPgenGlobalHardcallPhasePresent | kfPgenGlobalDosagePresent | kfPgenGlobalDosagePhasePresent;
+        if (max_alt_ct > 1) {
+          phase_dosage_gflags |= kfPgenGlobalMultiallelicDosagePresent;
+        }
         gparse_flags = kfGparseHphase | kfGparseDosage | kfGparseDphase;
       }
     }
@@ -4182,18 +4971,13 @@ PglErr VcfToPgen(const char* vcfname, const char* preexisting_psamname, const ch
       // g_thread_wkspaces (tune this fraction later).
       // Probable todo: factor out common parts with bgen-1.3 initialization
       // into separate function(s).
-      if (unlikely((gparse_flags & kfGparseDosage) && (max_allele_ct > 2))) {
-        // The per-line check above only sees multiallelic dosage when the same
-        // record has both; a dosage field elsewhere plus any multiallelic
-        // variant ends up here.
-        putc_unlocked('\n', stdout);
-        logerrputs("Error: --vcf multiallelic dosage import is under development.\n");
-        reterr = kPglRetNotYetSupported;
-        goto VcfToPgen_ret_1;
+      ctx.md_scratch_byte_ct = 0;
+      if ((gparse_flags & kfGparseDosage) && (max_allele_ct > 2)) {
+        ctx.md_scratch_byte_ct = MdLineScratchByteCt(sample_ct, max_allele_ct);
       }
       uint64_t max_write_byte_ct = GparseWriteByteCt(sample_ct, max_allele_ct, gparse_flags);
       // always allocate tmp_dphase_delta for now
-      uint64_t thread_wkspace_cl_ct = DivUp(max_write_byte_ct + sample_ct * sizeof(SDosage), kCacheline);
+      uint64_t thread_wkspace_cl_ct = DivUp(max_write_byte_ct + RoundUpPow2(sample_ct * sizeof(SDosage), kBytesPerVec) + ctx.md_scratch_byte_ct, kCacheline);
       uintptr_t cachelines_avail = bigstack_left() / (6 * kCacheline);
       if (calc_thread_ct * thread_wkspace_cl_ct > cachelines_avail) {
         if (unlikely(thread_wkspace_cl_ct > cachelines_avail)) {
@@ -7978,9 +8762,167 @@ BcfParseErr BcfConvertPhasedBiallelicDosage(const BcfImportContext* bicp, const 
 // 7: char
 static const unsigned char kBcfBytesPerElem[16] = {0, 1, 2, 4, 0, 4, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0};
 
+// Reads one sample's float values (value_ct slots) from a BCF typed vector.
+// Returns the number of values (stopping at END_OF_VECTOR), 0 if the first
+// value is missing, or UINT32_MAX if a later value is missing/NaN.
+static uint32_t ReadBcfSampleFloats(const unsigned char* cur_start, uint32_t value_ct, double* vals) {
+  for (uint32_t uii = 0; uii != value_ct; ++uii) {
+    int32_t bits;
+    memcpy(&bits, &(cur_start[uii * sizeof(float)]), 4);
+    if (bits > 0x7f800000) {
+      if (!uii) {
+        // missing, ploidy-0, or NaN
+        return 0;
+      }
+      if (bits == 0x7f800002) {
+        return uii;
+      }
+      return UINT32_MAX;
+    }
+    vals[uii] = S_CAST(double, BcfFloatAt(cur_start, uii));
+  }
+  return value_ct;
+}
+
+// See VcfConvertMultiallelicDosageLine().
+BcfParseErr BcfConvertMultiallelicDosage(const BcfImportContext* bicp, const GparseReadBcfMetadata* metap, unsigned char* record_start, uint32_t allele_ct, uint32_t hc_thresh, uint32_t erase_thresh, MdLineScratch* mlsp, PgenVariant* pgvp) {
+  const BcfImportBaseContext* bibcp = &(bicp->bibc);
+  const uint32_t sample_ct = bibcp->sample_ct;
+  const uint32_t sample_ctl = BitCtToWordCt(sample_ct);
+  const unsigned char* hds_main = nullptr;
+  uint32_t hds_value_ct = 0;
+  if (metap->hds_vec_offset != UINT32_MAX) {
+    hds_main = &(record_start[metap->hds_vec_offset * S_CAST(uintptr_t, kBytesPerVec)]);
+    uint32_t hds_value_type;
+    ScanBcfTypeAligned(&hds_main, &hds_value_type, &hds_value_ct);
+    if (unlikely(hds_value_type != 5)) {
+      return kBcfParseNonfloatDosage;
+    }
+  }
+  const unsigned char* dosage_main = nullptr;
+  uint32_t dosage_value_ct = 0;
+  if (metap->dosage_vec_offset != UINT32_MAX) {
+    dosage_main = &(record_start[metap->dosage_vec_offset * S_CAST(uintptr_t, kBytesPerVec)]);
+    uint32_t dosage_value_type;
+    ScanBcfTypeAligned(&dosage_main, &dosage_value_type, &dosage_value_ct);
+    if (unlikely(dosage_value_type != 5)) {
+      return kBcfParseNonfloatDosage;
+    }
+  }
+  const unsigned char* gt_main = nullptr;
+  uint32_t gt_value_ct = 0;
+  uint32_t gt_value_type = 0;
+  AlleleCode* wide_codes = mlsp->wide_codes;
+  if (metap->gt_vec_offset != UINT32_MAX) {
+    gt_main = &(record_start[metap->gt_vec_offset * S_CAST(uintptr_t, kBytesPerVec)]);
+    ScanBcfTypeAligned(&gt_main, &gt_value_type, &gt_value_ct);
+    // int8, or int16 (needed for >= 64 alleles)
+    if (unlikely(gt_value_type > 2)) {
+      return (gt_value_type == 3)? kBcfParseWideGt : kBcfParseMalformedGeneric;
+    }
+    uint32_t patch_01_ct;
+    uint32_t patch_10_ct;
+    // (applies the GQ/DP filters, and checks for polyploidy)
+    const BcfParseErr gt_err = BcfConvertPhasedMultiallelic(bibcp, metap, record_start, allele_ct, &patch_01_ct, &patch_10_ct, pgvp->genovec, pgvp->patch_01_set, pgvp->patch_01_vals, pgvp->patch_10_set, pgvp->patch_10_vals, pgvp->phasepresent, pgvp->phaseinfo);
+    if (gt_err) {
+      return gt_err;
+    }
+    PglMultiallelicSparseToDense(pgvp->genovec, pgvp->patch_01_set, pgvp->patch_01_vals, pgvp->patch_10_set, pgvp->patch_10_vals, nullptr, sample_ct, patch_01_ct, patch_10_ct, nullptr, wide_codes);
+    memcpy(mlsp->gt_phasepresent, pgvp->phasepresent, sample_ctl * sizeof(intptr_t));
+    memcpy(mlsp->gt_phaseinfo, pgvp->phaseinfo, sample_ctl * sizeof(intptr_t));
+  }
+  uintptr_t* qual_fail = mlsp->qual_fail;
+  ZeroWArr(NypCtToWordCt(sample_ct), qual_fail);
+  BcfParseErr bcf_parse_err = BcfApplyGqDpFilters(bibcp, metap, record_start, qual_fail);
+  if (unlikely(bcf_parse_err != kBcfParseOk)) {
+    return bcf_parse_err;
+  }
+  const uint32_t error_on_polyploid = bibcp->error_on_polyploid;
+  const uint32_t dosage_is_gp = bicp->dosage_is_gp;
+  const double import_dosage_certainty = bicp->import_dosage_certainty;
+  const uint32_t alt_ct = allele_ct - 1;
+  double* vals = mlsp->vals;
+  MultiallelicRecordFiller mrf;
+  MultiallelicRecordFillInit(sample_ct, pgvp, &mrf);
+  SampleAlleleVals sav;
+  MultiallelicImportCall call;
+  for (uint32_t sample_idx = 0; sample_idx != sample_ct; ++sample_idx) {
+    MultiallelicImportCallSetMissing(&call);
+    if (!((qual_fail[sample_idx / kBitsPerWordD2] >> (2 * (sample_idx % kBitsPerWordD2))) & 1)) {
+      uint32_t is_haploid = (gt_value_ct == 1);
+      uint32_t gt_a1 = kMissingAlleleCode;
+      uint32_t gt_a2 = kMissingAlleleCode;
+      uint32_t gt_phased = 0;
+      uint32_t gt_phaseinfo_bit = 0;
+      if (gt_main) {
+        if (gt_value_ct > 1) {
+          // second allele END_OF_VECTOR
+          if (gt_value_type == 1) {
+            is_haploid = (gt_main[sample_idx * gt_value_ct + 1] == 0x81);
+          } else {
+            uint16_t second_val;
+            memcpy(&second_val, &(gt_main[(sample_idx * gt_value_ct + 1) * sizeof(int16_t)]), sizeof(int16_t));
+            is_haploid = (second_val == 0x8001);
+          }
+        }
+        gt_a1 = wide_codes[2 * sample_idx];
+        gt_a2 = wide_codes[2 * sample_idx + 1];
+        gt_phased = IsSet(mlsp->gt_phasepresent, sample_idx);
+        gt_phaseinfo_bit = IsSet(mlsp->gt_phaseinfo, sample_idx);
+      }
+      DosageParseResult dpr = kDosageParseMissing;
+      uint32_t has_dphase = 0;
+      uint32_t hds_used = 0;
+      if (hds_main) {
+        const uint32_t val_ct = ReadBcfSampleFloats(&(hds_main[sample_idx * S_CAST(uintptr_t, hds_value_ct) * sizeof(float)]), hds_value_ct, vals);
+        if (unlikely(val_ct == UINT32_MAX)) {
+          return kBcfParseInvalidDosage;
+        }
+        if (val_ct) {
+          hds_used = 1;
+          if (val_ct > 2 * alt_ct) {
+            dpr = kDosageParsePolyploid;
+          } else {
+            dpr = MdValsToSampleAlleleVals(vals, val_ct, kMdFormHds, allele_ct, 0, import_dosage_certainty, &sav, &has_dphase);
+          }
+        }
+      }
+      if ((!hds_used) && dosage_main) {
+        const uint32_t val_ct = ReadBcfSampleFloats(&(dosage_main[sample_idx * S_CAST(uintptr_t, dosage_value_ct) * sizeof(float)]), dosage_value_ct, vals);
+        if (unlikely(val_ct == UINT32_MAX)) {
+          return kBcfParseInvalidDosage;
+        }
+        if (val_ct) {
+          dpr = MdValsToSampleAlleleVals(vals, val_ct, dosage_is_gp? kMdFormGp : kMdFormDs, allele_ct, is_haploid, import_dosage_certainty, &sav, &has_dphase);
+        }
+      }
+      if (dpr == kDosageParseOk) {
+        MdCallFromDosage(has_dphase, hds_used, gt_a1, gt_a2, gt_phased, gt_phaseinfo_bit, hc_thresh, erase_thresh, &sav, &call);
+      } else if (unlikely(dpr == kDosageParseInvalid)) {
+        return kBcfParseInvalidDosage;
+      } else if (dpr == kDosageParsePolyploid) {
+        if (unlikely(error_on_polyploid)) {
+          return kBcfParsePolyploidError;
+        }
+      } else if (dpr == kDosageParseMissing) {
+        call.a1 = gt_a1;
+        call.a2 = gt_a2;
+        call.phased = gt_phased;
+        call.phaseinfo_bit = gt_phaseinfo_bit;
+      }
+    }
+    MultiallelicRecordFillSample(sample_idx, &call, &sav, &mrf);
+  }
+  MultiallelicRecordFillFinish(&mrf);
+  return kBcfParseOk;
+}
+
 typedef struct BcfGenoToPgenCtxStruct {
   BcfImportContext bic;
   uint32_t hard_call_halfdist;
+  // nonzero iff multiallelic dosages may be present
+  uint32_t md_scratch_byte_ct;
+  uint32_t max_allele_ct;
 
   unsigned char** thread_wkspaces;
 
@@ -8018,6 +8960,13 @@ THREAD_FUNC_DECL BcfGenoToPgenThread(void* raw_arg) {
   SDosage* dphase_delta = nullptr;
   SDosage* tmp_dphase_delta = R_CAST(SDosage*, thread_wkspace);
   thread_wkspace = &(thread_wkspace[RoundUpPow2(sample_ct * sizeof(SDosage), kBytesPerVec)]);
+  MdLineScratch mls;
+  if (ctx->md_scratch_byte_ct) {
+    MdLineScratchInitBcf(thread_wkspace, sample_ct, ctx->max_allele_ct, &mls);
+    thread_wkspace = &(thread_wkspace[ctx->md_scratch_byte_ct]);
+  }
+  const uint32_t hc_thresh = kDosage4th - hard_call_halfdist;
+  const uint32_t erase_thresh = kDosage4th - bicp->dosage_erase_halfdist;
   uintptr_t* write_patch_01_set = nullptr;
   AlleleCode* write_patch_01_vals = nullptr;
   uintptr_t* write_patch_10_set = nullptr;
@@ -8082,8 +9031,20 @@ THREAD_FUNC_DECL BcfGenoToPgenThread(void* raw_arg) {
           if (cur_allele_ct == 2) {
             bcf_parse_err = BcfConvertPhasedBiallelicDosage(bicp, metap, record_start, genovec, phasepresent, phaseinfo, dosage_present, dphase_present, &dosage_main_iter, &dphase_delta_iter);
           } else {
-            // multiallelic dosage: shouldn't be possible to get here yet
-            exit(S_CAST(int32_t, kPglRetInternalError));
+            PgenVariant pgv;
+            GparseGetPgv(thread_wkspace, sample_ct, cur_allele_ct, gparse_flags, &pgv);
+            bcf_parse_err = BcfConvertMultiallelicDosage(bicp, metap, record_start, cur_allele_ct, hc_thresh, erase_thresh, &mls, &pgv);
+            if (!bcf_parse_err) {
+              CopyMdRecord(&pgv, sample_ct, cur_allele_ct, gparse_flags, record_start);
+              grp->metadata.write.patch_01_ct = pgv.patch_01_ct;
+              grp->metadata.write.patch_10_ct = pgv.patch_10_ct;
+              grp->metadata.write.phasepresent_exists = (pgv.phasepresent_ct != 0);
+              grp->metadata.write.dosage_ct = pgv.dosage_ct;
+              grp->metadata.write.multiallelic_dosage_ct = pgv.multidosage_sample_ct;
+              grp->metadata.write.dphase_ct = pgv.dphase_ct;
+              grp->metadata.write.multiallelic_dphase_ct = pgv.multidphase_sample_ct;
+              continue;
+            }
           }
           if (unlikely(bcf_parse_err)) {
             vrec_idx = metap->rec_idx;
@@ -9268,10 +10229,9 @@ PglErr BcfToPgen(const char* bcfname, const char* preexisting_psamname, const ch
           if (n_allele == 2) {
             bcf_parse_err = BcfScanBiallelicHds(&(ctx.bic), gt_start, qual_starts, dosage_start, hds_start, &phase_or_dosage_found, sample_nypbuf);
           } else {
-            putc_unlocked('\n', stdout);
-            logerrputs("Error: --bcf multiallelic dosage import is under development.\n");
-            reterr = kPglRetNotYetSupported;
-            goto BcfToPgen_ret_1;
+            // Output flags are already determined by the dosage field's
+            // existence; the conversion pass validates the values.
+            phase_or_dosage_found = 1;
           }
         } else if (gt_start) {
           // scan for phase
@@ -9411,6 +10371,9 @@ PglErr BcfToPgen(const char* bcfname, const char* preexisting_psamname, const ch
         // thanks to automatic --hard-call-threshold, we may need to save
         // dosage-phase even when there's no HDS field
         phase_dosage_gflags = kfPgenGlobalHardcallPhasePresent | kfPgenGlobalDosagePresent | kfPgenGlobalDosagePhasePresent;
+        if (max_allele_ct > 2) {
+          phase_dosage_gflags |= kfPgenGlobalMultiallelicDosagePresent;
+        }
         gparse_flags = kfGparseHphase | kfGparseDosage | kfGparseDphase;
       }
     }
@@ -9633,18 +10596,14 @@ PglErr BcfToPgen(const char* bcfname, const char* preexisting_psamname, const ch
       // g_thread_wkspaces (tune this fraction later).
       // Probable todo: factor out common parts with bgen-1.3 initialization
       // into separate function(s).
-      if (unlikely((gparse_flags & kfGparseDosage) && (max_allele_ct > 2))) {
-        // The per-line check above only sees multiallelic dosage when the same
-        // record has both; a dosage field elsewhere plus any multiallelic
-        // variant ends up here.
-        putc_unlocked('\n', stdout);
-        logerrputs("Error: --bcf multiallelic dosage import is under development.\n");
-        reterr = kPglRetNotYetSupported;
-        goto BcfToPgen_ret_1;
+      ctx.md_scratch_byte_ct = 0;
+      ctx.max_allele_ct = max_allele_ct;
+      if ((gparse_flags & kfGparseDosage) && (max_allele_ct > 2)) {
+        ctx.md_scratch_byte_ct = MdLineScratchByteCt(sample_ct, max_allele_ct);
       }
       uint64_t max_write_byte_ct = GparseWriteByteCt(sample_ct, max_allele_ct, gparse_flags);
       // always allocate tmp_dphase_delta for now
-      uint64_t thread_wkspace_cl_ct = DivUp(max_write_byte_ct + sample_ct * sizeof(SDosage), kCacheline);
+      uint64_t thread_wkspace_cl_ct = DivUp(max_write_byte_ct + RoundUpPow2(sample_ct * sizeof(SDosage), kBytesPerVec) + ctx.md_scratch_byte_ct, kCacheline);
       uintptr_t cachelines_avail = bigstack_left() / (6 * kCacheline);
       if (calc_thread_ct * thread_wkspace_cl_ct > cachelines_avail) {
         if (unlikely(thread_wkspace_cl_ct > cachelines_avail)) {
@@ -12733,31 +13692,6 @@ void PrintBgenImportErr(const char** err_extra, uint64_t err_info, uint32_t vidx
   logerrputsb();
 }
 
-// Largest-remainder rounding of numers[0..ct-1], which sum to numer_tot, to
-// integers summing to target.  Ties go to the lower index.  An entry rounds up
-// only if it has a nonzero remainder, so zeros stay zero.
-static void LargestRemainderRound(const uint64_t* numers, uint32_t ct, uint64_t numer_tot, uint32_t target, int32_t* results) {
-  int64_t rems[kPglMaxAlleleCt];
-  uint32_t deficit = target;
-  for (uint32_t uii = 0; uii != ct; ++uii) {
-    const uint64_t scaled = numers[uii] * target;
-    const uint32_t quotient = scaled / numer_tot;
-    results[uii] = quotient;
-    rems[uii] = scaled - quotient * numer_tot;
-    deficit -= quotient;
-  }
-  for (; deficit; --deficit) {
-    uint32_t best_idx = 0;
-    for (uint32_t uii = 1; uii != ct; ++uii) {
-      if (rems[uii] > rems[best_idx]) {
-        best_idx = uii;
-      }
-    }
-    results[best_idx] += 1;
-    rems[best_idx] = -1;
-  }
-}
-
 // --import-dosage-certainty for phased multiallelic probabilities.  Treating
 // the haplotypes as independent would make plink2's own export of an
 // unknown-phase het call (two identical 50/50 haplotypes) look 25% certain on
@@ -12930,170 +13864,6 @@ static uint32_t Bgen13ConvertMultiallelicSample(const unsigned char* probs_start
   savp->ct = nz_ct;
   *has_dphase_ptr = has_dphase;
   return 1;
-}
-
-// Stored record contents for one sample of a multiallelic variant, from its
-// per-allele dosages (SampleAlleleVals) via the --hard-call-threshold /
-// --dosage-erase-threshold rules (see plink2_help.cc).  a1 == a2 ==
-// kMissingAlleleCode for a missing hardcall.
-typedef struct MultiallelicImportCallStruct {
-  uint32_t a1;
-  uint32_t a2;
-  uint32_t phased;
-  uint32_t phaseinfo_bit;  // a2 on the first haplotype
-  uint32_t keep_dosage;
-  uint32_t has_dphase;  // savp->d[] is a known nonzero haplotype split
-} MultiallelicImportCall;
-
-HEADER_INLINE void MultiallelicImportCallSetMissing(MultiallelicImportCall* callp) {
-  callp->a1 = kMissingAlleleCode;
-  callp->a2 = kMissingAlleleCode;
-  callp->phased = 0;
-  callp->phaseinfo_bit = 0;
-  callp->keep_dosage = 0;
-  callp->has_dphase = 0;
-}
-
-// hc_thresh and erase_thresh are in dosage units (16384 = one copy).
-static void MultiallelicImportCallFromVals(const SampleAlleleVals* savp, uint32_t has_dphase, uint32_t hc_thresh, uint32_t erase_thresh, MultiallelicImportCall* callp) {
-  uint32_t a1;
-  uint32_t a2;
-  const uint32_t dist_x2 = RoundAlleleVals(savp, &a1, &a2);
-  if (dist_x2 > 2 * hc_thresh) {
-    a1 = kMissingAlleleCode;
-    a2 = kMissingAlleleCode;
-  }
-  callp->a1 = a1;
-  callp->a2 = a2;
-  callp->phased = 0;
-  callp->phaseinfo_bit = 0;
-  if (has_dphase && (a1 != a2) && (a1 != kMissingAlleleCode)) {
-    callp->phased = MultiallelicHetPhased(savp, a1, a2, &callp->phaseinfo_bit);
-  }
-  callp->keep_dosage = !MultiallelicDosageErasable(savp, has_dphase, erase_thresh);
-  callp->has_dphase = has_dphase;
-}
-
-// Fills a multiallelic record's sparse hardcalls, hardcall phase, dosages,
-// rare-alt dosages, and dosage-phase values into a PgenVariant's buffers, one
-// sample at a time in increasing sample order.
-typedef struct MultiallelicRecordFillerStruct {
-  PgenVariant* pgvp;
-  AlleleCode* patch_01_vals_iter;
-  AlleleCode* patch_10_vals_iter;
-  Dosage* dosage_main_iter;
-  unsigned char* multidosage_cts_iter;
-  AlleleCode* multidosage_codes_iter;
-  uint16_t* multidosage_vals_iter;
-  SDosage* dphase_delta_iter;
-  unsigned char* multidphase_cts_iter;
-  AlleleCode* multidphase_codes_iter;
-  int16_t* multidphase_delta_iter;
-  uint32_t phasepresent_ct;
-} MultiallelicRecordFiller;
-
-static void MultiallelicRecordFillInit(uint32_t sample_ct, PgenVariant* pgvp, MultiallelicRecordFiller* mrfp) {
-  const uint32_t sample_ctl = BitCtToWordCt(sample_ct);
-  ZeroWArr(NypCtToWordCt(sample_ct), pgvp->genovec);
-  ZeroWArr(sample_ctl, pgvp->patch_01_set);
-  ZeroWArr(sample_ctl, pgvp->patch_10_set);
-  ZeroWArr(sample_ctl, pgvp->phasepresent);
-  ZeroWArr(sample_ctl, pgvp->phaseinfo);
-  ZeroWArr(sample_ctl, pgvp->dosage_present);
-  ZeroWArr(sample_ctl, pgvp->multidosage_present);
-  ZeroWArr(sample_ctl, pgvp->dphase_present);
-  ZeroWArr(sample_ctl, pgvp->multidphase_present);
-  mrfp->pgvp = pgvp;
-  mrfp->patch_01_vals_iter = pgvp->patch_01_vals;
-  mrfp->patch_10_vals_iter = pgvp->patch_10_vals;
-  mrfp->dosage_main_iter = pgvp->dosage_main;
-  mrfp->multidosage_cts_iter = pgvp->multidosage_cts;
-  mrfp->multidosage_codes_iter = pgvp->multidosage_codes;
-  mrfp->multidosage_vals_iter = pgvp->multidosage_vals;
-  mrfp->dphase_delta_iter = pgvp->dphase_delta;
-  mrfp->multidphase_cts_iter = pgvp->multidphase_cts;
-  mrfp->multidphase_codes_iter = pgvp->multidphase_codes;
-  mrfp->multidphase_delta_iter = pgvp->multidphase_delta;
-  mrfp->phasepresent_ct = 0;
-}
-
-// Every sample must be filled, since genovec starts out all-hom-REF.  savp is
-// only read if callp->keep_dosage is set; its codes must be increasing.
-static void MultiallelicRecordFillSample(uint32_t sample_idx, const MultiallelicImportCall* callp, const SampleAlleleVals* savp, MultiallelicRecordFiller* mrfp) {
-  PgenVariant* pgvp = mrfp->pgvp;
-  const uint32_t a1 = callp->a1;
-  const uint32_t a2 = callp->a2;
-  uintptr_t cur_geno;
-  if (a1 == kMissingAlleleCode) {
-    cur_geno = 3;
-  } else if (!a1) {
-    cur_geno = (a2 != 0);
-    if (a2 > 1) {
-      SetBit(sample_idx, pgvp->patch_01_set);
-      *(mrfp->patch_01_vals_iter)++ = a2;
-    }
-  } else {
-    cur_geno = 2;
-    if (a2 > 1) {
-      SetBit(sample_idx, pgvp->patch_10_set);
-      *(mrfp->patch_10_vals_iter)++ = a1;
-      *(mrfp->patch_10_vals_iter)++ = a2;
-    }
-  }
-  pgvp->genovec[sample_idx / kBitsPerWordD2] |= cur_geno << (2 * (sample_idx % kBitsPerWordD2));
-  if (callp->phased) {
-    SetBit(sample_idx, pgvp->phasepresent);
-    if (callp->phaseinfo_bit) {
-      SetBit(sample_idx, pgvp->phaseinfo);
-    }
-    mrfp->phasepresent_ct += 1;
-  }
-  if (!callp->keep_dosage) {
-    return;
-  }
-  SetBit(sample_idx, pgvp->dosage_present);
-  const uint32_t ref_present = (savp->codes[0] == 0);
-  *(mrfp->dosage_main_iter)++ = kDosageMax - (ref_present? savp->u[0] : 0);
-  uint32_t rare_start = 0;
-  while ((rare_start != savp->ct) && (savp->codes[rare_start] < 2)) {
-    ++rare_start;
-  }
-  if (rare_start != savp->ct) {
-    SetBit(sample_idx, pgvp->multidosage_present);
-    *(mrfp->multidosage_cts_iter)++ = savp->ct - rare_start;
-    for (uint32_t uii = rare_start; uii != savp->ct; ++uii) {
-      *(mrfp->multidosage_codes_iter)++ = savp->codes[uii];
-      *(mrfp->multidosage_vals_iter)++ = savp->u[uii];
-    }
-  }
-  if (callp->has_dphase) {
-    SetBit(sample_idx, pgvp->dphase_present);
-    // alt-sum delta
-    *(mrfp->dphase_delta_iter)++ = ref_present? (-savp->d[0]) : 0;
-    uint32_t rare_dphase_ct = 0;
-    for (uint32_t uii = rare_start; uii != savp->ct; ++uii) {
-      if (savp->d[uii]) {
-        *(mrfp->multidphase_codes_iter)++ = savp->codes[uii];
-        *(mrfp->multidphase_delta_iter)++ = savp->d[uii];
-        ++rare_dphase_ct;
-      }
-    }
-    if (rare_dphase_ct) {
-      SetBit(sample_idx, pgvp->multidphase_present);
-      *(mrfp->multidphase_cts_iter)++ = rare_dphase_ct;
-    }
-  }
-}
-
-static void MultiallelicRecordFillFinish(MultiallelicRecordFiller* mrfp) {
-  PgenVariant* pgvp = mrfp->pgvp;
-  pgvp->patch_01_ct = mrfp->patch_01_vals_iter - pgvp->patch_01_vals;
-  pgvp->patch_10_ct = S_CAST(uintptr_t, mrfp->patch_10_vals_iter - pgvp->patch_10_vals) / 2;
-  pgvp->phasepresent_ct = mrfp->phasepresent_ct;
-  pgvp->dosage_ct = mrfp->dosage_main_iter - pgvp->dosage_main;
-  pgvp->multidosage_sample_ct = mrfp->multidosage_cts_iter - pgvp->multidosage_cts;
-  pgvp->dphase_ct = mrfp->dphase_delta_iter - pgvp->dphase_delta;
-  pgvp->multidphase_sample_ct = mrfp->multidphase_cts_iter - pgvp->multidphase_cts;
 }
 
 // Converts a multiallelic layout-2 genotype block (header fields already

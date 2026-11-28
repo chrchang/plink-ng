@@ -858,3 +858,85 @@ if eq_ct < 1000:
     sys.exit("round trip: too few dosages compared")
 print("round trip: %d dosages ok" % eq_ct)
 PYEOF
+
+# --vcf/--bcf import of multiallelic dosages (DS, HDS, GP).
+# vcf_multiallelic_dosage_check.py derives each sample's expected stored
+# record from the VCF text independently (exact rational arithmetic; the
+# 'float32' mode models BCF's single-precision values) and compares against
+# dumpcalls output.  Inputs: random VCFs from vcf_multiallelic_dosage_gen.py
+# (2-6 and 13 alleles, GT sometimes absent, haploid calls, missing values,
+# slightly-overshooting ALT sums), converted to BCF with
+# ../utils/vcf_to_bcf.py.  Lines with neither GT nor the dosage field
+# must import as missing (this used to misparse VCF and crash BCF import).
+VMD_CHECK="python3 vcf_multiallelic_dosage_check.py"
+vmd_check() {
+    # <vcf|bcf> <basename> <dosage= field> <hct> <erase> <certainty>
+    # <plink2 options...>
+    local fmt=$1 base=$2 field=$3 hct=$4 erase=$5 cert=$6
+    shift 6
+    $P --$fmt $base.$fmt dosage=$field --make-pgen --out tmp_vmd "$@"
+    $P --pfile tmp_vmd --validate --out tmp_vmd_v
+    ./tmp_multidosage_writer_test dumpcalls tmp_vmd tmp_vmd_calls.txt
+    if [ $fmt = bcf ]; then
+        $VMD_CHECK $base.vcf tmp_vmd.pvar tmp_vmd_calls.txt $field $hct $erase $cert float32
+    else
+        $VMD_CHECK $base.vcf tmp_vmd.pvar tmp_vmd_calls.txt $field $hct $erase $cert
+    fi
+}
+for seed in 1 2; do
+    python3 vcf_multiallelic_dosage_gen.py tmp_vmd$seed.vcf $seed 60 50
+    python3 ../utils/vcf_to_bcf.py tmp_vmd$seed.vcf tmp_vmd$seed.bcf
+    for fmt in vcf bcf; do
+        for field in DS HDS GP-force; do
+            vmd_check $fmt tmp_vmd$seed $field 1638 0 0
+        done
+    done
+done
+vmd_check vcf tmp_vmd1 HDS 3276 1638 0 --hard-call-threshold 0.2 --dosage-erase-threshold 0.1 --threads 1
+vmd_check bcf tmp_vmd1 DS 3276 1638 0 --hard-call-threshold 0.2 --dosage-erase-threshold 0.1 --threads 3
+vmd_check vcf tmp_vmd2 DS 0 0 0.7 --hard-call-threshold 0 --import-dosage-certainty 0.7
+vmd_check bcf tmp_vmd2 HDS 8028 4915 0.4 --hard-call-threshold 0.49 --dosage-erase-threshold 0.3 --import-dosage-certainty 0.4
+vmd_check vcf tmp_vmd1 GP-force 1638 0 0.6 --import-dosage-certainty 0.6
+# Export -> import round trips (plink2's own multiallelic DS/HDS VCF and BCF
+# output, including int16-GT BCF records with 64+ alleles and chrX haploid
+# calls): every dosage must come back exactly (for HDS, when u + d is even,
+# so that each haplotype value is representable).
+vmd_roundtrip() {
+    # <source prefix> <exported file> <vcf|bcf> <DS|HDS> <plink2 options...>
+    local src=$1 exported=$2 fmt=$3 field=$4
+    shift 4
+    ./tmp_multidosage_writer_test dumpvals $src tmp_vmd_rt_src.txt
+    $P --$fmt $exported dosage=$field --make-pgen --out tmp_vmd_rt "$@"
+    $P --pfile tmp_vmd_rt --validate --out tmp_vmd_rt_v
+    ./tmp_multidosage_writer_test dumpcalls tmp_vmd_rt tmp_vmd_rt_calls.txt
+    python3 - tmp_vmd_rt_src.txt tmp_vmd_rt_calls.txt $field <<'PYEOF'
+import sys
+src = {l.split("\t")[0]: l.rstrip("\n").split("\t")[2:] for l in open(sys.argv[1])}
+imp = {l.split("\t")[0]: l.rstrip("\n").split("\t")[2:] for l in open(sys.argv[2])}
+check_split = (sys.argv[3] == "HDS")
+eq_ct = 0
+for vid, toks in imp.items():
+    for s, t in zip(src[vid], toks):
+        if "=" not in t:
+            continue
+        su, _, sd = s.partition(";")
+        u = [int(x) for x in su.split(",")]
+        d = [int(x) for x in sd.split(",")] if sd else [0] * len(u)
+        if not any(d):
+            sd = ""
+        if check_split and any((a + b) % 2 for a, b in zip(u, d)):
+            continue
+        iu, _, idd = t.split("=")[1].partition("~")
+        if (iu != su) or (check_split and (idd != sd)):
+            sys.exit("round trip mismatch at %s: %s vs %s" % (vid, s, t))
+        eq_ct += 1
+if eq_ct < 1000:
+    sys.exit("round trip: too few dosages compared")
+print("round trip: %d dosages ok" % eq_ct)
+PYEOF
+}
+for fmt in vcf bcf; do
+    vmd_roundtrip tmp_small tmp_ex_tmp_small_DS.$fmt $fmt DS
+    vmd_roundtrip tmp_small tmp_ex_tmp_small_HDS-force.$fmt $fmt HDS
+    vmd_roundtrip tmp_x tmp_ex_tmp_x_HDS.$fmt $fmt HDS --psam tmp_x.psam --split-par b37 --sort-vars
+done
