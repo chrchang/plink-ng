@@ -1119,6 +1119,15 @@ uint32_t PwcAppendBiallelicDifflistLimitedMain(const uintptr_t* __restrict rareg
     // memcpy(pwcp->ldbase_difflist_sample_ids, difflist_sample_ids, (difflist_len + 1) * sizeof(int32_t));
     pwcp->ldbase_common_geno = difflist_common_geno;
     pwcp->ldbase_difflist_len = difflist_len;
+#ifdef FUTURE_ENCODER
+    // Same all-hom-ref special case as PwcAppendBiallelicGenovecMain().  The
+    // ldbase state set above (common_geno 0, empty difflist) already
+    // describes this variant.
+    if ((!difflist_len) && (!difflist_common_geno)) {
+      *vrtype_ptr = 5;
+      return 0;
+    }
+#endif
     return SaveLdInputList(pwcp);
   }
   pwcp->ldbase_common_geno = UINT32_MAX;
