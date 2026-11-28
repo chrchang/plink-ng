@@ -4358,7 +4358,18 @@ PglErr VcfToPgen(const char* vcfname, const char* preexisting_psamname, const ch
               gparse_flags = ((vic.dosage_field_idx != UINT32_MAX) || (vic.hds_field_idx != UINT32_MAX))? (kfGparseHphase | kfGparseDosage | kfGparseDphase) : kfGparseHphase;
             }
             line_iter = AdvToDelim(linebuf_iter, '\n');
-            genotext_byte_ct = 1 + S_CAST(uintptr_t, line_iter - linebuf_iter);
+            if ((!vic.vibc.gt_exists) && (gparse_flags == kfGparseHphase)) {
+              // bugfix: dosage= specified, but this line has neither GT nor
+              // the dosage field(s), so all calls are missing.  (Previously,
+              // the first FORMAT subfield was parsed as GT.)
+              if (unlikely(CountByte(linebuf_iter, '\t', line_iter - linebuf_iter) != sample_ct)) {
+                goto VcfToPgen_ret_MISSING_TOKENS;
+              }
+              gparse_flags = kfGparseNull;
+              genotext_byte_ct = 1;
+            } else {
+              genotext_byte_ct = 1 + S_CAST(uintptr_t, line_iter - linebuf_iter);
+            }
           }
           allele_ct = alt_ct + 1;
           const uintptr_t write_byte_ct_limit = GparseWriteByteCt(sample_ct, allele_ct, gparse_flags);
@@ -9587,7 +9598,11 @@ PglErr BcfToPgen(const char* bcfname, const char* preexisting_psamname, const ch
             }
             // We already have enough information to determine
             // write_byte_ct_limit.
-            if ((!gt_start) && (!dosage_sidx) && (!hds_sidx)) {
+            // bugfix: this previously checked dosage_sidx/hds_sidx (whether
+            // the fields exist anywhere in the file) instead of this record,
+            // so a record with neither GT nor a dosage field crashed the GT
+            // parser when dosage= was specified.
+            if ((!gt_start) && (!dosage_start) && (!hds_start)) {
               gparse_flags = kfGparseNull;
             } else {
               if ((!phase_or_dosage_found) && (!dosage_sidx) && (!hds_sidx)) {
