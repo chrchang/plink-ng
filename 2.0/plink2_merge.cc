@@ -5463,6 +5463,11 @@ typedef struct MergeReaderStruct {
   uintptr_t* locked_buf;
   // Row currently in locked_buf (UINT32_MAX if none).
   uint32_t locked_buf_row;
+  // Parallel-mode worker readers don't touch locked_br; the main thread
+  // preloads the current chunk's rows [locked_row_start, ...) into
+  // locked_rows (stride BitCtToWordCt(sample_ct) words).  nullptr otherwise.
+  uintptr_t* locked_rows;
+  uint32_t locked_row_start;
 } MergeReader;
 
 // The kinds of STPgenWriter append calls MergePgenVariant() can make.
@@ -5625,6 +5630,10 @@ void ReadToWriteSampleBitarr(const uintptr_t* __restrict read_bitarr, const Merg
 // Loads a temporary-fileset record's bitmap row into mrp->locked_buf, unless
 // it's already there.
 PglErr LoadTmpBitmapRow(uint32_t read_variant_uidx, MergeReader* mrp) {
+  if (mrp->locked_rows) {
+    mrp->locked_buf = &(mrp->locked_rows[(read_variant_uidx - mrp->locked_row_start) * S_CAST(uintptr_t, BitCtToWordCt(mrp->sample_ct))]);
+    return kPglRetSuccess;
+  }
   if (mrp->locked_buf_row == read_variant_uidx) {
     return kPglRetSuccess;
   }
@@ -7822,6 +7831,7 @@ PglErr PmergeConcat(const PmergeInfo* pmip, const SampleIdInfo* siip, const ChrI
   PreinitPgfi(&pgfi);
   PreinitPgr(&mr.pgr);
   mr.locked_buf = nullptr;
+  mr.locked_rows = nullptr;
   PreinitSpgw(&mw.spgw);
   {
     // 1. Scan .pgen headers, to determine appropriate write_gflags.
@@ -8634,6 +8644,575 @@ uint32_t CountMergedAlleles(SamePosPvarRecord** same_id_records, uintptr_t merge
 //
 // Note that this currently lacks support for --variant-inner-join or
 // --merge-max-alleles.
+// Parallel non-concatenating merge.  The main thread runs MergePvariant() on
+// each output variant in order (so the .pvar is written exactly as in serial
+// mode), queueing a job per variant.  While the workers run
+// MergePgenVariant() on chunk c's jobs (decoding from their own block-load
+// PgenReaders, and claiming jobs a few at a time), the main thread replays
+// chunk c-1's recorded output through the single STPgenWriter (so the .pgen
+// is byte-identical to serial mode's) and queues chunk c+1, PgfiMultiread()ing
+// its raw records and preloading its temporary-bitmap rows; then it helps
+// with chunk c's remaining jobs.  Everything per-chunk is double-buffered.
+typedef struct MergeJobStruct {
+  uint32_t rec_start;  // index into the chunk's recs (and, times the allele
+                       // remap stride, its remaps)
+  uint32_t rec_ct;
+  uint32_t allele_ct;
+} MergeJob;
+
+typedef struct PmergeChunkStruct {
+  MergeJob* jobs;
+  MergeRecRef* recs;
+  AlleleCode* remaps;
+  MergeEmit* emits;
+  uint32_t job_ct;
+  uint32_t rec_ct;
+  // Per fileset.  uidx_mins[] is UINT32_MAX for a fileset the chunk doesn't
+  // touch.
+  uint32_t* uidx_mins;
+  uint32_t* uidx_maxs;
+  unsigned char** raw_bufs;
+  const unsigned char** block_bases;
+  uint64_t* block_offsets;
+  // nullptr for non-temporary filesets
+  uintptr_t** locked_row_bufs;
+  // Job j's MergeEmit buffers come from the emit_arena_byte_ct-byte slot j.
+  unsigned char* emit_arena;
+  // Next unclaimed job (updated atomically).
+  uint32_t next_job_idx;
+} PmergeChunk;
+
+typedef struct PmergeParallelStruct {
+  PmergeChunk chunks[2];
+  uint32_t parity;  // chunk the workers are processing
+  uint32_t worker_ct;
+  uint32_t chunk_size;
+  uint32_t fileset_ct;
+  uint32_t allele_remap_stride;
+  uintptr_t emit_arena_byte_ct;
+  // worker_ct + 1 entries; the last one is the main thread's.
+  MergeReader*** worker_mrp_arrs;
+  MergeWriter* worker_mws;
+} PmergeParallel;
+
+BoolErr MergeWriterAllocScratch(uint32_t sample_ct, uint32_t max_read_sample_ct, uint32_t write_max_allele_ct, PgenGlobalFlags read_gflags, uint32_t vrtype_8bit_needed, PmergeFlags pmerge_flags, MergeMode merge_mode, uint32_t is_tmp_src, MergeWriter* mwp);
+
+CONSTI32(kPmergeClaimSize, 4);
+
+// Runs MergePgenVariant() on unclaimed jobs of the current chunk until there
+// are none left.
+static void PmergeDoJobs(uint32_t ctx_idx, PmergeParallel* ctx) {
+  MergeWriter* mwp = &(ctx->worker_mws[ctx_idx]);
+  MergeReader** mrp_arr = ctx->worker_mrp_arrs[ctx_idx];
+  const uintptr_t allele_remap_stride = ctx->allele_remap_stride;
+  const uintptr_t emit_arena_byte_ct = ctx->emit_arena_byte_ct;
+  PmergeChunk* chunkp = &(ctx->chunks[ctx->parity]);
+  const uint32_t job_ct = chunkp->job_ct;
+  while (1) {
+    const uint32_t job_start = __atomic_fetch_add(&(chunkp->next_job_idx), kPmergeClaimSize, __ATOMIC_RELAXED);
+    if (job_start >= job_ct) {
+      return;
+    }
+    const uint32_t job_end = MINV(job_start + kPmergeClaimSize, job_ct);
+    for (uint32_t job_idx = job_start; job_idx != job_end; ++job_idx) {
+      MergeEmit* emitp = &(chunkp->emits[job_idx]);
+      emitp->kind = kMergeEmitNone;
+      emitp->err_kind = kMergeErrNone;
+      emitp->write_locked = nullptr;
+      mwp->emit = emitp;
+      unsigned char* arena = &(chunkp->emit_arena[job_idx * emit_arena_byte_ct]);
+      mwp->emit_arena_iter = arena;
+      mwp->emit_arena_end = &(arena[emit_arena_byte_ct]);
+      const MergeJob* jobp = &(chunkp->jobs[job_idx]);
+      const uint32_t rec_start = jobp->rec_start;
+      const PglErr reterr = MergePgenVariant(&(chunkp->recs[rec_start]), &(chunkp->remaps[rec_start * allele_remap_stride]), jobp->rec_ct, jobp->allele_ct, allele_remap_stride, mrp_arr, mwp);
+      emitp->reterr = reterr;
+      if (unlikely(reterr)) {
+        // The main thread stops at the first error, and the jobs we skip by
+        // returning here all come after this one.
+        return;
+      }
+      if (mwp->write_locked) {
+        ZeroTrailingBits(mwp->write_sample_ct, mwp->write_locked);
+        emitp->write_locked = MergeEmitCopyBits(mwp->write_locked, mwp);
+      }
+    }
+  }
+}
+
+THREAD_FUNC_DECL PmergeThread(void* raw_arg) {
+  ThreadGroupFuncArg* arg = S_CAST(ThreadGroupFuncArg*, raw_arg);
+  const uintptr_t tidx = arg->tidx;
+  PmergeParallel* ctx = S_CAST(PmergeParallel*, arg->sharedp->context);
+  do {
+    PmergeDoJobs(tidx, ctx);
+  } while (!THREAD_BLOCK_FINISH(arg));
+  THREAD_RETURN;
+}
+
+static inline uint32_t MergeRecGroupEnd(const GlobalPvarRecordAsorter* sort_entries, SamePosPvarRecord* const* rec_ptrs, uintptr_t rec_ct, uintptr_t grp_start) {
+  const uint64_t cur_key = sort_entries[grp_start].chr_bp_key;
+  const char* cur_variant_id = rec_ptrs[grp_start]->variant_id;
+  const uint32_t cur_variant_id_slen = strlen(cur_variant_id);
+  uintptr_t grp_end = grp_start + 1;
+  for (; grp_end != rec_ct; ++grp_end) {
+    if ((sort_entries[grp_end].chr_bp_key != cur_key) || (!strequal_unsafe(rec_ptrs[grp_end]->variant_id, cur_variant_id, cur_variant_id_slen))) {
+      break;
+    }
+  }
+  return grp_end;
+}
+
+// Determines the largest per-chunk raw-record byte count and temporary-bitmap
+// row count for each fileset, and the largest per-chunk record count, when
+// chunks are chunk_size consecutive output variants.  (Every record group
+// yields an output variant in PmergePassSingle().)
+static void PmergePlanChunks(const GlobalPvarRecordAsorter* sort_entries, SamePosPvarRecord* const* rec_ptrs, const PgenFileInfo* pgfis, uintptr_t rec_ct, uint32_t fileset_ct, uint32_t chunk_size, uint32_t* uidx_mins, uint32_t* uidx_maxs, uint64_t* max_raw_byte_cts, uint32_t* max_row_cts, uint32_t* max_chunk_rec_ctp) {
+  for (uint32_t fileset_idx = 0; fileset_idx != fileset_ct; ++fileset_idx) {
+    max_raw_byte_cts[fileset_idx] = 0;
+    max_row_cts[fileset_idx] = 0;
+  }
+  uint32_t max_chunk_rec_ct = 0;
+  for (uintptr_t chunk_start = 0; chunk_start != rec_ct; ) {
+    SetAllU32Arr(fileset_ct, uidx_mins);
+    ZeroU32Arr(fileset_ct, uidx_maxs);
+    uintptr_t grp_start = chunk_start;
+    for (uint32_t job_idx = 0; (job_idx != chunk_size) && (grp_start != rec_ct); ++job_idx) {
+      grp_start = MergeRecGroupEnd(sort_entries, rec_ptrs, rec_ct, grp_start);
+    }
+    for (uintptr_t rec_idx = chunk_start; rec_idx != grp_start; ++rec_idx) {
+      const uint64_t secondary_key = rec_ptrs[rec_idx]->secondary_key;
+      const uint32_t fileset_idx = secondary_key >> 32;
+      const uint32_t uidx = S_CAST(uint32_t, secondary_key);
+      if (uidx < uidx_mins[fileset_idx]) {
+        uidx_mins[fileset_idx] = uidx;
+      }
+      if (uidx > uidx_maxs[fileset_idx]) {
+        uidx_maxs[fileset_idx] = uidx;
+      }
+    }
+    for (uint32_t fileset_idx = 0; fileset_idx != fileset_ct; ++fileset_idx) {
+      const uint32_t uidx_min = uidx_mins[fileset_idx];
+      if (uidx_min == UINT32_MAX) {
+        continue;
+      }
+      const uint32_t uidx_max = uidx_maxs[fileset_idx];
+      const PgenFileInfo* pgfip = &(pgfis[fileset_idx]);
+      const uint64_t raw_byte_ct = GetPgfiFpos(pgfip, uidx_max + 1) - GetPgfiLdbaseFpos(pgfip, uidx_min);
+      if (raw_byte_ct > max_raw_byte_cts[fileset_idx]) {
+        max_raw_byte_cts[fileset_idx] = raw_byte_ct;
+      }
+      if (uidx_max + 1 - uidx_min > max_row_cts[fileset_idx]) {
+        max_row_cts[fileset_idx] = uidx_max + 1 - uidx_min;
+      }
+    }
+    if (grp_start - chunk_start > max_chunk_rec_ct) {
+      max_chunk_rec_ct = grp_start - chunk_start;
+    }
+    chunk_start = grp_start;
+  }
+  *max_chunk_rec_ctp = max_chunk_rec_ct;
+}
+
+// Initial chunk size, per worker thread.
+CONSTI32(kPmergeMaxSegSize, 64);
+
+// Sets up parallel mode if max_thread_ct and memory permit, allocating from
+// the bigstack; *worker_ct_ptr is set to 0 when serial mode should be used
+// instead.  Worker MergeReaders are copies of the main ones with their own
+// block-load PgenReaders.
+PglErr PmergeParallelInit(const GlobalPvarRecordAsorter* sort_entries, SamePosPvarRecord* const* rec_ptrs, const MergeReader* mrs, const uint32_t* const* cumulative_popcounts_arr, const MergeWriter* main_mwp, uintptr_t rec_ct, uint32_t fileset_ct, uint32_t write_variant_ct, uint32_t sample_ct, uint32_t max_read_sample_ct, uint32_t write_max_allele_ct, PgenGlobalFlags read_gflags, uint32_t vrtype_8bit_needed, PmergeFlags pmerge_flags, uint32_t is_tmp_src, uint32_t write_locked_needed, uint32_t allele_remap_stride, uint32_t max_thread_ct, PgenFileInfo* pgfis, ThreadGroup* tgp, PmergeParallel* ppp, uint32_t* worker_ct_ptr) {
+  *worker_ct_ptr = 0;
+  uint32_t worker_ct = max_thread_ct - 1;
+  if ((!worker_ct) || (write_variant_ct < 2)) {
+    return kPglRetSuccess;
+  }
+  if (worker_ct > write_variant_ct) {
+    worker_ct = write_variant_ct;
+  }
+  unsigned char* bigstack_mark = g_bigstack_base;
+  const uint32_t sample_ctl = BitCtToWordCt(sample_ct);
+  const uint32_t sample_ctl2 = NypCtToWordCt(sample_ct);
+  const MergeMode merge_mode = main_mwp->merge_mode;
+  const uintptr_t emit_max_byte_ct = MergeEmitMaxByteCt(sample_ct, write_max_allele_ct, write_locked_needed);
+  uint32_t* uidx_mins_tmp;
+  uint32_t* uidx_maxs_tmp;
+  uint64_t* max_raw_byte_cts;
+  uint32_t* max_row_cts;
+  if (unlikely(bigstack_alloc_u32(fileset_ct, &uidx_mins_tmp) ||
+               bigstack_alloc_u32(fileset_ct, &uidx_maxs_tmp) ||
+               bigstack_alloc_u64(fileset_ct, &max_raw_byte_cts) ||
+               bigstack_alloc_u32(fileset_ct, &max_row_cts))) {
+    BigstackReset(bigstack_mark);
+    return kPglRetSuccess;
+  }
+  unsigned char* attempt_mark = g_bigstack_base;
+  uint32_t seg_size = kPmergeMaxSegSize;
+  while (1) {
+    BigstackReset(attempt_mark);
+    if (seg_size * S_CAST(uint64_t, worker_ct) > write_variant_ct) {
+      seg_size = DivUp(write_variant_ct, worker_ct);
+    }
+    const uint32_t chunk_size = seg_size * worker_ct;
+    // Per-worker readers and scratch buffers.
+    uint32_t success = 0;
+    do {
+      const uint32_t ctx_ct = worker_ct + 1;
+      if (unlikely(bigstack_alloc_wp(ctx_ct, R_CAST(uintptr_t***, &ppp->worker_mrp_arrs)) ||
+                   BIGSTACK_ALLOC_X(MergeWriter, ctx_ct, &ppp->worker_mws))) {
+        break;
+      }
+      uint32_t tidx = 0;
+      for (; tidx != ctx_ct; ++tidx) {
+        MergeReader* worker_mrs;
+        if (unlikely(BIGSTACK_ALLOC_X(MergeReader*, fileset_ct, &ppp->worker_mrp_arrs[tidx]) ||
+                     BIGSTACK_ALLOC_X(MergeReader, fileset_ct, &worker_mrs))) {
+          break;
+        }
+        uint32_t fileset_idx = 0;
+        for (; fileset_idx != fileset_ct; ++fileset_idx) {
+          MergeReader* mrp = &(worker_mrs[fileset_idx]);
+          ppp->worker_mrp_arrs[tidx][fileset_idx] = mrp;
+          const MergeReader* main_mrp = &(mrs[fileset_idx]);
+          mrp->sample_include = main_mrp->sample_include;
+          mrp->sample_span = main_mrp->sample_span;
+          mrp->old_sample_idx_to_new = main_mrp->old_sample_idx_to_new;
+          mrp->sample_idx_increasing = main_mrp->sample_idx_increasing;
+          mrp->sample_ct = main_mrp->sample_ct;
+          mrp->locked_buf = main_mrp->locked_buf;
+          PreinitPgr(&mrp->pgr);
+          PreinitBitmapReader(&mrp->locked_br);
+          mrp->locked_rows = nullptr;
+          mrp->locked_buf_row = UINT32_MAX;
+          PgenFileInfo* pgfip = &(pgfis[fileset_idx]);
+          unsigned char* pgr_alloc;
+          if (unlikely(bigstack_alloc_uc(CountPgrAllocCachelinesRequired(pgfip->raw_sample_ct, pgfip->gflags, pgfip->max_allele_ct, 0) * kCacheline, &pgr_alloc))) {
+            break;
+          }
+          // PgrInit() branches on block_base being non-null.
+          pgfip->block_base = pgr_alloc;
+          const PglErr init_err = PgrInit(nullptr, 0, pgfip, &mrp->pgr, pgr_alloc);
+          pgfip->block_base = nullptr;
+          if (unlikely(init_err)) {
+            break;
+          }
+          PgrSetSampleSubsetIndex(cumulative_popcounts_arr[fileset_idx], &mrp->pgr, &mrp->pssi);
+        }
+        if (fileset_idx != fileset_ct) {
+          break;
+        }
+        MergeWriter* mwp = &(ppp->worker_mws[tidx]);
+        if (unlikely(MergeWriterAllocScratch(sample_ct, max_read_sample_ct, write_max_allele_ct, read_gflags, vrtype_8bit_needed, pmerge_flags, merge_mode, is_tmp_src, mwp) ||
+                     bigstack_alloc_w(sample_ctl2, &mwp->genovec) ||
+                     (write_locked_needed && bigstack_alloc_w(sample_ctl, &mwp->write_locked)))) {
+          break;
+        }
+        mwp->write_sample_ct = main_mwp->write_sample_ct;
+        mwp->emit = nullptr;
+      }
+      if (tidx != ctx_ct) {
+        break;
+      }
+      // Per-chunk buffers.
+      uint32_t max_chunk_rec_ct;
+      PmergePlanChunks(sort_entries, rec_ptrs, pgfis, rec_ct, fileset_ct, chunk_size, uidx_mins_tmp, uidx_maxs_tmp, max_raw_byte_cts, max_row_cts, &max_chunk_rec_ct);
+      const uintptr_t emit_arena_byte_ct = emit_max_byte_ct;
+      uint32_t parity = 0;
+      for (; parity != 2; ++parity) {
+        PmergeChunk* chunkp = &(ppp->chunks[parity]);
+        if (unlikely(BIGSTACK_ALLOC_X(MergeJob, chunk_size, &chunkp->jobs) ||
+                     BIGSTACK_ALLOC_X(MergeRecRef, max_chunk_rec_ct, &chunkp->recs) ||
+                     bigstack_alloc_ac(max_chunk_rec_ct * S_CAST(uintptr_t, allele_remap_stride), &chunkp->remaps) ||
+                     BIGSTACK_ALLOC_X(MergeEmit, chunk_size, &chunkp->emits) ||
+                     bigstack_alloc_u32(fileset_ct, &chunkp->uidx_mins) ||
+                     bigstack_alloc_u32(fileset_ct, &chunkp->uidx_maxs) ||
+                     bigstack_alloc_ucp(fileset_ct, &chunkp->raw_bufs) ||
+                     bigstack_alloc_ucp(fileset_ct, K_CAST(unsigned char***, &chunkp->block_bases)) ||
+                     bigstack_alloc_u64(fileset_ct, &chunkp->block_offsets) ||
+                     bigstack_alloc_wp(fileset_ct, &chunkp->locked_row_bufs))) {
+          break;
+        }
+        uint32_t fileset_idx = 0;
+        for (; fileset_idx != fileset_ct; ++fileset_idx) {
+          chunkp->raw_bufs[fileset_idx] = nullptr;
+          chunkp->locked_row_bufs[fileset_idx] = nullptr;
+          const uint64_t raw_byte_ct = max_raw_byte_cts[fileset_idx];
+          if (raw_byte_ct) {
+            if ((raw_byte_ct > bigstack_left()) || bigstack_alloc_uc(raw_byte_ct, &chunkp->raw_bufs[fileset_idx])) {
+              break;
+            }
+          }
+          if (mrs[fileset_idx].locked_buf && max_row_cts[fileset_idx]) {
+            const uint64_t row_word_ct = S_CAST(uint64_t, max_row_cts[fileset_idx]) * BitCtToWordCt(mrs[fileset_idx].sample_ct);
+            if ((row_word_ct * sizeof(intptr_t) > bigstack_left()) || bigstack_alloc_w(row_word_ct, &chunkp->locked_row_bufs[fileset_idx])) {
+              break;
+            }
+          }
+        }
+        if (fileset_idx != fileset_ct) {
+          break;
+        }
+        if ((emit_arena_byte_ct * S_CAST(uint64_t, chunk_size) > bigstack_left()) || bigstack_alloc_uc(emit_arena_byte_ct * chunk_size, &chunkp->emit_arena)) {
+          break;
+        }
+        chunkp->job_ct = 0;
+        chunkp->rec_ct = 0;
+      }
+      if (parity != 2) {
+        break;
+      }
+      ppp->chunk_size = chunk_size;
+      ppp->emit_arena_byte_ct = emit_arena_byte_ct;
+      success = 1;
+    } while (0);
+    if (success) {
+      break;
+    }
+    // Shrink and retry.
+    if (seg_size > 1) {
+      seg_size /= 2;
+    } else {
+      worker_ct /= 2;
+      if (worker_ct < 1) {
+        BigstackReset(bigstack_mark);
+        return kPglRetSuccess;
+      }
+      seg_size = kPmergeMaxSegSize;
+    }
+  }
+  ppp->worker_ct = worker_ct;
+  ppp->fileset_ct = fileset_ct;
+  ppp->allele_remap_stride = allele_remap_stride;
+  ppp->parity = 0;
+  if (unlikely(SetThreadCt(worker_ct, tgp))) {
+    return kPglRetNomem;
+  }
+  SetThreadFuncAndData(PmergeThread, ppp, tgp);
+  *worker_ct_ptr = worker_ct;
+  return kPglRetSuccess;
+}
+
+// Queues one output variant in the chunk being prepared.
+static void PmergeQueueJob(const MergeRecRef* rec_refs, const AlleleCode* allele_remap, uint32_t rec_ct, uint32_t allele_ct, PmergeParallel* ppp, PmergeChunk* chunkp) {
+  MergeJob* jobp = &(chunkp->jobs[chunkp->job_ct]);
+  const uint32_t rec_start = chunkp->rec_ct;
+  jobp->rec_start = rec_start;
+  jobp->rec_ct = rec_ct;
+  jobp->allele_ct = allele_ct;
+  memcpy(&(chunkp->recs[rec_start]), rec_refs, rec_ct * sizeof(MergeRecRef));
+  const uintptr_t stride = ppp->allele_remap_stride;
+  memcpy(&(chunkp->remaps[rec_start * stride]), allele_remap, rec_ct * stride);
+  for (uint32_t rec_idx = 0; rec_idx != rec_ct; ++rec_idx) {
+    const uint64_t secondary_key = rec_refs[rec_idx].secondary_key;
+    const uint32_t fileset_idx = secondary_key >> 32;
+    const uint32_t uidx = S_CAST(uint32_t, secondary_key);
+    if (uidx < chunkp->uidx_mins[fileset_idx]) {
+      chunkp->uidx_mins[fileset_idx] = uidx;
+    }
+    if (uidx > chunkp->uidx_maxs[fileset_idx]) {
+      chunkp->uidx_maxs[fileset_idx] = uidx;
+    }
+  }
+  chunkp->rec_ct = rec_start + rec_ct;
+  chunkp->job_ct += 1;
+}
+
+static void PmergeResetChunk(uint32_t fileset_ct, PmergeChunk* chunkp) {
+  chunkp->job_ct = 0;
+  chunkp->rec_ct = 0;
+  SetAllU32Arr(fileset_ct, chunkp->uidx_mins);
+  ZeroU32Arr(fileset_ct, chunkp->uidx_maxs);
+}
+
+// Reads a queued chunk's raw records and temporary-bitmap rows.  Errors are
+// logged here.
+static PglErr PmergeLoadChunk(MergeReader* mrs, PgenFileInfo* pgfis, PmergeParallel* ppp, PmergeChunk* chunkp) {
+  const uint32_t fileset_ct = ppp->fileset_ct;
+  for (uint32_t fileset_idx = 0; fileset_idx != fileset_ct; ++fileset_idx) {
+    const uint32_t uidx_min = chunkp->uidx_mins[fileset_idx];
+    chunkp->block_bases[fileset_idx] = nullptr;
+    if (uidx_min == UINT32_MAX) {
+      continue;
+    }
+    const uint32_t uidx_end = chunkp->uidx_maxs[fileset_idx] + 1;
+    PgenFileInfo* pgfip = &(pgfis[fileset_idx]);
+    pgfip->block_base = chunkp->raw_bufs[fileset_idx];
+    const PglErr reterr = PgfiMultiread(nullptr, uidx_min, uidx_end, uidx_end - uidx_min, pgfip);
+    chunkp->block_bases[fileset_idx] = pgfip->block_base;
+    chunkp->block_offsets[fileset_idx] = pgfip->block_offset;
+    pgfip->block_base = nullptr;
+    if (unlikely(reterr)) {
+      logputs("\n");
+      logerrprintfww(kErrprintfFread, ".pgen file", rstrerror(errno));
+      return kPglRetReadFail;
+    }
+    uintptr_t* row_iter = chunkp->locked_row_bufs[fileset_idx];
+    if (row_iter) {
+      MergeReader* mrp = &(mrs[fileset_idx]);
+      const uint32_t read_sample_ct = mrp->sample_ct;
+      const uint32_t read_sample_ctl = BitCtToWordCt(read_sample_ct);
+      PgrColSubsetIndex null_pcsi;
+      PgrClearColSubsetIndex(nullptr, &null_pcsi);
+      for (uint32_t uidx = uidx_min; uidx != uidx_end; ++uidx) {
+        if (unlikely(BitmapGet(nullptr, null_pcsi, read_sample_ct, uidx, &mrp->locked_br, row_iter))) {
+          MergeErrPrint(kMergeErrBitmap, kPglRetReadFail, 0);
+          return kPglRetReadFail;
+        }
+        row_iter = &(row_iter[read_sample_ctl]);
+      }
+    }
+  }
+  chunkp->next_job_idx = 0;
+  return kPglRetSuccess;
+}
+
+// Points the worker readers at a loaded chunk, and starts the workers on it.
+static BoolErr PmergeLaunchChunk(uint32_t parity, uint32_t is_last, PgenFileInfo* pgfis, PmergeParallel* ppp, ThreadGroup* tgp) {
+  const PmergeChunk* chunkp = &(ppp->chunks[parity]);
+  const uint32_t fileset_ct = ppp->fileset_ct;
+  const uint32_t worker_ct = ppp->worker_ct;
+  for (uint32_t fileset_idx = 0; fileset_idx != fileset_ct; ++fileset_idx) {
+    const unsigned char* block_base = chunkp->block_bases[fileset_idx];
+    if (!block_base) {
+      continue;
+    }
+    PgenFileInfo* pgfip = &(pgfis[fileset_idx]);
+    pgfip->block_base = block_base;
+    pgfip->block_offset = chunkp->block_offsets[fileset_idx];
+    uintptr_t* locked_rows = chunkp->locked_row_bufs[fileset_idx];
+    for (uint32_t tidx = 0; tidx <= worker_ct; ++tidx) {
+      MergeReader* mrp = ppp->worker_mrp_arrs[tidx][fileset_idx];
+      PgenReader* pgrp = &mrp->pgr;
+      PgrCopyBaseAndOffset(pgfip, 1, &pgrp);
+      if (locked_rows) {
+        mrp->locked_rows = locked_rows;
+        mrp->locked_buf = locked_rows;
+        mrp->locked_row_start = chunkp->uidx_mins[fileset_idx];
+      }
+    }
+    pgfip->block_base = nullptr;
+  }
+  ppp->parity = parity;
+  if (is_last) {
+    DeclareLastThreadBlock(tgp);
+  }
+  return SpawnThreads(tgp);
+}
+
+// Writes a finished chunk's output.  Errors are logged here.
+static PglErr PmergeReplayChunk(const PmergeChunk* chunkp, uint32_t write_variant_ct, STPgenWriter* spgwp, BitmapWriter* locked_bwp, uint32_t* replayed_variant_ctp, uint32_t* next_print_variant_idxp) {
+  const uint32_t job_ct = chunkp->job_ct;
+  uint32_t replayed_variant_ct = *replayed_variant_ctp;
+  for (uint32_t job_idx = 0; job_idx != job_ct; ++job_idx) {
+    const MergeEmit* emitp = &(chunkp->emits[job_idx]);
+    PglErr reterr = emitp->reterr;
+    if (unlikely(reterr)) {
+      MergeErrPrint(emitp->err_kind, reterr, emitp->err_variant_uidx);
+      return reterr;
+    }
+    reterr = MergeEmitReplay(emitp, spgwp);
+    if (unlikely(reterr)) {
+      return reterr;
+    }
+    if (emitp->write_locked) {
+      reterr = BitmapAppend(emitp->write_locked, locked_bwp);
+      if (unlikely(reterr)) {
+        return reterr;
+      }
+    }
+    ++replayed_variant_ct;
+    if (replayed_variant_ct >= *next_print_variant_idxp) {
+      printf("\rMerging... %u/%u variants.", replayed_variant_ct, write_variant_ct);
+      fflush(stdout);
+      *next_print_variant_idxp = replayed_variant_ct + 10000;
+    }
+  }
+  *replayed_variant_ctp = replayed_variant_ct;
+  return kPglRetSuccess;
+}
+
+// Allocates a MergeWriter's scratch buffers (everything except spgw, genovec,
+// write_locked, and the emit fields).
+BoolErr MergeWriterAllocScratch(uint32_t sample_ct, uint32_t max_read_sample_ct, uint32_t write_max_allele_ct, PgenGlobalFlags read_gflags, uint32_t vrtype_8bit_needed, PmergeFlags pmerge_flags, MergeMode merge_mode, uint32_t is_tmp_src, MergeWriter* mwp) {
+  const uint32_t sample_ctl = BitCtToWordCt(sample_ct);
+  mwp->patch_01_set = nullptr;
+  mwp->patch_01_vals = nullptr;
+  mwp->patch_10_set = nullptr;
+  mwp->patch_10_vals = nullptr;
+  if (write_max_allele_ct > 2) {
+    if (unlikely(bigstack_alloc_w(sample_ctl, &mwp->patch_01_set) ||
+                 bigstack_alloc_ac(sample_ct, &mwp->patch_01_vals) ||
+                 bigstack_alloc_w(sample_ctl, &mwp->patch_10_set) ||
+                 bigstack_alloc_ac(2 * sample_ct, &mwp->patch_10_vals) ||
+                 bigstack_alloc_ac(2 * sample_ct, &mwp->wide_codes))) {
+      return 1;
+    }
+  }
+  mwp->phasepresent = nullptr;
+  mwp->phaseinfo = nullptr;
+  mwp->dosage_present = nullptr;
+  mwp->dosage_main = nullptr;
+  mwp->dphase_present = nullptr;
+  mwp->dphase_delta = nullptr;
+  mwp->vrtype_mask = 0xf;
+  if (vrtype_8bit_needed) {
+    mwp->vrtype_mask = 0xff;
+    if (pmerge_flags & kfPmergeIgnorePhase) {
+      mwp->vrtype_mask = 0x6f;
+    } else if (pmerge_flags & kfPmergeIgnoreDosage) {
+      mwp->vrtype_mask = 0x1f;
+    }
+    if (unlikely(bigstack_alloc_w(sample_ctl, &mwp->phasepresent) ||
+                 bigstack_alloc_w(sample_ctl, &mwp->phaseinfo) ||
+                 bigstack_alloc_w(sample_ctl, &mwp->dosage_present) ||
+                 bigstack_alloc_dosage(sample_ct, &mwp->dosage_main) ||
+                 bigstack_alloc_w(sample_ctl, &mwp->dphase_present) ||
+                 bigstack_alloc_dphase(sample_ct, &mwp->dphase_delta) ||
+                 bigstack_alloc_w(sample_ctl, &mwp->phaseinfo_xor))) {
+      return 1;
+    }
+  }
+  if (unlikely(bigstack_alloc_w(sample_ctl, &mwp->unlocked_set) ||
+               bigstack_alloc_w(sample_ctl, &mwp->unlocked_sample_span) ||
+               bigstack_alloc_u32(sample_ct, &mwp->clobber_sample_idx_to_new) ||
+               bigstack_alloc_w(sample_ctl, &mwp->mask_buf) ||
+               BigstackAllocPgv(sample_ct, write_max_allele_ct > 2, read_gflags, &mwp->pgv_midbuf) ||
+               BigstackAllocPgv(max_read_sample_ct, write_max_allele_ct > 2, read_gflags, &mwp->pgv_readbuf) ||
+               MergeWriterAllocMultidosage(sample_ct, max_read_sample_ct, write_max_allele_ct, (read_gflags & kfPgenGlobalDosagePresent) && (mwp->vrtype_mask & 0x60), (read_gflags & kfPgenGlobalDosagePhasePresent) && (mwp->vrtype_mask & 0x80), mwp))) {
+    return 1;
+  }
+  {
+    uint32_t* md_unused_u;
+    int32_t* md_unused_d;
+    // (the reader needs room for rare-alt dosage-phase values even under
+    // --merge-ignore-phase)
+    if (unlikely(BigstackAllocMultidosage(max_read_sample_ct, mwp->md_stride? write_max_allele_ct : 0, (read_gflags / kfPgenGlobalDosagePhasePresent) & 1, &mwp->pgv_readbuf, &md_unused_u, &md_unused_d))) {
+      return 1;
+    }
+  }
+  mwp->unlocked_missing_set = nullptr;
+  mwp->clobber_sample_span = nullptr;
+  mwp->unlocked_dbl_nonmissing_sample_span = nullptr;
+  if (merge_mode == kMergeModeNmMatch) {
+    if (unlikely(bigstack_alloc_w(sample_ctl, &mwp->unlocked_missing_set) ||
+                 bigstack_alloc_w(sample_ctl, &mwp->clobber_sample_span) ||
+                 bigstack_alloc_w(sample_ctl, &mwp->unlocked_dbl_nonmissing_sample_span))) {
+      return 1;
+    }
+  }
+  mwp->merge_mode = merge_mode;
+  mwp->write_locked = nullptr;
+  mwp->tmp_read_mask = nullptr;
+  mwp->tmp_write_mask = nullptr;
+  if (is_tmp_src && (merge_mode != kMergeModeNmFirst)) {
+    if (unlikely(bigstack_alloc_w(BitCtToWordCt(max_read_sample_ct), &mwp->tmp_read_mask) ||
+                 bigstack_alloc_w(sample_ctl, &mwp->tmp_write_mask))) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
 PglErr PmergePassSingle(const PmergeInfo* pmip, const SampleIdInfo* siip, const ChrInfo* cip, const PmergeInputFilesetLl* filesets, const char* missing_varid_match, const char* const* info_keys, const uint32_t* info_keys_htable, uint32_t sample_ct, FamCol fam_cols, uintptr_t fileset_ct, uint32_t psam_linebuf_capacity, uint32_t missing_varid_match_slen, uint32_t info_key_ct, uint32_t info_keys_htable_size, uint32_t info_conflict_present, uint32_t write_qual, uint32_t write_filter, uint32_t write_info, uint32_t write_cm, char input_missing_geno_char, uint32_t max_thread_ct, SortMode sort_vars_mode, VaridTemplate* varid_templatep, VaridTemplate* varid_multi_templatep, VaridTemplate* varid_multi_nonsnp_templatep, char* outname, char* outname_end, PmergeInputFilesetLl* tmp_dst) {
   const char* read_pgen_fname = nullptr;
   const char* read_pvar_fname = nullptr;
@@ -8647,6 +9226,10 @@ PglErr PmergePassSingle(const PmergeInfo* pmip, const SampleIdInfo* siip, const 
   PgenFileInfo* pgfis = nullptr;
   TextStream* pvar_txss = nullptr;
   uintptr_t pvar_line_idx = 0;
+  ThreadGroup tg;
+  PreinitThreads(&tg);
+  PmergeParallel pp;
+  uint32_t worker_ct = 0;
   PglErr reterr = kPglRetSuccess;
   {
     if (unlikely(pmip->flags & kfPmergeVariantInnerJoin)) {
@@ -8719,9 +9302,15 @@ PglErr PmergePassSingle(const PmergeInfo* pmip, const SampleIdInfo* siip, const 
       PreinitPgr(&(mrs[fileset_idx].pgr));
       PreinitBitmapReader(&(mrs[fileset_idx].locked_br));
       mrs[fileset_idx].locked_buf = nullptr;
+      mrs[fileset_idx].locked_rows = nullptr;
       PreinitTextStream(&(pvar_txss[fileset_idx]));
     }
     MergeReader** mrp_arr;
+    // PgrInit() arguments, saved since the main-thread PgenReaders aren't
+    // initialized in parallel mode (see PmergeParallelInit())
+    unsigned char** pgr_allocs;
+    uint32_t* max_vrec_widths;
+    uint32_t** cumulative_popcounts_arr;
     uint32_t* relevant_postchr_col_cts;
     uint32_t* col_skips_arr;
     uint32_t* col_types_arr;
@@ -8730,6 +9319,9 @@ PglErr PmergePassSingle(const PmergeInfo* pmip, const SampleIdInfo* siip, const 
     const char** pvar_fnames;
     PvarRecordParseCtx* parse_ctxs;
     if (unlikely(BIGSTACK_ALLOC_X(MergeReader*, fileset_ct, &mrp_arr) ||
+                 bigstack_alloc_ucp(fileset_ct, &pgr_allocs) ||
+                 bigstack_alloc_u32(fileset_ct, &max_vrec_widths) ||
+                 bigstack_alloc_u32p(fileset_ct, &cumulative_popcounts_arr) ||
                  bigstack_alloc_u32(fileset_ct, &relevant_postchr_col_cts) ||
                  bigstack_alloc_u32(fileset_ct * 8, &col_skips_arr) ||
                  bigstack_alloc_u32(fileset_ct * 8, &col_types_arr) ||
@@ -8850,15 +9442,11 @@ PglErr PmergePassSingle(const PmergeInfo* pmip, const SampleIdInfo* siip, const 
         logerrputsb();
         goto PmergePassSingle_ret_1;
       }
-      unsigned char* pgr_alloc;
-      if (unlikely(bigstack_alloc_uc(cur_alloc_cacheline_ct * kCacheline, &pgr_alloc))) {
+      if (unlikely(bigstack_alloc_uc(cur_alloc_cacheline_ct * kCacheline, &pgr_allocs[fileset_idx]))) {
         goto PmergePassSingle_ret_NOMEM;
       }
-      reterr = PgrInit(read_pgen_fname, max_vrec_width, pgfip, &mrp->pgr, pgr_alloc);
-      if (unlikely(reterr)) {
-        goto PmergePassSingle_ret_PGEN_REWIND_FAIL_N;
-      }
-      PgrSetSampleSubsetIndex(read_cumulative_popcounts, &mrp->pgr, &mrp->pssi);
+      max_vrec_widths[fileset_idx] = max_vrec_width;
+      cumulative_popcounts_arr[fileset_idx] = read_cumulative_popcounts;
       if (filesets_iter->pgen_locked_fname) {
         uintptr_t br_alloc_cacheline_ct;
         reterr = BitmapReaderInitPhase1(filesets_iter->pgen_locked_fname, &mrp->locked_br, &br_alloc_cacheline_ct, g_logbuf);
@@ -9352,80 +9940,8 @@ PglErr PmergePassSingle(const PmergeInfo* pmip, const SampleIdInfo* siip, const 
     mw.emit = nullptr;
     mw.emit_arena_iter = nullptr;
     mw.emit_arena_end = nullptr;
-    mw.patch_01_set = nullptr;
-    mw.patch_01_vals = nullptr;
-    mw.patch_10_set = nullptr;
-    mw.patch_10_vals = nullptr;
-    if (write_max_allele_ct > 2) {
-      if (unlikely(bigstack_alloc_w(sample_ctl, &mw.patch_01_set) ||
-                   bigstack_alloc_ac(sample_ct, &mw.patch_01_vals) ||
-                   bigstack_alloc_w(sample_ctl, &mw.patch_10_set) ||
-                   bigstack_alloc_ac(2 * sample_ct, &mw.patch_10_vals) ||
-                   bigstack_alloc_ac(2 * sample_ct, &mw.wide_codes))) {
-        goto PmergePassSingle_ret_NOMEM;
-      }
-    }
-    mw.phasepresent = nullptr;
-    mw.phaseinfo = nullptr;
-    mw.dosage_present = nullptr;
-    mw.dosage_main = nullptr;
-    mw.dphase_present = nullptr;
-    mw.dphase_delta = nullptr;
-    mw.vrtype_mask = 0xf;
-    if (vrtype_8bit_needed) {
-      mw.vrtype_mask = 0xff;
-      if (pmerge_flags & kfPmergeIgnorePhase) {
-        mw.vrtype_mask = 0x6f;
-      } else if (pmerge_flags & kfPmergeIgnoreDosage) {
-        mw.vrtype_mask = 0x1f;
-      }
-      if (unlikely(bigstack_alloc_w(sample_ctl, &mw.phasepresent) ||
-                   bigstack_alloc_w(sample_ctl, &mw.phaseinfo) ||
-                   bigstack_alloc_w(sample_ctl, &mw.dosage_present) ||
-                   bigstack_alloc_dosage(sample_ct, &mw.dosage_main) ||
-                   bigstack_alloc_w(sample_ctl, &mw.dphase_present) ||
-                   bigstack_alloc_dphase(sample_ct, &mw.dphase_delta) ||
-                   bigstack_alloc_w(sample_ctl, &mw.phaseinfo_xor))) {
-        goto PmergePassSingle_ret_NOMEM;
-      }
-    }
-    if (unlikely(bigstack_alloc_w(sample_ctl, &mw.unlocked_set) ||
-                 bigstack_alloc_w(sample_ctl, &mw.unlocked_sample_span) ||
-                 bigstack_alloc_u32(sample_ct, &mw.clobber_sample_idx_to_new) ||
-                 bigstack_alloc_w(sample_ctl, &mw.mask_buf) ||
-                 BigstackAllocPgv(sample_ct, write_max_allele_ct > 2, read_gflags, &mw.pgv_midbuf) ||
-                 BigstackAllocPgv(max_read_sample_ct, write_max_allele_ct > 2, read_gflags, &mw.pgv_readbuf) ||
-                 MergeWriterAllocMultidosage(sample_ct, max_read_sample_ct, write_max_allele_ct, (read_gflags & kfPgenGlobalDosagePresent) && (mw.vrtype_mask & 0x60), (read_gflags & kfPgenGlobalDosagePhasePresent) && (mw.vrtype_mask & 0x80), &mw))) {
+    if (unlikely(MergeWriterAllocScratch(sample_ct, max_read_sample_ct, write_max_allele_ct, read_gflags, vrtype_8bit_needed, pmerge_flags, pmip->merge_mode, is_tmp_src, &mw))) {
       goto PmergePassSingle_ret_NOMEM;
-    }
-    {
-      uint32_t* md_unused_u;
-      int32_t* md_unused_d;
-      // (the reader needs room for rare-alt dosage-phase values even under
-      // --merge-ignore-phase)
-      if (unlikely(BigstackAllocMultidosage(max_read_sample_ct, mw.md_stride? write_max_allele_ct : 0, (read_gflags / kfPgenGlobalDosagePhasePresent) & 1, &mw.pgv_readbuf, &md_unused_u, &md_unused_d))) {
-        goto PmergePassSingle_ret_NOMEM;
-      }
-    }
-    mw.unlocked_missing_set = nullptr;
-    mw.clobber_sample_span = nullptr;
-    mw.unlocked_dbl_nonmissing_sample_span = nullptr;
-    if (pmip->merge_mode == kMergeModeNmMatch) {
-      if (unlikely(bigstack_alloc_w(sample_ctl, &mw.unlocked_missing_set) ||
-                   bigstack_alloc_w(sample_ctl, &mw.clobber_sample_span) ||
-                   bigstack_alloc_w(sample_ctl, &mw.unlocked_dbl_nonmissing_sample_span))) {
-        goto PmergePassSingle_ret_NOMEM;
-      }
-    }
-    mw.merge_mode = pmip->merge_mode;
-    mw.write_locked = nullptr;
-    mw.tmp_read_mask = nullptr;
-    mw.tmp_write_mask = nullptr;
-    if (is_tmp_src && (pmip->merge_mode != kMergeModeNmFirst)) {
-      if (unlikely(bigstack_alloc_w(BitCtToWordCt(max_read_sample_ct), &mw.tmp_read_mask) ||
-                   bigstack_alloc_w(sample_ctl, &mw.tmp_write_mask))) {
-        goto PmergePassSingle_ret_NOMEM;
-      }
     }
     if (tmp_dst) {
       uintptr_t bw_alloc_cacheline_ct;
@@ -9445,6 +9961,31 @@ PglErr PmergePassSingle(const PmergeInfo* pmip, const SampleIdInfo* siip, const 
     }
 
     const uintptr_t allele_remap_stride = ppmc.pmc.read_max_allele_ct;
+    reterr = PmergeParallelInit(sort_entries, rec_ptrs, mrs, cumulative_popcounts_arr, &mw, rec_ct, fileset_ct, write_variant_ct, sample_ct, max_read_sample_ct, write_max_allele_ct, read_gflags, vrtype_8bit_needed, pmerge_flags, is_tmp_src, (tmp_dst != nullptr), allele_remap_stride, max_thread_ct, pgfis, &tg, &pp, &worker_ct);
+    if (unlikely(reterr)) {
+      goto PmergePassSingle_ret_1;
+    }
+    if (!worker_ct) {
+      filesets_iter = filesets;
+      for (uintptr_t fileset_idx = 0; fileset_idx != fileset_ct; ++fileset_idx, filesets_iter = filesets_iter->next) {
+        MergeReader* mrp = &(mrs[fileset_idx]);
+        read_pgen_fname = filesets_iter->pgen_fname;
+        reterr = PgrInit(read_pgen_fname, max_vrec_widths[fileset_idx], &(pgfis[fileset_idx]), &mrp->pgr, pgr_allocs[fileset_idx]);
+        if (unlikely(reterr)) {
+          goto PmergePassSingle_ret_PGEN_REWIND_FAIL_N;
+        }
+        PgrSetSampleSubsetIndex(cumulative_popcounts_arr[fileset_idx], &mrp->pgr, &mrp->pssi);
+      }
+      read_pgen_fname = nullptr;
+    } else {
+      PmergeResetChunk(fileset_ct, &(pp.chunks[0]));
+    }
+    // parallel mode
+    uint32_t prep_parity = 0;
+    uint32_t launched_chunk_ct = 0;
+    uint32_t replayed_variant_ct = 0;
+    uint32_t replay_next_print_variant_idx = 10000;
+    const uint32_t chunk_ct = worker_ct? DivUp(write_variant_ct, pp.chunk_size) : 0;
     uint64_t max_written_line_blen = 0;
     uint32_t max_written_allele_ct = 2;
     uint32_t write_variant_idx = 0;
@@ -9498,15 +10039,48 @@ PglErr PmergePassSingle(const PmergeInfo* pmip, const SampleIdInfo* siip, const 
             AssignBit(write_variant_idx, is_pr, ppmc.write_nonref_flags);
           }
           FillMergeRecRefs(same_id_records, merge_rec_ct, ppmc.pmc.rec_refs);
-          reterr = MergePgenVariant(ppmc.pmc.rec_refs, ppmc.pmc.allele_remap, merge_rec_ct, allele_ct, allele_remap_stride, mrp_arr, &mw);
-          if (unlikely(reterr)) {
-            goto PmergePassSingle_ret_N;
-          }
-          if (mw.write_locked) {
-            ZeroTrailingBits(write_sample_ct, mw.write_locked);
-            reterr = BitmapAppend(mw.write_locked, &locked_bw);
+          if (!worker_ct) {
+            reterr = MergePgenVariant(ppmc.pmc.rec_refs, ppmc.pmc.allele_remap, merge_rec_ct, allele_ct, allele_remap_stride, mrp_arr, &mw);
             if (unlikely(reterr)) {
               goto PmergePassSingle_ret_N;
+            }
+            if (mw.write_locked) {
+              ZeroTrailingBits(write_sample_ct, mw.write_locked);
+              reterr = BitmapAppend(mw.write_locked, &locked_bw);
+              if (unlikely(reterr)) {
+                goto PmergePassSingle_ret_N;
+              }
+            }
+          } else {
+            PmergeChunk* prep_chunkp = &(pp.chunks[prep_parity]);
+            PmergeQueueJob(ppmc.pmc.rec_refs, ppmc.pmc.allele_remap, merge_rec_ct, allele_ct, &pp, prep_chunkp);
+            if ((prep_chunkp->job_ct == pp.chunk_size) || (write_variant_idx + 1 == write_variant_ct)) {
+              // Chunk launched_chunk_ct is fully queued.  (The workers may
+              // still be on the previous chunk, which uses the other buffer
+              // set.)
+              reterr = PmergeLoadChunk(mrs, pgfis, &pp, prep_chunkp);
+              if (unlikely(reterr)) {
+                goto PmergePassSingle_ret_1;
+              }
+              if (launched_chunk_ct) {
+                // Help with the running chunk's remaining jobs.
+                PmergeDoJobs(worker_ct, &pp);
+                JoinThreads(&tg);
+              }
+              if (unlikely(PmergeLaunchChunk(prep_parity, launched_chunk_ct + 1 == chunk_ct, pgfis, &pp, &tg))) {
+                goto PmergePassSingle_ret_THREAD_CREATE_FAIL;
+              }
+              ++launched_chunk_ct;
+              prep_parity = 1 - prep_parity;
+              if (launched_chunk_ct > 1) {
+                // The previous chunk is done; write it while the workers are
+                // busy.
+                reterr = PmergeReplayChunk(&(pp.chunks[prep_parity]), write_variant_ct, &mw.spgw, &locked_bw, &replayed_variant_ct, &replay_next_print_variant_idx);
+                if (unlikely(reterr)) {
+                  goto PmergePassSingle_ret_N;
+                }
+              }
+              PmergeResetChunk(fileset_ct, &(pp.chunks[prep_parity]));
             }
           }
           if (max_written_line_blen < cur_line_blen) {
@@ -9516,7 +10090,7 @@ PglErr PmergePassSingle(const PmergeInfo* pmip, const SampleIdInfo* siip, const 
             max_written_allele_ct = allele_ct;
           }
           ++write_variant_idx;
-          if (write_variant_idx >= ppmc.next_print_variant_idx) {
+          if ((!worker_ct) && (write_variant_idx >= ppmc.next_print_variant_idx)) {
             printf("\rMerging... %u/%u variants.", write_variant_idx, write_variant_ct);
             fflush(stdout);
             ppmc.next_print_variant_idx = write_variant_idx + 10000;
@@ -9525,6 +10099,15 @@ PglErr PmergePassSingle(const PmergeInfo* pmip, const SampleIdInfo* siip, const 
         grp_start = grp_end;
       }
       rec_idx_start = pos_end;
+    }
+    if (worker_ct) {
+      PmergeDoJobs(worker_ct, &pp);
+      JoinThreads(&tg);
+      reterr = PmergeReplayChunk(&(pp.chunks[1 - prep_parity]), write_variant_ct, &mw.spgw, &locked_bw, &replayed_variant_ct, &replay_next_print_variant_idx);
+      if (unlikely(reterr)) {
+        goto PmergePassSingle_ret_N;
+      }
+      assert(replayed_variant_ct == write_variant_ct);
     }
     if (unlikely(CswriteCloseNull(&ppmc.pmc.css, ppmc.pmc.cswritep))) {
       goto PmergePassSingle_ret_WRITE_FAIL_N;
@@ -9603,8 +10186,12 @@ PglErr PmergePassSingle(const PmergeInfo* pmip, const SampleIdInfo* siip, const 
   PmergePassSingle_ret_N:
     logputs("\n");
     break;
+  PmergePassSingle_ret_THREAD_CREATE_FAIL:
+    reterr = kPglRetThreadCreateFail;
+    break;
   }
  PmergePassSingle_ret_1:
+  CleanupThreads(&tg);
   CleanupPvariantPosMergeContext(&ppmc);
   CleanupSpgw(&mw.spgw, &reterr);
   CleanupBitmapWriter(&locked_bw, &reterr);
