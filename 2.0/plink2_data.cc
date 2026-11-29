@@ -9990,6 +9990,11 @@ void SplitNonrefFlags(const uintptr_t* old_nonref_flags, const uintptr_t* varian
   }
 }
 
+// Parallel MakePgenRobust() worker cap for jobs without per-sample work.
+// (M2 Pro measurements; on dosage data with 5k-20k samples, 12 threads were
+// 6-15% slower than 8.)
+CONSTI32(kMakePgenRobustLightMaxWorkerCt, 7);
+
 // Parallel MakePgenRobust() segment-size cap, in variants.
 CONSTI32(kMakePgenRobustMaxSegSize, 64);
 
@@ -10537,6 +10542,12 @@ PglErr MakePgenRobust(const uintptr_t* sample_include, const uint32_t* new_sampl
         }
       }
       uint32_t worker_ct = max_thread_ct - 1;
+      // Without per-sample work (subsetting, reordering, or splitting), the
+      // main thread's raw loading and serial encoding saturate at about
+      // this many workers, and more of them just slow it down.
+      if ((!subsetting_required) && (!new_sample_idx_to_old) && (!is_split) && (worker_ct > kMakePgenRobustLightMaxWorkerCt)) {
+        worker_ct = kMakePgenRobustLightMaxWorkerCt;
+      }
       if (worker_ct > write_variant_ct) {
         worker_ct = write_variant_ct;
       }
