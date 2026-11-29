@@ -19,7 +19,8 @@ samples are scattered across the merged sample order (the worst case for
 the per-sample scatter; samples2-contig is the best case).
 
 Each (scenario, threads, binary) runs once untimed (warm file cache) and then
---reps times; the median wall time and the max peak RSS are reported, along
+--reps times, with the binaries taking turns within each rep; the median wall time, median CPU (user + sys) time, and max peak RSS
+are reported, along
 with throughput in input genotypes (sum over inputs of samples x variants)
 per second and the ratio to the first binary.  Results also go to
 <work dir>/results.tsv.  With --verify, merged outputs of every binary are
@@ -259,7 +260,7 @@ def generate(args, work_dir, scenarios, plink2):
 
 
 def run_once(cmd, log_fname):
-    """Returns (wall seconds, peak RSS in MiB)."""
+    """Returns (wall seconds, CPU seconds, peak RSS in MiB)."""
     with open(log_fname, "w") as log:
         start = time.perf_counter()
         proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
@@ -270,7 +271,7 @@ def run_once(cmd, log_fname):
         sys.exit("command failed (exit code %d; see %s): %s" % (returncode, log_fname, " ".join(cmd)))
     # ru_maxrss is in bytes on macOS, KiB on Linux
     rss_mib = rusage.ru_maxrss / (1048576.0 if sys.platform == "darwin" else 1024.0)
-    return wall, rss_mib
+    return wall, rusage.ru_utime + rusage.ru_stime, rss_mib
 
 
 def outputs_match(prefix1, prefix2):
@@ -297,6 +298,7 @@ def main():
     parser.add_argument("--reps", type=int, default=3)
     parser.add_argument("--scenarios", help="comma-separated subset of: " + ",".join(s[0] for s in SCENARIOS))
     parser.add_argument("--verify", action="store_true", help="byte-compare merged outputs against the first binary's")
+    parser.add_argument("--keep-outputs", action="store_true", help="keep merged filesets (deleted after each scenario by default)")
     parser.add_argument("--list", action="store_true", help="list scenarios and exit")
     args = parser.parse_args()
 
@@ -331,36 +333,48 @@ def main():
     for name, _, _, extra, _ in scenarios:
         list_fname, geno_ct = data[name]
         for thread_ct in thread_cts:
-            base_wall = None
-            base_prefix = None
+            # Binaries take turns within each rep, so slow drifts (thermal
+            # state, I/O writeback) hit every binary about equally.
+            cmds = []
             for label, path in bins:
                 out = os.path.join(out_dir, "%s_t%d_%s" % (name, thread_ct, label))
                 cmd = [path, "--pmerge-list", list_fname, "--threads", str(thread_ct),
                        "--memory", str(args.memory)] + shlex.split(extra) + ["--out", out]
-                log_fname = out + ".stdout"
-                run_once(cmd, log_fname)
-                walls = []
-                peak_rss = 0.0
-                for _ in range(args.reps):
-                    wall, rss = run_once(cmd, log_fname)
-                    walls.append(wall)
-                    peak_rss = max(peak_rss, rss)
-                wall = statistics.median(walls)
+                cmds.append((label, out, cmd))
+                run_once(cmd, out + ".stdout")
+            walls = [[] for _ in bins]
+            cpus = [[] for _ in bins]
+            peak_rss = [0.0 for _ in bins]
+            for _ in range(args.reps):
+                for bin_idx, (label, out, cmd) in enumerate(cmds):
+                    wall, cpu, rss = run_once(cmd, out + ".stdout")
+                    walls[bin_idx].append(wall)
+                    cpus[bin_idx].append(cpu)
+                    peak_rss[bin_idx] = max(peak_rss[bin_idx], rss)
+            base_wall = statistics.median(walls[0])
+            base_prefix = cmds[0][1]
+            for bin_idx, (label, out, cmd) in enumerate(cmds):
+                wall = statistics.median(walls[bin_idx])
                 ratio = ""
                 match = ""
-                if base_wall is None:
-                    base_wall = wall
-                    base_prefix = out
-                else:
+                if bin_idx:
                     ratio = "%.2f" % (wall / base_wall)
                     if args.verify:
                         match = "same" if outputs_match(base_prefix, out) else "DIFF"
-                rows.append([name, str(thread_ct), label, "%.2f" % wall, "%.0f" % (geno_ct / wall / 1e6),
-                             "%.0f" % peak_rss, ratio, match])
-                print("%-15s t=%-3d %-10s %8.2f s  %6s Mgeno/s  %7s MiB  %s %s" %
-                      (name, thread_ct, label, wall, rows[-1][4], rows[-1][5], ratio, match), flush=True)
+                cpu = statistics.median(cpus[bin_idx])
+                rows.append([name, str(thread_ct), label, "%.2f" % wall, "%.2f" % cpu, "%.0f" % (geno_ct / wall / 1e6),
+                             "%.0f" % peak_rss[bin_idx], ratio, match])
+                print("%-15s t=%-3d %-10s %8.2f s  (cpu %7.2f s)  %6s Mgeno/s  %7s MiB  %s %s" %
+                      (name, thread_ct, label, wall, cpu, rows[-1][5], rows[-1][6], ratio, match), flush=True)
+            if not args.keep_outputs:
+                # Merged filesets can be several GB each, and a nearly-full
+                # disk makes write times erratic.
+                for _, out, _ in cmds:
+                    for ext in ("pgen", "pvar", "pvar.zst", "psam"):
+                        if os.path.exists("%s.%s" % (out, ext)):
+                            os.remove("%s.%s" % (out, ext))
 
-    header = ["scenario", "threads", "binary", "wall_s", "Mgeno_per_s", "peak_MiB", "vs_first", "output"]
+    header = ["scenario", "threads", "binary", "wall_s", "cpu_s", "Mgeno_per_s", "peak_MiB", "vs_first", "output"]
     if not args.verify:
         header.pop()
         rows = [r[:-1] for r in rows]
