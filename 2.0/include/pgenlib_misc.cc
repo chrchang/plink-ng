@@ -364,7 +364,8 @@ static inline uintptr_t DepositNyps(uintptr_t src, uintptr_t mask_hw) {
 #ifdef USE_AVX2
   return _pdep_u64(src, UnpackHalfwordToWord(mask_hw) * 3);
 #else
-  // Iterate over whichever of the set or unset mask bits is rarer.
+  // Iterate over whichever of the set or unset mask bits is rarer.  (This
+  // beats PdepWord()'s table path on 2-bit entries.)
   if (PopcountWord(mask_hw) <= kBitsPerWordD4) {
     uintptr_t result = 0;
     do {
