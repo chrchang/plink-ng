@@ -39,6 +39,25 @@ const unsigned char kPdepNybbleTable[256] = {
   0, 2, 4, 6, 8, 10, 12, 14, 0, 2, 4, 6, 8, 10, 12, 14,
   0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
 };
+
+const unsigned char kPextNybbleTable[256] = {
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
+  0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1,
+  0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3,
+  0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1,
+  0, 1, 0, 1, 2, 3, 2, 3, 0, 1, 0, 1, 2, 3, 2, 3,
+  0, 0, 1, 1, 2, 2, 3, 3, 0, 0, 1, 1, 2, 2, 3, 3,
+  0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7,
+  0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1,
+  0, 1, 0, 1, 0, 1, 0, 1, 2, 3, 2, 3, 2, 3, 2, 3,
+  0, 0, 1, 1, 0, 0, 1, 1, 2, 2, 3, 3, 2, 2, 3, 3,
+  0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 6, 7, 4, 5, 6, 7,
+  0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3,
+  0, 1, 0, 1, 2, 3, 2, 3, 4, 5, 4, 5, 6, 7, 6, 7,
+  0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7,
+  0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
+};
 #endif
 
 #if defined(USE_SSE2) && !defined(USE_AVX2)
@@ -1078,6 +1097,12 @@ void CopyBitarrSubset(const uintptr_t* __restrict raw_bitarr, const uintptr_t* _
     uintptr_t cur_masked_input_word = raw_bitarr[read_widx] & cur_mask_word;
     const uint32_t cur_mask_popcount = PopcountWord(cur_mask_word);
     uintptr_t subsetted_input_word = 0;
+    // The run-copying loop below is fastest when few input bits are set;
+    // otherwise PextWord() is better.
+    if (PopcountWord(cur_masked_input_word) > 8) {
+      subsetted_input_word = PextWord(cur_masked_input_word, cur_mask_word);
+      cur_masked_input_word = 0;
+    }
     while (cur_masked_input_word) {
       const uintptr_t mask_word_high = (cur_mask_word | (cur_masked_input_word ^ (cur_masked_input_word - 1))) + 1;
       if (!mask_word_high) {
@@ -1127,6 +1152,12 @@ void CopyBitarrSubsetToUnaligned(const uintptr_t* __restrict raw_bitarr, const u
     uintptr_t cur_masked_input_word = raw_bitarr[read_widx] & cur_mask_word;
     const uint32_t cur_mask_popcount = PopcountWord(cur_mask_word);
     uintptr_t subsetted_input_word = 0;
+    // The run-copying loop below is fastest when few input bits are set;
+    // otherwise PextWord() is better.
+    if (PopcountWord(cur_masked_input_word) > 8) {
+      subsetted_input_word = PextWord(cur_masked_input_word, cur_mask_word);
+      cur_masked_input_word = 0;
+    }
     while (cur_masked_input_word) {
       const uintptr_t mask_word_high = (cur_mask_word | (cur_masked_input_word ^ (cur_masked_input_word - 1))) + 1;
       if (!mask_word_high) {
