@@ -7737,7 +7737,14 @@ char* BuildPvarRecord(const PvarRecordParseCtx* ctxp, char** token_ptrs, const u
   return readbuf_iter;
 }
 
-PglErr ConcatPvariantPos(int32_t cur_bp, uintptr_t variant_ct, PvariantPosMergeContext* ppmcp, SamePosPvarRecord** same_pos_records, MergeReader* mrp, MergeWriter* mwp) {
+struct PmergePipelineStruct;
+static PglErr PmergeQueue(const MergeRecRef* rec_refs, const AlleleCode* allele_remap, uint32_t rec_ct, uint32_t allele_ct, uint32_t is_last_variant, uint32_t is_last_chunk, struct PmergePipelineStruct* plp);
+
+// If plp is non-null, the variants' .pgen records are queued for parallel
+// merging (see PmergePassSingle()) instead of being merged here.
+// *err_logged_lf_ptr is set when an error message was logged together with
+// the trailing newline serial-mode callers print.
+PglErr ConcatPvariantPos(int32_t cur_bp, uintptr_t variant_ct, PvariantPosMergeContext* ppmcp, SamePosPvarRecord** same_pos_records, MergeReader* mrp, MergeWriter* mwp, struct PmergePipelineStruct* plp, uint32_t* err_logged_lf_ptr) {
   if (!variant_ct) {
     return kPglRetSuccess;
   }
@@ -7786,7 +7793,14 @@ PglErr ConcatPvariantPos(int32_t cur_bp, uintptr_t variant_ct, PvariantPosMergeC
       }
 
       FillMergeRecRefs(same_id_records, merge_rec_ct, ppmcp->pmc.rec_refs);
-      reterr = MergePgenVariant(ppmcp->pmc.rec_refs, ppmcp->pmc.allele_remap, merge_rec_ct, allele_ct, ppmcp->pmc.read_max_allele_ct, &mrp, mwp);
+      if (!plp) {
+        reterr = MergePgenVariant(ppmcp->pmc.rec_refs, ppmcp->pmc.allele_remap, merge_rec_ct, allele_ct, ppmcp->pmc.read_max_allele_ct, &mrp, mwp);
+      } else {
+        reterr = PmergeQueue(ppmcp->pmc.rec_refs, ppmcp->pmc.allele_remap, merge_rec_ct, allele_ct, 0, 0, plp);
+        if (unlikely(reterr)) {
+          *err_logged_lf_ptr = 1;
+        }
+      }
       if (unlikely(reterr)) {
         return reterr;
       }
@@ -7815,650 +7829,6 @@ void CleanupPvariantPosMergeContext(PvariantPosMergeContext* ppmcp) {
 // are reordered by ID, and same-position same-ID variants are merged.  The
 // distinction from the general case is that we never need to have more than
 // one .pvar + .pgen open for reading at a time.
-PglErr PmergeConcat(const PmergeInfo* pmip, const SampleIdInfo* siip, const ChrInfo* cip, const PmergeInputFilesetLl* filesets, const char* missing_varid_match, const char* const* info_keys, const uint32_t* info_keys_htable, uint32_t sample_ct, FamCol fam_cols, uintptr_t fileset_ct, uint32_t psam_linebuf_capacity, uint32_t missing_varid_match_slen, uint32_t info_key_ct, uint32_t info_keys_htable_size, uint32_t info_conflict_present, char input_missing_geno_char, uint32_t max_thread_ct, SortMode sort_vars_mode, VaridTemplate* varid_templatep, VaridTemplate* varid_multi_templatep, VaridTemplate* varid_multi_nonsnp_templatep, char* outname, char* outname_end) {
-  // Don't need to reset bigstack at function end, since Pmerge() will do it.
-  const char* read_pgen_fname = nullptr;
-  const char* read_pvar_fname = nullptr;
-  PglErr reterr = kPglRetSuccess;
-  PvariantPosMergeContext ppmc;
-  PreinitPvariantPosMergeContext(&ppmc);
-  uintptr_t pvar_line_idx = 0;
-  TextStream pvar_txs;
-  PreinitTextStream(&pvar_txs);
-  PgenFileInfo pgfi;
-  MergeReader mr;
-  MergeWriter mw;
-  PreinitPgfi(&pgfi);
-  PreinitPgr(&mr.pgr);
-  mr.locked_buf = nullptr;
-  mr.locked_rows = nullptr;
-  PreinitSpgw(&mw.spgw);
-  {
-    // 1. Scan .pgen headers, to determine appropriate write_gflags.
-    // 2. Initialize single-threaded .pgen writer.  (Possible todo:
-    //    support multithreaded writer when sufficient memory is available.)
-    // 3. Iterate through filesets:
-    //    a. Scan .psam, save sample subset/order.
-    //    b. Scan through .pvar and .pgen simultaneously.
-    uintptr_t write_variant_ct = 0;
-    uint32_t write_qual = 0;
-    uint32_t write_filter = 0;
-    uint32_t write_info = 0;
-    uint32_t write_cm = 0;
-    uintptr_t overflow_buf_size = 0;
-    uint32_t vrtype_8bit_needed = 0;
-    // 1 = all known, 2 = all provisional-REF, 3 = enough evidence for mixed
-    uint32_t nonref_flags_storage = 0;
-
-    uint32_t read_max_allele_ct = 2;
-    uint32_t write_max_allele_ct = 2;
-    uint32_t max_single_pos_ct = 1;
-    uintptr_t max_single_pos_blen = 0;
-    uint32_t read_max_nonpass_filter_ct = 0;
-    const PmergeInputFilesetLl* filesets_iter = filesets;
-    for (uintptr_t fileset_idx = 0; fileset_idx != fileset_ct; ++fileset_idx) {
-      write_variant_ct += filesets_iter->write_nondoomed_variant_ct;
-      write_qual |= filesets_iter->nm_qual_exists;
-      write_filter |= filesets_iter->nm_filter_exists;
-      write_info |= filesets_iter->nm_info_exists;
-      write_cm |= filesets_iter->nz_cm_present;
-      if (overflow_buf_size < filesets_iter->max_pvar_line_blen) {
-        overflow_buf_size = filesets_iter->max_pvar_line_blen;
-      }
-      if (read_max_allele_ct < filesets_iter->read_max_allele_ct) {
-        read_max_allele_ct = filesets_iter->read_max_allele_ct;
-      }
-      if (write_max_allele_ct < filesets_iter->write_nondoomed_max_allele_ct) {
-        write_max_allele_ct = filesets_iter->write_nondoomed_max_allele_ct;
-      }
-      if (max_single_pos_ct < filesets_iter->max_single_pos_ct) {
-        max_single_pos_ct = filesets_iter->max_single_pos_ct;
-      }
-      if (max_single_pos_blen < filesets_iter->max_single_pos_blen) {
-        max_single_pos_blen = filesets_iter->max_single_pos_blen;
-      }
-      if (read_max_nonpass_filter_ct < filesets_iter->read_max_nonpass_filter_ct) {
-        read_max_nonpass_filter_ct = filesets_iter->read_max_nonpass_filter_ct;
-      }
-      vrtype_8bit_needed |= filesets_iter->vrtype_8bit_needed;
-      const uint32_t cur_nonref_flags_storage = filesets_iter->nonref_flags_storage;
-      if (!cur_nonref_flags_storage) {
-        nonref_flags_storage = 3;
-      } else {
-        nonref_flags_storage |= cur_nonref_flags_storage;
-      }
-      filesets_iter = filesets_iter->next;
-    }
-    if (unlikely(write_variant_ct > kPglMaxVariantCt)) {
-      logerrputs("Error: " PROG_NAME_STR " does not support more than 2^31 - 3 variants.  We recommend using\nother software for very deep studies of small numbers of genomes.\n");
-      goto PmergeConcat_ret_INCONSISTENT_INPUT;
-    }
-    if (unlikely(!write_variant_ct)) {
-      logerrputs("Error: All variants filtered out by --merge-max-alleles.\n");
-      goto PmergeConcat_ret_INCONSISTENT_INPUT;
-    }
-
-    // a few extra bytes for miscellaneous delimiters
-    overflow_buf_size += 32;
-    if (info_key_ct) {
-      // We'd rather not be forced to perform a bunch of write-buffer flushes
-      // at the end of each INFO Number=A or =R field, or when expanding a
-      // Number=<positive #> field when there's a conflict.
-      // Each INFO Number=A requires up to 2 * (n-2) extra bytes, and each INFO
-      // Number=R requires up to 2 * (n-1).
-      // Each INFO Number=k requires up to 2 * (k-1) extra bytes.
-      uint32_t info_ra_cts[2];
-      info_ra_cts[0] = 0; // R
-      info_ra_cts[1] = 0; // A
-      uintptr_t num_m1_sum = 0;
-      for (uint32_t info_key_idx = 0; info_key_idx != info_key_ct; ++info_key_idx) {
-        const int32_t info_vtype = const_container_of(info_keys[info_key_idx], InfoVtype, key)->num;
-        if (!IsInfoVtypeARSkip(info_vtype)) {
-          if (info_vtype > 1) {
-            num_m1_sum += info_vtype - 1;
-          }
-          continue;
-        }
-        info_ra_cts[info_vtype - kInfoVtypeR] += 1;
-      }
-      const uintptr_t max_extra_cost = 2 * (info_ra_cts[1] * (write_max_allele_ct - 2) + info_ra_cts[0] * (write_max_allele_ct - 1) + num_m1_sum);
-      overflow_buf_size += max_extra_cost;
-    }
-    if (overflow_buf_size < kCompressStreamBlock) {
-      overflow_buf_size = kCompressStreamBlock;
-    }
-    overflow_buf_size += kCompressStreamBlock;
-    snprintf(outname_end, kMaxOutfnameExtBlen, ".pvar");
-    const uint32_t pmerge_flags = pmip->flags;
-    const uint32_t pvar_zst = (pmerge_flags / kfPmergeOutputVzs) & 1;
-    if (pvar_zst) {
-      snprintf(&(outname_end[5]), kMaxOutfnameExtBlen - 5, ".zst");
-    }
-    uintptr_t line_idx_body_start = 0;
-    reterr = InitPvariantPosMergeContext(pmip, outname, info_keys, info_keys_htable, &read_pvar_fname, &line_idx_body_start, write_qual, write_filter, write_info, write_cm, info_key_ct, info_keys_htable_size, info_conflict_present, sort_vars_mode, 0, 1, pvar_zst, overflow_buf_size, read_max_allele_ct, write_max_allele_ct, max_single_pos_ct, read_max_nonpass_filter_ct, &ppmc);
-    if (unlikely(reterr)) {
-      goto PmergeConcat_ret_1;
-    }
-
-    ppmc.write_variant_ct = write_variant_ct;
-    if (write_max_allele_ct > 2) {
-      // bugfix (13 Apr 2021): forgot +1
-      if (bigstack_alloc_w(write_variant_ct + 1, &ppmc.write_allele_idx_offsets)) {
-        goto PmergeConcat_ret_NOMEM;
-      }
-      ppmc.write_allele_idx_offsets[0] = 0;
-    }
-    const uint32_t write_variant_ctl = BitCtToWordCt(write_variant_ct);
-    if (nonref_flags_storage == 3) {
-      if (bigstack_calloc_w(write_variant_ctl, &ppmc.write_nonref_flags)) {
-        goto PmergeConcat_ret_NOMEM;
-      }
-    }
-    snprintf(outname_end, kMaxOutfnameExtBlen, ".pgen");
-    PgenGlobalFlags write_gflags = kfPgenGlobal0;
-    // The read buffers must be able to hold everything present in the input,
-    // even the parts --merge-ignore-{phase,dosage} discard.
-    const PgenGlobalFlags read_gflags = vrtype_8bit_needed? (kfPgenGlobalHardcallPhasePresent | kfPgenGlobalDosagePresent | kfPgenGlobalDosagePhasePresent) : kfPgenGlobal0;
-    if (vrtype_8bit_needed) {
-      write_gflags = kfPgenGlobalHardcallPhasePresent | kfPgenGlobalDosagePresent | kfPgenGlobalDosagePhasePresent;
-      if (pmerge_flags & kfPmergeIgnorePhase) {
-        // shouldn't be possible to get here if kfPmergeIgnoreDosage also set
-        write_gflags = kfPgenGlobalDosagePresent;
-      }
-      if (pmerge_flags & kfPmergeIgnoreDosage) {
-        write_gflags = kfPgenGlobalHardcallPhasePresent;
-      }
-    }
-    uintptr_t spgw_alloc_cacheline_ct;
-    uint32_t max_vrec_len;
-    // bugfix (1 Jun 2022): in multiallelic case, contents of
-    // write_allele_idx_offsets have not been initialized, and this triggered
-    // an assert-failure in debug builds or a write_max_allele_ct
-    // miscalculation otherwise (practically always a harmless overestimate)
-    // Multiallelic dosage records can occur whenever dosages do and some
-    // output variant is multiallelic (even if every input record is
-    // biallelic).
-    if ((write_gflags & kfPgenGlobalDosagePresent) && (write_max_allele_ct > 2)) {
-      write_gflags |= kfPgenGlobalMultiallelicDosagePresent;
-    }
-    reterr = SpgwInitPhase1(outname, nullptr, ppmc.write_nonref_flags, write_variant_ct, sample_ct, write_max_allele_ct, kPgenWriteBackwardSeek, write_gflags, nonref_flags_storage, &mw.spgw, &spgw_alloc_cacheline_ct, &max_vrec_len);
-    if (unlikely(reterr)) {
-      if (reterr == kPglRetOpenFail) {
-        logerrprintfww(kErrprintfFopen, outname, strerror(errno));
-      }
-      goto PmergeConcat_ret_1;
-    }
-    const uint32_t sample_id_htable_size = GetHtableMinSize(sample_ct);
-    const uint32_t sample_ctl2 = NypCtToWordCt(sample_ct);
-    const uint32_t sample_ctl = BitCtToWordCt(sample_ct);
-    unsigned char* spgw_alloc;
-    uint32_t* sample_id_htable;
-    uint32_t* old_sample_idx_to_new_buf;
-    if (unlikely(bigstack_alloc_uc(spgw_alloc_cacheline_ct * kCacheline, &spgw_alloc) ||
-                 bigstack_alloc_u32(sample_id_htable_size, &sample_id_htable) ||
-                 bigstack_alloc_u32(sample_ct, &old_sample_idx_to_new_buf) ||
-                 bigstack_alloc_w(sample_ctl2, &mw.genovec))) {
-      goto PmergeConcat_ret_NOMEM;
-    }
-    SpgwInitPhase2(max_vrec_len, &mw.spgw, spgw_alloc);
-    mw.write_sample_ct = SpgwGetSampleCt(&mw.spgw);
-    mw.emit = nullptr;
-    mw.emit_arena_iter = nullptr;
-    mw.emit_arena_end = nullptr;
-    mw.patch_01_set = nullptr;
-    mw.patch_01_vals = nullptr;
-    mw.patch_10_set = nullptr;
-    mw.patch_10_vals = nullptr;
-    if (write_max_allele_ct > 2) {
-      if (unlikely(bigstack_alloc_w(sample_ctl, &mw.patch_01_set) ||
-                   bigstack_alloc_ac(sample_ct, &mw.patch_01_vals) ||
-                   bigstack_alloc_w(sample_ctl, &mw.patch_10_set) ||
-                   bigstack_alloc_ac(2 * sample_ct, &mw.patch_10_vals) ||
-                   bigstack_alloc_ac(2 * sample_ct, &mw.wide_codes))) {
-        goto PmergeConcat_ret_NOMEM;
-      }
-    }
-    mw.phasepresent = nullptr;
-    mw.phaseinfo = nullptr;
-    mw.dosage_present = nullptr;
-    mw.dosage_main = nullptr;
-    mw.dphase_present = nullptr;
-    mw.dphase_delta = nullptr;
-    mw.vrtype_mask = 0xf;
-    if (vrtype_8bit_needed) {
-      mw.vrtype_mask = 0xff;
-      if (pmerge_flags & kfPmergeIgnorePhase) {
-        mw.vrtype_mask = 0x6f;
-      } else if (pmerge_flags & kfPmergeIgnoreDosage) {
-        mw.vrtype_mask = 0x1f;
-      }
-      // could optimize out some of these when exactly one of
-      // {--merge-ignore-phase, --merge-ignore-dosage} specified
-      if (unlikely(bigstack_alloc_w(sample_ctl, &mw.phasepresent) ||
-                   bigstack_alloc_w(sample_ctl, &mw.phaseinfo) ||
-                   bigstack_alloc_w(sample_ctl, &mw.dosage_present) ||
-                   bigstack_alloc_dosage(sample_ct, &mw.dosage_main) ||
-                   bigstack_alloc_w(sample_ctl, &mw.dphase_present) ||
-                   bigstack_alloc_dphase(sample_ct, &mw.dphase_delta) ||
-                   bigstack_alloc_w(sample_ctl, &mw.phaseinfo_xor))) {
-        goto PmergeConcat_ret_NOMEM;
-      }
-    }
-    // pgv_readbuf reinitialized for each file we're reading from
-    if (unlikely(bigstack_alloc_w(sample_ctl, &mw.unlocked_set) ||
-                 bigstack_alloc_w(sample_ctl, &mw.unlocked_sample_span) ||
-                 bigstack_alloc_u32(sample_ct, &mw.clobber_sample_idx_to_new) ||
-                 bigstack_alloc_w(sample_ctl, &mw.mask_buf) ||
-                 BigstackAllocPgv(sample_ct, write_max_allele_ct > 2, read_gflags, &mw.pgv_midbuf) ||
-                 MergeWriterAllocMultidosage(sample_ct, sample_ct, write_max_allele_ct, (read_gflags & kfPgenGlobalDosagePresent) && (mw.vrtype_mask & 0x60), (read_gflags & kfPgenGlobalDosagePhasePresent) && (mw.vrtype_mask & 0x80), &mw))) {
-      goto PmergeConcat_ret_NOMEM;
-    }
-    mw.unlocked_missing_set = nullptr;
-    mw.clobber_sample_span = nullptr;
-    mw.unlocked_dbl_nonmissing_sample_span = nullptr;
-    if (pmip->merge_mode == kMergeModeNmMatch) {
-      if (unlikely(bigstack_alloc_w(sample_ctl, &mw.unlocked_missing_set) ||
-                   bigstack_alloc_w(sample_ctl, &mw.clobber_sample_span) ||
-                   bigstack_alloc_w(sample_ctl, &mw.unlocked_dbl_nonmissing_sample_span))) {
-        goto PmergeConcat_ret_NOMEM;
-      }
-    }
-    mw.merge_mode = pmip->merge_mode;
-    mw.write_locked = nullptr;
-    mw.tmp_read_mask = nullptr;
-    mw.tmp_write_mask = nullptr;
-
-    InitXidHtable(siip, sample_ct, sample_id_htable_size, sample_id_htable, g_textbuf);
-
-    unsigned char* bigstack_mark = g_bigstack_base;
-    filesets_iter = filesets;
-    logputs("Concatenating... ");
-    printf("0/%" PRIuPTR " variant%s complete.", write_variant_ct, (write_variant_ct == 1)? "" : "s");
-    fflush(stdout);
-    for (uintptr_t fileset_idx = 0; fileset_idx != fileset_ct; ++fileset_idx, filesets_iter = filesets_iter->next) {
-      if (!filesets_iter->write_nondoomed_variant_ct) {
-        continue;
-      }
-      BigstackReset(bigstack_mark);
-      const uint32_t read_sample_ct = filesets_iter->read_sample_ct;
-      const uint32_t read_sample_ctl = BitCtToWordCt(read_sample_ct);
-      uint32_t* read_cumulative_popcounts;
-      if (unlikely(bigstack_alloc_w(read_sample_ctl, &mr.sample_include) ||
-                   bigstack_alloc_u32(read_sample_ctl, &read_cumulative_popcounts) ||
-                   bigstack_alloc_w(sample_ctl, &mr.sample_span))) {
-        goto PmergeConcat_ret_NOMEM;
-      }
-      mr.old_sample_idx_to_new = old_sample_idx_to_new_buf;
-      uint32_t cur_write_sample_ct;
-      reterr = ScrapeSampleOrder(filesets_iter->psam_fname, siip, sample_id_htable, read_sample_ct, sample_ct, sample_id_htable_size, fam_cols, 0, psam_linebuf_capacity, max_thread_ct, mr.old_sample_idx_to_new, &mr.sample_idx_increasing, &cur_write_sample_ct, mr.sample_include, mr.sample_span);
-      if (unlikely(reterr)) {
-        goto PmergeConcat_ret_1;
-      }
-      FillCumulativePopcounts(mr.sample_include, read_sample_ctl, read_cumulative_popcounts);
-      if (mr.sample_idx_increasing && (cur_write_sample_ct == sample_ct)) {
-        mr.sample_idx_increasing = 2;
-      }
-      mr.sample_ct = cur_write_sample_ct;
-
-      read_pgen_fname = filesets_iter->pgen_fname;
-      const uint32_t read_variant_ct = filesets_iter->read_variant_ct;
-      PgenHeaderCtrl header_ctrl;
-      uintptr_t cur_alloc_cacheline_ct;
-      reterr = PgfiInitPhase1(read_pgen_fname, nullptr, read_variant_ct, read_sample_ct, &header_ctrl, &pgfi, &cur_alloc_cacheline_ct, g_logbuf);
-      if (unlikely(reterr)) {
-        if (reterr == kPglRetInconsistentInput) {
-          // .pgen was not checked for consistency with .pvar on the first
-          // pass.
-          logputs("\n");
-          WordWrapB(0);
-          logerrputsb();
-          goto PmergeConcat_ret_1;
-        }
-        goto PmergeConcat_ret_PGEN_REWIND_FAIL_N;
-      }
-      unsigned char* pgfi_alloc;
-      if (unlikely(bigstack_alloc_uc(cur_alloc_cacheline_ct * kCacheline, &pgfi_alloc))) {
-        goto PmergeConcat_ret_NOMEM;
-      }
-      if ((header_ctrl & 192) == 192) {
-        if (unlikely(bigstack_alloc_w(BitCtToWordCt(read_variant_ct), &pgfi.nonref_flags))) {
-          goto PmergeConcat_ret_NOMEM;
-        }
-      }
-      read_pvar_fname = filesets_iter->pvar_fname;
-      if (filesets_iter->read_max_allele_ct > 2) {
-        if (bigstack_alloc_w(read_variant_ct + 1, &pgfi.allele_idx_offsets)) {
-          goto PmergeConcat_ret_NOMEM;
-        }
-        pgfi.allele_idx_offsets[0] = 0;
-        pgfi.max_allele_ct = filesets_iter->read_max_allele_ct;
-      }
-      uint32_t max_vrec_width;
-      reterr = PgfiInitPhase2(header_ctrl, 0, 0, 0, 0, read_variant_ct, &max_vrec_width, &pgfi, pgfi_alloc, &cur_alloc_cacheline_ct, g_logbuf);
-      if (unlikely(reterr)) {
-        logputs("\n");
-        WordWrapB(0);
-        logerrputsb();
-        goto PmergeConcat_ret_1;
-      }
-      unsigned char* pgr_alloc;
-      if (unlikely(bigstack_alloc_uc(cur_alloc_cacheline_ct * kCacheline, &pgr_alloc))) {
-        goto PmergeConcat_ret_NOMEM;
-      }
-      reterr = PgrInit(read_pgen_fname, max_vrec_width, &pgfi, &mr.pgr, pgr_alloc);
-      if (unlikely(reterr)) {
-        goto PmergeConcat_ret_PGEN_REWIND_FAIL_N;
-      }
-      PgrSetSampleSubsetIndex(read_cumulative_popcounts, &mr.pgr, &mr.pssi);
-      // Must check write_max_allele_ct instead of just whether the input file
-      // has multiallelic variants, since we may need to rotate a biallelic
-      // variant into a "multiallelic variant" in these buffers.
-      uint32_t* md_unused_u;
-      int32_t* md_unused_d;
-      if (unlikely(BigstackAllocPgv(read_sample_ct, write_max_allele_ct > 2, read_gflags, &mw.pgv_readbuf) ||
-                   BigstackAllocMultidosage(read_sample_ct, mw.md_stride? write_max_allele_ct : 0, (read_gflags / kfPgenGlobalDosagePhasePresent) & 1, &mw.pgv_readbuf, &md_unused_u, &md_unused_d))) {
-        goto PmergeConcat_ret_NOMEM;
-      }
-      reterr = InitTextStream(read_pvar_fname, MAXV(filesets_iter->max_pvar_line_blen, kDecompressMinBlen), 1, &pvar_txs);
-      if (unlikely(reterr)) {
-        goto PmergeConcat_ret_PVAR_TSTREAM_REWIND_FAIL_N;
-      }
-      char* line_start = TextLineEnd(&pvar_txs);
-      for (pvar_line_idx = 1; ; ++pvar_line_idx) {
-        if (unlikely(!TextGetUnsafe2(&pvar_txs, &line_start))) {
-          reterr = TextStreamRawErrcode(&pvar_txs);
-          goto PmergeConcat_ret_PVAR_TSTREAM_REWIND_FAIL_N;
-        }
-        if ((line_start[0] != '#') || tokequal_k(line_start, "#CHROM")) {
-          break;
-        }
-        line_start = AdvPastDelim(line_start, '\n');
-      }
-      uint32_t col_skips[8];
-      uint32_t col_types[8];
-      const uint32_t read_qual = filesets_iter->nm_qual_exists;
-      const uint32_t read_filter = filesets_iter->nm_filter_exists;
-      const uint32_t read_info_pr = filesets_iter->pvar_info_pr_exists;
-      const uint32_t read_info = read_info_pr | filesets_iter->nm_info_exists;
-      const uint32_t pgen_pr_status_base = 2 * read_info_pr + (filesets_iter->nonref_flags_storage == 2);
-      const uint32_t read_cm = filesets_iter->nz_cm_present;
-      uint32_t relevant_postchr_col_ct;
-      if (line_start[0] == '#') {
-        char* token_end = &(line_start[6]);
-        relevant_postchr_col_ct = 0;
-        for (uint32_t col_idx = 1; ; ++col_idx) {
-          char* token_start = FirstNonTspace(token_end);
-          if (IsEolnKns(*token_start)) {
-            break;
-          }
-          token_end = CurTokenEnd(token_start);
-          const uint32_t token_slen = token_end - token_start;
-          uint32_t cur_col_type;
-          if (token_slen <= 3) {
-            if (token_slen == 3) {
-              if (memequal_sk(token_start, "POS")) {
-                cur_col_type = 0;
-              } else if (memequal_sk(token_start, "REF")) {
-                cur_col_type = 2;
-              } else if (memequal_sk(token_start, "ALT")) {
-                cur_col_type = 3;
-              } else {
-                continue;
-              }
-            } else if (token_slen == 2) {
-              if (memequal_sk(token_start, "ID")) {
-                cur_col_type = 1;
-              } else if (memequal_sk(token_start, "CM")) {
-                if (!read_cm) {
-                  continue;
-                }
-                cur_col_type = 7;
-              } else {
-                continue;
-              }
-            } else {
-              continue;
-            }
-          } else if (strequal_k(token_start, "QUAL", token_slen)) {
-            if (!read_qual) {
-              continue;
-            }
-            cur_col_type = 4;
-          } else if (strequal_k(token_start, "INFO", token_slen)) {
-            if (!read_info) {
-              continue;
-            }
-            cur_col_type = 6;
-          } else if (token_slen == 6) {
-            if (memequal_sk(token_start, "FILTER")) {
-              if (!read_filter) {
-                continue;
-              }
-              cur_col_type = 5;
-            } else if (memequal_sk(token_start, "FORMAT")) {
-              break;
-            } else {
-              continue;
-            }
-          } else {
-            continue;
-          }
-          col_skips[relevant_postchr_col_ct] = col_idx;
-          col_types[relevant_postchr_col_ct++] = cur_col_type;
-        }
-        for (uint32_t rpc_col_idx = relevant_postchr_col_ct - 1; rpc_col_idx; --rpc_col_idx) {
-          col_skips[rpc_col_idx] -= col_skips[rpc_col_idx - 1];
-        }
-        line_start = AdvPastDelim(token_end, '\n');
-        ++pvar_line_idx;
-      } else {
-        col_skips[0] = 1;
-        col_skips[1] = 1;
-        col_skips[2] = 1;
-        col_skips[3] = 1;
-        col_types[0] = 1;
-        if (!read_cm) {
-          relevant_postchr_col_ct = 4;
-          col_types[1] = 0;
-          col_types[2] = 3;
-          col_types[3] = 2;
-          const char* sixth_col_start = NextTokenMult(line_start, 5);
-          if (sixth_col_start) {
-            // bugfix (25 Mar 2021)
-            col_skips[1] = 2;
-          }
-        } else {
-          relevant_postchr_col_ct = 5;
-          col_skips[4] = 1;
-          col_types[1] = 7;
-          col_types[2] = 0;
-          col_types[3] = 3;
-          col_types[4] = 2;
-        }
-      }
-
-      max_single_pos_ct = filesets_iter->max_single_pos_ct;
-      const uint32_t max_chr_blen = GetMaxChrSlen(cip) + 1;
-      char* cur_pos_readbuf;
-      SamePosPvarRecord** same_pos_records;
-      if (unlikely(bigstack_alloc_c(max_chr_blen, &ppmc.pmc.chr_buf) ||
-                   bigstack_alloc_c(max_single_pos_blen + (sizeof(SamePosPvarRecord) + sizeof(int64_t)) * max_single_pos_ct, &cur_pos_readbuf) ||
-                   BIGSTACK_ALLOC_X(SamePosPvarRecord*, max_single_pos_ct, &same_pos_records))) {
-        goto PmergeConcat_ret_NOMEM;
-      }
-      if (varid_templatep) {
-        varid_templatep->chr_output_name_buf = ppmc.pmc.chr_buf;
-        if (varid_multi_templatep) {
-          varid_multi_templatep->chr_output_name_buf = ppmc.pmc.chr_buf;
-        }
-        if (varid_multi_nonsnp_templatep) {
-          varid_multi_nonsnp_templatep->chr_output_name_buf = ppmc.pmc.chr_buf;
-        }
-      }
-      line_idx_body_start = pvar_line_idx;
-      char* cur_pos_readbuf_iter = cur_pos_readbuf;
-      uint32_t cur_single_pos_ct = 0;
-      uint32_t prev_chr_idx = UINT32_MAX;
-      int32_t prev_bp = 0;
-      if (g_debug_on && (fileset_idx == 2)) {
-        logprintf("Starting chr3.\n");
-      }
-      PvarRecordParseCtx record_parse_ctx;
-      record_parse_ctx.missing_varid_match = missing_varid_match;
-      record_parse_ctx.missing_varid_match_slen = missing_varid_match_slen;
-      record_parse_ctx.input_missing_geno_char = input_missing_geno_char;
-      record_parse_ctx.read_qual = read_qual;
-      record_parse_ctx.read_filter = read_filter;
-      record_parse_ctx.read_info = read_info;
-      record_parse_ctx.read_cm = read_cm;
-      record_parse_ctx.varid_templatep = varid_templatep;
-      record_parse_ctx.varid_multi_templatep = varid_multi_templatep;
-      record_parse_ctx.varid_multi_nonsnp_templatep = varid_multi_nonsnp_templatep;
-      record_parse_ctx.allele_idx_offsets = pgfi.allele_idx_offsets;
-      record_parse_ctx.nonref_flags = pgfi.nonref_flags;
-      record_parse_ctx.pgen_pr_status_base = pgen_pr_status_base;
-      record_parse_ctx.is_tmp = 0;
-      for (uint32_t read_variant_idx = 0; read_variant_idx != read_variant_ct; ++read_variant_idx) {
-        if (unlikely(!TextGetUnsafe2(&pvar_txs, &line_start))) {
-          reterr = TextStreamRawErrcode(&pvar_txs);
-          goto PmergeConcat_ret_PVAR_TSTREAM_REWIND_FAIL_N;
-        }
-        char* chr_token_end = CurTokenEnd(line_start);
-        const uint32_t chr_idx = GetChrCodeCounted(cip, chr_token_end - line_start, line_start);
-        assert(chr_idx < UINT32_MAXM1);
-        if (!IsSet(cip->chr_mask, chr_idx)) {
-          if (pgfi.allele_idx_offsets) {
-            // No need to actually parse ALT: we only need
-            // (pgfi.allele_idx_offsets[x+1] - pgfi.allele_idx_offsets[x]) to
-            // account for extra ALT alleles for variants we're properly
-            // reading.  We may still process the *biallelic* portion of
-            // variants we aren't explicitly reading (due to how LD-compression
-            // works), so we defensively set the allele count to 2.
-            pgfi.allele_idx_offsets[read_variant_idx + 1] = pgfi.allele_idx_offsets[read_variant_idx] + 2;
-          }
-          line_start = AdvPastDelim(chr_token_end, '\n');
-          continue;
-        }
-        if (chr_idx != prev_chr_idx) {
-          reterr = ConcatPvariantPos(prev_bp, cur_single_pos_ct, &ppmc, same_pos_records, &mr, &mw);
-          if (unlikely(reterr)) {
-            goto PmergeConcat_ret_N;
-          }
-          cur_pos_readbuf_iter = cur_pos_readbuf;
-          cur_single_pos_ct = 0;
-          char* chr_name_end = chrtoa(cip, chr_idx, ppmc.pmc.chr_buf);
-          *chr_name_end = '\0';
-          const uint32_t chr_slen = chr_name_end - ppmc.pmc.chr_buf;
-          ppmc.pmc.chr_slen = chr_slen;
-          if (varid_templatep) {
-            const int32_t chr_slen_delta = chr_slen - varid_templatep->chr_slen;
-            varid_templatep->chr_slen = chr_slen;
-            varid_templatep->base_len += chr_slen_delta;
-            if (varid_multi_templatep) {
-              varid_multi_templatep->chr_slen = chr_slen;
-              varid_multi_templatep->base_len += chr_slen_delta;
-            }
-            if (varid_multi_nonsnp_templatep) {
-              varid_multi_nonsnp_templatep->chr_slen = chr_slen;
-              varid_multi_nonsnp_templatep->base_len += chr_slen_delta;
-            }
-          }
-          prev_chr_idx = chr_idx;
-          prev_bp = -1;
-        }
-        char* token_ptrs[8];
-        uint32_t token_slens[8];
-        char* line_iter = TokenLex(chr_token_end, col_types, col_skips, relevant_postchr_col_ct, token_ptrs, token_slens);
-        if (unlikely(!line_iter)) {
-          goto PmergeConcat_ret_PVAR_REWIND_FAIL_N;
-        }
-        line_start = AdvPastDelimNear(line_iter, '\n');
-        int32_t cur_bp;
-        if (unlikely(ScanIntAbsDefcap(token_ptrs[0], &cur_bp))) {
-          goto PmergeConcat_ret_PVAR_REWIND_FAIL_N;
-        }
-        if (cur_bp < 0) {
-          if (pgfi.allele_idx_offsets) {
-            pgfi.allele_idx_offsets[read_variant_idx + 1] = pgfi.allele_idx_offsets[read_variant_idx] + 2;
-          }
-          continue;
-        }
-        if (cur_bp > prev_bp) {
-          reterr = ConcatPvariantPos(prev_bp, cur_single_pos_ct, &ppmc, same_pos_records, &mr, &mw);
-          if (unlikely(reterr)) {
-            goto PmergeConcat_ret_N;
-          }
-          cur_pos_readbuf_iter = cur_pos_readbuf;
-          cur_single_pos_ct = 0;
-          prev_bp = cur_bp;
-        }
-        SamePosPvarRecord* cur_record;
-        cur_pos_readbuf_iter = BuildPvarRecord(&record_parse_ctx, token_ptrs, token_slens, read_variant_idx, 0, cur_bp, cur_pos_readbuf_iter, &cur_record);
-        assert(cur_pos_readbuf_iter <= R_CAST(char*, same_pos_records));
-
-        same_pos_records[cur_single_pos_ct] = cur_record;
-        ++cur_single_pos_ct;
-      }
-      reterr = ConcatPvariantPos(prev_bp, cur_single_pos_ct, &ppmc, same_pos_records, &mr, &mw);
-      if (unlikely(reterr)) {
-        goto PmergeConcat_ret_N;
-      }
-      // bugfix (14 Apr 2021): forgot to close .pgen
-      if (unlikely(CleanupTextStream2(read_pvar_fname, &pvar_txs, &reterr) ||
-                   CleanupPgr2(read_pgen_fname, &mr.pgr, &reterr) ||
-                   CleanupPgfi2(read_pgen_fname, &pgfi, &reterr))) {
-        goto PmergeConcat_ret_N;
-      }
-    }
-    reterr = SpgwFinish(&mw.spgw);
-    if (unlikely(reterr)) {
-      goto PmergeConcat_ret_1;
-    }
-    if (unlikely(CswriteCloseNull(&ppmc.pmc.css, ppmc.pmc.cswritep))) {
-      goto PmergeConcat_ret_WRITE_FAIL_N;
-    }
-    fputs("\rConcatenating... ", stdout);
-    logprintf("%" PRIuPTR "/%" PRIuPTR " variant%s complete.\n", write_variant_ct, write_variant_ct, (write_variant_ct == 1)? "" : "s");
-    *outname_end = '\0';
-    logprintfww("Results written to %s.pgen + %s.pvar%s .\n", outname, outname, pvar_zst? ".zst" : "");
-  }
-  while (0) {
-  PmergeConcat_ret_NOMEM:
-    reterr = kPglRetNomem;
-    break;
-  PmergeConcat_ret_PVAR_TSTREAM_REWIND_FAIL_N:
-    logputs("\n");
-    TextStreamErrPrintRewind(read_pvar_fname, &pvar_txs, &reterr);
-    break;
-  PmergeConcat_ret_PVAR_REWIND_FAIL_N:
-    logputs("\n");
-    logerrprintfww(kErrprintfRewind, read_pvar_fname);
-    reterr = kPglRetRewindFail;
-    break;
-  PmergeConcat_ret_PGEN_REWIND_FAIL_N:
-    logputs("\n");
-    logerrprintfww(kErrprintfRewind, read_pgen_fname);
-    reterr = kPglRetRewindFail;
-    break;
-  PmergeConcat_ret_WRITE_FAIL_N:
-    logputs("\n");
-    reterr = kPglRetWriteFail;
-    break;
-  PmergeConcat_ret_INCONSISTENT_INPUT:
-    reterr = kPglRetInconsistentInput;
-    break;
-  PmergeConcat_ret_N:
-    logputs("\n");
-    break;
-  }
- PmergeConcat_ret_1:
-  CleanupPvariantPosMergeContext(&ppmc);
-  CleanupTextStream2(read_pvar_fname, &pvar_txs, &reterr);
-  CleanupSpgw(&mw.spgw, &reterr);
-  CleanupPgr2(read_pgen_fname, &mr.pgr, &reterr);
-  CleanupPgfi2(read_pgen_fname, &pgfi, &reterr);
-  return reterr;
-}
 
 // Sort key for the general merge: primary (chromosome, position), then
 // variant ID, then (fileset, variant index) to keep the order deterministic.
@@ -8817,10 +8187,138 @@ static void PmergePlanChunks(const GlobalPvarRecordAsorter* sort_entries, SamePo
 // Initial chunk size, per worker thread.
 CONSTI32(kPmergeMaxSegSize, 64);
 
-// Sets up parallel mode if max_thread_ct and memory permit, allocating from
-// the bigstack; *worker_ct_ptr is set to 0 when serial mode should be used
-// instead.  Worker MergeReaders are copies of the main ones with their own
-// block-load PgenReaders.
+// Allocates ctx_ct worker contexts: MergeWriter scratch buffers, and
+// fileset_ct (not yet initialized) MergeReaders each.
+static BoolErr PmergeAllocWorkerCtxs(const MergeWriter* main_mwp, uint32_t ctx_ct, uint32_t fileset_ct, uint32_t sample_ct, uint32_t max_read_sample_ct, uint32_t write_max_allele_ct, PgenGlobalFlags read_gflags, uint32_t vrtype_8bit_needed, PmergeFlags pmerge_flags, uint32_t is_tmp_src, uint32_t write_locked_needed, PmergeParallel* ppp) {
+  if (unlikely(bigstack_alloc_wp(ctx_ct, R_CAST(uintptr_t***, &ppp->worker_mrp_arrs)) ||
+               BIGSTACK_ALLOC_X(MergeWriter, ctx_ct, &ppp->worker_mws))) {
+    return 1;
+  }
+  const uint32_t sample_ctl = BitCtToWordCt(sample_ct);
+  const uint32_t sample_ctl2 = NypCtToWordCt(sample_ct);
+  for (uint32_t ctx_idx = 0; ctx_idx != ctx_ct; ++ctx_idx) {
+    MergeReader* worker_mrs;
+    if (unlikely(BIGSTACK_ALLOC_X(MergeReader*, fileset_ct, &ppp->worker_mrp_arrs[ctx_idx]) ||
+                 BIGSTACK_ALLOC_X(MergeReader, fileset_ct, &worker_mrs))) {
+      return 1;
+    }
+    for (uint32_t fileset_idx = 0; fileset_idx != fileset_ct; ++fileset_idx) {
+      MergeReader* mrp = &(worker_mrs[fileset_idx]);
+      ppp->worker_mrp_arrs[ctx_idx][fileset_idx] = mrp;
+      PreinitPgr(&mrp->pgr);
+      PreinitBitmapReader(&mrp->locked_br);
+      mrp->locked_buf = nullptr;
+      mrp->locked_rows = nullptr;
+    }
+    MergeWriter* mwp = &(ppp->worker_mws[ctx_idx]);
+    if (unlikely(MergeWriterAllocScratch(sample_ct, max_read_sample_ct, write_max_allele_ct, read_gflags, vrtype_8bit_needed, pmerge_flags, main_mwp->merge_mode, is_tmp_src, mwp) ||
+                 bigstack_alloc_w(sample_ctl2, &mwp->genovec) ||
+                 (write_locked_needed && bigstack_alloc_w(sample_ctl, &mwp->write_locked)))) {
+      return 1;
+    }
+    mwp->write_sample_ct = main_mwp->write_sample_ct;
+    mwp->emit = nullptr;
+  }
+  return 0;
+}
+
+// Points each worker context's MergeReaders at the main ones' sample
+// metadata, and gives them block-load PgenReaders for pgfis[].
+static BoolErr PmergeInitWorkerReaders(const MergeReader* mrs, const uint32_t* const* cumulative_popcounts_arr, uint32_t ctx_ct, uint32_t fileset_ct, PgenFileInfo* pgfis, PmergeParallel* ppp) {
+  for (uint32_t ctx_idx = 0; ctx_idx != ctx_ct; ++ctx_idx) {
+    for (uint32_t fileset_idx = 0; fileset_idx != fileset_ct; ++fileset_idx) {
+      MergeReader* mrp = ppp->worker_mrp_arrs[ctx_idx][fileset_idx];
+      const MergeReader* main_mrp = &(mrs[fileset_idx]);
+      mrp->sample_include = main_mrp->sample_include;
+      mrp->sample_span = main_mrp->sample_span;
+      mrp->old_sample_idx_to_new = main_mrp->old_sample_idx_to_new;
+      mrp->sample_idx_increasing = main_mrp->sample_idx_increasing;
+      mrp->sample_ct = main_mrp->sample_ct;
+      mrp->locked_buf = main_mrp->locked_buf;
+      mrp->locked_rows = nullptr;
+      mrp->locked_buf_row = UINT32_MAX;
+      PgenFileInfo* pgfip = &(pgfis[fileset_idx]);
+      unsigned char* pgr_alloc;
+      if (unlikely(bigstack_alloc_uc(CountPgrAllocCachelinesRequired(pgfip->raw_sample_ct, pgfip->gflags, pgfip->max_allele_ct, 0) * kCacheline, &pgr_alloc))) {
+        return 1;
+      }
+      // PgrInit() branches on block_base being non-null.
+      PreinitPgr(&mrp->pgr);
+      pgfip->block_base = pgr_alloc;
+      const PglErr init_err = PgrInit(nullptr, 0, pgfip, &mrp->pgr, pgr_alloc);
+      pgfip->block_base = nullptr;
+      if (unlikely(init_err)) {
+        return 1;
+      }
+      PgrSetSampleSubsetIndex(cumulative_popcounts_arr[fileset_idx], &mrp->pgr, &mrp->pssi);
+    }
+  }
+  return 0;
+}
+
+// Allocates both chunk buffer sets.  A fileset's raw-record buffer is only
+// allocated when max_raw_byte_cts[] is nonzero, and its temporary-bitmap row
+// buffer when the main MergeReader has a bitmap and max_row_cts[] is
+// nonzero.
+static BoolErr PmergeAllocChunkBufs(const MergeReader* mrs, const uint64_t* max_raw_byte_cts, const uint32_t* max_row_cts, uint32_t fileset_ct, uint32_t chunk_size, uint32_t max_chunk_rec_ct, uint32_t allele_remap_stride, uintptr_t emit_arena_byte_ct, PmergeParallel* ppp) {
+  for (uint32_t parity = 0; parity != 2; ++parity) {
+    PmergeChunk* chunkp = &(ppp->chunks[parity]);
+    if (unlikely(BIGSTACK_ALLOC_X(MergeJob, chunk_size, &chunkp->jobs) ||
+                 BIGSTACK_ALLOC_X(MergeRecRef, max_chunk_rec_ct, &chunkp->recs) ||
+                 bigstack_alloc_ac(max_chunk_rec_ct * S_CAST(uintptr_t, allele_remap_stride), &chunkp->remaps) ||
+                 BIGSTACK_ALLOC_X(MergeEmit, chunk_size, &chunkp->emits) ||
+                 bigstack_alloc_u32(fileset_ct, &chunkp->uidx_mins) ||
+                 bigstack_alloc_u32(fileset_ct, &chunkp->uidx_maxs) ||
+                 bigstack_alloc_ucp(fileset_ct, &chunkp->raw_bufs) ||
+                 bigstack_alloc_ucp(fileset_ct, K_CAST(unsigned char***, &chunkp->block_bases)) ||
+                 bigstack_alloc_u64(fileset_ct, &chunkp->block_offsets) ||
+                 bigstack_alloc_wp(fileset_ct, &chunkp->locked_row_bufs))) {
+      return 1;
+    }
+    for (uint32_t fileset_idx = 0; fileset_idx != fileset_ct; ++fileset_idx) {
+      chunkp->raw_bufs[fileset_idx] = nullptr;
+      chunkp->locked_row_bufs[fileset_idx] = nullptr;
+      const uint64_t raw_byte_ct = max_raw_byte_cts[fileset_idx];
+      if (raw_byte_ct) {
+        if ((raw_byte_ct > bigstack_left()) || bigstack_alloc_uc(raw_byte_ct, &chunkp->raw_bufs[fileset_idx])) {
+          return 1;
+        }
+      }
+      if (mrs[fileset_idx].locked_buf && max_row_cts[fileset_idx]) {
+        const uint64_t row_word_ct = S_CAST(uint64_t, max_row_cts[fileset_idx]) * BitCtToWordCt(mrs[fileset_idx].sample_ct);
+        if ((row_word_ct * sizeof(intptr_t) > bigstack_left()) || bigstack_alloc_w(row_word_ct, &chunkp->locked_row_bufs[fileset_idx])) {
+          return 1;
+        }
+      }
+    }
+    if ((emit_arena_byte_ct * S_CAST(uint64_t, chunk_size) > bigstack_left()) || bigstack_alloc_uc(emit_arena_byte_ct * chunk_size, &chunkp->emit_arena)) {
+      return 1;
+    }
+    chunkp->job_ct = 0;
+    chunkp->rec_ct = 0;
+    SetAllU32Arr(fileset_ct, chunkp->uidx_mins);
+    ZeroU32Arr(fileset_ct, chunkp->uidx_maxs);
+  }
+  ppp->chunk_size = chunk_size;
+  ppp->emit_arena_byte_ct = emit_arena_byte_ct;
+  return 0;
+}
+
+static BoolErr PmergeFinishParallelInit(uint32_t worker_ct, uint32_t fileset_ct, uint32_t allele_remap_stride, ThreadGroup* tgp, PmergeParallel* ppp) {
+  ppp->worker_ct = worker_ct;
+  ppp->fileset_ct = fileset_ct;
+  ppp->allele_remap_stride = allele_remap_stride;
+  ppp->parity = 0;
+  if (unlikely(SetThreadCt(worker_ct, tgp))) {
+    return 1;
+  }
+  SetThreadFuncAndData(PmergeThread, ppp, tgp);
+  return 0;
+}
+
+// PmergePassSingle() parallel-mode setup, if max_thread_ct and memory
+// permit; *worker_ct_ptr is set to 0 when serial mode should be used
+// instead.
 PglErr PmergeParallelInit(const GlobalPvarRecordAsorter* sort_entries, SamePosPvarRecord* const* rec_ptrs, const MergeReader* mrs, const uint32_t* const* cumulative_popcounts_arr, const MergeWriter* main_mwp, uintptr_t rec_ct, uint32_t fileset_ct, uint32_t write_variant_ct, uint32_t sample_ct, uint32_t max_read_sample_ct, uint32_t write_max_allele_ct, PgenGlobalFlags read_gflags, uint32_t vrtype_8bit_needed, PmergeFlags pmerge_flags, uint32_t is_tmp_src, uint32_t write_locked_needed, uint32_t allele_remap_stride, uint32_t max_thread_ct, PgenFileInfo* pgfis, ThreadGroup* tgp, PmergeParallel* ppp, uint32_t* worker_ct_ptr) {
   *worker_ct_ptr = 0;
   uint32_t worker_ct = max_thread_ct - 1;
@@ -8831,9 +8329,6 @@ PglErr PmergeParallelInit(const GlobalPvarRecordAsorter* sort_entries, SamePosPv
     worker_ct = write_variant_ct;
   }
   unsigned char* bigstack_mark = g_bigstack_base;
-  const uint32_t sample_ctl = BitCtToWordCt(sample_ct);
-  const uint32_t sample_ctl2 = NypCtToWordCt(sample_ct);
-  const MergeMode merge_mode = main_mwp->merge_mode;
   const uintptr_t emit_max_byte_ct = MergeEmitMaxByteCt(sample_ct, write_max_allele_ct, write_locked_needed);
   uint32_t* uidx_mins_tmp;
   uint32_t* uidx_maxs_tmp;
@@ -8854,119 +8349,15 @@ PglErr PmergeParallelInit(const GlobalPvarRecordAsorter* sort_entries, SamePosPv
       seg_size = DivUp(write_variant_ct, worker_ct);
     }
     const uint32_t chunk_size = seg_size * worker_ct;
-    // Per-worker readers and scratch buffers.
-    uint32_t success = 0;
-    do {
-      const uint32_t ctx_ct = worker_ct + 1;
-      if (unlikely(bigstack_alloc_wp(ctx_ct, R_CAST(uintptr_t***, &ppp->worker_mrp_arrs)) ||
-                   BIGSTACK_ALLOC_X(MergeWriter, ctx_ct, &ppp->worker_mws))) {
-        break;
-      }
-      uint32_t tidx = 0;
-      for (; tidx != ctx_ct; ++tidx) {
-        MergeReader* worker_mrs;
-        if (unlikely(BIGSTACK_ALLOC_X(MergeReader*, fileset_ct, &ppp->worker_mrp_arrs[tidx]) ||
-                     BIGSTACK_ALLOC_X(MergeReader, fileset_ct, &worker_mrs))) {
-          break;
-        }
-        uint32_t fileset_idx = 0;
-        for (; fileset_idx != fileset_ct; ++fileset_idx) {
-          MergeReader* mrp = &(worker_mrs[fileset_idx]);
-          ppp->worker_mrp_arrs[tidx][fileset_idx] = mrp;
-          const MergeReader* main_mrp = &(mrs[fileset_idx]);
-          mrp->sample_include = main_mrp->sample_include;
-          mrp->sample_span = main_mrp->sample_span;
-          mrp->old_sample_idx_to_new = main_mrp->old_sample_idx_to_new;
-          mrp->sample_idx_increasing = main_mrp->sample_idx_increasing;
-          mrp->sample_ct = main_mrp->sample_ct;
-          mrp->locked_buf = main_mrp->locked_buf;
-          PreinitPgr(&mrp->pgr);
-          PreinitBitmapReader(&mrp->locked_br);
-          mrp->locked_rows = nullptr;
-          mrp->locked_buf_row = UINT32_MAX;
-          PgenFileInfo* pgfip = &(pgfis[fileset_idx]);
-          unsigned char* pgr_alloc;
-          if (unlikely(bigstack_alloc_uc(CountPgrAllocCachelinesRequired(pgfip->raw_sample_ct, pgfip->gflags, pgfip->max_allele_ct, 0) * kCacheline, &pgr_alloc))) {
-            break;
-          }
-          // PgrInit() branches on block_base being non-null.
-          pgfip->block_base = pgr_alloc;
-          const PglErr init_err = PgrInit(nullptr, 0, pgfip, &mrp->pgr, pgr_alloc);
-          pgfip->block_base = nullptr;
-          if (unlikely(init_err)) {
-            break;
-          }
-          PgrSetSampleSubsetIndex(cumulative_popcounts_arr[fileset_idx], &mrp->pgr, &mrp->pssi);
-        }
-        if (fileset_idx != fileset_ct) {
-          break;
-        }
-        MergeWriter* mwp = &(ppp->worker_mws[tidx]);
-        if (unlikely(MergeWriterAllocScratch(sample_ct, max_read_sample_ct, write_max_allele_ct, read_gflags, vrtype_8bit_needed, pmerge_flags, merge_mode, is_tmp_src, mwp) ||
-                     bigstack_alloc_w(sample_ctl2, &mwp->genovec) ||
-                     (write_locked_needed && bigstack_alloc_w(sample_ctl, &mwp->write_locked)))) {
-          break;
-        }
-        mwp->write_sample_ct = main_mwp->write_sample_ct;
-        mwp->emit = nullptr;
-      }
-      if (tidx != ctx_ct) {
-        break;
-      }
-      // Per-chunk buffers.
+    // the extra context is the main thread's
+    const uint32_t ctx_ct = worker_ct + 1;
+    if (!(PmergeAllocWorkerCtxs(main_mwp, ctx_ct, fileset_ct, sample_ct, max_read_sample_ct, write_max_allele_ct, read_gflags, vrtype_8bit_needed, pmerge_flags, is_tmp_src, write_locked_needed, ppp) ||
+          PmergeInitWorkerReaders(mrs, cumulative_popcounts_arr, ctx_ct, fileset_ct, pgfis, ppp))) {
       uint32_t max_chunk_rec_ct;
       PmergePlanChunks(sort_entries, rec_ptrs, pgfis, rec_ct, fileset_ct, chunk_size, uidx_mins_tmp, uidx_maxs_tmp, max_raw_byte_cts, max_row_cts, &max_chunk_rec_ct);
-      const uintptr_t emit_arena_byte_ct = emit_max_byte_ct;
-      uint32_t parity = 0;
-      for (; parity != 2; ++parity) {
-        PmergeChunk* chunkp = &(ppp->chunks[parity]);
-        if (unlikely(BIGSTACK_ALLOC_X(MergeJob, chunk_size, &chunkp->jobs) ||
-                     BIGSTACK_ALLOC_X(MergeRecRef, max_chunk_rec_ct, &chunkp->recs) ||
-                     bigstack_alloc_ac(max_chunk_rec_ct * S_CAST(uintptr_t, allele_remap_stride), &chunkp->remaps) ||
-                     BIGSTACK_ALLOC_X(MergeEmit, chunk_size, &chunkp->emits) ||
-                     bigstack_alloc_u32(fileset_ct, &chunkp->uidx_mins) ||
-                     bigstack_alloc_u32(fileset_ct, &chunkp->uidx_maxs) ||
-                     bigstack_alloc_ucp(fileset_ct, &chunkp->raw_bufs) ||
-                     bigstack_alloc_ucp(fileset_ct, K_CAST(unsigned char***, &chunkp->block_bases)) ||
-                     bigstack_alloc_u64(fileset_ct, &chunkp->block_offsets) ||
-                     bigstack_alloc_wp(fileset_ct, &chunkp->locked_row_bufs))) {
-          break;
-        }
-        uint32_t fileset_idx = 0;
-        for (; fileset_idx != fileset_ct; ++fileset_idx) {
-          chunkp->raw_bufs[fileset_idx] = nullptr;
-          chunkp->locked_row_bufs[fileset_idx] = nullptr;
-          const uint64_t raw_byte_ct = max_raw_byte_cts[fileset_idx];
-          if (raw_byte_ct) {
-            if ((raw_byte_ct > bigstack_left()) || bigstack_alloc_uc(raw_byte_ct, &chunkp->raw_bufs[fileset_idx])) {
-              break;
-            }
-          }
-          if (mrs[fileset_idx].locked_buf && max_row_cts[fileset_idx]) {
-            const uint64_t row_word_ct = S_CAST(uint64_t, max_row_cts[fileset_idx]) * BitCtToWordCt(mrs[fileset_idx].sample_ct);
-            if ((row_word_ct * sizeof(intptr_t) > bigstack_left()) || bigstack_alloc_w(row_word_ct, &chunkp->locked_row_bufs[fileset_idx])) {
-              break;
-            }
-          }
-        }
-        if (fileset_idx != fileset_ct) {
-          break;
-        }
-        if ((emit_arena_byte_ct * S_CAST(uint64_t, chunk_size) > bigstack_left()) || bigstack_alloc_uc(emit_arena_byte_ct * chunk_size, &chunkp->emit_arena)) {
-          break;
-        }
-        chunkp->job_ct = 0;
-        chunkp->rec_ct = 0;
-      }
-      if (parity != 2) {
+      if (!PmergeAllocChunkBufs(mrs, max_raw_byte_cts, max_row_cts, fileset_ct, chunk_size, max_chunk_rec_ct, allele_remap_stride, emit_max_byte_ct, ppp)) {
         break;
       }
-      ppp->chunk_size = chunk_size;
-      ppp->emit_arena_byte_ct = emit_arena_byte_ct;
-      success = 1;
-    } while (0);
-    if (success) {
-      break;
     }
     // Shrink and retry.
     if (seg_size > 1) {
@@ -8980,14 +8371,9 @@ PglErr PmergeParallelInit(const GlobalPvarRecordAsorter* sort_entries, SamePosPv
       seg_size = kPmergeMaxSegSize;
     }
   }
-  ppp->worker_ct = worker_ct;
-  ppp->fileset_ct = fileset_ct;
-  ppp->allele_remap_stride = allele_remap_stride;
-  ppp->parity = 0;
-  if (unlikely(SetThreadCt(worker_ct, tgp))) {
+  if (unlikely(PmergeFinishParallelInit(worker_ct, fileset_ct, allele_remap_stride, tgp, ppp))) {
     return kPglRetNomem;
   }
-  SetThreadFuncAndData(PmergeThread, ppp, tgp);
   *worker_ct_ptr = worker_ct;
   return kPglRetSuccess;
 }
@@ -9099,25 +8485,27 @@ static BoolErr PmergeLaunchChunk(uint32_t parity, uint32_t is_last, PgenFileInfo
   return SpawnThreads(tgp);
 }
 
-// Writes a finished chunk's output.  Errors are logged here.
+// Writes a finished chunk's output.  Errors are logged here, followed by the
+// newline serial mode would print.
 static PglErr PmergeReplayChunk(const PmergeChunk* chunkp, uint32_t write_variant_ct, STPgenWriter* spgwp, BitmapWriter* locked_bwp, uint32_t* replayed_variant_ctp, uint32_t* next_print_variant_idxp) {
   const uint32_t job_ct = chunkp->job_ct;
   uint32_t replayed_variant_ct = *replayed_variant_ctp;
+  PglErr reterr = kPglRetSuccess;
   for (uint32_t job_idx = 0; job_idx != job_ct; ++job_idx) {
     const MergeEmit* emitp = &(chunkp->emits[job_idx]);
-    PglErr reterr = emitp->reterr;
+    reterr = emitp->reterr;
     if (unlikely(reterr)) {
       MergeErrPrint(emitp->err_kind, reterr, emitp->err_variant_uidx);
-      return reterr;
+      break;
     }
     reterr = MergeEmitReplay(emitp, spgwp);
     if (unlikely(reterr)) {
-      return reterr;
+      break;
     }
     if (emitp->write_locked) {
       reterr = BitmapAppend(emitp->write_locked, locked_bwp);
       if (unlikely(reterr)) {
-        return reterr;
+        break;
       }
     }
     ++replayed_variant_ct;
@@ -9127,8 +8515,103 @@ static PglErr PmergeReplayChunk(const PmergeChunk* chunkp, uint32_t write_varian
       *next_print_variant_idxp = replayed_variant_ct + 10000;
     }
   }
+  if (unlikely(reterr)) {
+    logputs("\n");
+    return reterr;
+  }
   *replayed_variant_ctp = replayed_variant_ct;
   return kPglRetSuccess;
+}
+
+// Main-thread pipeline state.
+typedef struct PmergePipelineStruct {
+  MergeReader* mrs;
+  PgenFileInfo* pgfis;
+  STPgenWriter* spgwp;
+  BitmapWriter* locked_bwp;
+  PmergeParallel* ppp;
+  ThreadGroup* tgp;
+  uint32_t write_variant_ct;
+  // Chunks may not span more than this many read variants of a fileset
+  // (UINT32_MAX = no limit).
+  uint32_t max_uidx_span;
+  uint32_t prep_parity;
+  // Chunks launched since the last PmergeDrain().
+  uint32_t launched_chunk_ct;
+  uint32_t replayed_variant_ct;
+  // UINT32_MAX disables the replay progress indicator.
+  uint32_t next_print_variant_idx;
+} PmergePipeline;
+
+// Hands the chunk being prepared to the workers.  The previous chunk (if
+// any) is finished first, with the main thread's help, and written while the
+// workers start on this one.  Errors are logged here.
+static PglErr PmergeSubmitChunk(uint32_t is_last, PmergePipeline* plp) {
+  PmergeParallel* ppp = plp->ppp;
+  PmergeChunk* chunkp = &(ppp->chunks[plp->prep_parity]);
+  PglErr reterr = PmergeLoadChunk(plp->mrs, plp->pgfis, ppp, chunkp);
+  if (unlikely(reterr)) {
+    return reterr;
+  }
+  if (plp->launched_chunk_ct) {
+    PmergeDoJobs(ppp->worker_ct, ppp);
+    JoinThreads(plp->tgp);
+  }
+  if (unlikely(PmergeLaunchChunk(plp->prep_parity, is_last, plp->pgfis, ppp, plp->tgp))) {
+    return kPglRetThreadCreateFail;
+  }
+  plp->launched_chunk_ct += 1;
+  plp->prep_parity = 1 - plp->prep_parity;
+  if (plp->launched_chunk_ct > 1) {
+    reterr = PmergeReplayChunk(&(ppp->chunks[plp->prep_parity]), plp->write_variant_ct, plp->spgwp, plp->locked_bwp, &plp->replayed_variant_ct, &plp->next_print_variant_idx);
+    if (unlikely(reterr)) {
+      return reterr;
+    }
+  }
+  PmergeResetChunk(ppp->fileset_ct, &(ppp->chunks[plp->prep_parity]));
+  return kPglRetSuccess;
+}
+
+// Queues an output variant, submitting the chunk being prepared first if the
+// variant would make it span too many read variants, and afterward if it's
+// full.  Errors are logged here.
+static PglErr PmergeQueue(const MergeRecRef* rec_refs, const AlleleCode* allele_remap, uint32_t rec_ct, uint32_t allele_ct, uint32_t is_last_variant, uint32_t is_last_chunk, struct PmergePipelineStruct* plp) {
+  PmergeParallel* ppp = plp->ppp;
+  PmergeChunk* chunkp = &(ppp->chunks[plp->prep_parity]);
+  if (chunkp->job_ct && (plp->max_uidx_span != UINT32_MAX)) {
+    for (uint32_t rec_idx = 0; rec_idx != rec_ct; ++rec_idx) {
+      const uint64_t secondary_key = rec_refs[rec_idx].secondary_key;
+      const uint32_t fileset_idx = secondary_key >> 32;
+      const uint32_t uidx = S_CAST(uint32_t, secondary_key);
+      const uint32_t new_min = MINV(uidx, chunkp->uidx_mins[fileset_idx]);
+      const uint32_t new_max = MAXV(uidx, chunkp->uidx_maxs[fileset_idx]);
+      if (new_max - new_min >= plp->max_uidx_span) {
+        PglErr reterr = PmergeSubmitChunk(0, plp);
+        if (unlikely(reterr)) {
+          return reterr;
+        }
+        chunkp = &(ppp->chunks[plp->prep_parity]);
+        break;
+      }
+    }
+  }
+  PmergeQueueJob(rec_refs, allele_remap, rec_ct, allele_ct, ppp, chunkp);
+  if ((chunkp->job_ct == ppp->chunk_size) || is_last_variant) {
+    return PmergeSubmitChunk(is_last_chunk, plp);
+  }
+  return kPglRetSuccess;
+}
+
+// Finishes and writes every launched chunk.  Errors are logged here.
+static PglErr PmergeDrain(PmergePipeline* plp) {
+  if (!plp->launched_chunk_ct) {
+    return kPglRetSuccess;
+  }
+  PmergeParallel* ppp = plp->ppp;
+  PmergeDoJobs(ppp->worker_ct, ppp);
+  JoinThreads(plp->tgp);
+  plp->launched_chunk_ct = 0;
+  return PmergeReplayChunk(&(ppp->chunks[1 - plp->prep_parity]), plp->write_variant_ct, plp->spgwp, plp->locked_bwp, &plp->replayed_variant_ct, &plp->next_print_variant_idx);
 }
 
 // Allocates a MergeWriter's scratch buffers (everything except spgw, genovec,
@@ -9211,6 +8694,756 @@ BoolErr MergeWriterAllocScratch(uint32_t sample_ct, uint32_t max_read_sample_ct,
     }
   }
   return 0;
+}
+
+// Largest raw-record byte count PgfiMultiread() needs for window consecutive
+// variants (plus the first one's LD base).
+static uint64_t PmergeMaxWindowByteCt(const PgenFileInfo* pgfip, uint32_t variant_ct, uint32_t window) {
+  uint64_t max_byte_ct = 0;
+  for (uint32_t vidx = 0; vidx != variant_ct; ++vidx) {
+    const uint32_t vidx_end = (window < variant_ct - vidx)? (vidx + window) : variant_ct;
+    const uint64_t byte_ct = GetPgfiFpos(pgfip, vidx_end) - GetPgfiLdbaseFpos(pgfip, vidx);
+    if (byte_ct > max_byte_ct) {
+      max_byte_ct = byte_ct;
+    }
+    if (vidx_end == variant_ct) {
+      // later windows are subsets of this one
+      break;
+    }
+  }
+  return max_byte_ct;
+}
+
+PglErr PmergeConcat(const PmergeInfo* pmip, const SampleIdInfo* siip, const ChrInfo* cip, const PmergeInputFilesetLl* filesets, const char* missing_varid_match, const char* const* info_keys, const uint32_t* info_keys_htable, uint32_t sample_ct, FamCol fam_cols, uintptr_t fileset_ct, uint32_t psam_linebuf_capacity, uint32_t missing_varid_match_slen, uint32_t info_key_ct, uint32_t info_keys_htable_size, uint32_t info_conflict_present, char input_missing_geno_char, uint32_t max_thread_ct, SortMode sort_vars_mode, VaridTemplate* varid_templatep, VaridTemplate* varid_multi_templatep, VaridTemplate* varid_multi_nonsnp_templatep, char* outname, char* outname_end) {
+  // Don't need to reset bigstack at function end, since Pmerge() will do it.
+  const char* read_pgen_fname = nullptr;
+  const char* read_pvar_fname = nullptr;
+  PglErr reterr = kPglRetSuccess;
+  PvariantPosMergeContext ppmc;
+  PreinitPvariantPosMergeContext(&ppmc);
+  uintptr_t pvar_line_idx = 0;
+  TextStream pvar_txs;
+  PreinitTextStream(&pvar_txs);
+  PgenFileInfo pgfi;
+  MergeReader mr;
+  MergeWriter mw;
+  PreinitPgfi(&pgfi);
+  PreinitPgr(&mr.pgr);
+  mr.locked_buf = nullptr;
+  mr.locked_rows = nullptr;
+  PreinitSpgw(&mw.spgw);
+  ThreadGroup tg;
+  PreinitThreads(&tg);
+  PmergeParallel pp;
+  uint32_t concat_worker_ct = 0;
+  uint32_t err_logged_lf = 0;
+  {
+    // 1. Scan .pgen headers, to determine appropriate write_gflags.
+    // 2. Initialize single-threaded .pgen writer.  (Possible todo:
+    //    support multithreaded writer when sufficient memory is available.)
+    // 3. Iterate through filesets:
+    //    a. Scan .psam, save sample subset/order.
+    //    b. Scan through .pvar and .pgen simultaneously.
+    uintptr_t write_variant_ct = 0;
+    uint32_t write_qual = 0;
+    uint32_t write_filter = 0;
+    uint32_t write_info = 0;
+    uint32_t write_cm = 0;
+    uintptr_t overflow_buf_size = 0;
+    uint32_t vrtype_8bit_needed = 0;
+    // 1 = all known, 2 = all provisional-REF, 3 = enough evidence for mixed
+    uint32_t nonref_flags_storage = 0;
+
+    uint32_t read_max_allele_ct = 2;
+    uint32_t write_max_allele_ct = 2;
+    uint32_t max_single_pos_ct = 1;
+    uintptr_t max_single_pos_blen = 0;
+    uint32_t read_max_nonpass_filter_ct = 0;
+    const PmergeInputFilesetLl* filesets_iter = filesets;
+    for (uintptr_t fileset_idx = 0; fileset_idx != fileset_ct; ++fileset_idx) {
+      write_variant_ct += filesets_iter->write_nondoomed_variant_ct;
+      write_qual |= filesets_iter->nm_qual_exists;
+      write_filter |= filesets_iter->nm_filter_exists;
+      write_info |= filesets_iter->nm_info_exists;
+      write_cm |= filesets_iter->nz_cm_present;
+      if (overflow_buf_size < filesets_iter->max_pvar_line_blen) {
+        overflow_buf_size = filesets_iter->max_pvar_line_blen;
+      }
+      if (read_max_allele_ct < filesets_iter->read_max_allele_ct) {
+        read_max_allele_ct = filesets_iter->read_max_allele_ct;
+      }
+      if (write_max_allele_ct < filesets_iter->write_nondoomed_max_allele_ct) {
+        write_max_allele_ct = filesets_iter->write_nondoomed_max_allele_ct;
+      }
+      if (max_single_pos_ct < filesets_iter->max_single_pos_ct) {
+        max_single_pos_ct = filesets_iter->max_single_pos_ct;
+      }
+      if (max_single_pos_blen < filesets_iter->max_single_pos_blen) {
+        max_single_pos_blen = filesets_iter->max_single_pos_blen;
+      }
+      if (read_max_nonpass_filter_ct < filesets_iter->read_max_nonpass_filter_ct) {
+        read_max_nonpass_filter_ct = filesets_iter->read_max_nonpass_filter_ct;
+      }
+      vrtype_8bit_needed |= filesets_iter->vrtype_8bit_needed;
+      const uint32_t cur_nonref_flags_storage = filesets_iter->nonref_flags_storage;
+      if (!cur_nonref_flags_storage) {
+        nonref_flags_storage = 3;
+      } else {
+        nonref_flags_storage |= cur_nonref_flags_storage;
+      }
+      filesets_iter = filesets_iter->next;
+    }
+    if (unlikely(write_variant_ct > kPglMaxVariantCt)) {
+      logerrputs("Error: " PROG_NAME_STR " does not support more than 2^31 - 3 variants.  We recommend using\nother software for very deep studies of small numbers of genomes.\n");
+      goto PmergeConcat_ret_INCONSISTENT_INPUT;
+    }
+    if (unlikely(!write_variant_ct)) {
+      logerrputs("Error: All variants filtered out by --merge-max-alleles.\n");
+      goto PmergeConcat_ret_INCONSISTENT_INPUT;
+    }
+
+    // a few extra bytes for miscellaneous delimiters
+    overflow_buf_size += 32;
+    if (info_key_ct) {
+      // We'd rather not be forced to perform a bunch of write-buffer flushes
+      // at the end of each INFO Number=A or =R field, or when expanding a
+      // Number=<positive #> field when there's a conflict.
+      // Each INFO Number=A requires up to 2 * (n-2) extra bytes, and each INFO
+      // Number=R requires up to 2 * (n-1).
+      // Each INFO Number=k requires up to 2 * (k-1) extra bytes.
+      uint32_t info_ra_cts[2];
+      info_ra_cts[0] = 0; // R
+      info_ra_cts[1] = 0; // A
+      uintptr_t num_m1_sum = 0;
+      for (uint32_t info_key_idx = 0; info_key_idx != info_key_ct; ++info_key_idx) {
+        const int32_t info_vtype = const_container_of(info_keys[info_key_idx], InfoVtype, key)->num;
+        if (!IsInfoVtypeARSkip(info_vtype)) {
+          if (info_vtype > 1) {
+            num_m1_sum += info_vtype - 1;
+          }
+          continue;
+        }
+        info_ra_cts[info_vtype - kInfoVtypeR] += 1;
+      }
+      const uintptr_t max_extra_cost = 2 * (info_ra_cts[1] * (write_max_allele_ct - 2) + info_ra_cts[0] * (write_max_allele_ct - 1) + num_m1_sum);
+      overflow_buf_size += max_extra_cost;
+    }
+    if (overflow_buf_size < kCompressStreamBlock) {
+      overflow_buf_size = kCompressStreamBlock;
+    }
+    overflow_buf_size += kCompressStreamBlock;
+    snprintf(outname_end, kMaxOutfnameExtBlen, ".pvar");
+    const uint32_t pmerge_flags = pmip->flags;
+    const uint32_t pvar_zst = (pmerge_flags / kfPmergeOutputVzs) & 1;
+    if (pvar_zst) {
+      snprintf(&(outname_end[5]), kMaxOutfnameExtBlen - 5, ".zst");
+    }
+    uintptr_t line_idx_body_start = 0;
+    reterr = InitPvariantPosMergeContext(pmip, outname, info_keys, info_keys_htable, &read_pvar_fname, &line_idx_body_start, write_qual, write_filter, write_info, write_cm, info_key_ct, info_keys_htable_size, info_conflict_present, sort_vars_mode, 0, 1, pvar_zst, overflow_buf_size, read_max_allele_ct, write_max_allele_ct, max_single_pos_ct, read_max_nonpass_filter_ct, &ppmc);
+    if (unlikely(reterr)) {
+      goto PmergeConcat_ret_1;
+    }
+
+    ppmc.write_variant_ct = write_variant_ct;
+    if (write_max_allele_ct > 2) {
+      // bugfix (13 Apr 2021): forgot +1
+      if (bigstack_alloc_w(write_variant_ct + 1, &ppmc.write_allele_idx_offsets)) {
+        goto PmergeConcat_ret_NOMEM;
+      }
+      ppmc.write_allele_idx_offsets[0] = 0;
+    }
+    const uint32_t write_variant_ctl = BitCtToWordCt(write_variant_ct);
+    if (nonref_flags_storage == 3) {
+      if (bigstack_calloc_w(write_variant_ctl, &ppmc.write_nonref_flags)) {
+        goto PmergeConcat_ret_NOMEM;
+      }
+    }
+    snprintf(outname_end, kMaxOutfnameExtBlen, ".pgen");
+    PgenGlobalFlags write_gflags = kfPgenGlobal0;
+    // The read buffers must be able to hold everything present in the input,
+    // even the parts --merge-ignore-{phase,dosage} discard.
+    const PgenGlobalFlags read_gflags = vrtype_8bit_needed? (kfPgenGlobalHardcallPhasePresent | kfPgenGlobalDosagePresent | kfPgenGlobalDosagePhasePresent) : kfPgenGlobal0;
+    if (vrtype_8bit_needed) {
+      write_gflags = kfPgenGlobalHardcallPhasePresent | kfPgenGlobalDosagePresent | kfPgenGlobalDosagePhasePresent;
+      if (pmerge_flags & kfPmergeIgnorePhase) {
+        // shouldn't be possible to get here if kfPmergeIgnoreDosage also set
+        write_gflags = kfPgenGlobalDosagePresent;
+      }
+      if (pmerge_flags & kfPmergeIgnoreDosage) {
+        write_gflags = kfPgenGlobalHardcallPhasePresent;
+      }
+    }
+    uintptr_t spgw_alloc_cacheline_ct;
+    uint32_t max_vrec_len;
+    // bugfix (1 Jun 2022): in multiallelic case, contents of
+    // write_allele_idx_offsets have not been initialized, and this triggered
+    // an assert-failure in debug builds or a write_max_allele_ct
+    // miscalculation otherwise (practically always a harmless overestimate)
+    // Multiallelic dosage records can occur whenever dosages do and some
+    // output variant is multiallelic (even if every input record is
+    // biallelic).
+    if ((write_gflags & kfPgenGlobalDosagePresent) && (write_max_allele_ct > 2)) {
+      write_gflags |= kfPgenGlobalMultiallelicDosagePresent;
+    }
+    reterr = SpgwInitPhase1(outname, nullptr, ppmc.write_nonref_flags, write_variant_ct, sample_ct, write_max_allele_ct, kPgenWriteBackwardSeek, write_gflags, nonref_flags_storage, &mw.spgw, &spgw_alloc_cacheline_ct, &max_vrec_len);
+    if (unlikely(reterr)) {
+      if (reterr == kPglRetOpenFail) {
+        logerrprintfww(kErrprintfFopen, outname, strerror(errno));
+      }
+      goto PmergeConcat_ret_1;
+    }
+    const uint32_t sample_id_htable_size = GetHtableMinSize(sample_ct);
+    const uint32_t sample_ctl2 = NypCtToWordCt(sample_ct);
+    const uint32_t sample_ctl = BitCtToWordCt(sample_ct);
+    unsigned char* spgw_alloc;
+    uint32_t* sample_id_htable;
+    uint32_t* old_sample_idx_to_new_buf;
+    if (unlikely(bigstack_alloc_uc(spgw_alloc_cacheline_ct * kCacheline, &spgw_alloc) ||
+                 bigstack_alloc_u32(sample_id_htable_size, &sample_id_htable) ||
+                 bigstack_alloc_u32(sample_ct, &old_sample_idx_to_new_buf) ||
+                 bigstack_alloc_w(sample_ctl2, &mw.genovec))) {
+      goto PmergeConcat_ret_NOMEM;
+    }
+    SpgwInitPhase2(max_vrec_len, &mw.spgw, spgw_alloc);
+    mw.write_sample_ct = SpgwGetSampleCt(&mw.spgw);
+    mw.emit = nullptr;
+    mw.emit_arena_iter = nullptr;
+    mw.emit_arena_end = nullptr;
+    mw.patch_01_set = nullptr;
+    mw.patch_01_vals = nullptr;
+    mw.patch_10_set = nullptr;
+    mw.patch_10_vals = nullptr;
+    if (write_max_allele_ct > 2) {
+      if (unlikely(bigstack_alloc_w(sample_ctl, &mw.patch_01_set) ||
+                   bigstack_alloc_ac(sample_ct, &mw.patch_01_vals) ||
+                   bigstack_alloc_w(sample_ctl, &mw.patch_10_set) ||
+                   bigstack_alloc_ac(2 * sample_ct, &mw.patch_10_vals) ||
+                   bigstack_alloc_ac(2 * sample_ct, &mw.wide_codes))) {
+        goto PmergeConcat_ret_NOMEM;
+      }
+    }
+    mw.phasepresent = nullptr;
+    mw.phaseinfo = nullptr;
+    mw.dosage_present = nullptr;
+    mw.dosage_main = nullptr;
+    mw.dphase_present = nullptr;
+    mw.dphase_delta = nullptr;
+    mw.vrtype_mask = 0xf;
+    if (vrtype_8bit_needed) {
+      mw.vrtype_mask = 0xff;
+      if (pmerge_flags & kfPmergeIgnorePhase) {
+        mw.vrtype_mask = 0x6f;
+      } else if (pmerge_flags & kfPmergeIgnoreDosage) {
+        mw.vrtype_mask = 0x1f;
+      }
+      // could optimize out some of these when exactly one of
+      // {--merge-ignore-phase, --merge-ignore-dosage} specified
+      if (unlikely(bigstack_alloc_w(sample_ctl, &mw.phasepresent) ||
+                   bigstack_alloc_w(sample_ctl, &mw.phaseinfo) ||
+                   bigstack_alloc_w(sample_ctl, &mw.dosage_present) ||
+                   bigstack_alloc_dosage(sample_ct, &mw.dosage_main) ||
+                   bigstack_alloc_w(sample_ctl, &mw.dphase_present) ||
+                   bigstack_alloc_dphase(sample_ct, &mw.dphase_delta) ||
+                   bigstack_alloc_w(sample_ctl, &mw.phaseinfo_xor))) {
+        goto PmergeConcat_ret_NOMEM;
+      }
+    }
+    // pgv_readbuf reinitialized for each file we're reading from
+    if (unlikely(bigstack_alloc_w(sample_ctl, &mw.unlocked_set) ||
+                 bigstack_alloc_w(sample_ctl, &mw.unlocked_sample_span) ||
+                 bigstack_alloc_u32(sample_ct, &mw.clobber_sample_idx_to_new) ||
+                 bigstack_alloc_w(sample_ctl, &mw.mask_buf) ||
+                 BigstackAllocPgv(sample_ct, write_max_allele_ct > 2, read_gflags, &mw.pgv_midbuf) ||
+                 MergeWriterAllocMultidosage(sample_ct, sample_ct, write_max_allele_ct, (read_gflags & kfPgenGlobalDosagePresent) && (mw.vrtype_mask & 0x60), (read_gflags & kfPgenGlobalDosagePhasePresent) && (mw.vrtype_mask & 0x80), &mw))) {
+      goto PmergeConcat_ret_NOMEM;
+    }
+    mw.unlocked_missing_set = nullptr;
+    mw.clobber_sample_span = nullptr;
+    mw.unlocked_dbl_nonmissing_sample_span = nullptr;
+    if (pmip->merge_mode == kMergeModeNmMatch) {
+      if (unlikely(bigstack_alloc_w(sample_ctl, &mw.unlocked_missing_set) ||
+                   bigstack_alloc_w(sample_ctl, &mw.clobber_sample_span) ||
+                   bigstack_alloc_w(sample_ctl, &mw.unlocked_dbl_nonmissing_sample_span))) {
+        goto PmergeConcat_ret_NOMEM;
+      }
+    }
+    mw.merge_mode = pmip->merge_mode;
+    mw.write_locked = nullptr;
+    mw.tmp_read_mask = nullptr;
+    mw.tmp_write_mask = nullptr;
+
+    InitXidHtable(siip, sample_ct, sample_id_htable_size, sample_id_htable, g_textbuf);
+
+    // Parallel mode (see PmergePassSingle()): worker contexts are set up
+    // here; their PgenReaders and the chunk buffers are set up per fileset,
+    // and chunks don't cross fileset boundaries.
+    const uintptr_t allele_remap_stride = ppmc.pmc.read_max_allele_ct;
+    const uintptr_t emit_max_byte_ct = MergeEmitMaxByteCt(sample_ct, write_max_allele_ct, 0);
+    uint32_t concat_chunk_size = 0;
+    if ((max_thread_ct > 1) && (write_variant_ct > 1)) {
+      uint32_t max_read_sample_ct = 1;
+      filesets_iter = filesets;
+      for (uintptr_t fileset_idx = 0; fileset_idx != fileset_ct; ++fileset_idx, filesets_iter = filesets_iter->next) {
+        if (max_read_sample_ct < filesets_iter->read_sample_ct) {
+          max_read_sample_ct = filesets_iter->read_sample_ct;
+        }
+      }
+      unsigned char* ctx_mark = g_bigstack_base;
+      for (uint32_t worker_ct = max_thread_ct - 1; worker_ct; worker_ct /= 2) {
+        BigstackReset(ctx_mark);
+        if (!PmergeAllocWorkerCtxs(&mw, worker_ct + 1, 1, sample_ct, max_read_sample_ct, write_max_allele_ct, read_gflags, vrtype_8bit_needed, pmip->flags, 0, 0, &pp)) {
+          concat_worker_ct = worker_ct;
+          break;
+        }
+      }
+      if (concat_worker_ct) {
+        if (unlikely(PmergeFinishParallelInit(concat_worker_ct, 1, allele_remap_stride, &tg, &pp))) {
+          goto PmergeConcat_ret_NOMEM;
+        }
+        // The pipeline drains at every fileset boundary, which is costlier with
+        // bigger chunks.  (Concatenation is also usually bound by the main
+        // thread's .pgen encoding, so more parallelism wouldn't help much.)
+        concat_chunk_size = MINV(concat_worker_ct, 2) * kPmergeMaxSegSize;
+      } else {
+        BigstackReset(ctx_mark);
+      }
+    }
+    PmergePipeline pl;
+    pl.mrs = &mr;
+    pl.pgfis = &pgfi;
+    pl.spgwp = &mw.spgw;
+    pl.locked_bwp = nullptr;
+    pl.ppp = &pp;
+    pl.tgp = &tg;
+    pl.write_variant_ct = write_variant_ct;
+    pl.next_print_variant_idx = UINT32_MAX;
+    pl.replayed_variant_ct = 0;
+
+    unsigned char* bigstack_mark = g_bigstack_base;
+    filesets_iter = filesets;
+    logputs("Concatenating... ");
+    printf("0/%" PRIuPTR " variant%s complete.", write_variant_ct, (write_variant_ct == 1)? "" : "s");
+    fflush(stdout);
+    for (uintptr_t fileset_idx = 0; fileset_idx != fileset_ct; ++fileset_idx, filesets_iter = filesets_iter->next) {
+      if (!filesets_iter->write_nondoomed_variant_ct) {
+        continue;
+      }
+      BigstackReset(bigstack_mark);
+      const uint32_t read_sample_ct = filesets_iter->read_sample_ct;
+      const uint32_t read_sample_ctl = BitCtToWordCt(read_sample_ct);
+      uint32_t* read_cumulative_popcounts;
+      if (unlikely(bigstack_alloc_w(read_sample_ctl, &mr.sample_include) ||
+                   bigstack_alloc_u32(read_sample_ctl, &read_cumulative_popcounts) ||
+                   bigstack_alloc_w(sample_ctl, &mr.sample_span))) {
+        goto PmergeConcat_ret_NOMEM;
+      }
+      mr.old_sample_idx_to_new = old_sample_idx_to_new_buf;
+      uint32_t cur_write_sample_ct;
+      reterr = ScrapeSampleOrder(filesets_iter->psam_fname, siip, sample_id_htable, read_sample_ct, sample_ct, sample_id_htable_size, fam_cols, 0, psam_linebuf_capacity, max_thread_ct, mr.old_sample_idx_to_new, &mr.sample_idx_increasing, &cur_write_sample_ct, mr.sample_include, mr.sample_span);
+      if (unlikely(reterr)) {
+        goto PmergeConcat_ret_1;
+      }
+      FillCumulativePopcounts(mr.sample_include, read_sample_ctl, read_cumulative_popcounts);
+      if (mr.sample_idx_increasing && (cur_write_sample_ct == sample_ct)) {
+        mr.sample_idx_increasing = 2;
+      }
+      mr.sample_ct = cur_write_sample_ct;
+
+      read_pgen_fname = filesets_iter->pgen_fname;
+      const uint32_t read_variant_ct = filesets_iter->read_variant_ct;
+      PgenHeaderCtrl header_ctrl;
+      uintptr_t cur_alloc_cacheline_ct;
+      reterr = PgfiInitPhase1(read_pgen_fname, nullptr, read_variant_ct, read_sample_ct, &header_ctrl, &pgfi, &cur_alloc_cacheline_ct, g_logbuf);
+      if (unlikely(reterr)) {
+        if (reterr == kPglRetInconsistentInput) {
+          // .pgen was not checked for consistency with .pvar on the first
+          // pass.
+          logputs("\n");
+          WordWrapB(0);
+          logerrputsb();
+          goto PmergeConcat_ret_1;
+        }
+        goto PmergeConcat_ret_PGEN_REWIND_FAIL_N;
+      }
+      unsigned char* pgfi_alloc;
+      if (unlikely(bigstack_alloc_uc(cur_alloc_cacheline_ct * kCacheline, &pgfi_alloc))) {
+        goto PmergeConcat_ret_NOMEM;
+      }
+      if ((header_ctrl & 192) == 192) {
+        if (unlikely(bigstack_alloc_w(BitCtToWordCt(read_variant_ct), &pgfi.nonref_flags))) {
+          goto PmergeConcat_ret_NOMEM;
+        }
+      }
+      read_pvar_fname = filesets_iter->pvar_fname;
+      if (filesets_iter->read_max_allele_ct > 2) {
+        if (bigstack_alloc_w(read_variant_ct + 1, &pgfi.allele_idx_offsets)) {
+          goto PmergeConcat_ret_NOMEM;
+        }
+        pgfi.allele_idx_offsets[0] = 0;
+        pgfi.max_allele_ct = filesets_iter->read_max_allele_ct;
+      }
+      uint32_t max_vrec_width;
+      reterr = PgfiInitPhase2(header_ctrl, 0, 0, 0, 0, read_variant_ct, &max_vrec_width, &pgfi, pgfi_alloc, &cur_alloc_cacheline_ct, g_logbuf);
+      if (unlikely(reterr)) {
+        logputs("\n");
+        WordWrapB(0);
+        logerrputsb();
+        goto PmergeConcat_ret_1;
+      }
+      unsigned char* pgr_alloc;
+      if (unlikely(bigstack_alloc_uc(cur_alloc_cacheline_ct * kCacheline, &pgr_alloc))) {
+        goto PmergeConcat_ret_NOMEM;
+      }
+      PmergePipeline* cur_plp = nullptr;
+      if (concat_worker_ct) {
+        unsigned char* fileset_mark = g_bigstack_base;
+        const uint32_t max_uidx_span = concat_chunk_size + filesets_iter->max_single_pos_ct;
+        uint64_t max_raw_byte_ct = PmergeMaxWindowByteCt(&pgfi, read_variant_ct, max_uidx_span);
+        const uint32_t no_rows = 0;
+        const uint32_t* cumulative_popcounts_arr[1];
+        cumulative_popcounts_arr[0] = read_cumulative_popcounts;
+        if (PmergeInitWorkerReaders(&mr, cumulative_popcounts_arr, concat_worker_ct + 1, 1, &pgfi, &pp) ||
+            PmergeAllocChunkBufs(&mr, &max_raw_byte_ct, &no_rows, 1, concat_chunk_size, max_uidx_span, allele_remap_stride, emit_max_byte_ct, &pp)) {
+          // Doesn't fit; merge this fileset serially.
+          BigstackReset(fileset_mark);
+        } else {
+          pl.max_uidx_span = max_uidx_span;
+          pl.prep_parity = 0;
+          pl.launched_chunk_ct = 0;
+          cur_plp = &pl;
+        }
+      }
+      if (!cur_plp) {
+        reterr = PgrInit(read_pgen_fname, max_vrec_width, &pgfi, &mr.pgr, pgr_alloc);
+        if (unlikely(reterr)) {
+          goto PmergeConcat_ret_PGEN_REWIND_FAIL_N;
+        }
+        PgrSetSampleSubsetIndex(read_cumulative_popcounts, &mr.pgr, &mr.pssi);
+      }
+      // Must check write_max_allele_ct instead of just whether the input file
+      // has multiallelic variants, since we may need to rotate a biallelic
+      // variant into a "multiallelic variant" in these buffers.
+      uint32_t* md_unused_u;
+      int32_t* md_unused_d;
+      if (unlikely(BigstackAllocPgv(read_sample_ct, write_max_allele_ct > 2, read_gflags, &mw.pgv_readbuf) ||
+                   BigstackAllocMultidosage(read_sample_ct, mw.md_stride? write_max_allele_ct : 0, (read_gflags / kfPgenGlobalDosagePhasePresent) & 1, &mw.pgv_readbuf, &md_unused_u, &md_unused_d))) {
+        goto PmergeConcat_ret_NOMEM;
+      }
+      reterr = InitTextStream(read_pvar_fname, MAXV(filesets_iter->max_pvar_line_blen, kDecompressMinBlen), 1, &pvar_txs);
+      if (unlikely(reterr)) {
+        goto PmergeConcat_ret_PVAR_TSTREAM_REWIND_FAIL_N;
+      }
+      char* line_start = TextLineEnd(&pvar_txs);
+      for (pvar_line_idx = 1; ; ++pvar_line_idx) {
+        if (unlikely(!TextGetUnsafe2(&pvar_txs, &line_start))) {
+          reterr = TextStreamRawErrcode(&pvar_txs);
+          goto PmergeConcat_ret_PVAR_TSTREAM_REWIND_FAIL_N;
+        }
+        if ((line_start[0] != '#') || tokequal_k(line_start, "#CHROM")) {
+          break;
+        }
+        line_start = AdvPastDelim(line_start, '\n');
+      }
+      uint32_t col_skips[8];
+      uint32_t col_types[8];
+      const uint32_t read_qual = filesets_iter->nm_qual_exists;
+      const uint32_t read_filter = filesets_iter->nm_filter_exists;
+      const uint32_t read_info_pr = filesets_iter->pvar_info_pr_exists;
+      const uint32_t read_info = read_info_pr | filesets_iter->nm_info_exists;
+      const uint32_t pgen_pr_status_base = 2 * read_info_pr + (filesets_iter->nonref_flags_storage == 2);
+      const uint32_t read_cm = filesets_iter->nz_cm_present;
+      uint32_t relevant_postchr_col_ct;
+      if (line_start[0] == '#') {
+        char* token_end = &(line_start[6]);
+        relevant_postchr_col_ct = 0;
+        for (uint32_t col_idx = 1; ; ++col_idx) {
+          char* token_start = FirstNonTspace(token_end);
+          if (IsEolnKns(*token_start)) {
+            break;
+          }
+          token_end = CurTokenEnd(token_start);
+          const uint32_t token_slen = token_end - token_start;
+          uint32_t cur_col_type;
+          if (token_slen <= 3) {
+            if (token_slen == 3) {
+              if (memequal_sk(token_start, "POS")) {
+                cur_col_type = 0;
+              } else if (memequal_sk(token_start, "REF")) {
+                cur_col_type = 2;
+              } else if (memequal_sk(token_start, "ALT")) {
+                cur_col_type = 3;
+              } else {
+                continue;
+              }
+            } else if (token_slen == 2) {
+              if (memequal_sk(token_start, "ID")) {
+                cur_col_type = 1;
+              } else if (memequal_sk(token_start, "CM")) {
+                if (!read_cm) {
+                  continue;
+                }
+                cur_col_type = 7;
+              } else {
+                continue;
+              }
+            } else {
+              continue;
+            }
+          } else if (strequal_k(token_start, "QUAL", token_slen)) {
+            if (!read_qual) {
+              continue;
+            }
+            cur_col_type = 4;
+          } else if (strequal_k(token_start, "INFO", token_slen)) {
+            if (!read_info) {
+              continue;
+            }
+            cur_col_type = 6;
+          } else if (token_slen == 6) {
+            if (memequal_sk(token_start, "FILTER")) {
+              if (!read_filter) {
+                continue;
+              }
+              cur_col_type = 5;
+            } else if (memequal_sk(token_start, "FORMAT")) {
+              break;
+            } else {
+              continue;
+            }
+          } else {
+            continue;
+          }
+          col_skips[relevant_postchr_col_ct] = col_idx;
+          col_types[relevant_postchr_col_ct++] = cur_col_type;
+        }
+        for (uint32_t rpc_col_idx = relevant_postchr_col_ct - 1; rpc_col_idx; --rpc_col_idx) {
+          col_skips[rpc_col_idx] -= col_skips[rpc_col_idx - 1];
+        }
+        line_start = AdvPastDelim(token_end, '\n');
+        ++pvar_line_idx;
+      } else {
+        col_skips[0] = 1;
+        col_skips[1] = 1;
+        col_skips[2] = 1;
+        col_skips[3] = 1;
+        col_types[0] = 1;
+        if (!read_cm) {
+          relevant_postchr_col_ct = 4;
+          col_types[1] = 0;
+          col_types[2] = 3;
+          col_types[3] = 2;
+          const char* sixth_col_start = NextTokenMult(line_start, 5);
+          if (sixth_col_start) {
+            // bugfix (25 Mar 2021)
+            col_skips[1] = 2;
+          }
+        } else {
+          relevant_postchr_col_ct = 5;
+          col_skips[4] = 1;
+          col_types[1] = 7;
+          col_types[2] = 0;
+          col_types[3] = 3;
+          col_types[4] = 2;
+        }
+      }
+
+      max_single_pos_ct = filesets_iter->max_single_pos_ct;
+      const uint32_t max_chr_blen = GetMaxChrSlen(cip) + 1;
+      char* cur_pos_readbuf;
+      SamePosPvarRecord** same_pos_records;
+      if (unlikely(bigstack_alloc_c(max_chr_blen, &ppmc.pmc.chr_buf) ||
+                   bigstack_alloc_c(max_single_pos_blen + (sizeof(SamePosPvarRecord) + sizeof(int64_t)) * max_single_pos_ct, &cur_pos_readbuf) ||
+                   BIGSTACK_ALLOC_X(SamePosPvarRecord*, max_single_pos_ct, &same_pos_records))) {
+        goto PmergeConcat_ret_NOMEM;
+      }
+      if (varid_templatep) {
+        varid_templatep->chr_output_name_buf = ppmc.pmc.chr_buf;
+        if (varid_multi_templatep) {
+          varid_multi_templatep->chr_output_name_buf = ppmc.pmc.chr_buf;
+        }
+        if (varid_multi_nonsnp_templatep) {
+          varid_multi_nonsnp_templatep->chr_output_name_buf = ppmc.pmc.chr_buf;
+        }
+      }
+      line_idx_body_start = pvar_line_idx;
+      char* cur_pos_readbuf_iter = cur_pos_readbuf;
+      uint32_t cur_single_pos_ct = 0;
+      uint32_t prev_chr_idx = UINT32_MAX;
+      int32_t prev_bp = 0;
+      if (g_debug_on && (fileset_idx == 2)) {
+        logprintf("Starting chr3.\n");
+      }
+      PvarRecordParseCtx record_parse_ctx;
+      record_parse_ctx.missing_varid_match = missing_varid_match;
+      record_parse_ctx.missing_varid_match_slen = missing_varid_match_slen;
+      record_parse_ctx.input_missing_geno_char = input_missing_geno_char;
+      record_parse_ctx.read_qual = read_qual;
+      record_parse_ctx.read_filter = read_filter;
+      record_parse_ctx.read_info = read_info;
+      record_parse_ctx.read_cm = read_cm;
+      record_parse_ctx.varid_templatep = varid_templatep;
+      record_parse_ctx.varid_multi_templatep = varid_multi_templatep;
+      record_parse_ctx.varid_multi_nonsnp_templatep = varid_multi_nonsnp_templatep;
+      record_parse_ctx.allele_idx_offsets = pgfi.allele_idx_offsets;
+      record_parse_ctx.nonref_flags = pgfi.nonref_flags;
+      record_parse_ctx.pgen_pr_status_base = pgen_pr_status_base;
+      record_parse_ctx.is_tmp = 0;
+      for (uint32_t read_variant_idx = 0; read_variant_idx != read_variant_ct; ++read_variant_idx) {
+        if (unlikely(!TextGetUnsafe2(&pvar_txs, &line_start))) {
+          reterr = TextStreamRawErrcode(&pvar_txs);
+          goto PmergeConcat_ret_PVAR_TSTREAM_REWIND_FAIL_N;
+        }
+        char* chr_token_end = CurTokenEnd(line_start);
+        const uint32_t chr_idx = GetChrCodeCounted(cip, chr_token_end - line_start, line_start);
+        assert(chr_idx < UINT32_MAXM1);
+        if (!IsSet(cip->chr_mask, chr_idx)) {
+          if (pgfi.allele_idx_offsets) {
+            // No need to actually parse ALT: we only need
+            // (pgfi.allele_idx_offsets[x+1] - pgfi.allele_idx_offsets[x]) to
+            // account for extra ALT alleles for variants we're properly
+            // reading.  We may still process the *biallelic* portion of
+            // variants we aren't explicitly reading (due to how LD-compression
+            // works), so we defensively set the allele count to 2.
+            pgfi.allele_idx_offsets[read_variant_idx + 1] = pgfi.allele_idx_offsets[read_variant_idx] + 2;
+          }
+          line_start = AdvPastDelim(chr_token_end, '\n');
+          continue;
+        }
+        if (chr_idx != prev_chr_idx) {
+          reterr = ConcatPvariantPos(prev_bp, cur_single_pos_ct, &ppmc, same_pos_records, &mr, &mw, cur_plp, &err_logged_lf);
+          if (unlikely(reterr)) {
+            goto PmergeConcat_ret_N;
+          }
+          cur_pos_readbuf_iter = cur_pos_readbuf;
+          cur_single_pos_ct = 0;
+          char* chr_name_end = chrtoa(cip, chr_idx, ppmc.pmc.chr_buf);
+          *chr_name_end = '\0';
+          const uint32_t chr_slen = chr_name_end - ppmc.pmc.chr_buf;
+          ppmc.pmc.chr_slen = chr_slen;
+          if (varid_templatep) {
+            const int32_t chr_slen_delta = chr_slen - varid_templatep->chr_slen;
+            varid_templatep->chr_slen = chr_slen;
+            varid_templatep->base_len += chr_slen_delta;
+            if (varid_multi_templatep) {
+              varid_multi_templatep->chr_slen = chr_slen;
+              varid_multi_templatep->base_len += chr_slen_delta;
+            }
+            if (varid_multi_nonsnp_templatep) {
+              varid_multi_nonsnp_templatep->chr_slen = chr_slen;
+              varid_multi_nonsnp_templatep->base_len += chr_slen_delta;
+            }
+          }
+          prev_chr_idx = chr_idx;
+          prev_bp = -1;
+        }
+        char* token_ptrs[8];
+        uint32_t token_slens[8];
+        char* line_iter = TokenLex(chr_token_end, col_types, col_skips, relevant_postchr_col_ct, token_ptrs, token_slens);
+        if (unlikely(!line_iter)) {
+          goto PmergeConcat_ret_PVAR_REWIND_FAIL_N;
+        }
+        line_start = AdvPastDelimNear(line_iter, '\n');
+        int32_t cur_bp;
+        if (unlikely(ScanIntAbsDefcap(token_ptrs[0], &cur_bp))) {
+          goto PmergeConcat_ret_PVAR_REWIND_FAIL_N;
+        }
+        if (cur_bp < 0) {
+          if (pgfi.allele_idx_offsets) {
+            pgfi.allele_idx_offsets[read_variant_idx + 1] = pgfi.allele_idx_offsets[read_variant_idx] + 2;
+          }
+          continue;
+        }
+        if (cur_bp > prev_bp) {
+          reterr = ConcatPvariantPos(prev_bp, cur_single_pos_ct, &ppmc, same_pos_records, &mr, &mw, cur_plp, &err_logged_lf);
+          if (unlikely(reterr)) {
+            goto PmergeConcat_ret_N;
+          }
+          cur_pos_readbuf_iter = cur_pos_readbuf;
+          cur_single_pos_ct = 0;
+          prev_bp = cur_bp;
+        }
+        SamePosPvarRecord* cur_record;
+        cur_pos_readbuf_iter = BuildPvarRecord(&record_parse_ctx, token_ptrs, token_slens, read_variant_idx, 0, cur_bp, cur_pos_readbuf_iter, &cur_record);
+        assert(cur_pos_readbuf_iter <= R_CAST(char*, same_pos_records));
+
+        same_pos_records[cur_single_pos_ct] = cur_record;
+        ++cur_single_pos_ct;
+      }
+      reterr = ConcatPvariantPos(prev_bp, cur_single_pos_ct, &ppmc, same_pos_records, &mr, &mw, cur_plp, &err_logged_lf);
+      if (unlikely(reterr)) {
+        goto PmergeConcat_ret_N;
+      }
+      if (cur_plp) {
+        // Chunks don't cross fileset boundaries.
+        if (pp.chunks[pl.prep_parity].job_ct) {
+          reterr = PmergeSubmitChunk(0, &pl);
+        }
+        if (likely(!reterr)) {
+          reterr = PmergeDrain(&pl);
+        }
+        if (unlikely(reterr)) {
+          goto PmergeConcat_ret_1;
+        }
+      }
+      // bugfix (14 Apr 2021): forgot to close .pgen
+      if (unlikely(CleanupTextStream2(read_pvar_fname, &pvar_txs, &reterr) ||
+                   CleanupPgr2(read_pgen_fname, &mr.pgr, &reterr) ||
+                   CleanupPgfi2(read_pgen_fname, &pgfi, &reterr))) {
+        goto PmergeConcat_ret_N;
+      }
+    }
+    reterr = SpgwFinish(&mw.spgw);
+    if (unlikely(reterr)) {
+      goto PmergeConcat_ret_1;
+    }
+    if (unlikely(CswriteCloseNull(&ppmc.pmc.css, ppmc.pmc.cswritep))) {
+      goto PmergeConcat_ret_WRITE_FAIL_N;
+    }
+    fputs("\rConcatenating... ", stdout);
+    logprintf("%" PRIuPTR "/%" PRIuPTR " variant%s complete.\n", write_variant_ct, write_variant_ct, (write_variant_ct == 1)? "" : "s");
+    *outname_end = '\0';
+    logprintfww("Results written to %s.pgen + %s.pvar%s .\n", outname, outname, pvar_zst? ".zst" : "");
+  }
+  while (0) {
+  PmergeConcat_ret_NOMEM:
+    reterr = kPglRetNomem;
+    break;
+  PmergeConcat_ret_PVAR_TSTREAM_REWIND_FAIL_N:
+    logputs("\n");
+    TextStreamErrPrintRewind(read_pvar_fname, &pvar_txs, &reterr);
+    break;
+  PmergeConcat_ret_PVAR_REWIND_FAIL_N:
+    logputs("\n");
+    logerrprintfww(kErrprintfRewind, read_pvar_fname);
+    reterr = kPglRetRewindFail;
+    break;
+  PmergeConcat_ret_PGEN_REWIND_FAIL_N:
+    logputs("\n");
+    logerrprintfww(kErrprintfRewind, read_pgen_fname);
+    reterr = kPglRetRewindFail;
+    break;
+  PmergeConcat_ret_WRITE_FAIL_N:
+    logputs("\n");
+    reterr = kPglRetWriteFail;
+    break;
+  PmergeConcat_ret_INCONSISTENT_INPUT:
+    reterr = kPglRetInconsistentInput;
+    break;
+  PmergeConcat_ret_N:
+    if (!err_logged_lf) {
+      logputs("\n");
+    }
+    break;
+  }
+ PmergeConcat_ret_1:
+  CleanupThreads(&tg);
+  pgfi.block_base = nullptr;
+  CleanupPvariantPosMergeContext(&ppmc);
+  CleanupTextStream2(read_pvar_fname, &pvar_txs, &reterr);
+  CleanupSpgw(&mw.spgw, &reterr);
+  CleanupPgr2(read_pgen_fname, &mr.pgr, &reterr);
+  CleanupPgfi2(read_pgen_fname, &pgfi, &reterr);
+  return reterr;
 }
 
 PglErr PmergePassSingle(const PmergeInfo* pmip, const SampleIdInfo* siip, const ChrInfo* cip, const PmergeInputFilesetLl* filesets, const char* missing_varid_match, const char* const* info_keys, const uint32_t* info_keys_htable, uint32_t sample_ct, FamCol fam_cols, uintptr_t fileset_ct, uint32_t psam_linebuf_capacity, uint32_t missing_varid_match_slen, uint32_t info_key_ct, uint32_t info_keys_htable_size, uint32_t info_conflict_present, uint32_t write_qual, uint32_t write_filter, uint32_t write_info, uint32_t write_cm, char input_missing_geno_char, uint32_t max_thread_ct, SortMode sort_vars_mode, VaridTemplate* varid_templatep, VaridTemplate* varid_multi_templatep, VaridTemplate* varid_multi_nonsnp_templatep, char* outname, char* outname_end, PmergeInputFilesetLl* tmp_dst) {
@@ -9977,15 +10210,22 @@ PglErr PmergePassSingle(const PmergeInfo* pmip, const SampleIdInfo* siip, const 
         PgrSetSampleSubsetIndex(cumulative_popcounts_arr[fileset_idx], &mrp->pgr, &mrp->pssi);
       }
       read_pgen_fname = nullptr;
-    } else {
-      PmergeResetChunk(fileset_ct, &(pp.chunks[0]));
     }
-    // parallel mode
-    uint32_t prep_parity = 0;
-    uint32_t launched_chunk_ct = 0;
-    uint32_t replayed_variant_ct = 0;
-    uint32_t replay_next_print_variant_idx = 10000;
+    PmergePipeline pl;
+    pl.mrs = mrs;
+    pl.pgfis = pgfis;
+    pl.spgwp = &mw.spgw;
+    pl.locked_bwp = &locked_bw;
+    pl.ppp = &pp;
+    pl.tgp = &tg;
+    pl.write_variant_ct = write_variant_ct;
+    pl.max_uidx_span = UINT32_MAX;
+    pl.prep_parity = 0;
+    pl.launched_chunk_ct = 0;
+    pl.replayed_variant_ct = 0;
+    pl.next_print_variant_idx = 10000;
     const uint32_t chunk_ct = worker_ct? DivUp(write_variant_ct, pp.chunk_size) : 0;
+    uint32_t submitted_chunk_ct = 0;
     uint64_t max_written_line_blen = 0;
     uint32_t max_written_allele_ct = 2;
     uint32_t write_variant_idx = 0;
@@ -10052,36 +10292,13 @@ PglErr PmergePassSingle(const PmergeInfo* pmip, const SampleIdInfo* siip, const 
               }
             }
           } else {
-            PmergeChunk* prep_chunkp = &(pp.chunks[prep_parity]);
-            PmergeQueueJob(ppmc.pmc.rec_refs, ppmc.pmc.allele_remap, merge_rec_ct, allele_ct, &pp, prep_chunkp);
-            if ((prep_chunkp->job_ct == pp.chunk_size) || (write_variant_idx + 1 == write_variant_ct)) {
-              // Chunk launched_chunk_ct is fully queued.  (The workers may
-              // still be on the previous chunk, which uses the other buffer
-              // set.)
-              reterr = PmergeLoadChunk(mrs, pgfis, &pp, prep_chunkp);
-              if (unlikely(reterr)) {
-                goto PmergePassSingle_ret_1;
-              }
-              if (launched_chunk_ct) {
-                // Help with the running chunk's remaining jobs.
-                PmergeDoJobs(worker_ct, &pp);
-                JoinThreads(&tg);
-              }
-              if (unlikely(PmergeLaunchChunk(prep_parity, launched_chunk_ct + 1 == chunk_ct, pgfis, &pp, &tg))) {
-                goto PmergePassSingle_ret_THREAD_CREATE_FAIL;
-              }
-              ++launched_chunk_ct;
-              prep_parity = 1 - prep_parity;
-              if (launched_chunk_ct > 1) {
-                // The previous chunk is done; write it while the workers are
-                // busy.
-                reterr = PmergeReplayChunk(&(pp.chunks[prep_parity]), write_variant_ct, &mw.spgw, &locked_bw, &replayed_variant_ct, &replay_next_print_variant_idx);
-                if (unlikely(reterr)) {
-                  goto PmergePassSingle_ret_N;
-                }
-              }
-              PmergeResetChunk(fileset_ct, &(pp.chunks[prep_parity]));
+            const uint32_t is_last_variant = (write_variant_idx + 1 == write_variant_ct);
+            const uint32_t chunk_end = (pp.chunks[pl.prep_parity].job_ct + 1 == pp.chunk_size) || is_last_variant;
+            reterr = PmergeQueue(ppmc.pmc.rec_refs, ppmc.pmc.allele_remap, merge_rec_ct, allele_ct, is_last_variant, submitted_chunk_ct + 1 == chunk_ct, &pl);
+            if (unlikely(reterr)) {
+              goto PmergePassSingle_ret_1;
             }
+            submitted_chunk_ct += chunk_end;
           }
           if (max_written_line_blen < cur_line_blen) {
             max_written_line_blen = cur_line_blen;
@@ -10101,13 +10318,11 @@ PglErr PmergePassSingle(const PmergeInfo* pmip, const SampleIdInfo* siip, const 
       rec_idx_start = pos_end;
     }
     if (worker_ct) {
-      PmergeDoJobs(worker_ct, &pp);
-      JoinThreads(&tg);
-      reterr = PmergeReplayChunk(&(pp.chunks[1 - prep_parity]), write_variant_ct, &mw.spgw, &locked_bw, &replayed_variant_ct, &replay_next_print_variant_idx);
+      reterr = PmergeDrain(&pl);
       if (unlikely(reterr)) {
-        goto PmergePassSingle_ret_N;
+        goto PmergePassSingle_ret_1;
       }
-      assert(replayed_variant_ct == write_variant_ct);
+      assert(pl.replayed_variant_ct == write_variant_ct);
     }
     if (unlikely(CswriteCloseNull(&ppmc.pmc.css, ppmc.pmc.cswritep))) {
       goto PmergePassSingle_ret_WRITE_FAIL_N;
@@ -10185,9 +10400,6 @@ PglErr PmergePassSingle(const PmergeInfo* pmip, const SampleIdInfo* siip, const 
     break;
   PmergePassSingle_ret_N:
     logputs("\n");
-    break;
-  PmergePassSingle_ret_THREAD_CREATE_FAIL:
-    reterr = kPglRetThreadCreateFail;
     break;
   }
  PmergePassSingle_ret_1:
