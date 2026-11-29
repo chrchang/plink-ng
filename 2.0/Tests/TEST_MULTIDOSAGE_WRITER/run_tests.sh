@@ -203,6 +203,12 @@ mp_check tmp_flip tmp_sp4 split
 awk 'NR > 65001 {print $1}' tmp_big.psam > tmp_keep_bigsplit.txt
 $P --pfile tmp_big --keep tmp_keep_bigsplit.txt --memory 640 --make-pgen multiallelics=- varid-dup --out tmp_spb
 mp_check tmp_big tmp_spb split
+# The same with 3 threads, where the write blocks (128 variants) are smaller
+# than a 255-allele split, so one split spans several blocks.  The output must
+# be byte-identical to the single-thread version's.
+$P --pfile tmp_big --keep tmp_keep_bigsplit.txt --memory 640 --threads 1 --make-pgen multiallelics=- varid-dup --out tmp_spb_t1
+$P --pfile tmp_big --keep tmp_keep_bigsplit.txt --memory 640 --threads 3 --make-pgen multiallelics=- varid-dup --out tmp_spb_t3
+cmp tmp_spb_t1.pgen tmp_spb_t3.pgen
 
 # Variant-join (multiallelics=+...) with dosages.
 # Joining the split filesets must reproduce the originals exactly (the split

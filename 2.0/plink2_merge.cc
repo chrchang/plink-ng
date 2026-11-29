@@ -38,6 +38,7 @@
 #include "plink2_compress_stream.h"
 #include "plink2_decompress.h"
 #include "plink2_data.h"
+#include "plink2_pgen_emit.h"
 #include "plink2_pvar.h"
 
 #ifdef __cplusplus
@@ -5480,20 +5481,6 @@ static inline uintptr_t LockedRowStride(uint32_t sample_ct) {
 }
 
 // The kinds of STPgenWriter append calls MergePgenVariant() can make.
-ENUM_U31_DEF_START()
-  kMergeEmitNone,
-  kMergeEmitBiallelicGenovec,
-  kMergeEmitBiallelicGenovecHphase,
-  kMergeEmitBiallelicGenovecDosage16,
-  kMergeEmitBiallelicGenovecDphase16,
-  kMergeEmitMultiallelicSparse,
-  kMergeEmitMultiallelicGenovecHphase,
-  kMergeEmitMultiallelicGenovecDphase16,
-  // Phase/dosage tracks pre-encoded (see PwcEncodeBiallelicHphaseAux(),
-  // etc.); only the main track is left for the main thread.
-  kMergeEmitBiallelicGenovecAux,
-  kMergeEmitMultiallelicAux
-ENUM_U31_DEF_END(MergeEmitKind);
 
 // Errors which MergePgenVariant() defers printing in parallel mode.
 ENUM_U31_DEF_START()
@@ -5504,16 +5491,12 @@ ENUM_U31_DEF_START()
 ENUM_U31_DEF_END(MergeErrKind);
 
 // One variant's worth of MergePgenVariant() output, recorded (instead of
-// written) in parallel mode, so that the main thread can replay the exact
-// append call later.  pgv's buffers point into a per-thread arena.
+// written) in parallel mode, so that the main thread can replay it later:
+// the append call, plus the temporary-fileset locked-missing row and any
+// error.
 typedef struct MergeEmitStruct {
-  PgenVariant pgv;
+  PgenEmit base;
   uintptr_t* write_locked;
-  unsigned char* aux;
-  uint32_t aux_byte_ct;
-  uint32_t aux_vrtype;
-  MergeEmitKind kind;
-  uint32_t allele_ct;
   PglErr reterr;
   MergeErrKind err_kind;
   uint32_t err_variant_uidx;
@@ -5523,15 +5506,11 @@ typedef struct MergeWriterStruct {
   // Only initialized in the main thread's MergeWriter.
   STPgenWriter spgw;
   uint32_t write_sample_ct;
-  // Parallel mode: the current variant's output record, and the arena its
-  // buffers are allocated from.  emit == nullptr in serial mode, where
-  // MergePgenVariant() writes to spgw directly.
+  // Parallel mode: the current variant's output record, and the recording
+  // state (emitter.emit == &emit->base).  emit == nullptr in serial mode,
+  // where MergePgenVariant() writes to spgw directly.
   MergeEmit* emit;
-  unsigned char* emit_arena_iter;
-  unsigned char* emit_arena_end;
-  // Parallel-mode workers also pre-encode the phase/dosage tracks with this
-  // (see PwcInitAuxEncoder()); nullptr otherwise.
-  PgenWriterCommon* aux_pwcp;
+  PgenEmitter emitter;
   // Main MergeWriter only: the writer's worst-case record length.
   uint32_t max_vrec_len;
   // Main write buffers.
@@ -6189,276 +6168,63 @@ static void MergeErr(MergeErrKind err_kind, PglErr reterr, uint32_t variant_uidx
   emitp->err_variant_uidx = variant_uidx;
 }
 
-// Copies the first byte_ct bytes of src (if non-null) into the emit arena,
-// cacheline-aligned.  The arena is sized for the worst case, so this can't
-// fail.
-static void* MergeEmitCopy(const void* src, uintptr_t byte_ct, MergeWriter* mwp) {
-  if (!src) {
-    return nullptr;
-  }
-  unsigned char* dst = mwp->emit_arena_iter;
-  memcpy(dst, src, byte_ct);
-  mwp->emit_arena_iter = &(dst[RoundUpPow2(byte_ct, kCacheline)]);
-  assert(mwp->emit_arena_iter <= mwp->emit_arena_end);
-  return dst;
-}
-
-static uintptr_t* MergeEmitCopyBits(const uintptr_t* src, MergeWriter* mwp) {
-  return S_CAST(uintptr_t*, MergeEmitCopy(src, BitCtToWordCt(mwp->write_sample_ct) * sizeof(intptr_t), mwp));
-}
-
-// Worst-case emit-arena bytes for one variant.
-uintptr_t MergeEmitMaxByteCt(uint32_t write_sample_ct, uint32_t write_max_allele_ct, uint32_t write_locked_needed) {
-  const uintptr_t bitarr_byte_ct = RoundUpPow2(BitCtToWordCt(write_sample_ct) * sizeof(intptr_t), kCacheline);
-  // genovec, and 2-byte-per-sample dosage_main / dphase_delta / patch_10_vals
-  uintptr_t byte_ct = RoundUpPow2(NypCtToWordCt(write_sample_ct) * sizeof(intptr_t), kCacheline) + 3 * RoundUpPow2(write_sample_ct * 2, kCacheline);
-  // phasepresent, phaseinfo, dosage_present, dphase_present, patch_01_set,
-  // patch_10_set, multidosage_present, multidphase_present, write_locked
-  byte_ct += (8 + write_locked_needed) * bitarr_byte_ct;
-  // patch_01_vals
-  byte_ct += RoundUpPow2(write_sample_ct, kCacheline);
-  if (write_max_allele_ct > 2) {
-    // multidosage and multidphase cts, codes, and vals/deltas
-    const uintptr_t md_entry_ct = S_CAST(uintptr_t, write_sample_ct) * (write_max_allele_ct - 2);
-    byte_ct += 2 * (RoundUpPow2(write_sample_ct, kCacheline) + RoundUpPow2(md_entry_ct * sizeof(AlleleCode), kCacheline) + RoundUpPow2(md_entry_ct * sizeof(int16_t), kCacheline));
-  }
-  return byte_ct;
-}
-
 // The MergePgenVariant() output paths.  In serial mode these are the
-// corresponding STPgenWriter calls.
+// corresponding STPgenWriter calls; in parallel mode, they're recorded for
+// the main thread to replay (see plink2_pgen_emit.h).
 static PglErr MergeEmitBiallelicGenovec(const uintptr_t* genovec, MergeWriter* mwp) {
-  MergeEmit* emitp = mwp->emit;
-  if (!emitp) {
+  if (!mwp->emit) {
     return SpgwAppendBiallelicGenovec(genovec, &mwp->spgw);
   }
-  emitp->kind = kMergeEmitBiallelicGenovec;
-  emitp->pgv.genovec = S_CAST(uintptr_t*, MergeEmitCopy(genovec, NypCtToWordCt(mwp->write_sample_ct) * sizeof(intptr_t), mwp));
+  PgenEmitBiallelicGenovec(genovec, &mwp->emitter);
   return kPglRetSuccess;
 }
 
-// If aux-track encoding succeeds, records the variant as
-// kMergeEmitBiallelicGenovecAux and returns 1.  (On failure, the caller
-// records the full append call instead, so that the main thread reproduces
-// the one-step function's error behavior exactly.)
-static uint32_t MergeEmitAuxBiallelicGenovec(const uintptr_t* genovec, PglErr aux_err, uint32_t aux_byte_ct, unsigned char aux_vrtype, MergeWriter* mwp) {
-  if (aux_err) {
-    return 0;
-  }
-  MergeEmit* emitp = mwp->emit;
-  emitp->aux = mwp->emit_arena_iter;
-  emitp->aux_byte_ct = aux_byte_ct;
-  emitp->aux_vrtype = aux_vrtype;
-  mwp->emit_arena_iter = &(mwp->emit_arena_iter[RoundUpPow2(aux_byte_ct, kCacheline)]);
-  emitp->kind = kMergeEmitBiallelicGenovecAux;
-  emitp->pgv.genovec = S_CAST(uintptr_t*, MergeEmitCopy(genovec, NypCtToWordCt(mwp->write_sample_ct) * sizeof(intptr_t), mwp));
-  return 1;
-}
-
 static PglErr MergeEmitBiallelicGenovecHphase(const uintptr_t* genovec, const uintptr_t* phasepresent, const uintptr_t* phaseinfo, MergeWriter* mwp) {
-  MergeEmit* emitp = mwp->emit;
-  if (!emitp) {
+  if (!mwp->emit) {
     return SpgwAppendBiallelicGenovecHphase(genovec, phasepresent, phaseinfo, &mwp->spgw);
   }
-  if (mwp->aux_pwcp) {
-    uint32_t aux_byte_ct;
-    unsigned char aux_vrtype;
-    const PglErr aux_err = PwcEncodeBiallelicHphaseAux(genovec, phasepresent, phaseinfo, mwp->aux_pwcp, mwp->emit_arena_iter, &aux_byte_ct, &aux_vrtype);
-    if (MergeEmitAuxBiallelicGenovec(genovec, aux_err, aux_byte_ct, aux_vrtype, mwp)) {
-      return kPglRetSuccess;
-    }
-  }
-  emitp->kind = kMergeEmitBiallelicGenovecHphase;
-  emitp->pgv.genovec = S_CAST(uintptr_t*, MergeEmitCopy(genovec, NypCtToWordCt(mwp->write_sample_ct) * sizeof(intptr_t), mwp));
-  emitp->pgv.phasepresent = MergeEmitCopyBits(phasepresent, mwp);
-  emitp->pgv.phaseinfo = MergeEmitCopyBits(phaseinfo, mwp);
+  PgenEmitBiallelicGenovecHphase(genovec, phasepresent, phaseinfo, &mwp->emitter);
   return kPglRetSuccess;
 }
 
 static PglErr MergeEmitBiallelicGenovecDosage16(const uintptr_t* genovec, const uintptr_t* dosage_present, const uint16_t* dosage_main, uint32_t dosage_ct, MergeWriter* mwp) {
-  MergeEmit* emitp = mwp->emit;
-  if (!emitp) {
+  if (!mwp->emit) {
     return SpgwAppendBiallelicGenovecDosage16(genovec, dosage_present, dosage_main, dosage_ct, &mwp->spgw);
   }
-  if (mwp->aux_pwcp) {
-    uint32_t aux_byte_ct;
-    unsigned char aux_vrtype;
-    const PglErr aux_err = PwcEncodeBiallelicDosage16Aux(dosage_present, dosage_main, dosage_ct, mwp->aux_pwcp, mwp->emit_arena_iter, &aux_byte_ct, &aux_vrtype);
-    if (MergeEmitAuxBiallelicGenovec(genovec, aux_err, aux_byte_ct, aux_vrtype, mwp)) {
-      return kPglRetSuccess;
-    }
-  }
-  emitp->kind = kMergeEmitBiallelicGenovecDosage16;
-  emitp->pgv.genovec = S_CAST(uintptr_t*, MergeEmitCopy(genovec, NypCtToWordCt(mwp->write_sample_ct) * sizeof(intptr_t), mwp));
-  emitp->pgv.dosage_present = MergeEmitCopyBits(dosage_present, mwp);
-  emitp->pgv.dosage_main = S_CAST(uint16_t*, MergeEmitCopy(dosage_main, dosage_ct * sizeof(int16_t), mwp));
-  emitp->pgv.dosage_ct = dosage_ct;
+  PgenEmitBiallelicGenovecDosage16(genovec, dosage_present, dosage_main, dosage_ct, &mwp->emitter);
   return kPglRetSuccess;
 }
 
 static PglErr MergeEmitBiallelicGenovecDphase16(const uintptr_t* genovec, const uintptr_t* phasepresent, const uintptr_t* phaseinfo, const uintptr_t* dosage_present, const uintptr_t* dphase_present, const uint16_t* dosage_main, const int16_t* dphase_delta, uint32_t dosage_ct, uint32_t dphase_ct, MergeWriter* mwp) {
-  MergeEmit* emitp = mwp->emit;
-  if (!emitp) {
+  if (!mwp->emit) {
     return SpgwAppendBiallelicGenovecDphase16(genovec, phasepresent, phaseinfo, dosage_present, dphase_present, dosage_main, dphase_delta, dosage_ct, dphase_ct, &mwp->spgw);
   }
-  if (mwp->aux_pwcp) {
-    uint32_t aux_byte_ct;
-    unsigned char aux_vrtype;
-    const PglErr aux_err = PwcEncodeBiallelicDphase16Aux(genovec, phasepresent, phaseinfo, dosage_present, dphase_present, dosage_main, dphase_delta, dosage_ct, dphase_ct, mwp->aux_pwcp, mwp->emit_arena_iter, &aux_byte_ct, &aux_vrtype);
-    if (MergeEmitAuxBiallelicGenovec(genovec, aux_err, aux_byte_ct, aux_vrtype, mwp)) {
-      return kPglRetSuccess;
-    }
-  }
-  emitp->kind = kMergeEmitBiallelicGenovecDphase16;
-  emitp->pgv.genovec = S_CAST(uintptr_t*, MergeEmitCopy(genovec, NypCtToWordCt(mwp->write_sample_ct) * sizeof(intptr_t), mwp));
-  emitp->pgv.phasepresent = MergeEmitCopyBits(phasepresent, mwp);
-  emitp->pgv.phaseinfo = MergeEmitCopyBits(phaseinfo, mwp);
-  emitp->pgv.dosage_present = MergeEmitCopyBits(dosage_present, mwp);
-  emitp->pgv.dphase_present = MergeEmitCopyBits(dphase_present, mwp);
-  emitp->pgv.dosage_main = S_CAST(uint16_t*, MergeEmitCopy(dosage_main, dosage_ct * sizeof(int16_t), mwp));
-  emitp->pgv.dphase_delta = S_CAST(int16_t*, MergeEmitCopy(dphase_delta, dphase_ct * sizeof(int16_t), mwp));
-  emitp->pgv.dosage_ct = dosage_ct;
-  emitp->pgv.dphase_ct = dphase_ct;
+  PgenEmitBiallelicGenovecDphase16(genovec, phasepresent, phaseinfo, dosage_present, dphase_present, dosage_main, dphase_delta, dosage_ct, dphase_ct, &mwp->emitter);
   return kPglRetSuccess;
-}
-
-static void MergeEmitCopyPatches(const uintptr_t* genovec, const uintptr_t* patch_01_set, const AlleleCode* patch_01_vals, const uintptr_t* patch_10_set, const AlleleCode* patch_10_vals, uint32_t allele_ct, uint32_t patch_01_ct, uint32_t patch_10_ct, MergeWriter* mwp) {
-  MergeEmit* emitp = mwp->emit;
-  emitp->allele_ct = allele_ct;
-  emitp->pgv.genovec = S_CAST(uintptr_t*, MergeEmitCopy(genovec, NypCtToWordCt(mwp->write_sample_ct) * sizeof(intptr_t), mwp));
-  emitp->pgv.patch_01_set = MergeEmitCopyBits(patch_01_set, mwp);
-  emitp->pgv.patch_01_vals = S_CAST(AlleleCode*, MergeEmitCopy(patch_01_vals, patch_01_ct * sizeof(AlleleCode), mwp));
-  emitp->pgv.patch_10_set = MergeEmitCopyBits(patch_10_set, mwp);
-  emitp->pgv.patch_10_vals = S_CAST(AlleleCode*, MergeEmitCopy(patch_10_vals, patch_10_ct * 2 * sizeof(AlleleCode), mwp));
-  emitp->pgv.patch_01_ct = patch_01_ct;
-  emitp->pgv.patch_10_ct = patch_10_ct;
 }
 
 static PglErr MergeEmitMultiallelicSparse(const uintptr_t* genovec, const uintptr_t* patch_01_set, const AlleleCode* patch_01_vals, const uintptr_t* patch_10_set, const AlleleCode* patch_10_vals, uint32_t allele_ct, uint32_t patch_01_ct, uint32_t patch_10_ct, MergeWriter* mwp) {
-  MergeEmit* emitp = mwp->emit;
-  if (!emitp) {
+  if (!mwp->emit) {
     return SpgwAppendMultiallelicSparse(genovec, patch_01_set, patch_01_vals, patch_10_set, patch_10_vals, allele_ct, patch_01_ct, patch_10_ct, &mwp->spgw);
   }
-  emitp->kind = kMergeEmitMultiallelicSparse;
-  MergeEmitCopyPatches(genovec, patch_01_set, patch_01_vals, patch_10_set, patch_10_vals, allele_ct, patch_01_ct, patch_10_ct, mwp);
+  PgenEmitMultiallelicSparse(genovec, patch_01_set, patch_01_vals, patch_10_set, patch_10_vals, allele_ct, patch_01_ct, patch_10_ct, &mwp->emitter);
   return kPglRetSuccess;
-}
-
-// Multiallelic counterpart of MergeEmitAuxBiallelicGenovec().
-static uint32_t MergeEmitAuxMultiallelic(const uintptr_t* genovec, const uintptr_t* patch_01_set, const AlleleCode* patch_01_vals, const uintptr_t* patch_10_set, const AlleleCode* patch_10_vals, uint32_t allele_ct, uint32_t patch_01_ct, uint32_t patch_10_ct, PglErr aux_err, uint32_t aux_byte_ct, unsigned char aux_vrtype, MergeWriter* mwp) {
-  if (aux_err) {
-    return 0;
-  }
-  MergeEmit* emitp = mwp->emit;
-  emitp->aux = mwp->emit_arena_iter;
-  emitp->aux_byte_ct = aux_byte_ct;
-  emitp->aux_vrtype = aux_vrtype;
-  mwp->emit_arena_iter = &(mwp->emit_arena_iter[RoundUpPow2(aux_byte_ct, kCacheline)]);
-  emitp->kind = kMergeEmitMultiallelicAux;
-  MergeEmitCopyPatches(genovec, patch_01_set, patch_01_vals, patch_10_set, patch_10_vals, allele_ct, patch_01_ct, patch_10_ct, mwp);
-  return 1;
 }
 
 static PglErr MergeEmitMultiallelicGenovecHphase(const uintptr_t* genovec, const uintptr_t* patch_01_set, const AlleleCode* patch_01_vals, const uintptr_t* patch_10_set, const AlleleCode* patch_10_vals, const uintptr_t* phasepresent, const uintptr_t* phaseinfo, uint32_t allele_ct, uint32_t patch_01_ct, uint32_t patch_10_ct, MergeWriter* mwp) {
-  MergeEmit* emitp = mwp->emit;
-  if (!emitp) {
+  if (!mwp->emit) {
     return SpgwAppendMultiallelicGenovecHphase(genovec, patch_01_set, patch_01_vals, patch_10_set, patch_10_vals, phasepresent, phaseinfo, allele_ct, patch_01_ct, patch_10_ct, &mwp->spgw);
   }
-  if (mwp->aux_pwcp) {
-    uint32_t aux_byte_ct;
-    unsigned char aux_vrtype;
-    const PglErr aux_err = PwcEncodeMultiallelicHphaseAux(genovec, patch_10_set, patch_10_vals, patch_10_ct, phasepresent, phaseinfo, mwp->aux_pwcp, mwp->emit_arena_iter, &aux_byte_ct, &aux_vrtype);
-    if (MergeEmitAuxMultiallelic(genovec, patch_01_set, patch_01_vals, patch_10_set, patch_10_vals, allele_ct, patch_01_ct, patch_10_ct, aux_err, aux_byte_ct, aux_vrtype, mwp)) {
-      return kPglRetSuccess;
-    }
-  }
-  emitp->kind = kMergeEmitMultiallelicGenovecHphase;
-  MergeEmitCopyPatches(genovec, patch_01_set, patch_01_vals, patch_10_set, patch_10_vals, allele_ct, patch_01_ct, patch_10_ct, mwp);
-  emitp->pgv.phasepresent = MergeEmitCopyBits(phasepresent, mwp);
-  emitp->pgv.phaseinfo = MergeEmitCopyBits(phaseinfo, mwp);
+  PgenEmitMultiallelicGenovecHphase(genovec, patch_01_set, patch_01_vals, patch_10_set, patch_10_vals, phasepresent, phaseinfo, allele_ct, patch_01_ct, patch_10_ct, &mwp->emitter);
   return kPglRetSuccess;
-}
-
-// Copies the rare-alt dosage (track_idx 0) or dosage-phase (track_idx 1)
-// lists of src.
-static void MergeEmitCopyMdTrack(const PgenVariant* src, uint32_t track_idx, MergeWriter* mwp) {
-  PgenVariant* dst = &mwp->emit->pgv;
-  const uint32_t sample_ct = track_idx? src->multidphase_sample_ct : src->multidosage_sample_ct;
-  const unsigned char* cts = track_idx? src->multidphase_cts : src->multidosage_cts;
-  uintptr_t entry_ct = 0;
-  for (uint32_t uii = 0; uii != sample_ct; ++uii) {
-    entry_ct += cts[uii];
-  }
-  if (!track_idx) {
-    dst->multidosage_sample_ct = sample_ct;
-    dst->multidosage_present = MergeEmitCopyBits(src->multidosage_present, mwp);
-    dst->multidosage_cts = S_CAST(unsigned char*, MergeEmitCopy(cts, sample_ct, mwp));
-    dst->multidosage_codes = S_CAST(AlleleCode*, MergeEmitCopy(src->multidosage_codes, entry_ct * sizeof(AlleleCode), mwp));
-    dst->multidosage_vals = S_CAST(uint16_t*, MergeEmitCopy(src->multidosage_vals, entry_ct * sizeof(int16_t), mwp));
-  } else {
-    dst->multidphase_sample_ct = sample_ct;
-    dst->multidphase_present = MergeEmitCopyBits(src->multidphase_present, mwp);
-    dst->multidphase_cts = S_CAST(unsigned char*, MergeEmitCopy(cts, sample_ct, mwp));
-    dst->multidphase_codes = S_CAST(AlleleCode*, MergeEmitCopy(src->multidphase_codes, entry_ct * sizeof(AlleleCode), mwp));
-    dst->multidphase_delta = S_CAST(int16_t*, MergeEmitCopy(src->multidphase_delta, entry_ct * sizeof(int16_t), mwp));
-  }
 }
 
 static PglErr MergeEmitMultiallelicGenovecDphase16(const PgenVariant* pgvp, uint32_t allele_ct, MergeWriter* mwp) {
-  MergeEmit* emitp = mwp->emit;
-  if (!emitp) {
+  if (!mwp->emit) {
     return SpgwAppendMultiallelicGenovecDphase16(pgvp, allele_ct, &mwp->spgw);
   }
-  if (mwp->aux_pwcp) {
-    uint32_t aux_byte_ct;
-    unsigned char aux_vrtype;
-    const PglErr aux_err = PwcEncodeMultiallelicDphase16Aux(pgvp, allele_ct, mwp->aux_pwcp, mwp->emit_arena_iter, &aux_byte_ct, &aux_vrtype);
-    if (MergeEmitAuxMultiallelic(pgvp->genovec, pgvp->patch_01_set, pgvp->patch_01_vals, pgvp->patch_10_set, pgvp->patch_10_vals, allele_ct, pgvp->patch_01_ct, pgvp->patch_10_ct, aux_err, aux_byte_ct, aux_vrtype, mwp)) {
-      return kPglRetSuccess;
-    }
-  }
-  emitp->kind = kMergeEmitMultiallelicGenovecDphase16;
-  MergeEmitCopyPatches(pgvp->genovec, pgvp->patch_01_set, pgvp->patch_01_vals, pgvp->patch_10_set, pgvp->patch_10_vals, allele_ct, pgvp->patch_01_ct, pgvp->patch_10_ct, mwp);
-  PgenVariant* dst = &emitp->pgv;
-  dst->phasepresent = MergeEmitCopyBits(pgvp->phasepresent, mwp);
-  dst->phaseinfo = MergeEmitCopyBits(pgvp->phaseinfo, mwp);
-  dst->phasepresent_ct = pgvp->phasepresent_ct;
-  dst->dosage_present = MergeEmitCopyBits(pgvp->dosage_present, mwp);
-  dst->dosage_main = S_CAST(uint16_t*, MergeEmitCopy(pgvp->dosage_main, pgvp->dosage_ct * sizeof(int16_t), mwp));
-  dst->dosage_ct = pgvp->dosage_ct;
-  dst->dphase_present = MergeEmitCopyBits(pgvp->dphase_present, mwp);
-  dst->dphase_delta = S_CAST(int16_t*, MergeEmitCopy(pgvp->dphase_delta, pgvp->dphase_ct * sizeof(int16_t), mwp));
-  dst->dphase_ct = pgvp->dphase_ct;
-  MergeEmitCopyMdTrack(pgvp, 0, mwp);
-  MergeEmitCopyMdTrack(pgvp, 1, mwp);
+  PgenEmitMultiallelicGenovecDphase16(pgvp, allele_ct, &mwp->emitter);
   return kPglRetSuccess;
-}
-
-// Main thread: replays a recorded MergePgenVariant() output.
-PglErr MergeEmitReplay(const MergeEmit* emitp, STPgenWriter* spgwp) {
-  const PgenVariant* pgvp = &emitp->pgv;
-  switch (emitp->kind) {
-  case kMergeEmitBiallelicGenovec:
-    return SpgwAppendBiallelicGenovec(pgvp->genovec, spgwp);
-  case kMergeEmitBiallelicGenovecHphase:
-    return SpgwAppendBiallelicGenovecHphase(pgvp->genovec, pgvp->phasepresent, pgvp->phaseinfo, spgwp);
-  case kMergeEmitBiallelicGenovecDosage16:
-    return SpgwAppendBiallelicGenovecDosage16(pgvp->genovec, pgvp->dosage_present, pgvp->dosage_main, pgvp->dosage_ct, spgwp);
-  case kMergeEmitBiallelicGenovecDphase16:
-    return SpgwAppendBiallelicGenovecDphase16(pgvp->genovec, pgvp->phasepresent, pgvp->phaseinfo, pgvp->dosage_present, pgvp->dphase_present, pgvp->dosage_main, pgvp->dphase_delta, pgvp->dosage_ct, pgvp->dphase_ct, spgwp);
-  case kMergeEmitMultiallelicSparse:
-    return SpgwAppendMultiallelicSparse(pgvp->genovec, pgvp->patch_01_set, pgvp->patch_01_vals, pgvp->patch_10_set, pgvp->patch_10_vals, emitp->allele_ct, pgvp->patch_01_ct, pgvp->patch_10_ct, spgwp);
-  case kMergeEmitMultiallelicGenovecHphase:
-    return SpgwAppendMultiallelicGenovecHphase(pgvp->genovec, pgvp->patch_01_set, pgvp->patch_01_vals, pgvp->patch_10_set, pgvp->patch_10_vals, pgvp->phasepresent, pgvp->phaseinfo, emitp->allele_ct, pgvp->patch_01_ct, pgvp->patch_10_ct, spgwp);
-  case kMergeEmitMultiallelicGenovecDphase16:
-    return SpgwAppendMultiallelicGenovecDphase16(pgvp, emitp->allele_ct, spgwp);
-  case kMergeEmitBiallelicGenovecAux:
-    return SpgwAppendBiallelicGenovecWithAux(pgvp->genovec, emitp->aux, emitp->aux_byte_ct, emitp->aux_vrtype, spgwp);
-  case kMergeEmitMultiallelicAux:
-    return SpgwAppendMultiallelicWithAux(pgvp->genovec, pgvp->patch_01_set, pgvp->patch_01_vals, pgvp->patch_10_set, pgvp->patch_10_vals, emitp->allele_ct, pgvp->patch_01_ct, pgvp->patch_10_ct, emitp->aux, emitp->aux_byte_ct, emitp->aux_vrtype, spgwp);
-  default:
-    return kPglRetImproperFunctionCall;
-  }
 }
 
 // Writes a multiallelic record with dosages from the (sparse) write buffers
@@ -8305,13 +8071,14 @@ static void PmergeDoJobs(uint32_t ctx_idx, PmergeParallel* ctx) {
     const uint32_t job_end = MINV(job_start + kPmergeClaimSize, job_ct);
     for (uint32_t job_idx = job_start; job_idx != job_end; ++job_idx) {
       MergeEmit* emitp = &(chunkp->emits[job_idx]);
-      emitp->kind = kMergeEmitNone;
+      emitp->base.kind = kPgenEmitNone;
       emitp->err_kind = kMergeErrNone;
       emitp->write_locked = nullptr;
       mwp->emit = emitp;
+      mwp->emitter.emit = &emitp->base;
       unsigned char* arena = &(chunkp->emit_arena[job_idx * emit_arena_byte_ct]);
-      mwp->emit_arena_iter = arena;
-      mwp->emit_arena_end = &(arena[emit_arena_byte_ct]);
+      mwp->emitter.arena_iter = arena;
+      mwp->emitter.arena_end = &(arena[emit_arena_byte_ct]);
       const MergeJob* jobp = &(chunkp->jobs[job_idx]);
       const uint32_t rec_start = jobp->rec_start;
       const PglErr reterr = MergePgenVariant(&(chunkp->recs[rec_start]), &(chunkp->remaps[rec_start * allele_remap_stride]), jobp->rec_ct, jobp->allele_ct, allele_remap_stride, mrp_arr, mwp);
@@ -8323,7 +8090,7 @@ static void PmergeDoJobs(uint32_t ctx_idx, PmergeParallel* ctx) {
       }
       if (mwp->write_locked) {
         ZeroTrailingBits(mwp->write_sample_ct, mwp->write_locked);
-        emitp->write_locked = MergeEmitCopyBits(mwp->write_locked, mwp);
+        emitp->write_locked = PgenEmitCopyBits(mwp->write_locked, &mwp->emitter);
       }
     }
   }
@@ -8463,17 +8230,8 @@ static BoolErr PmergeAllocWorkerCtxs(const MergeWriter* main_mwp, uint32_t ctx_c
       return 1;
     }
     mwp->emit = nullptr;
-    mwp->aux_pwcp = nullptr;
-    const PgenGlobalFlags phase_dosage_gflags = GET_PRIVATE(main_mwp->spgw, pwc).phase_dosage_gflags;
-    if (phase_dosage_gflags) {
-      uintptr_t* genovec_invert_buf;
-      uintptr_t* genovec_hets_buf;
-      if (unlikely(BIGSTACK_ALLOC_X(PgenWriterCommon, 1, &mwp->aux_pwcp) ||
-                   bigstack_alloc_w(sample_ctl2, &genovec_invert_buf) ||
-                   bigstack_alloc_w(sample_ctl2, &genovec_hets_buf))) {
-        return 1;
-      }
-      PwcInitAuxEncoder(main_mwp->write_sample_ct, phase_dosage_gflags, genovec_invert_buf, genovec_hets_buf, mwp->aux_pwcp);
+    if (unlikely(PgenEmitterInit(main_mwp->write_sample_ct, GET_PRIVATE(main_mwp->spgw, pwc).phase_dosage_gflags, &mwp->emitter))) {
+      return 1;
     }
   }
   return 0;
@@ -8587,7 +8345,7 @@ PglErr PmergeParallelInit(const GlobalPvarRecordAsorter* sort_entries, SamePosPv
   }
   unsigned char* bigstack_mark = g_bigstack_base;
   // (aux-track bytes need room too)
-  const uintptr_t emit_max_byte_ct = MergeEmitMaxByteCt(sample_ct, write_max_allele_ct, write_locked_needed) + RoundUpPow2(main_mwp->max_vrec_len, kCacheline);
+  const uintptr_t emit_max_byte_ct = PgenEmitMaxByteCt(sample_ct, write_max_allele_ct, GET_PRIVATE(main_mwp->spgw, pwc).phase_dosage_gflags, main_mwp->max_vrec_len, write_locked_needed);
   uint32_t* uidx_mins_tmp;
   uint32_t* uidx_maxs_tmp;
   uint64_t* max_raw_byte_cts;
@@ -8756,7 +8514,7 @@ static PglErr PmergeReplayChunk(const PmergeChunk* chunkp, uint32_t write_varian
       MergeErrPrint(emitp->err_kind, reterr, emitp->err_variant_uidx);
       break;
     }
-    reterr = MergeEmitReplay(emitp, spgwp);
+    reterr = PgenEmitReplay(&emitp->base, spgwp);
     if (unlikely(reterr)) {
       break;
     }
@@ -9165,10 +8923,8 @@ PglErr PmergeConcat(const PmergeInfo* pmip, const SampleIdInfo* siip, const ChrI
     SpgwInitPhase2(max_vrec_len, &mw.spgw, spgw_alloc);
     mw.write_sample_ct = SpgwGetSampleCt(&mw.spgw);
     mw.emit = nullptr;
-    mw.aux_pwcp = nullptr;
+    PgenEmitterInit(mw.write_sample_ct, kfPgenGlobal0, &mw.emitter);
     mw.max_vrec_len = max_vrec_len;
-    mw.emit_arena_iter = nullptr;
-    mw.emit_arena_end = nullptr;
     mw.patch_01_set = nullptr;
     mw.patch_01_vals = nullptr;
     mw.patch_10_set = nullptr;
@@ -9244,7 +9000,7 @@ PglErr PmergeConcat(const PmergeInfo* pmip, const SampleIdInfo* siip, const ChrI
     // here; their PgenReaders and the chunk buffers are set up per fileset,
     // and chunks don't cross fileset boundaries.
     const uintptr_t allele_remap_stride = ppmc.pmc.read_max_allele_ct;
-    const uintptr_t emit_max_byte_ct = MergeEmitMaxByteCt(sample_ct, write_max_allele_ct, 0) + RoundUpPow2(max_vrec_len, kCacheline);
+    const uintptr_t emit_max_byte_ct = PgenEmitMaxByteCt(sample_ct, write_max_allele_ct, GET_PRIVATE(mw.spgw, pwc).phase_dosage_gflags, max_vrec_len, 0);
     uint32_t concat_chunk_size = 0;
     if ((max_thread_ct > 1) && (write_variant_ct > 1)) {
       uint32_t max_read_sample_ct = 1;
@@ -10455,10 +10211,8 @@ PglErr PmergePassSingle(const PmergeInfo* pmip, const SampleIdInfo* siip, const 
     SpgwInitPhase2(max_vrec_len, &mw.spgw, spgw_alloc);
     mw.write_sample_ct = SpgwGetSampleCt(&mw.spgw);
     mw.emit = nullptr;
-    mw.aux_pwcp = nullptr;
+    PgenEmitterInit(mw.write_sample_ct, kfPgenGlobal0, &mw.emitter);
     mw.max_vrec_len = max_vrec_len;
-    mw.emit_arena_iter = nullptr;
-    mw.emit_arena_end = nullptr;
     if (unlikely(MergeWriterAllocScratch(sample_ct, max_read_sample_ct, write_max_allele_ct, read_gflags, vrtype_8bit_needed, pmerge_flags, pmip->merge_mode, is_tmp_src, &mw))) {
       goto PmergePassSingle_ret_NOMEM;
     }
