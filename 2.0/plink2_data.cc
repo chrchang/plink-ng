@@ -12301,6 +12301,16 @@ PglErr MakePlink2NoVsort(const uintptr_t* sample_include, const PedigreeIdInfo* 
         goto MakePlink2NoVsort_ret_1;
       }
       write_gflags &= ~kfPgenGlobalMultiallelicHardcallFound;
+      // With 3+ threads, MakePgenRobust() is faster (often 2-3x) unless the
+      // output is hardcall-only, there are enough variants for at least 3
+      // vblock threads, and the samples aren't reordered.  (Phase/dosage
+      // tracks are pre-encoded in parallel there, and the writer's
+      // per-thread buffers limit the thread count here; with fewer vblocks,
+      // so do they.)  The output is the same either way.
+      // (MakePgenRobust() doesn't support trim-alts yet.)
+      if ((max_thread_ct > 2) && (!trim_alts) && ((write_gflags & (kfPgenGlobalHardcallPhasePresent | kfPgenGlobalDosagePresent | kfPgenGlobalDosagePhasePresent)) || (variant_ct < 3 * kPglVblockSize) || new_sample_idx_to_old)) {
+        goto MakePlink2NoVsort_fallback;
+      }
       uintptr_t alloc_base_cacheline_ct;
       uint64_t mpgw_per_thread_cacheline_ct;
       uint32_t vrec_len_byte_ct;
