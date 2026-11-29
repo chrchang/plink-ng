@@ -8406,6 +8406,591 @@ static PglErr PrepareMakePgenMultidosage(const uintptr_t* variant_include, const
   return kPglRetSuccess;
 }
 
+// Multiallelic split, dosage (or dosage-phase) side.  Given one input
+// variant's dosage_present/dosage_main and rare-alt entries (as filled by
+// PgrGetMDp()), computes each dosage sample's ALT1 value (alt-sum minus the
+// rare-alt values), and the range of its rare-alt entries.
+// Works for int16 dosage-phase deltas too, since uint16 arithmetic wraps.
+static void InitSplitDosages(const uintptr_t* dosage_present, const uint16_t* main_vals, const uintptr_t* rare_present, const unsigned char* rare_cts, const uint16_t* rare_vals, uint32_t dosage_ct, uint32_t rare_sample_ct, uint16_t* alt1_vals, uint32_t* entry_nexts, uint32_t* entry_ends) {
+  uintptr_t sample_uidx_base = 0;
+  uintptr_t cur_bits = dosage_present[0];
+  uintptr_t rare_uidx_base = 0;
+  uintptr_t rare_bits = rare_sample_ct? rare_present[0] : 0;
+  uint32_t rare_idx = 0;
+  uint32_t next_rare_uidx = rare_sample_ct? BitIter1(rare_present, &rare_uidx_base, &rare_bits) : UINT32_MAX;
+  uint32_t entry_offset = 0;
+  for (uint32_t dosage_idx = 0; dosage_idx != dosage_ct; ++dosage_idx) {
+    const uintptr_t sample_uidx = BitIter1(dosage_present, &sample_uidx_base, &cur_bits);
+    uint16_t alt1_val = main_vals[dosage_idx];
+    entry_nexts[dosage_idx] = entry_offset;
+    if (sample_uidx == next_rare_uidx) {
+      const uint32_t entry_end = entry_offset + rare_cts[rare_idx];
+      for (; entry_offset != entry_end; ++entry_offset) {
+        alt1_val -= rare_vals[entry_offset];
+      }
+      ++rare_idx;
+      next_rare_uidx = (rare_idx != rare_sample_ct)? BitIter1(rare_present, &rare_uidx_base, &rare_bits) : UINT32_MAX;
+    }
+    entry_ends[dosage_idx] = entry_offset;
+    alt1_vals[dosage_idx] = alt1_val;
+  }
+}
+
+// Appends the raw biallelic dosage (or dosage-phase) section, as parsed by
+// MakePgenThread(), for split variant aidx (the input's ALT allele index).
+// Must be called with aidx = 1, 2, ... in order, since it advances
+// entry_nexts.
+static void AppendSplitDosageRaw(const uintptr_t* dosage_present, const uint16_t* alt1_vals, const AlleleCode* rare_codes, const uint16_t* rare_vals, uint32_t raw_sample_ct, uint32_t dosage_ct, uint32_t aidx, uint32_t* entry_nexts, const uint32_t* entry_ends, uintptr_t** loadbuf_iterp) {
+  uintptr_t* present_write = *loadbuf_iterp;
+  const uint32_t raw_sample_ctl = BitCtToWordCt(raw_sample_ct);
+  const uint32_t raw_sample_ctaw = BitCtToAlignedWordCt(raw_sample_ct);
+  memcpy(present_write, dosage_present, raw_sample_ctl * sizeof(intptr_t));
+  ZeroWArr(raw_sample_ctaw - raw_sample_ctl, &(present_write[raw_sample_ctl]));
+  uint16_t* vals_write = R_CAST(uint16_t*, &(present_write[raw_sample_ctaw]));
+  if (aidx == 1) {
+    memcpy(vals_write, alt1_vals, dosage_ct * sizeof(int16_t));
+  } else {
+    for (uint32_t dosage_idx = 0; dosage_idx != dosage_ct; ++dosage_idx) {
+      const uint32_t entry_idx = entry_nexts[dosage_idx];
+      uint16_t cur_val = 0;
+      if ((entry_idx != entry_ends[dosage_idx]) && (rare_codes[entry_idx] == aidx)) {
+        cur_val = rare_vals[entry_idx];
+        entry_nexts[dosage_idx] = entry_idx + 1;
+      }
+      vals_write[dosage_idx] = cur_val;
+    }
+  }
+  *loadbuf_iterp = &(present_write[raw_sample_ctaw + DosageCtToAlignedWordCt(dosage_ct)]);
+}
+
+// Multiallelic split state: one input variant, decoded and with per-ALT
+// sample lists built, from which MakeSplitAppendRaw() synthesizes the raw
+// record (in PgrGetRaw()'s format) of any of its split variants.
+typedef struct MakeSplitStateStruct {
+  PgenVariant pgv;
+  uint32_t* alt_regular_one_cts;
+  uint32_t* alt_invphase_one_cts;
+  uint32_t* alt_two_cts;
+  uint32_t* alt_sample_idx_buf;
+  uint32_t** alt_regular_one_sample_idx_starts;
+  uint32_t** alt_invphase_one_sample_idx_starts;
+  uint32_t** alt_two_sample_idx_starts;
+  uint16_t* split_alt1_dosages;
+  uint16_t* split_alt1_deltas;
+  uint32_t* split_md_nexts;
+  uint32_t* split_md_ends;
+  uint32_t* split_mdp_nexts;
+  uint32_t* split_mdp_ends;
+  uint32_t raw_sample_ct;
+  uint32_t read_phase_present;
+  // currently loaded variant (UINT32_MAX if none)
+  uint32_t loaded_uidx;
+  uint32_t het_ct;
+  // the rare-alt dosage entry cursors are positioned for this ALT index
+  uint32_t next_aidx;
+} MakeSplitState;
+
+static BoolErr AllocMakeSplitState(uint32_t raw_sample_ct, uint32_t max_read_allele_ct, uint32_t read_phase_present, uint32_t read_dosage_present, uint32_t read_dphase_present, MakeSplitState* ssp) {
+  const uint32_t raw_sample_ctl = BitCtToWordCt(raw_sample_ct);
+  const uint32_t raw_sample_ctl2 = NypCtToWordCt(raw_sample_ct);
+  PgenVariant* pgvp = &ssp->pgv;
+  PreinitPgv(pgvp);
+  ssp->alt_invphase_one_cts = nullptr;
+  ssp->alt_invphase_one_sample_idx_starts = nullptr;
+  ssp->split_alt1_dosages = nullptr;
+  ssp->split_alt1_deltas = nullptr;
+  ssp->split_md_nexts = nullptr;
+  ssp->split_md_ends = nullptr;
+  ssp->split_mdp_nexts = nullptr;
+  ssp->split_mdp_ends = nullptr;
+  ssp->raw_sample_ct = raw_sample_ct;
+  ssp->read_phase_present = read_phase_present;
+  ssp->loaded_uidx = UINT32_MAX;
+  if (unlikely(bigstack_alloc_w(raw_sample_ctl2, &pgvp->genovec) ||
+               bigstack_alloc_w(raw_sample_ctl, &pgvp->patch_01_set) ||
+               bigstack_alloc_ac(raw_sample_ct, &pgvp->patch_01_vals) ||
+               bigstack_alloc_w(raw_sample_ctl, &pgvp->patch_10_set) ||
+               bigstack_alloc_ac(2 * raw_sample_ct, &pgvp->patch_10_vals) ||
+               bigstack_alloc_u32(max_read_allele_ct, &ssp->alt_regular_one_cts) ||
+               bigstack_alloc_u32(max_read_allele_ct, &ssp->alt_two_cts) ||
+               bigstack_alloc_u32(2 * raw_sample_ct + 1, &ssp->alt_sample_idx_buf) ||
+               bigstack_alloc_u32p(max_read_allele_ct + 1, &ssp->alt_regular_one_sample_idx_starts) ||
+               bigstack_alloc_u32p(max_read_allele_ct + 1, &ssp->alt_two_sample_idx_starts))) {
+    return 1;
+  }
+  if (read_phase_present) {
+    if (unlikely(bigstack_alloc_w(raw_sample_ctl, &pgvp->phasepresent) ||
+                 bigstack_alloc_w(raw_sample_ctl, &pgvp->phaseinfo) ||
+                 bigstack_alloc_u32(max_read_allele_ct, &ssp->alt_invphase_one_cts) ||
+                 bigstack_alloc_u32p(max_read_allele_ct + 1, &ssp->alt_invphase_one_sample_idx_starts))) {
+      return 1;
+    }
+  }
+  if (read_dosage_present) {
+    // Each split variant gets the dosage (and dosage-phase value) of its ALT
+    // allele, with the other ALT alleles lumped with REF.
+    if (unlikely(bigstack_alloc_w(raw_sample_ctl, &pgvp->dosage_present) ||
+                 bigstack_alloc_dosage(raw_sample_ct, &pgvp->dosage_main) ||
+                 bigstack_alloc_u16(raw_sample_ct, &ssp->split_alt1_dosages) ||
+                 bigstack_alloc_u32(raw_sample_ct, &ssp->split_md_nexts) ||
+                 bigstack_alloc_u32(raw_sample_ct, &ssp->split_md_ends))) {
+      return 1;
+    }
+    const uintptr_t max_entry_ct = S_CAST(uintptr_t, raw_sample_ct) * MINV(MAXV(max_read_allele_ct, 3) - 2, 255);
+    if (unlikely(bigstack_alloc_w(raw_sample_ctl, &pgvp->multidosage_present) ||
+                 bigstack_alloc_uc(raw_sample_ct, &pgvp->multidosage_cts) ||
+                 bigstack_alloc_ac(max_entry_ct, &pgvp->multidosage_codes) ||
+                 bigstack_alloc_u16(max_entry_ct, &pgvp->multidosage_vals))) {
+      return 1;
+    }
+    if (read_dphase_present) {
+      if (unlikely(bigstack_alloc_w(raw_sample_ctl, &pgvp->dphase_present) ||
+                   bigstack_alloc_dphase(raw_sample_ct, &pgvp->dphase_delta) ||
+                   bigstack_alloc_u16(raw_sample_ct, &ssp->split_alt1_deltas) ||
+                   bigstack_alloc_u32(raw_sample_ct, &ssp->split_mdp_nexts) ||
+                   bigstack_alloc_u32(raw_sample_ct, &ssp->split_mdp_ends) ||
+                   bigstack_alloc_w(raw_sample_ctl, &pgvp->multidphase_present) ||
+                   bigstack_alloc_uc(raw_sample_ct, &pgvp->multidphase_cts) ||
+                   bigstack_alloc_ac(max_entry_ct, &pgvp->multidphase_codes) ||
+                   bigstack_alloc_i16(max_entry_ct, &pgvp->multidphase_delta))) {
+        return 1;
+      }
+    }
+  }
+  return 0;
+}
+
+// Positions the rare-alt entry cursors as if AppendSplitDosageRaw() had been
+// called for ALT indexes 1..(aidx - 1).  (Each sample's rare-alt codes are
+// increasing, and those calls consume exactly the entries with smaller
+// codes.)
+static void SplitDosageSeek(const AlleleCode* rare_codes, uint32_t dosage_ct, uint32_t aidx, uint32_t* entry_nexts, const uint32_t* entry_ends) {
+  for (uint32_t dosage_idx = 0; dosage_idx != dosage_ct; ++dosage_idx) {
+    uint32_t entry_idx = entry_nexts[dosage_idx];
+    const uint32_t entry_end = entry_ends[dosage_idx];
+    while ((entry_idx != entry_end) && (rare_codes[entry_idx] < aidx)) {
+      ++entry_idx;
+    }
+    entry_nexts[dosage_idx] = entry_idx;
+  }
+}
+
+// Loads read_variant_uidx (with read_allele_ct alleles) into *ssp.
+static PglErr MakeSplitLoad(uint32_t read_variant_uidx, uint32_t read_allele_ct, PgenReader* pgrp, MakeSplitState* ssp) {
+  const uint32_t raw_sample_ct = ssp->raw_sample_ct;
+  const uint32_t raw_sample_ctl2 = NypCtToWordCt(raw_sample_ct);
+  PgenVariant* pgvp = &ssp->pgv;
+  uint32_t* alt_regular_one_cts = ssp->alt_regular_one_cts;
+  uint32_t* alt_invphase_one_cts = ssp->alt_invphase_one_cts;
+  uint32_t* alt_two_cts = ssp->alt_two_cts;
+  uint32_t* alt_sample_idx_buf = ssp->alt_sample_idx_buf;
+  uint32_t** alt_regular_one_sample_idx_starts = ssp->alt_regular_one_sample_idx_starts;
+  uint32_t** alt_invphase_one_sample_idx_starts = ssp->alt_invphase_one_sample_idx_starts;
+  uint32_t** alt_two_sample_idx_starts = ssp->alt_two_sample_idx_starts;
+  uint16_t* split_alt1_dosages = ssp->split_alt1_dosages;
+  uint16_t* split_alt1_deltas = ssp->split_alt1_deltas;
+  uint32_t* split_md_nexts = ssp->split_md_nexts;
+  uint32_t* split_md_ends = ssp->split_md_ends;
+  uint32_t* split_mdp_nexts = ssp->split_mdp_nexts;
+  uint32_t* split_mdp_ends = ssp->split_mdp_ends;
+  PgrSampleSubsetIndex null_pssi;
+  PgrClearSampleSubsetIndex(nullptr, &null_pssi);
+  // 1. read into normal, not raw representation
+  PglErr reterr;
+  if (ssp->read_phase_present) {
+    reterr = PgrGetMDp(nullptr, null_pssi, raw_sample_ct, read_variant_uidx, pgrp, pgvp);
+  } else {
+    reterr = PgrGetMD(nullptr, null_pssi, raw_sample_ct, read_variant_uidx, pgrp, pgvp);
+  }
+  if (unlikely(reterr)) {
+    return reterr;
+  }
+
+  // 2a. count # of each alt
+  // 2b. create het and hom lists for each alt
+  uintptr_t* genovec = pgvp->genovec;
+  ZeroTrailingNyps(raw_sample_ct, genovec);
+  uint32_t raw_01_ct;
+  uint32_t raw_10_ct;
+  GenovecCount12Unsafe(genovec, raw_sample_ct, &raw_01_ct, &raw_10_ct);
+  ZeroU32Arr(read_allele_ct, alt_regular_one_cts);
+  alt_regular_one_cts[1] = raw_01_ct - pgvp->patch_01_ct;
+  for (uint32_t rarealt_idx = 0; rarealt_idx != pgvp->patch_01_ct; ++rarealt_idx) {
+    alt_regular_one_cts[pgvp->patch_01_vals[rarealt_idx]] += 1;
+  }
+  ZeroU32Arr(read_allele_ct, alt_two_cts);
+  if (!pgvp->phasepresent_ct) {
+    for (uint32_t uii = 0; uii != pgvp->patch_10_ct; ++uii) {
+      const AlleleCode ac0 = pgvp->patch_10_vals[2 * uii];
+      const AlleleCode ac1 = pgvp->patch_10_vals[2 * uii + 1];
+      if (ac0 == ac1) {
+        alt_two_cts[ac0] += 1;
+      } else {
+        alt_regular_one_cts[ac0] += 1;
+        alt_regular_one_cts[ac1] += 1;
+      }
+    }
+  } else {
+    ZeroU32Arr(read_allele_ct, alt_invphase_one_cts);
+    for (uint32_t uii = 0; uii != pgvp->patch_10_ct; ++uii) {
+      const AlleleCode ac0 = pgvp->patch_10_vals[2 * uii];
+      const AlleleCode ac1 = pgvp->patch_10_vals[2 * uii + 1];
+      if (ac0 == ac1) {
+        alt_two_cts[ac0] += 1;
+      } else {
+        alt_invphase_one_cts[ac0] += 1;
+        alt_regular_one_cts[ac1] += 1;
+      }
+    }
+  }
+
+  alt_two_cts[1] = raw_10_ct - pgvp->patch_10_ct;
+  ssp->het_ct = raw_01_ct + pgvp->patch_10_ct;
+  for (uint32_t aidx = 2; aidx != read_allele_ct; ++aidx) {
+    ssp->het_ct -= alt_two_cts[aidx];
+  }
+
+  uint32_t* sample_idx_buf_iter = alt_sample_idx_buf;
+  alt_regular_one_sample_idx_starts[0] = alt_sample_idx_buf;
+  for (uint32_t aidx = 1; aidx != read_allele_ct; ++aidx) {
+    alt_regular_one_sample_idx_starts[aidx] = sample_idx_buf_iter;
+    sample_idx_buf_iter = &(sample_idx_buf_iter[alt_regular_one_cts[aidx]]);
+  }
+  alt_regular_one_sample_idx_starts[read_allele_ct] = sample_idx_buf_iter;
+  if (pgvp->phasepresent_ct) {
+    alt_invphase_one_sample_idx_starts[0] = sample_idx_buf_iter;
+    for (uint32_t aidx = 1; aidx != read_allele_ct - 1; ++aidx) {
+      alt_invphase_one_sample_idx_starts[aidx] = sample_idx_buf_iter;
+      sample_idx_buf_iter = &(sample_idx_buf_iter[alt_invphase_one_cts[aidx]]);
+    }
+    alt_invphase_one_sample_idx_starts[read_allele_ct - 1] = sample_idx_buf_iter;
+    alt_invphase_one_sample_idx_starts[read_allele_ct] = sample_idx_buf_iter;
+  }
+  alt_two_sample_idx_starts[0] = sample_idx_buf_iter;
+  for (uint32_t aidx = 1; aidx != read_allele_ct; ++aidx) {
+    alt_two_sample_idx_starts[aidx] = sample_idx_buf_iter;
+    sample_idx_buf_iter = &(sample_idx_buf_iter[alt_two_cts[aidx]]);
+  }
+  alt_two_sample_idx_starts[read_allele_ct] = sample_idx_buf_iter;
+
+  Halfword* patch_01_set_alias = R_CAST(Halfword*, pgvp->patch_01_set);
+  Halfword* patch_10_set_alias = R_CAST(Halfword*, pgvp->patch_10_set);
+  uint32_t idx_01 = 0;
+  uint32_t idx_10 = 0;
+  for (uint32_t widx = 0; widx != raw_sample_ctl2; ++widx) {
+    const uintptr_t geno_word = genovec[widx];
+    const uint32_t sample_idx_offset = widx * kBitsPerWordD2;
+    uintptr_t geno_01 = Word01(geno_word);
+    if (geno_01) {
+      if (!pgvp->patch_01_ct) {
+        // patch_01_set not initialized in this case
+        do {
+          const uint32_t sample_idx = sample_idx_offset + ctzw(geno_01) / 2;
+          alt_regular_one_sample_idx_starts[1][0] = sample_idx;
+          alt_regular_one_sample_idx_starts[1] += 1;
+          geno_01 &= geno_01 - 1;
+        } while (geno_01);
+      } else {
+        uint32_t geno_01_hw = PackWordToHalfword(geno_01);
+        const uint32_t patch_01_hw = patch_01_set_alias[widx];
+        do {
+          const uint32_t lowbit = geno_01_hw & (-geno_01_hw);
+          const uint32_t sample_idx = sample_idx_offset + ctzu32(lowbit);
+          if (lowbit & patch_01_hw) {
+            AlleleCode ac = pgvp->patch_01_vals[idx_01];
+            alt_regular_one_sample_idx_starts[ac][0] = sample_idx;
+            alt_regular_one_sample_idx_starts[ac] += 1;
+            ++idx_01;
+          } else {
+            alt_regular_one_sample_idx_starts[1][0] = sample_idx;
+            alt_regular_one_sample_idx_starts[1] += 1;
+          }
+          geno_01_hw ^= lowbit;
+        } while (geno_01_hw);
+      }
+    }
+    uintptr_t geno_10 = Word10(geno_word);
+    if (geno_10) {
+      if (!pgvp->patch_10_ct) {
+        // patch_10_set not initialized in this case
+        do {
+          const uint32_t sample_idx = sample_idx_offset + ctzw(geno_10) / 2;
+          alt_two_sample_idx_starts[1][0] = sample_idx;
+          alt_two_sample_idx_starts[1] += 1;
+          geno_10 &= geno_10 - 1;
+        } while (geno_10);
+      } else {
+        uint32_t geno_10_hw = PackWordToHalfword(geno_10);
+        const uint32_t patch_10_hw = patch_10_set_alias[widx];
+        if (!pgvp->phasepresent_ct) {
+          do {
+            const uint32_t lowbit = geno_10_hw & (-geno_10_hw);
+            const uint32_t sample_idx = sample_idx_offset + ctzu32(lowbit);
+            if (lowbit & patch_10_hw) {
+              AlleleCode ac0 = pgvp->patch_10_vals[2 * idx_10];
+              AlleleCode ac1 = pgvp->patch_10_vals[2 * idx_10 + 1];
+              if (ac0 == ac1) {
+                alt_two_sample_idx_starts[ac0][0] = sample_idx;
+                alt_two_sample_idx_starts[ac0] += 1;
+              } else {
+                alt_regular_one_sample_idx_starts[ac0][0] = sample_idx;
+                alt_regular_one_sample_idx_starts[ac0] += 1;
+                alt_regular_one_sample_idx_starts[ac1][0] = sample_idx;
+                alt_regular_one_sample_idx_starts[ac1] += 1;
+              }
+              ++idx_10;
+            } else {
+              alt_two_sample_idx_starts[1][0] = sample_idx;
+              alt_two_sample_idx_starts[1] += 1;
+            }
+            geno_10_hw ^= lowbit;
+          } while (geno_10_hw);
+        } else {
+          do {
+            const uint32_t lowbit = geno_10_hw & (-geno_10_hw);
+            const uint32_t sample_idx = sample_idx_offset + ctzu32(lowbit);
+            if (lowbit & patch_10_hw) {
+              AlleleCode ac0 = pgvp->patch_10_vals[2 * idx_10];
+              AlleleCode ac1 = pgvp->patch_10_vals[2 * idx_10 + 1];
+              if (ac0 == ac1) {
+                alt_two_sample_idx_starts[ac0][0] = sample_idx;
+                alt_two_sample_idx_starts[ac0] += 1;
+              } else {
+                alt_invphase_one_sample_idx_starts[ac0][0] = sample_idx;
+                alt_invphase_one_sample_idx_starts[ac0] += 1;
+                alt_regular_one_sample_idx_starts[ac1][0] = sample_idx;
+                alt_regular_one_sample_idx_starts[ac1] += 1;
+              }
+              ++idx_10;
+            } else {
+              alt_two_sample_idx_starts[1][0] = sample_idx;
+              alt_two_sample_idx_starts[1] += 1;
+            }
+            geno_10_hw ^= lowbit;
+          } while (geno_10_hw);
+        }
+      }
+    }
+  }
+  for (uint32_t aidx = read_allele_ct - 1; aidx; --aidx) {
+    alt_regular_one_sample_idx_starts[aidx] = alt_regular_one_sample_idx_starts[aidx - 1];
+    alt_two_sample_idx_starts[aidx] = alt_two_sample_idx_starts[aidx - 1];
+  }
+  if (pgvp->phasepresent_ct) {
+    for (uint32_t aidx = read_allele_ct - 1; aidx; --aidx) {
+      alt_invphase_one_sample_idx_starts[aidx] = alt_invphase_one_sample_idx_starts[aidx - 1];
+    }
+    // bugfix: within each word, 0/x hets were appended before
+    // y/x hets, so the alt2+ lists may be out of sample order;
+    // the hphase-writing loop below requires sorted lists.
+    for (uint32_t aidx = 2; aidx != read_allele_ct; ++aidx) {
+      uint32_t* regular_start = alt_regular_one_sample_idx_starts[aidx];
+      STD_SORT(alt_regular_one_sample_idx_starts[aidx + 1] - regular_start, u32cmp, regular_start);
+    }
+  }
+  if (pgvp->dosage_ct) {
+    InitSplitDosages(pgvp->dosage_present, pgvp->dosage_main, pgvp->multidosage_present, pgvp->multidosage_cts, pgvp->multidosage_vals, pgvp->dosage_ct, pgvp->multidosage_sample_ct, split_alt1_dosages, split_md_nexts, split_md_ends);
+    if (pgvp->dphase_ct) {
+      InitSplitDosages(pgvp->dphase_present, R_CAST(uint16_t*, pgvp->dphase_delta), pgvp->multidphase_present, pgvp->multidphase_cts, R_CAST(uint16_t*, pgvp->multidphase_delta), pgvp->dphase_ct, pgvp->multidphase_sample_ct, split_alt1_deltas, split_mdp_nexts, split_mdp_ends);
+    }
+  }
+
+  for (uint32_t widx = 0; widx != raw_sample_ctl2; ++widx) {
+    // keep 3s, set 1s and 2s to 0
+    genovec[widx] = Word11(genovec[widx]) * 3;
+  }
+  ssp->loaded_uidx = read_variant_uidx;
+  ssp->next_aidx = 1;
+  return kPglRetSuccess;
+}
+
+// Appends the raw record of split variant write_aidx (the input's ALT allele
+// index) of the loaded variant at *loadbuf_iterp, and sets *loaded_vrtype
+// (if non-null).  Successive calls for the same loaded variant must have
+// increasing write_aidx.
+static void MakeSplitAppendRaw(uint32_t write_aidx, MakeSplitState* ssp, uintptr_t** loadbuf_iterp, unsigned char* loaded_vrtype) {
+  const uint32_t raw_sample_ct = ssp->raw_sample_ct;
+  const uint32_t raw_sample_ctl2 = NypCtToWordCt(raw_sample_ct);
+  const uint32_t raw_sample_ctv2 = NypCtToVecCt(raw_sample_ct);
+  const PgenVariant* pgvp = &ssp->pgv;
+  uint32_t** alt_regular_one_sample_idx_starts = ssp->alt_regular_one_sample_idx_starts;
+  uint32_t** alt_invphase_one_sample_idx_starts = ssp->alt_invphase_one_sample_idx_starts;
+  uint32_t** alt_two_sample_idx_starts = ssp->alt_two_sample_idx_starts;
+  uint16_t* split_alt1_dosages = ssp->split_alt1_dosages;
+  uint16_t* split_alt1_deltas = ssp->split_alt1_deltas;
+  uint32_t* split_md_nexts = ssp->split_md_nexts;
+  uint32_t* split_md_ends = ssp->split_md_ends;
+  uint32_t* split_mdp_nexts = ssp->split_mdp_nexts;
+  uint32_t* split_mdp_ends = ssp->split_mdp_ends;
+  uintptr_t* loadbuf_iter = *loadbuf_iterp;
+  // 3. synthesize raw
+  //   (save to loaded_vrtypes if necessary)
+  //   genovec, vector-aligned
+  //   if hphase present and relevant:
+  //     (compute het_ct; het_ctdl := het_ct / kBitsPerWord)
+  //     (first_half_byte_ct := 1 + (het_ct / CHAR_BIT))
+  //     <uint32 het_ct>
+  //     <uint32 raw_phasepresent_ct if explicit>
+  //     <first_half_byte_ct phasepresent or phaseinfo bytes>
+  //     <0-pad up to word boundary, to make popcount safe>
+  //     [if explicit phasepresent, i.e. lowest bit set:
+  //       (second_half_byte_ct := DivUp(raw_phasepresent_ct, 8))
+  //       <second_half_byte_ct phaseinfo contents>
+  //     ]
+  //     align up to vector boundary
+  uintptr_t* new_genovec = loadbuf_iter;
+  memcpy(new_genovec, pgvp->genovec, raw_sample_ctl2 * sizeof(intptr_t));
+  loadbuf_iter = &(loadbuf_iter[raw_sample_ctv2 * kWordsPerVec]);
+  uint32_t new_phasepresent_ct = 0;
+  uint32_t new_het_ct = 0;
+  uint32_t* regular_stop = alt_regular_one_sample_idx_starts[write_aidx + 1];
+  if (pgvp->phasepresent_ct) {
+    uint32_t* regular_iter = alt_regular_one_sample_idx_starts[write_aidx];
+    uint32_t* invphase_iter = alt_invphase_one_sample_idx_starts[write_aidx];
+    uint32_t* invphase_stop = alt_invphase_one_sample_idx_starts[write_aidx + 1];
+    new_het_ct = (regular_stop - regular_iter) + (invphase_stop - invphase_iter);
+    if (pgvp->phasepresent_ct == ssp->het_ct) {
+      new_phasepresent_ct = new_het_ct;
+    } else {
+      uintptr_t* phasepresent = pgvp->phasepresent;
+      for (; regular_iter != regular_stop; ++regular_iter) {
+        new_phasepresent_ct += IsSet(phasepresent, *regular_iter);
+      }
+      for (; invphase_iter != invphase_stop; ++invphase_iter) {
+        new_phasepresent_ct += IsSet(phasepresent, *invphase_iter);
+      }
+    }
+  }
+  uint32_t* two_stop = alt_two_sample_idx_starts[write_aidx + 1];
+  for (uint32_t* two_iter = alt_two_sample_idx_starts[write_aidx]; two_iter != two_stop; ++two_iter) {
+    const uint32_t sample_uidx = *two_iter;
+    SetBit(sample_uidx * 2 + 1, new_genovec);
+  }
+  uint32_t* regular_iter = alt_regular_one_sample_idx_starts[write_aidx];
+  if (!new_phasepresent_ct) {
+    for (; regular_iter != regular_stop; ++regular_iter) {
+      const uint32_t sample_uidx = *regular_iter;
+      SetBit(sample_uidx * 2, new_genovec);
+    }
+    if (pgvp->phasepresent_ct) {
+      uint32_t* invphase_stop = alt_invphase_one_sample_idx_starts[write_aidx + 1];
+      for (uint32_t* invphase_iter = alt_invphase_one_sample_idx_starts[write_aidx]; invphase_iter != invphase_stop; ++invphase_iter) {
+        const uint32_t sample_uidx = *invphase_iter;
+        SetBit(sample_uidx * 2, new_genovec);
+      }
+    }
+    if (loaded_vrtype) {
+      *loaded_vrtype = 0;
+    }
+  } else {
+    // need to write raw hphase
+    const uint32_t het_ctdl = new_het_ct / kBitsPerWord;
+    uintptr_t* shifted_part1 = &(loadbuf_iter[8 / kBytesPerWord]);
+    uintptr_t* part1_end = &(shifted_part1[1 + het_ctdl]);
+    uint32_t* invphase_iter = alt_invphase_one_sample_idx_starts[write_aidx];
+    uint32_t* invphase_stop = alt_invphase_one_sample_idx_starts[write_aidx + 1];
+    const uint32_t orig_regular_end = *regular_stop;
+    const uint32_t orig_invphase_end = *invphase_stop;
+    // sentinel value to simplify the next loop.
+    *invphase_stop = UINT32_MAX;
+    // must grab this before setting *regular_stop, in case
+    // they overlap; and after setting *invphase_stop, in case
+    // this list is empty
+    uint32_t invphase_idx = *invphase_iter++;
+
+    *regular_stop = UINT32_MAX;
+    uint32_t regular_idx = *regular_iter++;
+    uint32_t shifted_het_idx = 1;
+    if (new_phasepresent_ct == new_het_ct) {
+      loadbuf_iter[0] = new_het_ct;
+#ifndef __LP64__
+      loadbuf_iter[1] = 0;
+#endif
+      // shifted_part1 is phaseinfo
+      shifted_part1[0] = 0;
+      shifted_part1[het_ctdl] = 0;
+      while (regular_idx != invphase_idx) {
+        uintptr_t is_inverted = (invphase_idx < regular_idx);
+        uint32_t sample_uidx;
+        if (is_inverted) {
+          sample_uidx = invphase_idx;
+          invphase_idx = *invphase_iter++;
+        } else {
+          sample_uidx = regular_idx;
+          regular_idx = *regular_iter++;
+        }
+        SetBit(sample_uidx * 2, new_genovec);
+        AssignBit(shifted_het_idx, is_inverted ^ IsSet(pgvp->phaseinfo, sample_uidx), shifted_part1);
+        ++shifted_het_idx;
+      }
+      assert(shifted_het_idx == new_het_ct + 1);
+      loadbuf_iter = part1_end;
+    } else {
+#ifdef __LP64__
+      loadbuf_iter[0] = new_het_ct | (S_CAST(uint64_t, new_phasepresent_ct) << 32);
+#else
+      loadbuf_iter[0] = new_het_ct;
+      loadbuf_iter[1] = new_phasepresent_ct;
+#endif
+      // bugfix: the explicit-phasepresent flag was previously
+      // set before this memset, so it was always cleared.
+      memset(shifted_part1, 0, (1 + het_ctdl) * sizeof(intptr_t));
+      shifted_part1[0] = 1;
+      // shifted_part1 is phasepresent
+      // part1_end is start of phaseinfo
+      const uint32_t new_phasepresent_ctl = BitCtToWordCt(new_phasepresent_ct);
+      part1_end[new_phasepresent_ctl - 1] = 0;
+      uint32_t phasepresent_idx = 0;
+      while (regular_idx != invphase_idx) {
+        uintptr_t is_inverted = (invphase_idx < regular_idx);
+        uint32_t sample_uidx;
+        if (is_inverted) {
+          sample_uidx = invphase_idx;
+          invphase_idx = *invphase_iter++;
+        } else {
+          sample_uidx = regular_idx;
+          regular_idx = *regular_iter++;
+        }
+        SetBit(sample_uidx * 2, new_genovec);
+        if (IsSet(pgvp->phasepresent, sample_uidx)) {
+          SetBit(shifted_het_idx, shifted_part1);
+          AssignBit(phasepresent_idx, is_inverted ^ IsSet(pgvp->phaseinfo, sample_uidx), part1_end);
+          ++phasepresent_idx;
+        }
+        ++shifted_het_idx;
+      }
+      assert(phasepresent_idx == new_phasepresent_ct);
+      // bugfix: skip past phasepresent and phaseinfo, so the
+      // next variant doesn't overwrite them.
+      loadbuf_iter = &(part1_end[new_phasepresent_ctl]);
+    }
+    assert(regular_idx == UINT32_MAX);
+    *regular_stop = orig_regular_end;
+    *invphase_stop = orig_invphase_end;
+    AlignWToVec(&loadbuf_iter);
+    if (loaded_vrtype) {
+      *loaded_vrtype = 0x10;
+    }
+  }
+  if (pgvp->dosage_ct) {
+    if (write_aidx != ssp->next_aidx) {
+      // resuming partway through this variant's split
+      SplitDosageSeek(pgvp->multidosage_codes, pgvp->dosage_ct, write_aidx, split_md_nexts, split_md_ends);
+      if (pgvp->dphase_ct) {
+        SplitDosageSeek(pgvp->multidphase_codes, pgvp->dphase_ct, write_aidx, split_mdp_nexts, split_mdp_ends);
+      }
+    }
+    AppendSplitDosageRaw(pgvp->dosage_present, split_alt1_dosages, pgvp->multidosage_codes, pgvp->multidosage_vals, raw_sample_ct, pgvp->dosage_ct, write_aidx, split_md_nexts, split_md_ends, &loadbuf_iter);
+    *loaded_vrtype |= 0x20;
+    if (pgvp->dphase_ct) {
+      AppendSplitDosageRaw(pgvp->dphase_present, split_alt1_deltas, pgvp->multidphase_codes, R_CAST(uint16_t*, pgvp->multidphase_delta), raw_sample_ct, pgvp->dphase_ct, write_aidx, split_mdp_nexts, split_mdp_ends, &loadbuf_iter);
+      *loaded_vrtype |= 0x80;
+    }
+  }
+  ssp->next_aidx = write_aidx + 1;
+  *loadbuf_iterp = loadbuf_iter;
+}
+
 typedef struct MakePgenCtxStruct {
   MakeCommon* mcp;
 
@@ -8451,6 +9036,13 @@ typedef struct MakePgenCtxStruct {
   PgenReader* worker_pgrs;
   uint32_t* read_uidxs[2];
   PgenGlobalFlags read_gflags;
+  // With multiallelic split: split_aidxs[parity][write_idx] is the input ALT
+  // index of a split variant (0 if not split), whose raw record thread tidx
+  // synthesizes with worker_split_states[tidx]; allele_idx_offsets is the
+  // input's.
+  MakeSplitState* worker_split_states;
+  uint32_t* split_aidxs[2];
+  const uintptr_t* allele_idx_offsets;
   uintptr_t** thread_write_genovecs;
   uintptr_t** thread_write_mhc;
   uintptr_t** thread_genovec_bufs;
@@ -8652,10 +9244,26 @@ THREAD_FUNC_DECL MakePgenThread(void* raw_arg) {
     if (ctx->worker_pgrs) {
       PgenReader* pgrp = &(ctx->worker_pgrs[tidx]);
       const uint32_t* read_uidxs = ctx->read_uidxs[parity];
+      const uint32_t* split_aidxs = ctx->split_aidxs[parity];
       const PgenGlobalFlags read_gflags = ctx->read_gflags;
       uintptr_t* raw_iter = loadbuf_iter;
       for (uint32_t widx = write_idx; widx < write_idx_end; ++widx) {
-        const PglErr raw_reterr = PgrGetRaw(read_uidxs[widx], read_gflags, pgrp, &raw_iter, loaded_vrtypes? (&(loaded_vrtypes[widx])) : nullptr);
+        const uint32_t read_uidx = read_uidxs[widx];
+        unsigned char* cur_loaded_vrtype = loaded_vrtypes? (&(loaded_vrtypes[widx])) : nullptr;
+        PglErr raw_reterr = kPglRetSuccess;
+        const uint32_t split_aidx = split_aidxs? split_aidxs[widx] : 0;
+        if (!split_aidx) {
+          raw_reterr = PgrGetRaw(read_uidx, read_gflags, pgrp, &raw_iter, cur_loaded_vrtype);
+        } else {
+          MakeSplitState* ssp = &(ctx->worker_split_states[tidx]);
+          if (ssp->loaded_uidx != read_uidx) {
+            const uintptr_t* allele_idx_offsets = ctx->allele_idx_offsets;
+            raw_reterr = MakeSplitLoad(read_uidx, allele_idx_offsets[read_uidx + 1] - allele_idx_offsets[read_uidx], pgrp, ssp);
+          }
+          if (!raw_reterr) {
+            MakeSplitAppendRaw(split_aidx, ssp, &raw_iter, cur_loaded_vrtype);
+          }
+        }
         if (unlikely(raw_reterr)) {
           new_err_info = (S_CAST(uint64_t, widx + variant_idx_offset) << 32) | S_CAST(uint32_t, raw_reterr);
           goto MakePgenThread_err;
@@ -9345,63 +9953,6 @@ THREAD_FUNC_DECL MakePgenThread(void* raw_arg) {
   THREAD_RETURN;
 }
 
-// Multiallelic split, dosage (or dosage-phase) side.  Given one input
-// variant's dosage_present/dosage_main and rare-alt entries (as filled by
-// PgrGetMDp()), computes each dosage sample's ALT1 value (alt-sum minus the
-// rare-alt values), and the range of its rare-alt entries.
-// Works for int16 dosage-phase deltas too, since uint16 arithmetic wraps.
-static void InitSplitDosages(const uintptr_t* dosage_present, const uint16_t* main_vals, const uintptr_t* rare_present, const unsigned char* rare_cts, const uint16_t* rare_vals, uint32_t dosage_ct, uint32_t rare_sample_ct, uint16_t* alt1_vals, uint32_t* entry_nexts, uint32_t* entry_ends) {
-  uintptr_t sample_uidx_base = 0;
-  uintptr_t cur_bits = dosage_present[0];
-  uintptr_t rare_uidx_base = 0;
-  uintptr_t rare_bits = rare_sample_ct? rare_present[0] : 0;
-  uint32_t rare_idx = 0;
-  uint32_t next_rare_uidx = rare_sample_ct? BitIter1(rare_present, &rare_uidx_base, &rare_bits) : UINT32_MAX;
-  uint32_t entry_offset = 0;
-  for (uint32_t dosage_idx = 0; dosage_idx != dosage_ct; ++dosage_idx) {
-    const uintptr_t sample_uidx = BitIter1(dosage_present, &sample_uidx_base, &cur_bits);
-    uint16_t alt1_val = main_vals[dosage_idx];
-    entry_nexts[dosage_idx] = entry_offset;
-    if (sample_uidx == next_rare_uidx) {
-      const uint32_t entry_end = entry_offset + rare_cts[rare_idx];
-      for (; entry_offset != entry_end; ++entry_offset) {
-        alt1_val -= rare_vals[entry_offset];
-      }
-      ++rare_idx;
-      next_rare_uidx = (rare_idx != rare_sample_ct)? BitIter1(rare_present, &rare_uidx_base, &rare_bits) : UINT32_MAX;
-    }
-    entry_ends[dosage_idx] = entry_offset;
-    alt1_vals[dosage_idx] = alt1_val;
-  }
-}
-
-// Appends the raw biallelic dosage (or dosage-phase) section, as parsed by
-// MakePgenThread(), for split variant aidx (the input's ALT allele index).
-// Must be called with aidx = 1, 2, ... in order, since it advances
-// entry_nexts.
-static void AppendSplitDosageRaw(const uintptr_t* dosage_present, const uint16_t* alt1_vals, const AlleleCode* rare_codes, const uint16_t* rare_vals, uint32_t raw_sample_ct, uint32_t dosage_ct, uint32_t aidx, uint32_t* entry_nexts, const uint32_t* entry_ends, uintptr_t** loadbuf_iterp) {
-  uintptr_t* present_write = *loadbuf_iterp;
-  const uint32_t raw_sample_ctl = BitCtToWordCt(raw_sample_ct);
-  const uint32_t raw_sample_ctaw = BitCtToAlignedWordCt(raw_sample_ct);
-  memcpy(present_write, dosage_present, raw_sample_ctl * sizeof(intptr_t));
-  ZeroWArr(raw_sample_ctaw - raw_sample_ctl, &(present_write[raw_sample_ctl]));
-  uint16_t* vals_write = R_CAST(uint16_t*, &(present_write[raw_sample_ctaw]));
-  if (aidx == 1) {
-    memcpy(vals_write, alt1_vals, dosage_ct * sizeof(int16_t));
-  } else {
-    for (uint32_t dosage_idx = 0; dosage_idx != dosage_ct; ++dosage_idx) {
-      const uint32_t entry_idx = entry_nexts[dosage_idx];
-      uint16_t cur_val = 0;
-      if ((entry_idx != entry_ends[dosage_idx]) && (rare_codes[entry_idx] == aidx)) {
-        cur_val = rare_vals[entry_idx];
-        entry_nexts[dosage_idx] = entry_idx + 1;
-      }
-      vals_write[dosage_idx] = cur_val;
-    }
-  }
-  *loadbuf_iterp = &(present_write[raw_sample_ctaw + DosageCtToAlignedWordCt(dosage_ct)]);
-}
-
 void SplitNonrefFlags(const uintptr_t* old_nonref_flags, const uintptr_t* variant_include, const uintptr_t* allele_idx_offsets, const char* const* allele_storage, uint32_t variant_ct, uint32_t only_split_snps, uintptr_t* nonref_flags_write) {
   // Variant-iteration logic based off PlanMultiallelicSplit().
   // Assumes nonref_flags_write zeroed out.
@@ -9448,10 +9999,43 @@ static PglErr MakePgenRobustReplay(const PgenEmit* emits, uint32_t emit_ct, STPg
 // one's LD base).  Returns 1 if some block's span covers over 4x as many
 // variant_include variants as the block needs; it's better to fall back on
 // per-variant reads for such scattered blocks (possible with --sort-vars).
-static BoolErr MakePgenRobustBlockSpans(const uintptr_t* variant_include, const uint32_t* new_variant_idx_to_old, const PgenFileInfo* pgfip, uint32_t variant_ct, uint32_t block_size, uint64_t* max_byte_ct_ptr) {
+// With multiallelic split (write_variant_ct > variant_ct; the variants are
+// never reordered then), an input variant yields one output variant per ALT
+// allele when its allele count differs from the output's.
+static BoolErr MakePgenRobustBlockSpans(const uintptr_t* variant_include, const uint32_t* new_variant_idx_to_old, const uintptr_t* allele_idx_offsets, const uintptr_t* write_allele_idx_offsets, const PgenFileInfo* pgfip, uint32_t variant_ct, uint32_t write_variant_ct, uint32_t block_size, uint64_t* max_byte_ct_ptr) {
   uint64_t max_byte_ct = 0;
   uintptr_t variant_uidx_base = 0;
   uintptr_t cur_bits = variant_include[0];
+  if (write_variant_ct != variant_ct) {
+    assert(!new_variant_idx_to_old);
+    uint32_t write_idx = 0;
+    uint32_t cur_block_idx = UINT32_MAX;
+    uint32_t cur_uidx_min = 0;
+    uint32_t cur_uidx_max = 0;
+    for (uint32_t variant_idx = 0; variant_idx != variant_ct; ++variant_idx) {
+      const uint32_t variant_uidx = BitIter1(variant_include, &variant_uidx_base, &cur_bits);
+      const uint32_t read_allele_ct = allele_idx_offsets[variant_uidx + 1] - allele_idx_offsets[variant_uidx];
+      // (write_allele_idx_offsets is null when the output is all-biallelic)
+      const uint32_t write_allele_ct = write_allele_idx_offsets? (write_allele_idx_offsets[write_idx + 1] - write_allele_idx_offsets[write_idx]) : 2;
+      const uint32_t rec_ct = (read_allele_ct == write_allele_ct)? 1 : (read_allele_ct - 1);
+      const uint32_t last_block_idx = (write_idx + rec_ct - 1) / block_size;
+      for (uint32_t block_idx = write_idx / block_size; block_idx <= last_block_idx; ++block_idx) {
+        if (block_idx != cur_block_idx) {
+          if (cur_block_idx != UINT32_MAX) {
+            const uint64_t byte_ct = GetPgfiFpos(pgfip, cur_uidx_max + 1) - GetPgfiLdbaseFpos(pgfip, cur_uidx_min);
+            max_byte_ct = MAXV(max_byte_ct, byte_ct);
+          }
+          cur_block_idx = block_idx;
+          cur_uidx_min = variant_uidx;
+        }
+        cur_uidx_max = variant_uidx;
+      }
+      write_idx += rec_ct;
+    }
+    const uint64_t byte_ct = GetPgfiFpos(pgfip, cur_uidx_max + 1) - GetPgfiLdbaseFpos(pgfip, cur_uidx_min);
+    *max_byte_ct_ptr = MAXV(max_byte_ct, byte_ct);
+    return 0;
+  }
   for (uint32_t block_start = 0; block_start < variant_ct; block_start += block_size) {
     const uint32_t block_end = MINV(block_start + block_size, variant_ct);
     uint32_t uidx_min;
@@ -9855,74 +10439,14 @@ PglErr MakePgenRobust(const uintptr_t* sample_include, const uint32_t* new_sampl
       }
       const uint32_t erase_maps_needed = set_me_missing || mcp->zero_cluster_entry_ct;
       ctx.mcp = mcp;
-      const uint32_t raw_sample_ctl2 = NypCtToWordCt(raw_sample_ct);
-      PgenVariant pgv;
-      PreinitPgv(&pgv);
-      uint32_t* alt_regular_one_cts = nullptr;
-      uint32_t* alt_invphase_one_cts = nullptr;
-      uint32_t* alt_two_cts = nullptr;
-      uint32_t* alt_sample_idx_buf = nullptr;
-      uint32_t** alt_regular_one_sample_idx_starts = nullptr;
-      uint32_t** alt_invphase_one_sample_idx_starts = nullptr;
-      uint32_t** alt_two_sample_idx_starts = nullptr;
-      uint16_t* split_alt1_dosages = nullptr;
-      uint16_t* split_alt1_deltas = nullptr;
-      uint32_t* split_md_nexts = nullptr;
-      uint32_t* split_md_ends = nullptr;
-      uint32_t* split_mdp_nexts = nullptr;
-      uint32_t* split_mdp_ends = nullptr;
-      if (make_plink2_flags & (kfMakePlink2MSplitBase * 7)) {
-        // split (variant-join is handled by MakePgenJoin())
-        if (unlikely(bigstack_alloc_w(raw_sample_ctl2, &pgv.genovec) ||
-                     bigstack_alloc_w(raw_sample_ctl, &pgv.patch_01_set) ||
-                     bigstack_alloc_ac(raw_sample_ct, &pgv.patch_01_vals) ||
-                     bigstack_alloc_w(raw_sample_ctl, &pgv.patch_10_set) ||
-                     bigstack_alloc_ac(2 * raw_sample_ct, &pgv.patch_10_vals) ||
-                     bigstack_alloc_u32(max_read_allele_ct, &alt_regular_one_cts) ||
-                     bigstack_alloc_u32(max_read_allele_ct, &alt_two_cts) ||
-                     bigstack_alloc_u32(2 * raw_sample_ct + 1, &alt_sample_idx_buf) ||
-                     bigstack_alloc_u32p(max_read_allele_ct + 1, &alt_regular_one_sample_idx_starts) ||
-                     bigstack_alloc_u32p(max_read_allele_ct + 1, &alt_two_sample_idx_starts))) {
+      // Multiallelic split state for the main thread (when it synthesizes the
+      // split variants' raw records itself).
+      MakeSplitState main_split_state;
+      const uint32_t is_split = (make_plink2_flags / kfMakePlink2MSplitBase) & 7;
+      if (is_split) {
+        // (variant-join is handled by MakePgenJoin())
+        if (unlikely(AllocMakeSplitState(raw_sample_ct, max_read_allele_ct, read_phase_present, read_dosage_present, read_dphase_present, &main_split_state))) {
           goto MakePgenRobust_ret_NOMEM;
-        }
-        if (read_phase_present) {
-          if (unlikely(bigstack_alloc_w(raw_sample_ctl, &pgv.phasepresent) ||
-                       bigstack_alloc_w(raw_sample_ctl, &pgv.phaseinfo) ||
-                       bigstack_alloc_u32(max_read_allele_ct, &alt_invphase_one_cts) ||
-                       bigstack_alloc_u32p(max_read_allele_ct + 1, &alt_invphase_one_sample_idx_starts))) {
-            goto MakePgenRobust_ret_NOMEM;
-          }
-        }
-        if (read_dosage_present) {
-          // Each split variant gets the dosage (and dosage-phase value) of
-          // its ALT allele, with the other ALT alleles lumped with REF.
-          if (unlikely(bigstack_alloc_w(raw_sample_ctl, &pgv.dosage_present) ||
-                       bigstack_alloc_dosage(raw_sample_ct, &pgv.dosage_main) ||
-                       bigstack_alloc_u16(raw_sample_ct, &split_alt1_dosages) ||
-                       bigstack_alloc_u32(raw_sample_ct, &split_md_nexts) ||
-                       bigstack_alloc_u32(raw_sample_ct, &split_md_ends))) {
-            goto MakePgenRobust_ret_NOMEM;
-          }
-          const uintptr_t max_entry_ct = S_CAST(uintptr_t, raw_sample_ct) * MINV(MAXV(max_read_allele_ct, 3) - 2, 255);
-          if (unlikely(bigstack_alloc_w(raw_sample_ctl, &pgv.multidosage_present) ||
-                       bigstack_alloc_uc(raw_sample_ct, &pgv.multidosage_cts) ||
-                       bigstack_alloc_ac(max_entry_ct, &pgv.multidosage_codes) ||
-                       bigstack_alloc_u16(max_entry_ct, &pgv.multidosage_vals))) {
-            goto MakePgenRobust_ret_NOMEM;
-          }
-          if (read_dphase_present) {
-            if (unlikely(bigstack_alloc_w(raw_sample_ctl, &pgv.dphase_present) ||
-                         bigstack_alloc_dphase(raw_sample_ct, &pgv.dphase_delta) ||
-                         bigstack_alloc_u16(raw_sample_ct, &split_alt1_deltas) ||
-                         bigstack_alloc_u32(raw_sample_ct, &split_mdp_nexts) ||
-                         bigstack_alloc_u32(raw_sample_ct, &split_mdp_ends) ||
-                         bigstack_alloc_w(raw_sample_ctl, &pgv.multidphase_present) ||
-                         bigstack_alloc_uc(raw_sample_ct, &pgv.multidphase_cts) ||
-                         bigstack_alloc_ac(max_entry_ct, &pgv.multidphase_codes) ||
-                         bigstack_alloc_i16(max_entry_ct, &pgv.multidphase_delta))) {
-              goto MakePgenRobust_ret_NOMEM;
-            }
-          }
         }
       }
 
@@ -10004,9 +10528,8 @@ PglErr MakePgenRobust(const uintptr_t* sample_include, const uint32_t* new_sampl
         worker_ct = 0;
       }
       const uintptr_t raw_variant_byte_ct = kBytesPerVec * load_variant_vec_ct + loaded_vrtypes_needed + loaded_allele_cts_needed * sizeof(AlleleCode);
-      // Worker-side raw loading (see MakePgenCtx.worker_pgrs) isn't
-      // implemented for multiallelic split.
-      uint32_t worker_raw_load = (worker_ct != 0) && (!(make_plink2_flags & (kfMakePlink2MSplitBase * 7))) && (!loaded_allele_cts_needed);
+      // Worker-side raw loading: see MakePgenCtx.worker_pgrs.
+      uint32_t worker_raw_load = (worker_ct != 0) && (!loaded_allele_cts_needed);
       unsigned char* alloc_retry_mark = g_bigstack_base;
       uint32_t write_block_size;
       uintptr_t* main_loadbufs[2];
@@ -10032,6 +10555,10 @@ PglErr MakePgenRobust(const uintptr_t* sample_include, const uint32_t* new_sampl
           ctx.read_uidxs[0] = nullptr;
           ctx.read_uidxs[1] = nullptr;
           ctx.read_gflags = read_gflags;
+          ctx.worker_split_states = nullptr;
+          ctx.split_aidxs[0] = nullptr;
+          ctx.split_aidxs[1] = nullptr;
+          ctx.allele_idx_offsets = allele_idx_offsets;
           // (with worker-side raw loading, the main thread doesn't write to
           // the loadbuf, so one suffices)
           // (the 2 * sizeof(intptr_t) is for loadbuf_thread_starts[])
@@ -10059,6 +10586,17 @@ PglErr MakePgenRobust(const uintptr_t* sample_include, const uint32_t* new_sampl
               }
             }
             per_variant_byte_ct += 2 * sizeof(int32_t);
+            if (is_split) {
+              if (unlikely(BIGSTACK_ALLOC_X(MakeSplitState, worker_ct, &ctx.worker_split_states))) {
+                goto MakePgenRobust_alloc_fail;
+              }
+              for (uint32_t tidx = 0; tidx != worker_ct; ++tidx) {
+                if (unlikely(AllocMakeSplitState(raw_sample_ct, max_read_allele_ct, read_phase_present, read_dosage_present, read_dphase_present, &(ctx.worker_split_states[tidx])))) {
+                  goto MakePgenRobust_alloc_fail;
+                }
+              }
+              per_variant_byte_ct += 2 * sizeof(int32_t);
+            }
           }
           if (worker_ct) {
             ctx.spgwp = nullptr;
@@ -10093,7 +10631,7 @@ PglErr MakePgenRobust(const uintptr_t* sample_include, const uint32_t* new_sampl
               // Shrink the blocks until the two raw-block buffers fit too.
               while (1) {
                 write_block_size = seg_size * worker_ct;
-                if (MakePgenRobustBlockSpans(variant_include, new_variant_idx_to_old, pgfip, write_variant_ct, write_block_size, &block_byte_ct)) {
+                if (MakePgenRobustBlockSpans(variant_include, new_variant_idx_to_old, allele_idx_offsets, write_allele_idx_offsets, pgfip, variant_ct, write_variant_ct, write_block_size, &block_byte_ct)) {
                   goto MakePgenRobust_alloc_fail;
                 }
                 block_byte_ct = RoundUpPow2U64(block_byte_ct, kCacheline);
@@ -10114,6 +10652,10 @@ PglErr MakePgenRobust(const uintptr_t* sample_include, const uint32_t* new_sampl
               raw_blocks[1] = S_CAST(unsigned char*, bigstack_alloc_raw(block_byte_ct));
               ctx.read_uidxs[0] = S_CAST(uint32_t*, bigstack_alloc_raw_rd(write_block_size * sizeof(int32_t)));
               ctx.read_uidxs[1] = S_CAST(uint32_t*, bigstack_alloc_raw_rd(write_block_size * sizeof(int32_t)));
+              if (is_split) {
+                ctx.split_aidxs[0] = S_CAST(uint32_t*, bigstack_alloc_raw_rd(write_block_size * sizeof(int32_t)));
+                ctx.split_aidxs[1] = S_CAST(uint32_t*, bigstack_alloc_raw_rd(write_block_size * sizeof(int32_t)));
+              }
             }
           } else {
             if (!ulii) {
@@ -10198,7 +10740,6 @@ PglErr MakePgenRobust(const uintptr_t* sample_include, const uint32_t* new_sampl
       uint32_t next_print_write_variant_idx = (write_variant_ct + 99) / 100;
       uint32_t cur_read_allele_ct = 2;
       uint32_t cur_write_allele_ct = 2;
-      uint32_t cur_het_ct = 0;
       uintptr_t read_variant_uidx_base = 0;
 
       // now need to retain these across loop iterations in case a split is
@@ -10224,6 +10765,7 @@ PglErr MakePgenRobust(const uintptr_t* sample_include, const uint32_t* new_sampl
           uintptr_t** cur_seg_starts = ctx.loadbuf_thread_starts[parity];
           const uint32_t seg_size = ctx.seg_size;
           uint32_t* cur_read_uidxs = ctx.read_uidxs[parity];
+          uint32_t* cur_split_aidxs = ctx.split_aidxs[parity];
           uint32_t batch_uidx_min = UINT32_MAX;
           uint32_t batch_uidx_max = 0;
           for (uint32_t block_widx = 0; block_widx != cur_batch_size; ) {
@@ -10254,6 +10796,9 @@ PglErr MakePgenRobust(const uintptr_t* sample_include, const uint32_t* new_sampl
             if ((cur_read_allele_ct == cur_write_allele_ct) || cur_loaded_allele_cts) {
               if (worker_raw_load) {
                 cur_read_uidxs[block_widx] = read_variant_uidx;
+                if (cur_split_aidxs) {
+                  cur_split_aidxs[block_widx] = 0;
+                }
                 batch_uidx_min = MINV(batch_uidx_min, read_variant_uidx);
                 batch_uidx_max = MAXV(batch_uidx_max, read_variant_uidx);
                 ++block_widx;
@@ -10271,377 +10816,31 @@ PglErr MakePgenRobust(const uintptr_t* sample_include, const uint32_t* new_sampl
               continue;
             } else if (cur_write_allele_ct == 2) {
               // split
-              if (write_aidx == 1) {
-                // 1. read into normal, not raw representation
-                if (read_phase_present) {
-                  reterr = PgrGetMDp(nullptr, null_pssi, raw_sample_ct, read_variant_uidx, simple_pgrp, &pgv);
-                } else {
-                  reterr = PgrGetMD(nullptr, null_pssi, raw_sample_ct, read_variant_uidx, simple_pgrp, &pgv);
-                }
+              if ((write_aidx == 1) && (!worker_raw_load)) {
+                reterr = MakeSplitLoad(read_variant_uidx, cur_read_allele_ct, simple_pgrp, &main_split_state);
                 if (unlikely(reterr)) {
                   PgenErrPrintNV(reterr, read_variant_uidx);
                   goto MakePgenRobust_ret_1;
-                }
-
-                // 2a. count # of each alt
-                // 2b. create het and hom lists for each alt
-                uintptr_t* genovec = pgv.genovec;
-                ZeroTrailingNyps(raw_sample_ct, genovec);
-                uint32_t raw_01_ct;
-                uint32_t raw_10_ct;
-                GenovecCount12Unsafe(genovec, raw_sample_ct, &raw_01_ct, &raw_10_ct);
-                ZeroU32Arr(cur_read_allele_ct, alt_regular_one_cts);
-                alt_regular_one_cts[1] = raw_01_ct - pgv.patch_01_ct;
-                for (uint32_t rarealt_idx = 0; rarealt_idx != pgv.patch_01_ct; ++rarealt_idx) {
-                  alt_regular_one_cts[pgv.patch_01_vals[rarealt_idx]] += 1;
-                }
-                ZeroU32Arr(cur_read_allele_ct, alt_two_cts);
-                if (!pgv.phasepresent_ct) {
-                  for (uint32_t uii = 0; uii != pgv.patch_10_ct; ++uii) {
-                    const AlleleCode ac0 = pgv.patch_10_vals[2 * uii];
-                    const AlleleCode ac1 = pgv.patch_10_vals[2 * uii + 1];
-                    if (ac0 == ac1) {
-                      alt_two_cts[ac0] += 1;
-                    } else {
-                      alt_regular_one_cts[ac0] += 1;
-                      alt_regular_one_cts[ac1] += 1;
-                    }
-                  }
-                } else {
-                  ZeroU32Arr(cur_read_allele_ct, alt_invphase_one_cts);
-                  for (uint32_t uii = 0; uii != pgv.patch_10_ct; ++uii) {
-                    const AlleleCode ac0 = pgv.patch_10_vals[2 * uii];
-                    const AlleleCode ac1 = pgv.patch_10_vals[2 * uii + 1];
-                    if (ac0 == ac1) {
-                      alt_two_cts[ac0] += 1;
-                    } else {
-                      alt_invphase_one_cts[ac0] += 1;
-                      alt_regular_one_cts[ac1] += 1;
-                    }
-                  }
-                }
-
-                alt_two_cts[1] = raw_10_ct - pgv.patch_10_ct;
-                cur_het_ct = raw_01_ct + pgv.patch_10_ct;
-                for (uint32_t aidx = 2; aidx != cur_read_allele_ct; ++aidx) {
-                  cur_het_ct -= alt_two_cts[aidx];
-                }
-
-                uint32_t* sample_idx_buf_iter = alt_sample_idx_buf;
-                alt_regular_one_sample_idx_starts[0] = alt_sample_idx_buf;
-                for (uint32_t aidx = 1; aidx != cur_read_allele_ct; ++aidx) {
-                  alt_regular_one_sample_idx_starts[aidx] = sample_idx_buf_iter;
-                  sample_idx_buf_iter = &(sample_idx_buf_iter[alt_regular_one_cts[aidx]]);
-                }
-                alt_regular_one_sample_idx_starts[cur_read_allele_ct] = sample_idx_buf_iter;
-                if (pgv.phasepresent_ct) {
-                  alt_invphase_one_sample_idx_starts[0] = sample_idx_buf_iter;
-                  for (uint32_t aidx = 1; aidx != cur_read_allele_ct - 1; ++aidx) {
-                    alt_invphase_one_sample_idx_starts[aidx] = sample_idx_buf_iter;
-                    sample_idx_buf_iter = &(sample_idx_buf_iter[alt_invphase_one_cts[aidx]]);
-                  }
-                  alt_invphase_one_sample_idx_starts[cur_read_allele_ct - 1] = sample_idx_buf_iter;
-                  alt_invphase_one_sample_idx_starts[cur_read_allele_ct] = sample_idx_buf_iter;
-                }
-                alt_two_sample_idx_starts[0] = sample_idx_buf_iter;
-                for (uint32_t aidx = 1; aidx != cur_read_allele_ct; ++aidx) {
-                  alt_two_sample_idx_starts[aidx] = sample_idx_buf_iter;
-                  sample_idx_buf_iter = &(sample_idx_buf_iter[alt_two_cts[aidx]]);
-                }
-                alt_two_sample_idx_starts[cur_read_allele_ct] = sample_idx_buf_iter;
-
-                Halfword* patch_01_set_alias = R_CAST(Halfword*, pgv.patch_01_set);
-                Halfword* patch_10_set_alias = R_CAST(Halfword*, pgv.patch_10_set);
-                uint32_t idx_01 = 0;
-                uint32_t idx_10 = 0;
-                for (uint32_t widx = 0; widx != raw_sample_ctl2; ++widx) {
-                  const uintptr_t geno_word = genovec[widx];
-                  const uint32_t sample_idx_offset = widx * kBitsPerWordD2;
-                  uintptr_t geno_01 = Word01(geno_word);
-                  if (geno_01) {
-                    if (!pgv.patch_01_ct) {
-                      // patch_01_set not initialized in this case
-                      do {
-                        const uint32_t sample_idx = sample_idx_offset + ctzw(geno_01) / 2;
-                        alt_regular_one_sample_idx_starts[1][0] = sample_idx;
-                        alt_regular_one_sample_idx_starts[1] += 1;
-                        geno_01 &= geno_01 - 1;
-                      } while (geno_01);
-                    } else {
-                      uint32_t geno_01_hw = PackWordToHalfword(geno_01);
-                      const uint32_t patch_01_hw = patch_01_set_alias[widx];
-                      do {
-                        const uint32_t lowbit = geno_01_hw & (-geno_01_hw);
-                        const uint32_t sample_idx = sample_idx_offset + ctzu32(lowbit);
-                        if (lowbit & patch_01_hw) {
-                          AlleleCode ac = pgv.patch_01_vals[idx_01];
-                          alt_regular_one_sample_idx_starts[ac][0] = sample_idx;
-                          alt_regular_one_sample_idx_starts[ac] += 1;
-                          ++idx_01;
-                        } else {
-                          alt_regular_one_sample_idx_starts[1][0] = sample_idx;
-                          alt_regular_one_sample_idx_starts[1] += 1;
-                        }
-                        geno_01_hw ^= lowbit;
-                      } while (geno_01_hw);
-                    }
-                  }
-                  uintptr_t geno_10 = Word10(geno_word);
-                  if (geno_10) {
-                    if (!pgv.patch_10_ct) {
-                      // patch_10_set not initialized in this case
-                      do {
-                        const uint32_t sample_idx = sample_idx_offset + ctzw(geno_10) / 2;
-                        alt_two_sample_idx_starts[1][0] = sample_idx;
-                        alt_two_sample_idx_starts[1] += 1;
-                        geno_10 &= geno_10 - 1;
-                      } while (geno_10);
-                    } else {
-                      uint32_t geno_10_hw = PackWordToHalfword(geno_10);
-                      const uint32_t patch_10_hw = patch_10_set_alias[widx];
-                      if (!pgv.phasepresent_ct) {
-                        do {
-                          const uint32_t lowbit = geno_10_hw & (-geno_10_hw);
-                          const uint32_t sample_idx = sample_idx_offset + ctzu32(lowbit);
-                          if (lowbit & patch_10_hw) {
-                            AlleleCode ac0 = pgv.patch_10_vals[2 * idx_10];
-                            AlleleCode ac1 = pgv.patch_10_vals[2 * idx_10 + 1];
-                            if (ac0 == ac1) {
-                              alt_two_sample_idx_starts[ac0][0] = sample_idx;
-                              alt_two_sample_idx_starts[ac0] += 1;
-                            } else {
-                              alt_regular_one_sample_idx_starts[ac0][0] = sample_idx;
-                              alt_regular_one_sample_idx_starts[ac0] += 1;
-                              alt_regular_one_sample_idx_starts[ac1][0] = sample_idx;
-                              alt_regular_one_sample_idx_starts[ac1] += 1;
-                            }
-                            ++idx_10;
-                          } else {
-                            alt_two_sample_idx_starts[1][0] = sample_idx;
-                            alt_two_sample_idx_starts[1] += 1;
-                          }
-                          geno_10_hw ^= lowbit;
-                        } while (geno_10_hw);
-                      } else {
-                        do {
-                          const uint32_t lowbit = geno_10_hw & (-geno_10_hw);
-                          const uint32_t sample_idx = sample_idx_offset + ctzu32(lowbit);
-                          if (lowbit & patch_10_hw) {
-                            AlleleCode ac0 = pgv.patch_10_vals[2 * idx_10];
-                            AlleleCode ac1 = pgv.patch_10_vals[2 * idx_10 + 1];
-                            if (ac0 == ac1) {
-                              alt_two_sample_idx_starts[ac0][0] = sample_idx;
-                              alt_two_sample_idx_starts[ac0] += 1;
-                            } else {
-                              alt_invphase_one_sample_idx_starts[ac0][0] = sample_idx;
-                              alt_invphase_one_sample_idx_starts[ac0] += 1;
-                              alt_regular_one_sample_idx_starts[ac1][0] = sample_idx;
-                              alt_regular_one_sample_idx_starts[ac1] += 1;
-                            }
-                            ++idx_10;
-                          } else {
-                            alt_two_sample_idx_starts[1][0] = sample_idx;
-                            alt_two_sample_idx_starts[1] += 1;
-                          }
-                          geno_10_hw ^= lowbit;
-                        } while (geno_10_hw);
-                      }
-                    }
-                  }
-                }
-                for (uint32_t aidx = cur_read_allele_ct - 1; aidx; --aidx) {
-                  alt_regular_one_sample_idx_starts[aidx] = alt_regular_one_sample_idx_starts[aidx - 1];
-                  alt_two_sample_idx_starts[aidx] = alt_two_sample_idx_starts[aidx - 1];
-                }
-                if (pgv.phasepresent_ct) {
-                  for (uint32_t aidx = cur_read_allele_ct - 1; aidx; --aidx) {
-                    alt_invphase_one_sample_idx_starts[aidx] = alt_invphase_one_sample_idx_starts[aidx - 1];
-                  }
-                  // bugfix: within each word, 0/x hets were appended before
-                  // y/x hets, so the alt2+ lists may be out of sample order;
-                  // the hphase-writing loop below requires sorted lists.
-                  for (uint32_t aidx = 2; aidx != cur_read_allele_ct; ++aidx) {
-                    uint32_t* regular_start = alt_regular_one_sample_idx_starts[aidx];
-                    STD_SORT(alt_regular_one_sample_idx_starts[aidx + 1] - regular_start, u32cmp, regular_start);
-                  }
-                }
-                if (pgv.dosage_ct) {
-                  InitSplitDosages(pgv.dosage_present, pgv.dosage_main, pgv.multidosage_present, pgv.multidosage_cts, pgv.multidosage_vals, pgv.dosage_ct, pgv.multidosage_sample_ct, split_alt1_dosages, split_md_nexts, split_md_ends);
-                  if (pgv.dphase_ct) {
-                    InitSplitDosages(pgv.dphase_present, R_CAST(uint16_t*, pgv.dphase_delta), pgv.multidphase_present, pgv.multidphase_cts, R_CAST(uint16_t*, pgv.multidphase_delta), pgv.dphase_ct, pgv.multidphase_sample_ct, split_alt1_deltas, split_mdp_nexts, split_mdp_ends);
-                  }
-                }
-
-                for (uint32_t widx = 0; widx != raw_sample_ctl2; ++widx) {
-                  // keep 3s, set 1s and 2s to 0
-                  genovec[widx] = Word11(genovec[widx]) * 3;
                 }
               }
               // bugfix: this assumed write_aidx == 1, so a split resumed from
               // the previous batch filled only part of this one when the rest
               // didn't fit.
               const uint32_t split_stop = MINV(write_aidx + cur_batch_size - block_widx, cur_read_allele_ct);
+              if (worker_raw_load) {
+                // the workers synthesize these records
+                for (; write_aidx != split_stop; ++write_aidx, ++block_widx) {
+                  cur_read_uidxs[block_widx] = read_variant_uidx;
+                  cur_split_aidxs[block_widx] = write_aidx;
+                }
+                batch_uidx_min = MINV(batch_uidx_min, read_variant_uidx);
+                batch_uidx_max = MAXV(batch_uidx_max, read_variant_uidx);
+              }
               for (; write_aidx != split_stop; ++write_aidx, ++block_widx) {
-                // 3. synthesize raw
-                //   (save to loaded_vrtypes if necessary)
-                //   genovec, vector-aligned
-                //   if hphase present and relevant:
-                //     (compute het_ct; het_ctdl := het_ct / kBitsPerWord)
-                //     (first_half_byte_ct := 1 + (het_ct / CHAR_BIT))
-                //     <uint32 het_ct>
-                //     <uint32 raw_phasepresent_ct if explicit>
-                //     <first_half_byte_ct phasepresent or phaseinfo bytes>
-                //     <0-pad up to word boundary, to make popcount safe>
-                //     [if explicit phasepresent, i.e. lowest bit set:
-                //       (second_half_byte_ct := DivUp(raw_phasepresent_ct, 8))
-                //       <second_half_byte_ct phaseinfo contents>
-                //     ]
-                //     align up to vector boundary
                 if (!(block_widx % seg_size)) {
                   cur_seg_starts[block_widx / seg_size] = loadbuf_iter;
                 }
-                uintptr_t* new_genovec = loadbuf_iter;
-                memcpy(new_genovec, pgv.genovec, raw_sample_ctl2 * sizeof(intptr_t));
-                loadbuf_iter = &(loadbuf_iter[raw_sample_ctv2 * kWordsPerVec]);
-                uint32_t new_phasepresent_ct = 0;
-                uint32_t new_het_ct = 0;
-                uint32_t* regular_stop = alt_regular_one_sample_idx_starts[write_aidx + 1];
-                if (pgv.phasepresent_ct) {
-                  uint32_t* regular_iter = alt_regular_one_sample_idx_starts[write_aidx];
-                  uint32_t* invphase_iter = alt_invphase_one_sample_idx_starts[write_aidx];
-                  uint32_t* invphase_stop = alt_invphase_one_sample_idx_starts[write_aidx + 1];
-                  new_het_ct = (regular_stop - regular_iter) + (invphase_stop - invphase_iter);
-                  if (pgv.phasepresent_ct == cur_het_ct) {
-                    new_phasepresent_ct = new_het_ct;
-                  } else {
-                    uintptr_t* phasepresent = pgv.phasepresent;
-                    for (; regular_iter != regular_stop; ++regular_iter) {
-                      new_phasepresent_ct += IsSet(phasepresent, *regular_iter);
-                    }
-                    for (; invphase_iter != invphase_stop; ++invphase_iter) {
-                      new_phasepresent_ct += IsSet(phasepresent, *invphase_iter);
-                    }
-                  }
-                }
-                uint32_t* two_stop = alt_two_sample_idx_starts[write_aidx + 1];
-                for (uint32_t* two_iter = alt_two_sample_idx_starts[write_aidx]; two_iter != two_stop; ++two_iter) {
-                  const uint32_t sample_uidx = *two_iter;
-                  SetBit(sample_uidx * 2 + 1, new_genovec);
-                }
-                uint32_t* regular_iter = alt_regular_one_sample_idx_starts[write_aidx];
-                if (!new_phasepresent_ct) {
-                  for (; regular_iter != regular_stop; ++regular_iter) {
-                    const uint32_t sample_uidx = *regular_iter;
-                    SetBit(sample_uidx * 2, new_genovec);
-                  }
-                  if (pgv.phasepresent_ct) {
-                    uint32_t* invphase_stop = alt_invphase_one_sample_idx_starts[write_aidx + 1];
-                    for (uint32_t* invphase_iter = alt_invphase_one_sample_idx_starts[write_aidx]; invphase_iter != invphase_stop; ++invphase_iter) {
-                      const uint32_t sample_uidx = *invphase_iter;
-                      SetBit(sample_uidx * 2, new_genovec);
-                    }
-                  }
-                  if (cur_loaded_vrtypes) {
-                    cur_loaded_vrtypes[block_widx] = 0;
-                  }
-                } else {
-                  // need to write raw hphase
-                  const uint32_t het_ctdl = new_het_ct / kBitsPerWord;
-                  uintptr_t* shifted_part1 = &(loadbuf_iter[8 / kBytesPerWord]);
-                  uintptr_t* part1_end = &(shifted_part1[1 + het_ctdl]);
-                  uint32_t* invphase_iter = alt_invphase_one_sample_idx_starts[write_aidx];
-                  uint32_t* invphase_stop = alt_invphase_one_sample_idx_starts[write_aidx + 1];
-                  const uint32_t orig_regular_end = *regular_stop;
-                  const uint32_t orig_invphase_end = *invphase_stop;
-                  // sentinel value to simplify the next loop.
-                  *invphase_stop = UINT32_MAX;
-                  // must grab this before setting *regular_stop, in case
-                  // they overlap; and after setting *invphase_stop, in case
-                  // this list is empty
-                  uint32_t invphase_idx = *invphase_iter++;
-
-                  *regular_stop = UINT32_MAX;
-                  uint32_t regular_idx = *regular_iter++;
-                  uint32_t shifted_het_idx = 1;
-                  if (new_phasepresent_ct == new_het_ct) {
-                    loadbuf_iter[0] = new_het_ct;
-#ifndef __LP64__
-                    loadbuf_iter[1] = 0;
-#endif
-                    // shifted_part1 is phaseinfo
-                    shifted_part1[0] = 0;
-                    shifted_part1[het_ctdl] = 0;
-                    while (regular_idx != invphase_idx) {
-                      uintptr_t is_inverted = (invphase_idx < regular_idx);
-                      uint32_t sample_uidx;
-                      if (is_inverted) {
-                        sample_uidx = invphase_idx;
-                        invphase_idx = *invphase_iter++;
-                      } else {
-                        sample_uidx = regular_idx;
-                        regular_idx = *regular_iter++;
-                      }
-                      SetBit(sample_uidx * 2, new_genovec);
-                      AssignBit(shifted_het_idx, is_inverted ^ IsSet(pgv.phaseinfo, sample_uidx), shifted_part1);
-                      ++shifted_het_idx;
-                    }
-                    assert(shifted_het_idx == new_het_ct + 1);
-                    loadbuf_iter = part1_end;
-                  } else {
-#ifdef __LP64__
-                    loadbuf_iter[0] = new_het_ct | (S_CAST(uint64_t, new_phasepresent_ct) << 32);
-#else
-                    loadbuf_iter[0] = new_het_ct;
-                    loadbuf_iter[1] = new_phasepresent_ct;
-#endif
-                    // bugfix: the explicit-phasepresent flag was previously
-                    // set before this memset, so it was always cleared.
-                    memset(shifted_part1, 0, (1 + het_ctdl) * sizeof(intptr_t));
-                    shifted_part1[0] = 1;
-                    // shifted_part1 is phasepresent
-                    // part1_end is start of phaseinfo
-                    const uint32_t new_phasepresent_ctl = BitCtToWordCt(new_phasepresent_ct);
-                    part1_end[new_phasepresent_ctl - 1] = 0;
-                    uint32_t phasepresent_idx = 0;
-                    while (regular_idx != invphase_idx) {
-                      uintptr_t is_inverted = (invphase_idx < regular_idx);
-                      uint32_t sample_uidx;
-                      if (is_inverted) {
-                        sample_uidx = invphase_idx;
-                        invphase_idx = *invphase_iter++;
-                      } else {
-                        sample_uidx = regular_idx;
-                        regular_idx = *regular_iter++;
-                      }
-                      SetBit(sample_uidx * 2, new_genovec);
-                      if (IsSet(pgv.phasepresent, sample_uidx)) {
-                        SetBit(shifted_het_idx, shifted_part1);
-                        AssignBit(phasepresent_idx, is_inverted ^ IsSet(pgv.phaseinfo, sample_uidx), part1_end);
-                        ++phasepresent_idx;
-                      }
-                      ++shifted_het_idx;
-                    }
-                    assert(phasepresent_idx == new_phasepresent_ct);
-                    // bugfix: skip past phasepresent and phaseinfo, so the
-                    // next variant doesn't overwrite them.
-                    loadbuf_iter = &(part1_end[new_phasepresent_ctl]);
-                  }
-                  assert(regular_idx == UINT32_MAX);
-                  *regular_stop = orig_regular_end;
-                  *invphase_stop = orig_invphase_end;
-                  AlignWToVec(&loadbuf_iter);
-                  if (cur_loaded_vrtypes) {
-                    cur_loaded_vrtypes[block_widx] = 0x10;
-                  }
-                }
-                if (pgv.dosage_ct) {
-                  AppendSplitDosageRaw(pgv.dosage_present, split_alt1_dosages, pgv.multidosage_codes, pgv.multidosage_vals, raw_sample_ct, pgv.dosage_ct, write_aidx, split_md_nexts, split_md_ends, &loadbuf_iter);
-                  cur_loaded_vrtypes[block_widx] |= 0x20;
-                  if (pgv.dphase_ct) {
-                    AppendSplitDosageRaw(pgv.dphase_present, split_alt1_deltas, pgv.multidphase_codes, R_CAST(uint16_t*, pgv.multidphase_delta), raw_sample_ct, pgv.dphase_ct, write_aidx, split_mdp_nexts, split_mdp_ends, &loadbuf_iter);
-                    cur_loaded_vrtypes[block_widx] |= 0x80;
-                  }
-                }
+                MakeSplitAppendRaw(write_aidx, &main_split_state, &loadbuf_iter, cur_loaded_vrtypes? (&(cur_loaded_vrtypes[block_widx])) : nullptr);
               }
               if (split_stop != cur_read_allele_ct) {
                 break;
@@ -10658,7 +10857,9 @@ PglErr MakePgenRobust(const uintptr_t* sample_include, const uint32_t* new_sampl
             for (uint32_t seg_idx = 0; seg_idx != seg_ct; ++seg_idx) {
               cur_seg_starts[seg_idx] = &(cur_loadbuf[seg_idx * seg_size * load_variant_vec_ct * kWordsPerVec]);
             }
-            const uint32_t load_variant_ct = new_variant_idx_to_old? PopcountBitRange(variant_include, batch_uidx_min, batch_uidx_max + 1) : cur_batch_size;
+            // (with sorting or splitting, the block's input variants aren't
+            // just cur_batch_size consecutive variant_include ones)
+            const uint32_t load_variant_ct = (new_variant_idx_to_old || is_split)? PopcountBitRange(variant_include, batch_uidx_min, batch_uidx_max + 1) : cur_batch_size;
             pgfip->block_base = raw_blocks[parity];
             reterr = PgfiMultiread(variant_include, batch_uidx_min, batch_uidx_max + 1, load_variant_ct, pgfip);
             block_offsets[parity] = pgfip->block_offset;
@@ -10682,11 +10883,16 @@ PglErr MakePgenRobust(const uintptr_t* sample_include, const uint32_t* new_sampl
           reterr = S_CAST(PglErr, ctx.err_info);
           if (unlikely(reterr)) {
             if (worker_ct) {
-              // Replay the variants before the failing one first, since
-              // they could fail too, and the serial version reports the
-              // first error in variant order.
-              const uint32_t err_write_idx = ctx.err_info >> 32;
-              const PglErr replay_reterr = MakePgenRobustReplay(replay_emits, err_write_idx - replayed_variant_ct, &spgw);
+              // Replay the variants before the failing one's segment first,
+              // since they could fail too, and the serial version reports
+              // the first error in variant order.  (The failing segment's
+              // earlier variants may not have been recorded: a worker loads
+              // a whole segment's raw records before transforming any of
+              // them.  Every earlier segment was finished, though, since
+              // segments are claimed in order and an error in one of them
+              // would have been reported instead.)
+              const uint32_t err_block_idx = S_CAST(uint32_t, ctx.err_info >> 32) - replayed_variant_ct;
+              const PglErr replay_reterr = MakePgenRobustReplay(replay_emits, err_block_idx - (err_block_idx % ctx.seg_size), &spgw);
               if (replay_reterr) {
                 reterr = replay_reterr;
                 goto MakePgenRobust_ret_1;
@@ -12452,6 +12658,9 @@ PglErr MakePlink2NoVsort(const uintptr_t* sample_include, const PedigreeIdInfo* 
       ctx.spgwp = nullptr;
       ctx.emitters = nullptr;
       ctx.worker_pgrs = nullptr;
+      ctx.worker_split_states = nullptr;
+      ctx.split_aidxs[0] = nullptr;
+      ctx.split_aidxs[1] = nullptr;
       ctx.seg_size = kPglVblockSize;
       ctx.err_info = (~0LLU) << 32;
       SetThreadFuncAndData(MakePgenThread, &ctx, &tg);
