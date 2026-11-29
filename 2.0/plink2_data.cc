@@ -8732,7 +8732,9 @@ PglErr MakePgenRobust(const uintptr_t* sample_include, const uint32_t* new_sampl
         //     patch_10_vals (raw_sample_ct * 2 * sizeof(AlleleCode)), round up
         //       to word boundary
         const uintptr_t multiallelic_raw_vec_ct = WordCtToVecCt(2) + WordCtToVecCt(raw_sample_ctl + DivUp(raw_sample_ct * sizeof(AlleleCode), kBytesPerWord)) + WordCtToVecCt(raw_sample_ctl + DivUp(raw_sample_ct * 2 * sizeof(AlleleCode), kBytesPerWord));
-        load_variant_vec_ct += WordCtToVecCt(multiallelic_raw_vec_ct);
+        // bugfix: this was passed through WordCtToVecCt() again, undercounting
+        // dense multiallelic records
+        load_variant_vec_ct += multiallelic_raw_vec_ct;
       }
       if (read_phase_present || read_dosage_present) {
         loaded_vrtypes_needed = 1;
