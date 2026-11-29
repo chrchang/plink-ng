@@ -9078,7 +9078,10 @@ PglErr MakePgenRobust(const uintptr_t* sample_include, const uint32_t* new_sampl
                   genovec[widx] = Word11(genovec[widx]) * 3;
                 }
               }
-              const uint32_t split_stop = MINV(cur_batch_size + 1 - block_widx, cur_read_allele_ct);
+              // bugfix: this assumed write_aidx == 1, so a split resumed from
+              // the previous batch filled only part of this one when the rest
+              // didn't fit.
+              const uint32_t split_stop = MINV(write_aidx + cur_batch_size - block_widx, cur_read_allele_ct);
               for (; write_aidx != split_stop; ++write_aidx, ++block_widx) {
                 // 3. synthesize raw
                 //   (save to loaded_vrtypes if necessary)
