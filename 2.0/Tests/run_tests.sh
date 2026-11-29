@@ -658,6 +658,11 @@ cd TEST_MENDEL_CHRY_NOBS
 cd ..
 echo "TEST_MENDEL_CHRY_NOBS passed."
 
+cd TEST_SET_ME_MISSING_PHASE
+./run_tests.sh $d $2 $3 > TEST_SET_ME_MISSING_PHASE.log
+cd ..
+echo "TEST_SET_ME_MISSING_PHASE passed."
+
 cd TEST_BGEN13_SHORT_CHR_THREADS
 ./run_tests.sh $d $2 $3 > TEST_BGEN13_SHORT_CHR_THREADS.log
 cd ..
