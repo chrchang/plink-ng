@@ -5465,10 +5465,19 @@ typedef struct MergeReaderStruct {
   uint32_t locked_buf_row;
   // Parallel-mode worker readers don't touch locked_br; the main thread
   // preloads the current chunk's rows [locked_row_start, ...) into
-  // locked_rows (stride BitCtToWordCt(sample_ct) words).  nullptr otherwise.
+  // locked_rows (stride LockedRowStride(sample_ct) words).  nullptr
+  // otherwise.
   uintptr_t* locked_rows;
   uint32_t locked_row_start;
 } MergeReader;
+
+// Preloaded temporary-bitmap rows must stay vector-aligned, since locked_buf
+// is passed to vector-based bitarray functions (e.g. BitvecInvmask()).
+// bugfix (29 Nov 2026): this was BitCtToWordCt(sample_ct), which segfaulted
+// on x86 when that wasn't a multiple of the vector size.
+static inline uintptr_t LockedRowStride(uint32_t sample_ct) {
+  return BitCtToVecCt(sample_ct) * S_CAST(uintptr_t, kWordsPerVec);
+}
 
 // The kinds of STPgenWriter append calls MergePgenVariant() can make.
 ENUM_U31_DEF_START()
@@ -5643,7 +5652,7 @@ void ReadToWriteSampleBitarr(const uintptr_t* __restrict read_bitarr, const Merg
 // it's already there.
 PglErr LoadTmpBitmapRow(uint32_t read_variant_uidx, MergeReader* mrp) {
   if (mrp->locked_rows) {
-    mrp->locked_buf = &(mrp->locked_rows[(read_variant_uidx - mrp->locked_row_start) * S_CAST(uintptr_t, BitCtToWordCt(mrp->sample_ct))]);
+    mrp->locked_buf = &(mrp->locked_rows[(read_variant_uidx - mrp->locked_row_start) * LockedRowStride(mrp->sample_ct)]);
     return kPglRetSuccess;
   }
   if (mrp->locked_buf_row == read_variant_uidx) {
@@ -8386,7 +8395,7 @@ static BoolErr PmergeAllocChunkBufs(const MergeReader* mrs, const uint64_t* max_
         }
       }
       if (mrs[fileset_idx].locked_buf && max_row_cts[fileset_idx]) {
-        const uint64_t row_word_ct = S_CAST(uint64_t, max_row_cts[fileset_idx]) * BitCtToWordCt(mrs[fileset_idx].sample_ct);
+        const uint64_t row_word_ct = S_CAST(uint64_t, max_row_cts[fileset_idx]) * LockedRowStride(mrs[fileset_idx].sample_ct);
         if ((row_word_ct * sizeof(intptr_t) > bigstack_left()) || bigstack_alloc_w(row_word_ct, &chunkp->locked_row_bufs[fileset_idx])) {
           return 1;
         }
@@ -8538,7 +8547,7 @@ static PglErr PmergeLoadChunk(MergeReader* mrs, PgenFileInfo* pgfis, PmergeParal
     if (row_iter) {
       MergeReader* mrp = &(mrs[fileset_idx]);
       const uint32_t read_sample_ct = mrp->sample_ct;
-      const uint32_t read_sample_ctl = BitCtToWordCt(read_sample_ct);
+      const uintptr_t row_stride = LockedRowStride(read_sample_ct);
       PgrColSubsetIndex null_pcsi;
       PgrClearColSubsetIndex(nullptr, &null_pcsi);
       for (uint32_t uidx = uidx_min; uidx != uidx_end; ++uidx) {
@@ -8546,7 +8555,7 @@ static PglErr PmergeLoadChunk(MergeReader* mrs, PgenFileInfo* pgfis, PmergeParal
           MergeErrPrint(kMergeErrBitmap, kPglRetReadFail, 0);
           return kPglRetReadFail;
         }
-        row_iter = &(row_iter[read_sample_ctl]);
+        row_iter = &(row_iter[row_stride]);
       }
     }
   }
