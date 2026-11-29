@@ -149,7 +149,9 @@ void PgenEmitBiallelicGenovecDosage16(const uintptr_t* genovec, const uintptr_t*
   PgenEmit* emitp = emp->emit;
   emitp->kind = kPgenEmitBiallelicGenovecDosage16;
   emitp->pgv.genovec = PgenEmitCopyGenovec(genovec, emp);
-  emitp->pgv.dosage_present = PgenEmitCopyBits(dosage_present, emp);
+  // The writer ignores the dosage arrays when dosage_ct is zero; and they
+  // needn't fit in the arena then (e.g. late dosage erase).
+  emitp->pgv.dosage_present = dosage_ct? PgenEmitCopyBits(dosage_present, emp) : nullptr;
   emitp->pgv.dosage_main = S_CAST(uint16_t*, PgenEmitCopy(dosage_main, dosage_ct * sizeof(int16_t), emp));
   emitp->pgv.dosage_ct = dosage_ct;
 }
@@ -168,8 +170,9 @@ void PgenEmitBiallelicGenovecDphase16(const uintptr_t* genovec, const uintptr_t*
   emitp->pgv.genovec = PgenEmitCopyGenovec(genovec, emp);
   emitp->pgv.phasepresent = PgenEmitCopyBits(phasepresent, emp);
   emitp->pgv.phaseinfo = PgenEmitCopyBits(phaseinfo, emp);
-  emitp->pgv.dosage_present = PgenEmitCopyBits(dosage_present, emp);
-  emitp->pgv.dphase_present = PgenEmitCopyBits(dphase_present, emp);
+  // (as in PgenEmitBiallelicGenovecDosage16())
+  emitp->pgv.dosage_present = dosage_ct? PgenEmitCopyBits(dosage_present, emp) : nullptr;
+  emitp->pgv.dphase_present = dphase_ct? PgenEmitCopyBits(dphase_present, emp) : nullptr;
   emitp->pgv.dosage_main = S_CAST(uint16_t*, PgenEmitCopy(dosage_main, dosage_ct * sizeof(int16_t), emp));
   emitp->pgv.dphase_delta = S_CAST(int16_t*, PgenEmitCopy(dphase_delta, dphase_ct * sizeof(int16_t), emp));
   emitp->pgv.dosage_ct = dosage_ct;

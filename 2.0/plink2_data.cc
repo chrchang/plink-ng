@@ -8991,6 +8991,12 @@ static void MakeSplitAppendRaw(uint32_t write_aidx, MakeSplitState* ssp, uintptr
   *loadbuf_iterp = loadbuf_iter;
 }
 
+// Marks a MakePgenCtx.err_info error as a raw-record load failure (worker-
+// side raw loading), so that it's reported as such even when its code is
+// shared with a transformation error (kPglRetInconsistentInput from both
+// PgrGetRaw() and --flip-subset).
+CONSTI32(kMakePgenRawErrFlag, 0x40000000);
+
 typedef struct MakePgenCtxStruct {
   MakeCommon* mcp;
 
@@ -9265,7 +9271,7 @@ THREAD_FUNC_DECL MakePgenThread(void* raw_arg) {
           }
         }
         if (unlikely(raw_reterr)) {
-          new_err_info = (S_CAST(uint64_t, widx + variant_idx_offset) << 32) | S_CAST(uint32_t, raw_reterr);
+          new_err_info = (S_CAST(uint64_t, widx + variant_idx_offset) << 32) | kMakePgenRawErrFlag | S_CAST(uint32_t, raw_reterr);
           goto MakePgenThread_err;
         }
       }
@@ -9984,6 +9990,11 @@ void SplitNonrefFlags(const uintptr_t* old_nonref_flags, const uintptr_t* varian
   }
 }
 
+// Parallel MakePgenRobust() worker cap for jobs without per-sample work.
+// (M2 Pro measurements; on dosage data with 5k-20k samples, 12 threads were
+// 6-15% slower than 8.)
+CONSTI32(kMakePgenRobustLightMaxWorkerCt, 7);
+
 // Parallel MakePgenRobust() segment-size cap, in variants.
 CONSTI32(kMakePgenRobustMaxSegSize, 64);
 
@@ -10531,6 +10542,12 @@ PglErr MakePgenRobust(const uintptr_t* sample_include, const uint32_t* new_sampl
         }
       }
       uint32_t worker_ct = max_thread_ct - 1;
+      // Without per-sample work (subsetting, reordering, or splitting), the
+      // main thread's raw loading and serial encoding saturate at about
+      // this many workers, and more of them just slow it down.
+      if ((!subsetting_required) && (!new_sample_idx_to_old) && (!is_split) && (worker_ct > kMakePgenRobustLightMaxWorkerCt)) {
+        worker_ct = kMakePgenRobustLightMaxWorkerCt;
+      }
       if (worker_ct > write_variant_ct) {
         worker_ct = write_variant_ct;
       }
@@ -10891,7 +10908,8 @@ PglErr MakePgenRobust(const uintptr_t* sample_include, const uint32_t* new_sampl
             replay_emits = ctx.emits[1 - parity];
             replay_ct = prev_batch_size;
           }
-          reterr = S_CAST(PglErr, ctx.err_info);
+          const uint32_t err_low = S_CAST(uint32_t, ctx.err_info);
+          reterr = S_CAST(PglErr, err_low & (~kMakePgenRawErrFlag));
           if (unlikely(reterr)) {
             if (worker_ct) {
               // Replay the variants before the failing one's segment first,
@@ -10909,14 +10927,14 @@ PglErr MakePgenRobust(const uintptr_t* sample_include, const uint32_t* new_sampl
                 goto MakePgenRobust_ret_1;
               }
             }
-            if (reterr == kPglRetWriteFail) {
+            if (err_low & kMakePgenRawErrFlag) {
+              // PgrGetRaw() or split-load failure
+              PgenErrPrintNV(reterr, ctx.read_uidxs[1 - parity][S_CAST(uint32_t, ctx.err_info >> 32) - replayed_variant_ct]);
+            } else if (reterr == kPglRetWriteFail) {
               errno = ctx.write_errno;
             } else if (reterr == kPglRetInconsistentInput) {
               logputs("\n");
               logerrprintfww("Error: --flip-subset: Cannot flip (0-based) output variant #%u.\n", S_CAST(uint32_t, ctx.err_info >> 32));
-            } else if (worker_raw_load) {
-              // PgrGetRaw() failure
-              PgenErrPrintNV(reterr, ctx.read_uidxs[1 - parity][S_CAST(uint32_t, ctx.err_info >> 32) - replayed_variant_ct]);
             }
             goto MakePgenRobust_ret_1;
           }
@@ -12294,6 +12312,16 @@ PglErr MakePlink2NoVsort(const uintptr_t* sample_include, const PedigreeIdInfo* 
         goto MakePlink2NoVsort_ret_1;
       }
       write_gflags &= ~kfPgenGlobalMultiallelicHardcallFound;
+      // With 3+ threads, MakePgenRobust() is faster (often 2-3x) unless the
+      // output is hardcall-only, there are enough variants for at least 3
+      // vblock threads, and the samples aren't reordered.  (Phase/dosage
+      // tracks are pre-encoded in parallel there, and the writer's
+      // per-thread buffers limit the thread count here; with fewer vblocks,
+      // so do they.)  The output is the same either way.
+      // (MakePgenRobust() doesn't support trim-alts yet.)
+      if ((max_thread_ct > 2) && (!trim_alts) && ((write_gflags & (kfPgenGlobalHardcallPhasePresent | kfPgenGlobalDosagePresent | kfPgenGlobalDosagePhasePresent)) || (variant_ct < 3 * kPglVblockSize) || new_sample_idx_to_old)) {
+        goto MakePlink2NoVsort_fallback;
+      }
       uintptr_t alloc_base_cacheline_ct;
       uint64_t mpgw_per_thread_cacheline_ct;
       uint32_t vrec_len_byte_ct;
