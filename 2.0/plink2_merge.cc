@@ -5613,7 +5613,33 @@ typedef struct MergeWriterStruct {
 
   MergeMode merge_mode;
   uint32_t vrtype_mask;
+  // Set when the inputs' sample spans are pairwise disjoint and none is a
+  // temporary fileset.  Then, when a variant's records come from distinct
+  // filesets, no record's samples can be locked or clobbered by another
+  // record, so MergePgenVariant() can skip the per-record unlocked-set
+  // upkeep.
+  uint32_t disjoint_spans;
+
+  // Gather path (see MergeGatherBiallelic()); gather_idx is nullptr when it's
+  // disabled.  gather_buf holds one slot per input fileset, followed by an
+  // all-zero word and an all-missing word.  gather_idx[] (one entry per
+  // write sample, padded to a whole number of words) is each write sample's
+  // nyp index in gather_buf.  Only gather_buf is per-context.
+  const uint32_t* gather_idx;
+  const uint32_t* gather_slot_offsets;
+  uintptr_t* gather_buf;
+  uint32_t gather_word_ct;
+  uint32_t gather_fileset_ct;
 } MergeWriter;
+
+// MergeGatherBiallelic() is enabled when the number of (fileset, write
+// genovec word) pairs where the fileset's span hits the word is at least
+// kPmergeGatherMinFragX2 / 2 times the write genovec word count.  (Below
+// that, the spans are mostly contiguous, and per-record expansion is cheap.)
+#ifndef PMERGE_GATHER_MIN_FRAG_X2
+#  define PMERGE_GATHER_MIN_FRAG_X2 3
+#endif
+CONSTI32(kPmergeGatherMinFragX2, PMERGE_GATHER_MIN_FRAG_X2);
 
 // PgrGetMDp() loads everything in the record; drop the parts
 // --merge-ignore-phase/--merge-ignore-dosage exclude.
@@ -6468,6 +6494,71 @@ static inline void FillMergeRecRefs(SamePosPvarRecord* const* records, uintptr_t
   }
 }
 
+// target[] = the nyps of src[] at idx[], kBitsPerWordD2 per target word.
+static void GatherNyps(const uintptr_t* __restrict src, const uint32_t* __restrict idx, uint32_t target_word_ct, uintptr_t* __restrict target) {
+  for (uint32_t widx = 0; widx != target_word_ct; ++widx) {
+    const uint32_t* idx_iter = &(idx[widx * kBitsPerWordD2]);
+    uintptr_t write_word = 0;
+    for (uint32_t uii = 0; uii != kBitsPerWordD2; ++uii) {
+      const uint32_t src_idx = idx_iter[uii];
+      write_word |= ((src[src_idx / kBitsPerWordD2] >> (2 * (src_idx % kBitsPerWordD2))) & 3) << (2 * uii);
+    }
+    target[widx] = write_word;
+  }
+}
+
+// Merges a biallelic hardcall-only variant whose records come from distinct
+// filesets with pairwise disjoint sample spans: each write sample takes its
+// one source's genotype, or missing.  Each record is decoded into its
+// fileset's gather_buf slot, and the output genovec is gathered in a single
+// pass; this is much cheaper than per-record expansion when the spans are
+// fragmented.  Sets *handled_ptr to 0, without doing anything else, when an
+// allele remap isn't identity/swap.
+static PglErr MergeGatherBiallelic(const MergeRecRef* recs, const AlleleCode* master_allele_remap, uintptr_t merge_rec_ct, uint32_t allele_remap_stride, MergeReader** mrp_arr, MergeWriter* mwp, uint32_t* handled_ptr) {
+  for (uintptr_t rec_idx = 0; rec_idx != merge_rec_ct; ++rec_idx) {
+    const AlleleCode* cur_allele_remap = &(master_allele_remap[rec_idx * allele_remap_stride]);
+    if ((cur_allele_remap[0] + cur_allele_remap[1] != 1) || (cur_allele_remap[0] > 1)) {
+      *handled_ptr = 0;
+      return kPglRetSuccess;
+    }
+  }
+  *handled_ptr = 1;
+  uintptr_t* gather_buf = mwp->gather_buf;
+  const uint32_t* gather_slot_offsets = mwp->gather_slot_offsets;
+  const uint32_t fileset_ct = mwp->gather_fileset_ct;
+  uint32_t next_file_idx = 0;
+  for (uintptr_t rec_idx = 0; rec_idx != merge_rec_ct; ++rec_idx) {
+    const uint32_t file_idx = recs[rec_idx].secondary_key >> 32;
+    // Filesets without a record: all missing.
+    for (; next_file_idx != file_idx; ++next_file_idx) {
+      SetAllWArr(NypCtToWordCt(mrp_arr[next_file_idx]->sample_ct), &(gather_buf[gather_slot_offsets[next_file_idx]]));
+    }
+    next_file_idx = file_idx + 1;
+    MergeReader* cur_mrp = mrp_arr[file_idx];
+    const uint32_t read_sample_ct = cur_mrp->sample_ct;
+    const uint32_t read_variant_uidx = S_CAST(uint32_t, recs[rec_idx].secondary_key);
+    uintptr_t* slot = &(gather_buf[gather_slot_offsets[file_idx]]);
+    const PglErr reterr = PgrGet(cur_mrp->sample_include, cur_mrp->pssi, read_sample_ct, read_variant_uidx, &(cur_mrp->pgr), slot);
+    if (unlikely(reterr)) {
+      MergeErr(kMergeErrPgen, reterr, read_variant_uidx, mwp);
+      return reterr;
+    }
+    if (master_allele_remap[rec_idx * allele_remap_stride]) {
+      GenovecInvertUnsafe(read_sample_ct, slot);
+    }
+  }
+  for (; next_file_idx != fileset_ct; ++next_file_idx) {
+    SetAllWArr(NypCtToWordCt(mrp_arr[next_file_idx]->sample_ct), &(gather_buf[gather_slot_offsets[next_file_idx]]));
+  }
+  const uint32_t write_sample_ct = mwp->write_sample_ct;
+  GatherNyps(gather_buf, mwp->gather_idx, NypCtToWordCt(write_sample_ct), mwp->genovec);
+  if (mwp->write_locked) {
+    // nm-match/nm-first: nothing can conflict.
+    ZeroWArr(BitCtToWordCt(write_sample_ct), mwp->write_locked);
+  }
+  return MergeEmitBiallelicGenovec(mwp->genovec, mwp);
+}
+
 PglErr MergePgenVariant(const MergeRecRef* recs, const AlleleCode* master_allele_remap, uintptr_t merge_rec_ct, uint32_t write_allele_ct, uint32_t allele_remap_stride, MergeReader** mrp_arr, MergeWriter* mwp) {
   PglErr reterr = kPglRetSuccess;
   {
@@ -6486,6 +6577,10 @@ PglErr MergePgenVariant(const MergeRecRef* recs, const AlleleCode* master_allele
     // (These are the only possibilities when merge_rec_ct == 1.)
     uint32_t simple_first_allele_remap = 1;
     const uint32_t vrtype_mask = mwp->vrtype_mask;
+    // MergeWriter.disjoint_spans and the gather path also require the records
+    // to come from distinct filesets, since a fileset can contribute several
+    // records with the same ID.  (They're sorted by fileset.)
+    uint32_t distinct_filesets = 1;
     if (merge_rec_ct > 1) {
       const uint32_t read_allele_ct = recs[0].allele_ct;
       for (uint32_t allele_idx = 0; allele_idx != read_allele_ct; ++allele_idx) {
@@ -6507,8 +6602,13 @@ PglErr MergePgenVariant(const MergeRecRef* recs, const AlleleCode* master_allele
         }
       }
       uint32_t vrtype_or = 0;
+      uint32_t prev_file_idx_p1 = 0;
       for (uintptr_t rec_idx = 0; rec_idx != merge_rec_ct; ++rec_idx) {
         const uint32_t file_idx = recs[rec_idx].secondary_key >> 32;
+        if (file_idx < prev_file_idx_p1) {
+          distinct_filesets = 0;
+        }
+        prev_file_idx_p1 = file_idx + 1;
         // bugfix: this was reading recs[0]'s variant index out of
         // record rec_idx's file, so phase/dosage presence could be misdetected
         // as soon as the records didn't happen to share a variant index.
@@ -6522,7 +6622,15 @@ PglErr MergePgenVariant(const MergeRecRef* recs, const AlleleCode* master_allele
       dosage_exists = !!(vrtype_or & 0x60);
       dphase_exists = (vrtype_or / 0x80) & 1;
       assert((!dphase_exists) || dosage_exists);
+      if (distinct_filesets && mwp->gather_idx && (write_allele_ct == 2) && (!hphase_exists) && (!dosage_exists) && ((!mwp->write_locked) || (mwp->merge_mode != kMergeModeFirst))) {
+        uint32_t handled;
+        reterr = MergeGatherBiallelic(recs, master_allele_remap, merge_rec_ct, allele_remap_stride, mrp_arr, mwp, &handled);
+        if (handled) {
+          goto MergePgenVariant_ret_1;
+        }
+      }
     }
+    const uint32_t disjoint_spans = distinct_filesets && mwp->disjoint_spans;
     const MergeMode merge_mode = mwp->merge_mode;
     uintptr_t* write_locked = mwp->write_locked;
     if (simple_first_allele_remap) {
@@ -7029,9 +7137,18 @@ PglErr MergePgenVariant(const MergeRecRef* recs, const AlleleCode* master_allele
       // here; we'll only get here on a large merge of single-sample filesets
       // when the user has specified --merge-mode nm-first.
       const uint32_t read_sample_ct = cur_mrp->sample_ct;
-      uintptr_t* unlocked_sample_span = mwp->unlocked_sample_span;
-      BitvecAndCopy(sample_span, unlocked_set, write_sample_ctl, unlocked_sample_span);
-      uint32_t unlocked_sample_ct = PopcountWords(unlocked_sample_span, write_sample_ctl);
+      uintptr_t* unlocked_sample_span;
+      uint32_t unlocked_sample_ct;
+      if (disjoint_spans) {
+        // Every sample in this span is still unlocked (and, under nm-match,
+        // still missing).
+        unlocked_sample_span = sample_span;
+        unlocked_sample_ct = read_sample_ct;
+      } else {
+        unlocked_sample_span = mwp->unlocked_sample_span;
+        BitvecAndCopy(sample_span, unlocked_set, write_sample_ctl, unlocked_sample_span);
+        unlocked_sample_ct = PopcountWords(unlocked_sample_span, write_sample_ctl);
+      }
       if (!unlocked_sample_ct) {
         // No point in loading this entry, all genotypes for these samples are
         // already locked.
@@ -7177,9 +7294,11 @@ PglErr MergePgenVariant(const MergeRecRef* recs, const AlleleCode* master_allele
           }
         }
         cur_allele_remap = nullptr;
-        clobber_sample_span = mwp->clobber_sample_span;
-        BitvecAndCopy(unlocked_missing_set, sample_span, write_sample_ctl, clobber_sample_span);
-        clobber_sample_ct = PopcountWords(clobber_sample_span, write_sample_ctl);
+        if (!disjoint_spans) {
+          clobber_sample_span = mwp->clobber_sample_span;
+          BitvecAndCopy(unlocked_missing_set, sample_span, write_sample_ctl, clobber_sample_span);
+          clobber_sample_ct = PopcountWords(clobber_sample_span, write_sample_ctl);
+        }
       }
       if ((merge_mode == kMergeModeNmMatch) && (clobber_sample_ct != read_sample_ct)) {
         // Need to scan some samples for conflicts (clearing unlocked_set bit
@@ -7558,7 +7677,9 @@ PglErr MergePgenVariant(const MergeRecRef* recs, const AlleleCode* master_allele
           }
         }
       }
-      if (clobber_sample_ct && ((rec_idx + 1 != merge_rec_ct) || (write_locked && (merge_mode == kMergeModeFirst)))) {
+      // (With disjoint spans, only 'first' mode's unlocked_set is ever read
+      // again, by the write_locked computation below.)
+      if (clobber_sample_ct && (((rec_idx + 1 != merge_rec_ct) && ((!disjoint_spans) || (merge_mode == kMergeModeFirst))) || (write_locked && (merge_mode == kMergeModeFirst)))) {
         // Update unlocked_set for modes 'first'/'nm-first', or
         // unlocked_missing_set for mode 'nm-match'.
         //   'first': clear all bits intersecting clobber_sample_span.
@@ -8285,6 +8406,28 @@ static void PmergePlanChunks(const GlobalPvarRecordAsorter* sort_entries, SamePo
 // Initial chunk size, per worker thread.
 CONSTI32(kPmergeMaxSegSize, 64);
 
+// Points mwp at the shared gather table (nullptr if the gather path is
+// disabled), and allocates its gather_buf.
+static BoolErr MergeWriterInitGather(const uint32_t* gather_idx, const uint32_t* gather_slot_offsets, uint32_t gather_word_ct, uint32_t fileset_ct, MergeWriter* mwp) {
+  mwp->gather_idx = gather_idx;
+  mwp->gather_slot_offsets = gather_slot_offsets;
+  mwp->gather_buf = nullptr;
+  mwp->gather_word_ct = gather_word_ct;
+  mwp->gather_fileset_ct = fileset_ct;
+  if (!gather_idx) {
+    return 0;
+  }
+  if (unlikely(bigstack_alloc_w(gather_word_ct, &mwp->gather_buf))) {
+    return 1;
+  }
+  // The all-zero and all-missing words follow the last slot; the rest of the
+  // tail is never read.
+  const uint32_t slots_end = gather_slot_offsets[fileset_ct];
+  mwp->gather_buf[slots_end] = 0;
+  mwp->gather_buf[slots_end + 1] = ~k0LU;
+  return 0;
+}
+
 // Allocates ctx_ct worker contexts: MergeWriter scratch buffers, and
 // fileset_ct (not yet initialized) MergeReaders each.
 static BoolErr PmergeAllocWorkerCtxs(const MergeWriter* main_mwp, uint32_t ctx_ct, uint32_t fileset_ct, uint32_t sample_ct, uint32_t max_read_sample_ct, uint32_t write_max_allele_ct, PgenGlobalFlags read_gflags, uint32_t vrtype_8bit_needed, PmergeFlags pmerge_flags, uint32_t is_tmp_src, uint32_t write_locked_needed, PmergeParallel* ppp) {
@@ -8315,6 +8458,10 @@ static BoolErr PmergeAllocWorkerCtxs(const MergeWriter* main_mwp, uint32_t ctx_c
       return 1;
     }
     mwp->write_sample_ct = main_mwp->write_sample_ct;
+    mwp->disjoint_spans = main_mwp->disjoint_spans;
+    if (unlikely(MergeWriterInitGather(main_mwp->gather_idx, main_mwp->gather_slot_offsets, main_mwp->gather_word_ct, main_mwp->gather_fileset_ct, mwp))) {
+      return 1;
+    }
     mwp->emit = nullptr;
     mwp->aux_pwcp = nullptr;
     const PgenGlobalFlags phase_dosage_gflags = GET_PRIVATE(main_mwp->spgw, pwc).phase_dosage_gflags;
@@ -9081,6 +9228,12 @@ PglErr PmergeConcat(const PmergeInfo* pmip, const SampleIdInfo* siip, const ChrI
       }
     }
     mw.merge_mode = pmip->merge_mode;
+    mw.disjoint_spans = 0;
+    mw.gather_idx = nullptr;
+    mw.gather_slot_offsets = nullptr;
+    mw.gather_buf = nullptr;
+    mw.gather_word_ct = 0;
+    mw.gather_fileset_ct = 0;
     mw.write_locked = nullptr;
     mw.tmp_read_mask = nullptr;
     mw.tmp_write_mask = nullptr;
@@ -9997,6 +10150,24 @@ PglErr PmergePassSingle(const PmergeInfo* pmip, const SampleIdInfo* siip, const 
         BigstackReset(write_cumulative_popcounts);
       }
     }
+    uint32_t disjoint_spans = 0;
+    if (fileset_ct > 1) {
+      uintptr_t* span_union;
+      if (unlikely(bigstack_calloc_w(sample_ctl, &span_union))) {
+        goto PmergePassSingle_ret_NOMEM;
+      }
+      disjoint_spans = 1;
+      for (uintptr_t fileset_idx = 0; fileset_idx != fileset_ct; ++fileset_idx) {
+        const uintptr_t* cur_span = mrs[fileset_idx].sample_span;
+        if (!PopcountWordsIntersect(cur_span, span_union, sample_ctl)) {
+          BitvecOr(cur_span, sample_ctl, span_union);
+        } else {
+          disjoint_spans = 0;
+          break;
+        }
+      }
+      BigstackReset(span_union);
+    }
     for (uintptr_t fileset_idx = 0; fileset_idx != fileset_ct; ++fileset_idx) {
       MergeReader* mrp = &(mrs[fileset_idx]);
       if (mrp->sample_idx_increasing && (mrp->sample_ct == write_sample_ct)) {
@@ -10290,6 +10461,66 @@ PglErr PmergePassSingle(const PmergeInfo* pmip, const SampleIdInfo* siip, const 
     mw.emit_arena_end = nullptr;
     if (unlikely(MergeWriterAllocScratch(sample_ct, max_read_sample_ct, write_max_allele_ct, read_gflags, vrtype_8bit_needed, pmerge_flags, pmip->merge_mode, is_tmp_src, &mw))) {
       goto PmergePassSingle_ret_NOMEM;
+    }
+    // The per-record path's shortcut doesn't handle temporary-fileset lock
+    // masks.  The gather path ignores them, which is only correct when they
+    // don't need to be propagated: a temporary input's locked-missing and
+    // uncovered samples are missing in the input, and with disjoint spans no
+    // other record can fill them in.
+    mw.disjoint_spans = disjoint_spans && (!is_tmp_src);
+    {
+      uint32_t* gather_idx = nullptr;
+      uint32_t* gather_slot_offsets = nullptr;
+      uint32_t gather_word_ct = 0;
+      const uint32_t write_sample_ctl2 = NypCtToWordCt(write_sample_ct);
+      if (disjoint_spans && ((!is_tmp_src) || (!tmp_dst))) {
+        // Use the gather path when the spans are fragmented enough that
+        // per-record expansion would visit many (record, write word) pairs.
+        uintptr_t nonempty_pair_ct = 0;
+        for (uintptr_t fileset_idx = 0; fileset_idx != fileset_ct; ++fileset_idx) {
+          const Halfword* span_alias = DowncastKWToHW(mrs[fileset_idx].sample_span);
+          for (uint32_t hwidx = 0; hwidx != write_sample_ctl2; ++hwidx) {
+            nonempty_pair_ct += (span_alias[hwidx] != 0);
+          }
+        }
+        if (nonempty_pair_ct * 2 >= kPmergeGatherMinFragX2 * S_CAST(uintptr_t, write_sample_ctl2)) {
+          if (unlikely(bigstack_alloc_u32(fileset_ct + 1, &gather_slot_offsets))) {
+            goto PmergePassSingle_ret_NOMEM;
+          }
+          uintptr_t slot_offset = 0;
+          for (uintptr_t fileset_idx = 0; fileset_idx != fileset_ct; ++fileset_idx) {
+            gather_slot_offsets[fileset_idx] = slot_offset;
+            slot_offset += RoundUpPow2(NypCtToWordCt(mrs[fileset_idx].sample_ct), kWordsPerVec);
+          }
+          gather_slot_offsets[fileset_ct] = slot_offset;
+          gather_word_ct = RoundUpPow2(slot_offset + 2, kWordsPerVec);
+          if (unlikely(bigstack_alloc_u32(write_sample_ctl2 * kBitsPerWordD2, &gather_idx))) {
+            goto PmergePassSingle_ret_NOMEM;
+          }
+          // Uncovered samples are missing; the padding past write_sample_ct
+          // must be zero.
+          const uint32_t zero_nyp_idx = slot_offset * kBitsPerWordD2;
+          const uint32_t missing_nyp_idx = zero_nyp_idx + kBitsPerWordD2;
+          for (uint32_t write_sample_idx = 0; write_sample_idx != write_sample_ct; ++write_sample_idx) {
+            gather_idx[write_sample_idx] = missing_nyp_idx;
+          }
+          for (uint32_t write_sample_idx = write_sample_ct; write_sample_idx != write_sample_ctl2 * kBitsPerWordD2; ++write_sample_idx) {
+            gather_idx[write_sample_idx] = zero_nyp_idx;
+          }
+          for (uintptr_t fileset_idx = 0; fileset_idx != fileset_ct; ++fileset_idx) {
+            const MergeReader* mrp = &(mrs[fileset_idx]);
+            const uint32_t* old_sample_idx_to_new = mrp->old_sample_idx_to_new;
+            const uint32_t slot_nyp_idx = gather_slot_offsets[fileset_idx] * kBitsPerWordD2;
+            const uint32_t cur_sample_ct = mrp->sample_ct;
+            for (uint32_t read_sample_idx = 0; read_sample_idx != cur_sample_ct; ++read_sample_idx) {
+              gather_idx[old_sample_idx_to_new[read_sample_idx]] = slot_nyp_idx + read_sample_idx;
+            }
+          }
+        }
+      }
+      if (unlikely(MergeWriterInitGather(gather_idx, gather_slot_offsets, gather_word_ct, fileset_ct, &mw))) {
+        goto PmergePassSingle_ret_NOMEM;
+      }
     }
     if (tmp_dst) {
       uintptr_t bw_alloc_cacheline_ct;

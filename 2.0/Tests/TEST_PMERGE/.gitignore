@@ -17,3 +17,8 @@
 !expected_qfi_nmfirst.pvarbody
 !expected_qfi_nmmatch.pvarbody
 !check_merge.py
+!pmdisj_a.vcf
+!pmdisj_b.vcf
+!pmdisj_expected_nm-match.vcfbody
+!pmdisj_expected_nm-first.vcfbody
+!pmdisj_expected_first.vcfbody
