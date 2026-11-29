@@ -8226,9 +8226,13 @@ THREAD_FUNC_DECL MakePgenThread(void* raw_arg) {
           }
         }
         if (at_least_one_geno_erased) {
-          if (is_hphase) {
-            BitvecInvmask(erase_map, sample_ctl, write_phasepresent);
-            is_hphase = !AllWordsAreZero(write_phasepresent, sample_ctl);
+          // bugfix: when cur_write_phasepresent is null (every het phased),
+          // write_phasepresent holds a previous variant's contents; this
+          // could drop the variant's phase.  (Nothing needs to change in
+          // that case, since the erased genotypes are no longer hets.)
+          if (is_hphase && cur_write_phasepresent) {
+            BitvecInvmask(erase_map, sample_ctl, cur_write_phasepresent);
+            is_hphase = !AllWordsAreZero(cur_write_phasepresent, sample_ctl);
           }
           EraseDosages(erase_map, &write_dosage_ct, write_dosagepresent, write_dosagevals);
           EraseDphases(erase_map, &write_dphase_ct, write_dphasepresent, write_dphasedeltas);
