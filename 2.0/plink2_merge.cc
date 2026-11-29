@@ -5507,6 +5507,11 @@ typedef struct MergeWriterStruct {
   // --merge-mode nm-match comparison copies.  The rest is
   // MergeRemapDosages() scratch space.
   uint32_t md_stride;
+  // Per-variant row width: write_allele_ct - 2 for the variant being merged
+  // if md_stride is nonzero and it's multiallelic, 0 otherwise.  Only the
+  // first md_width entries of each row are meaningful (later entries may be
+  // stale), and nothing touches the rows when it's 0.
+  uint32_t md_width;
   uint16_t* md_rows;
   int16_t* mdp_rows;
   uint16_t* r_md_rows;
@@ -5843,8 +5848,8 @@ BoolErr MergeRemapDosages(const AlleleCode* remap, uint32_t sample_ct, uint32_t 
 // For each sample of pgvp (already in the merged allele space) with a
 // dosage, whose write index (sample_idx_to_new[], or the sample index itself
 // if that's nullptr) is in update_mask (nullptr: no restriction), overwrites
-// its rows in md_rows (and mdp_rows, if non-null).
-void MdUpdateRows(const PgenVariant* pgvp, const uint32_t* sample_idx_to_new, const uintptr_t* update_mask, uint32_t stride, uint16_t* md_rows, int16_t* mdp_rows) {
+// the first width entries of its rows in md_rows (and mdp_rows, if non-null).
+void MdUpdateRows(const PgenVariant* pgvp, const uint32_t* sample_idx_to_new, const uintptr_t* update_mask, uint32_t stride, uint32_t width, uint16_t* md_rows, int16_t* mdp_rows) {
   const uint32_t dosage_ct = pgvp->dosage_ct;
   if (!dosage_ct) {
     return;
@@ -5868,7 +5873,10 @@ void MdUpdateRows(const PgenVariant* pgvp, const uint32_t* sample_idx_to_new, co
     const uint32_t do_update = (!update_mask) || IsSet(update_mask, write_idx);
     uint16_t* md_row = &(md_rows[write_idx * S_CAST(uintptr_t, stride)]);
     if (do_update) {
-      ZeroU16Arr(stride, md_row);
+      // width is tiny, so this beats a memset() call.
+      for (uint32_t uii = 0; uii != width; ++uii) {
+        md_row[uii] = 0;
+      }
     }
     if (md_sample_ct && IsSet(md_present, sample_idx)) {
       const uint32_t cur_ct = *md_cts_iter++;
@@ -5883,7 +5891,9 @@ void MdUpdateRows(const PgenVariant* pgvp, const uint32_t* sample_idx_to_new, co
     if (mdp_rows) {
       int16_t* mdp_row = &(mdp_rows[write_idx * S_CAST(uintptr_t, stride)]);
       if (do_update) {
-        ZeroI16Arr(stride, mdp_row);
+        for (uint32_t uii = 0; uii != width; ++uii) {
+          mdp_row[uii] = 0;
+        }
       }
       if (mdp_sample_ct && IsSet(mdp_present, sample_idx)) {
         const uint32_t cur_ct = *mdp_cts_iter++;
@@ -5899,15 +5909,16 @@ void MdUpdateRows(const PgenVariant* pgvp, const uint32_t* sample_idx_to_new, co
   }
 }
 
-// Copies the rows of the samples in update_mask & src_present.
-void MdCopyRows(const uintptr_t* update_mask, const uintptr_t* src_present, const uint16_t* src_md_rows, const int16_t* src_mdp_rows, uint32_t write_sample_ctl, uint32_t stride, uint16_t* md_rows, int16_t* mdp_rows) {
+// Copies the first width entries of the rows of the samples in update_mask &
+// src_present.
+void MdCopyRows(const uintptr_t* update_mask, const uintptr_t* src_present, const uint16_t* src_md_rows, const int16_t* src_mdp_rows, uint32_t write_sample_ctl, uint32_t stride, uint32_t width, uint16_t* md_rows, int16_t* mdp_rows) {
   for (uint32_t widx = 0; widx != write_sample_ctl; ++widx) {
     uintptr_t cur_bits = update_mask[widx] & src_present[widx];
     while (cur_bits) {
       const uintptr_t sample_idx = widx * kBitsPerWord + ctzw(cur_bits);
-      memcpy(&(md_rows[sample_idx * stride]), &(src_md_rows[sample_idx * stride]), stride * sizeof(int16_t));
+      memcpy(&(md_rows[sample_idx * stride]), &(src_md_rows[sample_idx * stride]), width * sizeof(int16_t));
       if (mdp_rows) {
-        memcpy(&(mdp_rows[sample_idx * stride]), &(src_mdp_rows[sample_idx * stride]), stride * sizeof(int16_t));
+        memcpy(&(mdp_rows[sample_idx * stride]), &(src_mdp_rows[sample_idx * stride]), width * sizeof(int16_t));
       }
       cur_bits &= cur_bits - 1;
     }
@@ -5919,15 +5930,15 @@ void MdCopyRows(const uintptr_t* update_mask, const uintptr_t* src_present, cons
 // dosage-phase rows among samples with a dosage-phase value in both
 // (r_dphase_present is nullptr when the new record has none or dosage-phase
 // values aren't tracked; it's non-null only if dphase_present is).
-void MdCompareRows(const uintptr_t* r_dosage_present, const uintptr_t* dosage_present, const uintptr_t* r_dphase_present, const uintptr_t* dphase_present, const uint16_t* r_md_rows, const uint16_t* md_rows, const int16_t* r_mdp_rows, const int16_t* mdp_rows, uint32_t write_sample_ctl, uint32_t stride, uintptr_t* compare_mask) {
+void MdCompareRows(const uintptr_t* r_dosage_present, const uintptr_t* dosage_present, const uintptr_t* r_dphase_present, const uintptr_t* dphase_present, const uint16_t* r_md_rows, const uint16_t* md_rows, const int16_t* r_mdp_rows, const int16_t* mdp_rows, uint32_t write_sample_ctl, uint32_t stride, uint32_t width, uintptr_t* compare_mask) {
   for (uint32_t widx = 0; widx != write_sample_ctl; ++widx) {
     uintptr_t cur_bits = compare_mask[widx] & r_dosage_present[widx] & dosage_present[widx];
     while (cur_bits) {
       const uintptr_t lowbit = cur_bits & (-cur_bits);
       const uintptr_t sample_idx = widx * kBitsPerWord + ctzw(cur_bits);
-      uint32_t mismatch = !memequal(&(r_md_rows[sample_idx * stride]), &(md_rows[sample_idx * stride]), stride * sizeof(int16_t));
+      uint32_t mismatch = !memequal(&(r_md_rows[sample_idx * stride]), &(md_rows[sample_idx * stride]), width * sizeof(int16_t));
       if ((!mismatch) && r_dphase_present && (r_dphase_present[widx] & dphase_present[widx] & lowbit)) {
-        mismatch = !memequal(&(r_mdp_rows[sample_idx * stride]), &(mdp_rows[sample_idx * stride]), stride * sizeof(int16_t));
+        mismatch = !memequal(&(r_mdp_rows[sample_idx * stride]), &(mdp_rows[sample_idx * stride]), width * sizeof(int16_t));
       }
       if (mismatch) {
         compare_mask[widx] &= ~lowbit;
@@ -5937,9 +5948,9 @@ void MdCompareRows(const uintptr_t* r_dosage_present, const uintptr_t* dosage_pr
   }
 }
 
-// Collapses the rows of the samples in dosage_present (and dphase_present,
-// if non-null) to rare-alt lists in pgvp.
-void MdRowsToSparse(const uintptr_t* dosage_present, const uintptr_t* dphase_present, const uint16_t* md_rows, const int16_t* mdp_rows, uint32_t write_sample_ct, uint32_t stride, PgenVariant* pgvp) {
+// Collapses the first width entries of the rows of the samples in
+// dosage_present (and dphase_present, if non-null) to rare-alt lists in pgvp.
+void MdRowsToSparse(const uintptr_t* dosage_present, const uintptr_t* dphase_present, const uint16_t* md_rows, const int16_t* mdp_rows, uint32_t write_sample_ct, uint32_t stride, uint32_t width, PgenVariant* pgvp) {
   const uint32_t write_sample_ctl = BitCtToWordCt(write_sample_ct);
   ZeroWArr(write_sample_ctl, pgvp->multidosage_present);
   uint32_t md_sample_ct = 0;
@@ -5950,7 +5961,7 @@ void MdRowsToSparse(const uintptr_t* dosage_present, const uintptr_t* dphase_pre
       const uintptr_t sample_idx = widx * kBitsPerWord + ctzw(cur_bits);
       const uint16_t* md_row = &(md_rows[sample_idx * stride]);
       uint32_t cur_ct = 0;
-      for (uint32_t uii = 0; uii != stride; ++uii) {
+      for (uint32_t uii = 0; uii != width; ++uii) {
         if (md_row[uii]) {
           pgvp->multidosage_codes[md_entry_idx] = uii + 2;
           pgvp->multidosage_vals[md_entry_idx] = md_row[uii];
@@ -5979,7 +5990,7 @@ void MdRowsToSparse(const uintptr_t* dosage_present, const uintptr_t* dphase_pre
       const uintptr_t sample_idx = widx * kBitsPerWord + ctzw(cur_bits);
       const int16_t* mdp_row = &(mdp_rows[sample_idx * stride]);
       uint32_t cur_ct = 0;
-      for (uint32_t uii = 0; uii != stride; ++uii) {
+      for (uint32_t uii = 0; uii != width; ++uii) {
         if (mdp_row[uii]) {
           pgvp->multidphase_codes[mdp_entry_idx] = uii + 2;
           pgvp->multidphase_delta[mdp_entry_idx] = mdp_row[uii];
@@ -6054,7 +6065,7 @@ void MdCopySubset(const PgenVariant* src, const uintptr_t* subset, uint32_t subs
 PglErr MergeWriteMultiallelicDosage(const uintptr_t* genovec, uint32_t patch_01_ct, uint32_t patch_10_ct, uint32_t phasepresent_ct, uint32_t dosage_ct, uint32_t dphase_ct, uint32_t write_allele_ct, MergeWriter* mwp) {
   const uint32_t write_sample_ct = SpgwGetSampleCt(&mwp->spgw);
   PgenVariant* pgvp = &mwp->pgv_midbuf;
-  MdRowsToSparse(mwp->dosage_present, dphase_ct? mwp->dphase_present : nullptr, mwp->md_rows, mwp->mdp_rows, write_sample_ct, mwp->md_stride, pgvp);
+  MdRowsToSparse(mwp->dosage_present, dphase_ct? mwp->dphase_present : nullptr, mwp->md_rows, mwp->mdp_rows, write_sample_ct, mwp->md_stride, mwp->md_width, pgvp);
   PgenVariant out = *pgvp;
   out.genovec = K_CAST(uintptr_t*, genovec);
   out.patch_01_set = mwp->patch_01_set;
@@ -6082,6 +6093,8 @@ PglErr MergePgenVariant(SamePosPvarRecord** same_id_records, const AlleleCode* m
     PgenVariant* pgvp = &(mwp->pgv_readbuf);
     const uint32_t write_sample_ct = SpgwGetSampleCt(spgwp);
     const uint32_t write_sample_ctl = BitCtToWordCt(write_sample_ct);
+    const uint32_t md_width = (mwp->md_stride && (write_allele_ct > 2))? (write_allele_ct - 2) : 0;
+    mwp->md_width = md_width;
 
     // Only used in multi-file case.
     uint32_t hphase_exists = 0;
@@ -6307,8 +6320,8 @@ PglErr MergePgenVariant(SamePosPvarRecord** same_id_records, const AlleleCode* m
               ZeroWArr(write_sample_ctl, mwp->dphase_present);
             }
           }
-          if (md_stride) {
-            MdUpdateRows(pgvp, nullptr, nullptr, md_stride, mwp->md_rows, mwp->mdp_rows);
+          if (md_width) {
+            MdUpdateRows(pgvp, nullptr, nullptr, md_stride, md_width, mwp->md_rows, mwp->mdp_rows);
           }
         }
       } else {
@@ -6473,8 +6486,8 @@ PglErr MergePgenVariant(SamePosPvarRecord** same_id_records, const AlleleCode* m
           }
         }
         uint32_t dphase_ct = 0;
-        if (dosage_ct && md_stride) {
-          MdUpdateRows(pgvp, old_sample_idx_to_new, nullptr, md_stride, mwp->md_rows, mwp->mdp_rows);
+        if (dosage_ct && md_width) {
+          MdUpdateRows(pgvp, old_sample_idx_to_new, nullptr, md_stride, md_width, mwp->md_rows, mwp->mdp_rows);
         }
         if (dosage_ct) {
           // mwp->dosage_present already correct
@@ -6974,14 +6987,14 @@ PglErr MergePgenVariant(SamePosPvarRecord** same_id_records, const AlleleCode* m
               BitvecInvmask(dphase_present, write_sample_ctl, compare_mask);
             }
           }
-          if (md_stride && pgvp->dosage_ct) {
+          if (md_width && pgvp->dosage_ct) {
             // rare-alt dosage (and dosage-phase) rows; pgvp is already in the
             // merged allele space
-            MdUpdateRows(pgvp, old_sample_idx_to_new, nullptr, md_stride, mwp->r_md_rows, mwp->r_mdp_rows);
+            MdUpdateRows(pgvp, old_sample_idx_to_new, nullptr, md_stride, md_width, mwp->r_md_rows, mwp->r_mdp_rows);
             const uintptr_t* r_dphase_present = (dphase_present && pgvp->dphase_ct)? compare_pgvp->dphase_present : nullptr;
-            MdCompareRows(compare_pgvp->dosage_present, dosage_present, r_dphase_present, dphase_present, mwp->r_md_rows, mwp->md_rows, mwp->r_mdp_rows, mwp->mdp_rows, write_sample_ctl, md_stride, compare_mask);
+            MdCompareRows(compare_pgvp->dosage_present, dosage_present, r_dphase_present, dphase_present, mwp->r_md_rows, mwp->md_rows, mwp->r_mdp_rows, mwp->mdp_rows, write_sample_ctl, md_stride, md_width, compare_mask);
             if (clobber_sample_ct) {
-              MdCopyRows(clobber_sample_span, compare_pgvp->dosage_present, mwp->r_md_rows, mwp->r_mdp_rows, write_sample_ctl, md_stride, mwp->md_rows, mwp->mdp_rows);
+              MdCopyRows(clobber_sample_span, compare_pgvp->dosage_present, mwp->r_md_rows, mwp->r_mdp_rows, write_sample_ctl, md_stride, md_width, mwp->md_rows, mwp->mdp_rows);
             }
           }
         }
@@ -7139,7 +7152,7 @@ PglErr MergePgenVariant(SamePosPvarRecord** same_id_records, const AlleleCode* m
             if (dphase_present && clobber_pgvp->dphase_ct) {
               PermuteUpdate16bitDenseFromSparse(clobber_pgvp->dphase_present, clobber_pgvp->dphase_delta, clobber_sample_idx_to_new, clobber_pgvp->dphase_ct, dphase_present, dphase_dense);
             }
-            MdUpdateRows(clobber_pgvp, clobber_sample_idx_to_new, nullptr, md_stride, mwp->md_rows, mwp->mdp_rows);
+            MdUpdateRows(clobber_pgvp, clobber_sample_idx_to_new, nullptr, md_stride, md_width, mwp->md_rows, mwp->mdp_rows);
           }
           if (cur_mrp->sample_idx_increasing) {
             // clobber_sample_idx_to_new[] is increasing, with image

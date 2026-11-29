@@ -1918,42 +1918,47 @@ BoolErr AppendHphase(const uintptr_t* __restrict genoarr_hets, const uintptr_t* 
     const uint32_t sample_ctl2 = NypCtToWordCt(sample_ct);
     uintptr_t* phaseinfo_tmp = pwcp->genovec_invert_buf;
     uintptr_t* phaseinfo_tmp_iter = phaseinfo_tmp;
+    const Halfword* phasepresent_alias = DowncastKWToHW(phasepresent);
+    const Halfword* phaseinfo_alias = DowncastKWToHW(phaseinfo);
     uint32_t phasepresent_write_idx_lowbits = 1;
     phaseinfo_write_idx_lowbits = 0;
     uintptr_t phasepresent_write_word = 1;  // first bit set
+    // For each block of samples, gather the het samples' phasepresent bits,
+    // and the phased hets' phaseinfo bits.  (Branching on individual
+    // phasepresent bits mispredicts heavily.)
     for (uint32_t widx = 0; widx != sample_ctl2; ++widx) {
-      const uintptr_t geno_word = genoarr_hets[widx];
-      uintptr_t geno_hets = Word01(geno_word);
-      if (geno_hets) {
-        const uint32_t phasepresent_halfword = DowncastKWToHW(phasepresent)[widx];
-        if (phasepresent_halfword) {
-          const uint32_t phaseinfo_halfword = DowncastKWToHW(phaseinfo)[widx];
-          do {
-            const uint32_t sample_idx_lowbits = ctzw(geno_hets) / 2;
-            if ((phasepresent_halfword >> sample_idx_lowbits) & 1) {
-              phasepresent_write_word |= k1LU << phasepresent_write_idx_lowbits;
-              phaseinfo_write_word |= S_CAST(uintptr_t, (phaseinfo_halfword >> sample_idx_lowbits) & k1LU) << phaseinfo_write_idx_lowbits;
-              if (++phaseinfo_write_idx_lowbits == kBitsPerWord) {
-                *phaseinfo_tmp_iter++ = phaseinfo_write_word;
-                phaseinfo_write_word = 0;
-                phaseinfo_write_idx_lowbits = 0;
-              }
-            }
-            if (++phasepresent_write_idx_lowbits == kBitsPerWord) {
-              AppendW(phasepresent_write_word, &fwrite_bufp_iter);
-              phasepresent_write_word = 0;
-              phasepresent_write_idx_lowbits = 0;
-            }
-            geno_hets &= geno_hets - 1;
-          } while (geno_hets);
+      const uintptr_t geno_hets = Word01(genoarr_hets[widx]);
+      if (!geno_hets) {
+        continue;
+      }
+      const uintptr_t hets_hw = PackWordToHalfwordMask5555(geno_hets);
+      const uint32_t cur_het_ct = PopcountWord(hets_hw);
+      const uintptr_t phased_hets_hw = phasepresent_alias[widx] & hets_hw;
+      uintptr_t new_phasepresent_bits = 0;
+      if (phased_hets_hw) {
+        new_phasepresent_bits = PextWord(phased_hets_hw, hets_hw);
+        const uint32_t cur_phased_ct = PopcountWord(phased_hets_hw);
+        const uintptr_t new_phaseinfo_bits = PextWord(phaseinfo_alias[widx], phased_hets_hw);
+        // Both counts are <= kBitsPerWordD2, so the write-index shifts below
+        // are always in range.
+        phaseinfo_write_word |= new_phaseinfo_bits << phaseinfo_write_idx_lowbits;
+        const uint32_t next_phaseinfo_idx = phaseinfo_write_idx_lowbits + cur_phased_ct;
+        if (next_phaseinfo_idx >= kBitsPerWord) {
+          *phaseinfo_tmp_iter++ = phaseinfo_write_word;
+          phaseinfo_write_word = (next_phaseinfo_idx == kBitsPerWord)? 0 : (new_phaseinfo_bits >> (kBitsPerWord - phaseinfo_write_idx_lowbits));
+          phaseinfo_write_idx_lowbits = next_phaseinfo_idx - kBitsPerWord;
         } else {
-          phasepresent_write_idx_lowbits += PopcountWord(geno_hets);
-          if (phasepresent_write_idx_lowbits >= kBitsPerWord) {
-            AppendW(phasepresent_write_word, &fwrite_bufp_iter);
-            phasepresent_write_word = 0;
-            phasepresent_write_idx_lowbits -= kBitsPerWord;
-          }
+          phaseinfo_write_idx_lowbits = next_phaseinfo_idx;
         }
+      }
+      phasepresent_write_word |= new_phasepresent_bits << phasepresent_write_idx_lowbits;
+      const uint32_t next_phasepresent_idx = phasepresent_write_idx_lowbits + cur_het_ct;
+      if (next_phasepresent_idx >= kBitsPerWord) {
+        AppendW(phasepresent_write_word, &fwrite_bufp_iter);
+        phasepresent_write_word = (next_phasepresent_idx == kBitsPerWord)? 0 : (new_phasepresent_bits >> (kBitsPerWord - phasepresent_write_idx_lowbits));
+        phasepresent_write_idx_lowbits = next_phasepresent_idx - kBitsPerWord;
+      } else {
+        phasepresent_write_idx_lowbits = next_phasepresent_idx;
       }
     }
     if (phasepresent_write_idx_lowbits) {
