@@ -8476,6 +8476,11 @@ PglErr MakePgenRobust(const uintptr_t* sample_include, const uint32_t* new_sampl
         reterr = kPglRetNotYetSupported;
         goto MakePgenRobust_ret_1;
       }
+      // bugfix: the writer takes only the phase/dosage flags; any other
+      // nonzero flag made it store 8-bit vrtypes, so multiallelic
+      // hardcall-only output was larger than (and not byte-identical to)
+      // MakePlink2NoVsort()'s.
+      write_gflags &= ~kfPgenGlobalMultiallelicHardcallFound;
 
       uint32_t nonref_flags_storage = 3;
       uintptr_t* nonref_flags_write = PgrGetNonrefFlags(simple_pgrp);
