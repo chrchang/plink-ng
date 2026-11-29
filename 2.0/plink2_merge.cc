@@ -6321,54 +6321,65 @@ PglErr MergePgenVariant(SamePosPvarRecord** same_id_records, const AlleleCode* m
         // (strictly speaking, we don't need to recompute genocounts if we
         // already did so in the kMissingAlleleCode cases above, but that event
         // should be rare enough that it's not worth deduplicating.)
-        const uintptr_t most_common_geno_word = MostCommonGenoUnsafe(read_genovec, read_sample_ct) * kMask5555;
-
         const uint32_t* old_sample_idx_to_new = cur_mrp->old_sample_idx_to_new;
         const uintptr_t* sample_span = cur_mrp->sample_span;
-        // This part is very similar to GenovecPermute().  (We could just call
-        // it in the read_sample_ct == write_sample_ct case.)
         uintptr_t* genovec = mwp->genovec;
         const uint32_t write_sample_ctl2 = NypCtToWordCt(write_sample_ct);
-        if (read_sample_ct == write_sample_ct) {
-          for (uint32_t hwidx = 0; hwidx != write_sample_ctl2; ++hwidx) {
-            genovec[hwidx] = most_common_geno_word;
-          }
-        } else {
+        if (sample_idx_increasing) {
+          // The read samples land, in order, on the sample_span positions;
+          // everything else is missing.
+          ExpandNyparr(read_genovec, sample_span, write_sample_ctl2, genovec);
           const Halfword* sample_span_hw = DowncastKWToHW(sample_span);
-          for (uint32_t hwidx = 0; hwidx != write_sample_ctl2; ++hwidx) {
-            // Initialize each genotype outside the single source's sample-span
-            // to missing (both bits set).
-            const Halfword inv_sample_span_hw = ~sample_span_hw[hwidx];
-            genovec[hwidx] = most_common_geno_word | (UnpackHalfwordToWord(inv_sample_span_hw) * 3);
+          for (uint32_t widx = 0; widx != write_sample_ctl2; ++widx) {
+            genovec[widx] |= UnpackHalfwordToWord(S_CAST(Halfword, ~sample_span_hw[widx])) * 3;
           }
-        }
-        ZeroTrailingNyps(write_sample_ct, genovec);
-        const uint32_t read_genoword_ct_m1 = (read_sample_ct - 1) / kBitsPerWordD2;
-        for (uint32_t widx = 0; ; ++widx) {
-          uintptr_t geno_word_xor;
-          if (widx >= read_genoword_ct_m1) {
-            if (widx > read_genoword_ct_m1) {
-              break;
+          ZeroTrailingNyps(write_sample_ct, genovec);
+        } else {
+          const uintptr_t most_common_geno_word = MostCommonGenoUnsafe(read_genovec, read_sample_ct) * kMask5555;
+
+          // This part is very similar to GenovecPermute().  (We could just call
+          // it in the read_sample_ct == write_sample_ct case.)
+          if (read_sample_ct == write_sample_ct) {
+            for (uint32_t hwidx = 0; hwidx != write_sample_ctl2; ++hwidx) {
+              genovec[hwidx] = most_common_geno_word;
             }
-            geno_word_xor = bzhi_max(most_common_geno_word ^ read_genovec[widx], 2 * ModNz(read_sample_ct, kBitsPerWordD2));
           } else {
-            geno_word_xor = most_common_geno_word ^ read_genovec[widx];
+            const Halfword* sample_span_hw = DowncastKWToHW(sample_span);
+            for (uint32_t hwidx = 0; hwidx != write_sample_ctl2; ++hwidx) {
+              // Initialize each genotype outside the single source's sample-span
+              // to missing (both bits set).
+              const Halfword inv_sample_span_hw = ~sample_span_hw[hwidx];
+              genovec[hwidx] = most_common_geno_word | (UnpackHalfwordToWord(inv_sample_span_hw) * 3);
+            }
           }
-          if (!geno_word_xor) {
-            continue;
+          ZeroTrailingNyps(write_sample_ct, genovec);
+          const uint32_t read_genoword_ct_m1 = (read_sample_ct - 1) / kBitsPerWordD2;
+          for (uint32_t widx = 0; ; ++widx) {
+            uintptr_t geno_word_xor;
+            if (widx >= read_genoword_ct_m1) {
+              if (widx > read_genoword_ct_m1) {
+                break;
+              }
+              geno_word_xor = bzhi_max(most_common_geno_word ^ read_genovec[widx], 2 * ModNz(read_sample_ct, kBitsPerWordD2));
+            } else {
+              geno_word_xor = most_common_geno_word ^ read_genovec[widx];
+            }
+            if (!geno_word_xor) {
+              continue;
+            }
+            const uint32_t* cur_old_sample_idx_to_new = &(old_sample_idx_to_new[widx * kBitsPerWordD2]);
+            do {
+              const uint32_t bit_read_shift_ct = ctzw(geno_word_xor) & (kBitsPerWord - 2);
+              const uintptr_t cur_geno_xor = (geno_word_xor >> bit_read_shift_ct) & 3;
+              const uint32_t new_sample_idx = cur_old_sample_idx_to_new[bit_read_shift_ct / 2];
+              const uint32_t new_word_idx = new_sample_idx / kBitsPerWordD2;
+              const uint32_t bit_write_shift_ct = 2 * (new_sample_idx % kBitsPerWordD2);
+              // Value has been preset to most_common_geno, so if we xor it with
+              // (most_common_geno ^ actual_geno), the result is actual_geno.
+              genovec[new_word_idx] ^= cur_geno_xor << bit_write_shift_ct;
+              geno_word_xor &= (~(3 * k1LU)) << bit_read_shift_ct;
+            } while (geno_word_xor);
           }
-          const uint32_t* cur_old_sample_idx_to_new = &(old_sample_idx_to_new[widx * kBitsPerWordD2]);
-          do {
-            const uint32_t bit_read_shift_ct = ctzw(geno_word_xor) & (kBitsPerWord - 2);
-            const uintptr_t cur_geno_xor = (geno_word_xor >> bit_read_shift_ct) & 3;
-            const uint32_t new_sample_idx = cur_old_sample_idx_to_new[bit_read_shift_ct / 2];
-            const uint32_t new_word_idx = new_sample_idx / kBitsPerWordD2;
-            const uint32_t bit_write_shift_ct = 2 * (new_sample_idx % kBitsPerWordD2);
-            // Value has been preset to most_common_geno, so if we xor it with
-            // (most_common_geno ^ actual_geno), the result is actual_geno.
-            genovec[new_word_idx] ^= cur_geno_xor << bit_write_shift_ct;
-            geno_word_xor &= (~(3 * k1LU)) << bit_read_shift_ct;
-          } while (geno_word_xor);
         }
         // Resolve dosage_present first, so we know unlocked_ct status and can
         // select correct (sparse vs. dense) conversion for patch_01_vals,
@@ -6804,7 +6815,17 @@ PglErr MergePgenVariant(SamePosPvarRecord** same_id_records, const AlleleCode* m
         ZeroWArr(write_sample_ctl2, r_genovec);
         const uint32_t* old_sample_idx_to_new = cur_mrp->old_sample_idx_to_new;
         const uint32_t read_sample_ctl2 = NypCtToWordCt(read_sample_ct);
-        {
+        if (cur_mrp->sample_idx_increasing && (!pgvp->dosage_ct)) {
+          ExpandNyparr(new_raw_genovec, sample_span, write_sample_ctl2, r_genovec);
+          // A missing incoming genotype is excluded from the comparison (see
+          // below); it must still be stored in r_genovec.
+          Halfword* dbl_nonmissing_hwalias = R_CAST(Halfword*, unlocked_dbl_nonmissing_sample_span);
+          for (uint32_t widx = 0; widx != write_sample_ctl2; ++widx) {
+            const uintptr_t geno_word = r_genovec[widx];
+            const Halfword missing_hw = PackWordToHalfwordMask5555(geno_word & (geno_word >> 1));
+            dbl_nonmissing_hwalias[widx] &= ~missing_hw;
+          }
+        } else {
           const uint32_t new_dosage_ct = pgvp->dosage_ct;
           const uintptr_t* new_raw_dosage_present = pgvp->dosage_present;
           for (uint32_t widx = 0; widx != read_sample_ctl2; ++widx) {
@@ -7057,7 +7078,13 @@ PglErr MergePgenVariant(SamePosPvarRecord** same_id_records, const AlleleCode* m
               }
             }
           }
-          PermuteUpdateGenovec(r_genovec, clobber_sample_idx_to_new, clobber_sample_ct, genovec);
+          if (cur_mrp->sample_idx_increasing) {
+            // clobber_sample_idx_to_new[] is increasing, with image
+            // clobber_sample_span.
+            ExpandNyparrClobber(r_genovec, clobber_sample_span, write_sample_ctl2, genovec);
+          } else {
+            PermuteUpdateGenovec(r_genovec, clobber_sample_idx_to_new, clobber_sample_ct, genovec);
+          }
           if (r_phasepresent_ct) {
             PermuteUpdateHphase(clobber_pgvp->phasepresent, clobber_pgvp->phaseinfo, clobber_sample_idx_to_new, r_phasepresent_ct, phasepresent, phaseinfo);
           }
@@ -7114,7 +7141,13 @@ PglErr MergePgenVariant(SamePosPvarRecord** same_id_records, const AlleleCode* m
             }
             MdUpdateRows(clobber_pgvp, clobber_sample_idx_to_new, nullptr, md_stride, mwp->md_rows, mwp->mdp_rows);
           }
-          PermuteUpdateGenovec(r_genovec, clobber_sample_idx_to_new, clobber_sample_ct, genovec);
+          if (cur_mrp->sample_idx_increasing) {
+            // clobber_sample_idx_to_new[] is increasing, with image
+            // clobber_sample_span.
+            ExpandNyparrClobber(r_genovec, clobber_sample_span, write_sample_ctl2, genovec);
+          } else {
+            PermuteUpdateGenovec(r_genovec, clobber_sample_idx_to_new, clobber_sample_ct, genovec);
+          }
           if (r_patch_01_ct) {
             PermuteUpdate8bitDenseFromSparse(r_patch_01_set, r_patch_01_vals, clobber_sample_idx_to_new, r_patch_01_ct, patch_01_set, patch_01_dense);
           }

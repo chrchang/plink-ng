@@ -358,6 +358,119 @@ void ExpandBytearrFromGenoarr(const void* __restrict compact_bitarr, const uintp
 }
 #endif
 
+// Deposits the low 2 * PopcountWord(mask_hw) bits of src at the nyp
+// positions of mask_hw's set bits.  Higher src bits are ignored.
+static inline uintptr_t DepositNyps(uintptr_t src, uintptr_t mask_hw) {
+#ifdef USE_AVX2
+  return _pdep_u64(src, UnpackHalfwordToWord(mask_hw) * 3);
+#else
+  // Iterate over whichever of the set or unset mask bits is rarer.  (This
+  // beats PdepWord()'s table path on 2-bit entries.)
+  if (PopcountWord(mask_hw) <= kBitsPerWordD4) {
+    uintptr_t result = 0;
+    do {
+      result |= (src & 3) << (2 * ctzw(mask_hw));
+      src >>= 2;
+      mask_hw &= mask_hw - 1;
+    } while (mask_hw);
+    return result;
+  }
+  // Insert a 2-bit gap at each unset position, in increasing order.  The
+  // ignored high bits of src are shifted out of the word by the time we're
+  // done.
+  uintptr_t gaps = (~mask_hw) & ((k1LU << kBitsPerWordD2) - 1);
+  while (gaps) {
+    const uintptr_t low_mask = (k1LU << (2 * ctzw(gaps))) - 1;
+    src = ((src & (~low_mask)) << 2) | (src & low_mask);
+    gaps &= gaps - 1;
+  }
+  return src;
+#endif
+}
+
+// Sequential reader for ExpandNyparr[Clobber]().  buf holds the next
+// avail_ct (< kBitsPerWordD2) unconsumed entries in its low bits, and the
+// rest of the stream starts at *read_iter.
+typedef struct NypReaderStruct {
+  const uintptr_t* read_iter;
+  uintptr_t buf;
+  uint32_t avail_ct;
+} NypReader;
+
+// Returns the next nyp_ct (1..kBitsPerWordD2) entries in the low bits; higher
+// bits are garbage.  Never reads a word that doesn't contain a requested
+// entry.
+static inline uintptr_t NypReaderNext(uint32_t nyp_ct, NypReader* nrp) {
+  const uint32_t avail_ct = nrp->avail_ct;
+  const uintptr_t buf = nrp->buf;
+  if (nyp_ct < avail_ct) {
+    nrp->buf = buf >> (2 * nyp_ct);
+    nrp->avail_ct = avail_ct - nyp_ct;
+    return buf;
+  }
+  if (nyp_ct == avail_ct) {
+    // buf must be all-zero when avail_ct == 0, since the refill below ORs it
+    // in.
+    nrp->buf = 0;
+    nrp->avail_ct = 0;
+    return buf;
+  }
+  // avail_ct < kBitsPerWordD2, so these shifts are less than kBitsPerWord.
+  const uintptr_t next_word = *(nrp->read_iter)++;
+  const uint32_t new_avail_ct = kBitsPerWordD2 + avail_ct - nyp_ct;
+  nrp->buf = new_avail_ct? (next_word >> (kBitsPerWord - 2 * new_avail_ct)) : 0;
+  nrp->avail_ct = new_avail_ct;
+  return buf | (next_word << (2 * avail_ct));
+}
+
+void ExpandNyparr(const uintptr_t* __restrict compact_nyparr, const uintptr_t* __restrict expand_mask, uint32_t target_word_ct, uintptr_t* __restrict target) {
+  const Halfword* expand_mask_alias = DowncastKWToHW(expand_mask);
+  NypReader nr;
+  nr.read_iter = compact_nyparr;
+  nr.buf = 0;
+  nr.avail_ct = 0;
+  for (uint32_t widx = 0; widx != target_word_ct; ++widx) {
+    const uintptr_t mask_hw = expand_mask_alias[widx];
+    uintptr_t write_word = 0;
+    if (mask_hw) {
+      const uintptr_t src = NypReaderNext(PopcountWord(mask_hw), &nr);
+      write_word = DepositNyps(src, mask_hw);
+    }
+    target[widx] = write_word;
+  }
+}
+
+void ExpandNyparrClobber(const uintptr_t* __restrict compact_nyparr, const uintptr_t* __restrict expand_mask, uint32_t target_word_ct, uintptr_t* __restrict target) {
+  const Halfword* expand_mask_alias = DowncastKWToHW(expand_mask);
+  NypReader nr;
+  nr.read_iter = compact_nyparr;
+  nr.buf = 0;
+  nr.avail_ct = 0;
+  for (uint32_t widx = 0; widx != target_word_ct; ++widx) {
+    uintptr_t mask_hw = expand_mask_alias[widx];
+    if (!mask_hw) {
+      continue;
+    }
+    const uint32_t mask_ct = PopcountWord(mask_hw);
+    uintptr_t src = NypReaderNext(mask_ct, &nr);
+#ifndef USE_AVX2
+    if (mask_ct <= 4) {
+      // Common when many filesets with interleaved samples are merged.
+      uintptr_t write_word = target[widx];
+      do {
+        const uint32_t shift = 2 * ctzw(mask_hw);
+        write_word = (write_word & (~((3 * k1LU) << shift))) | ((src & 3) << shift);
+        src >>= 2;
+        mask_hw &= mask_hw - 1;
+      } while (mask_hw);
+      target[widx] = write_word;
+      continue;
+    }
+#endif
+    target[widx] = (target[widx] & (~(UnpackHalfwordToWord(mask_hw) * 3))) | DepositNyps(src, mask_hw);
+  }
+}
+
 // Harley-Seal algorithm only works for bitarrays, not nyparrays, so don't
 // add an AVX2 specialization here.
 // ...unless something like the interleaved_vec strategy is used?  hmm.  should
