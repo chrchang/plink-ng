@@ -25,22 +25,32 @@
 namespace plink2 {
 #endif
 
-uintptr_t PgenEmitMaxByteCt(uint32_t sample_ct, uint32_t max_allele_ct, uint32_t max_vrec_len, uint32_t extra_bitarr_ct) {
+uintptr_t PgenEmitMaxByteCt(uint32_t sample_ct, uint32_t max_allele_ct, PgenGlobalFlags phase_dosage_gflags, uint32_t max_vrec_len, uint32_t extra_bitarr_ct) {
   const uintptr_t bitarr_byte_ct = RoundUpPow2(BitCtToWordCt(sample_ct) * sizeof(intptr_t), kCacheline);
-  // genovec, and 2-byte-per-sample dosage_main / dphase_delta / patch_10_vals
-  uintptr_t byte_ct = RoundUpPow2(NypCtToWordCt(sample_ct) * sizeof(intptr_t), kCacheline) + 3 * RoundUpPow2(sample_ct * 2, kCacheline);
-  // phasepresent, phaseinfo, dosage_present, dphase_present, patch_01_set,
-  // patch_10_set, multidosage_present, multidphase_present
-  byte_ct += (8 + extra_bitarr_ct) * bitarr_byte_ct;
-  // patch_01_vals
-  byte_ct += RoundUpPow2(sample_ct, kCacheline);
+  const uintptr_t u16arr_byte_ct = RoundUpPow2(sample_ct * sizeof(int16_t), kCacheline);
+  // genovec
+  uintptr_t byte_ct = RoundUpPow2(NypCtToWordCt(sample_ct) * sizeof(intptr_t), kCacheline) + extra_bitarr_ct * bitarr_byte_ct;
   if (max_allele_ct > 2) {
-    // multidosage and multidphase cts, codes, and vals/deltas
-    const uintptr_t md_entry_ct = S_CAST(uintptr_t, sample_ct) * (max_allele_ct - 2);
-    byte_ct += 2 * (RoundUpPow2(sample_ct, kCacheline) + RoundUpPow2(md_entry_ct * sizeof(AlleleCode), kCacheline) + RoundUpPow2(md_entry_ct * sizeof(int16_t), kCacheline));
+    // patch_01_set, patch_10_set, patch_01_vals, patch_10_vals
+    byte_ct += 2 * bitarr_byte_ct + RoundUpPow2(sample_ct, kCacheline) + u16arr_byte_ct;
   }
-  // pre-encoded tracks
-  byte_ct += RoundUpPow2(max_vrec_len, kCacheline);
+  if (phase_dosage_gflags) {
+    // pre-encoded tracks (an unsuccessful attempt leaves the arena untouched)
+    byte_ct += RoundUpPow2(max_vrec_len, kCacheline);
+    // phasepresent, phaseinfo
+    byte_ct += 2 * bitarr_byte_ct;
+    if (phase_dosage_gflags & kfPgenGlobalDosagePresent) {
+      const uint32_t track_ct = 1 + ((phase_dosage_gflags / kfPgenGlobalDosagePhasePresent) & 1);
+      // dosage_present + dosage_main, dphase_present + dphase_delta
+      uintptr_t track_byte_ct = bitarr_byte_ct + u16arr_byte_ct;
+      if (max_allele_ct > 2) {
+        // rare-alt present, cts, codes, and vals/deltas
+        const uintptr_t md_entry_ct = S_CAST(uintptr_t, sample_ct) * (max_allele_ct - 2);
+        track_byte_ct += bitarr_byte_ct + RoundUpPow2(sample_ct, kCacheline) + RoundUpPow2(md_entry_ct * sizeof(AlleleCode), kCacheline) + RoundUpPow2(md_entry_ct * sizeof(int16_t), kCacheline);
+      }
+      byte_ct += track_ct * track_byte_ct;
+    }
+  }
   return byte_ct;
 }
 

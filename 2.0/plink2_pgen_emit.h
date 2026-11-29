@@ -69,9 +69,9 @@ typedef struct PgenEmitterStruct {
 } PgenEmitter;
 
 // Worst-case arena bytes for one variant, plus extra_bitarr_ct sample_ct-bit
-// arrays for the caller's own PgenEmitCopyBits() calls.  max_vrec_len is the
-// writer's (bounding the pre-encoded tracks).
-uintptr_t PgenEmitMaxByteCt(uint32_t sample_ct, uint32_t max_allele_ct, uint32_t max_vrec_len, uint32_t extra_bitarr_ct);
+// arrays for the caller's own PgenEmitCopyBits() calls.  phase_dosage_gflags
+// and max_vrec_len are the writer's.
+uintptr_t PgenEmitMaxByteCt(uint32_t sample_ct, uint32_t max_allele_ct, PgenGlobalFlags phase_dosage_gflags, uint32_t max_vrec_len, uint32_t extra_bitarr_ct);
 
 // Allocates and initializes emp->aux_pwcp when phase_dosage_gflags is
 // nonzero (otherwise sets it to nullptr).  emp->emit and the arena pointers

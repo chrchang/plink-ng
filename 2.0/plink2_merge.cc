@@ -8345,7 +8345,7 @@ PglErr PmergeParallelInit(const GlobalPvarRecordAsorter* sort_entries, SamePosPv
   }
   unsigned char* bigstack_mark = g_bigstack_base;
   // (aux-track bytes need room too)
-  const uintptr_t emit_max_byte_ct = PgenEmitMaxByteCt(sample_ct, write_max_allele_ct, main_mwp->max_vrec_len, write_locked_needed);
+  const uintptr_t emit_max_byte_ct = PgenEmitMaxByteCt(sample_ct, write_max_allele_ct, GET_PRIVATE(main_mwp->spgw, pwc).phase_dosage_gflags, main_mwp->max_vrec_len, write_locked_needed);
   uint32_t* uidx_mins_tmp;
   uint32_t* uidx_maxs_tmp;
   uint64_t* max_raw_byte_cts;
@@ -9000,7 +9000,7 @@ PglErr PmergeConcat(const PmergeInfo* pmip, const SampleIdInfo* siip, const ChrI
     // here; their PgenReaders and the chunk buffers are set up per fileset,
     // and chunks don't cross fileset boundaries.
     const uintptr_t allele_remap_stride = ppmc.pmc.read_max_allele_ct;
-    const uintptr_t emit_max_byte_ct = PgenEmitMaxByteCt(sample_ct, write_max_allele_ct, max_vrec_len, 0);
+    const uintptr_t emit_max_byte_ct = PgenEmitMaxByteCt(sample_ct, write_max_allele_ct, GET_PRIVATE(mw.spgw, pwc).phase_dosage_gflags, max_vrec_len, 0);
     uint32_t concat_chunk_size = 0;
     if ((max_thread_ct > 1) && (write_variant_ct > 1)) {
       uint32_t max_read_sample_ct = 1;

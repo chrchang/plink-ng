@@ -36,6 +36,7 @@
 #include "plink2_compress_stream.h"
 #include "plink2_decompress.h"
 #include "plink2_family.h"
+#include "plink2_pgen_emit.h"
 #include "plink2_pvar.h"
 
 #ifdef __cplusplus
@@ -8425,9 +8426,31 @@ typedef struct MakePgenCtxStruct {
   AlleleCode* loaded_allele_cts[2];
 
   uint32_t cur_block_write_ct;
+  // Segment i of the current block comprises variants
+  // [i * seg_size, (i + 1) * seg_size); loadbuf_thread_starts[][i] points to
+  // the first one's raw record.  Thread tidx processes segment tidx, except
+  // in emitters mode, where threads claim segments with next_seg_idx.
+  uint32_t seg_size;
+  uint32_t next_seg_idx;
 
+  // Exactly one of spgwp, pwcs, and emitters is non-null.  With emitters
+  // (parallel MakePgenRobust()), thread tidx records each variant's append
+  // call with emitters[tidx], into emits[parity][write_idx] and the
+  // emit_max_byte_ct-byte slot write_idx of emit_arenas[parity].
   STPgenWriter* spgwp;
   PgenWriterCommon** pwcs;
+  PgenEmitter* emitters;
+  PgenEmit* emits[2];
+  unsigned char* emit_arenas[2];
+  uintptr_t emit_max_byte_ct;
+  // When worker_pgrs is non-null (parallel MakePgenRobust() without
+  // multiallelic split), the main thread only PgfiMultiread()s each block,
+  // and thread tidx fills its segment of the loadbuf itself, with
+  // PgrGetRaw() calls on its block-load reader worker_pgrs[tidx]; the
+  // variants are read_uidxs[parity][write_idx].
+  PgenReader* worker_pgrs;
+  uint32_t* read_uidxs[2];
+  PgenGlobalFlags read_gflags;
   uintptr_t** thread_write_genovecs;
   uintptr_t** thread_write_mhc;
   uintptr_t** thread_genovec_bufs;
@@ -8524,13 +8547,17 @@ THREAD_FUNC_DECL MakePgenThread(void* raw_arg) {
   const uint32_t dosage_erase_halfdist = ctx->dosage_erase_halfdist;
 
   STPgenWriter* spgwp = ctx->spgwp;
-  PgenWriterCommon* pwcp;
+  PgenWriterCommon* pwcp = nullptr;
+  PgenEmitter* emp = nullptr;
   if (spgwp) {
     // make this function stand out as an intrusive one
     pwcp = &GET_PRIVATE(*spgwp, pwc);
-  } else {
+  } else if (ctx->pwcs) {
     pwcp = ctx->pwcs[tidx];
+  } else {
+    emp = &(ctx->emitters[tidx]);
   }
+  const uint32_t seg_size = ctx->seg_size;
   uintptr_t* write_genovec = nullptr;
   // assumes sample_include == nullptr if sample_ct == raw_sample_ct
   if (old_sample_uidx_to_new || sample_include) {
@@ -8596,11 +8623,22 @@ THREAD_FUNC_DECL MakePgenThread(void* raw_arg) {
   uint64_t new_err_info = 0;
   do {
     const uintptr_t cur_block_write_ct = ctx->cur_block_write_ct;
-    uint32_t write_idx = tidx * kPglVblockSize;
-    const uint32_t write_idx_end = MINV(write_idx + kPglVblockSize, cur_block_write_ct);
-    uintptr_t* loadbuf_iter = ctx->loadbuf_thread_starts[parity][tidx];
+    // Thread tidx processes segment tidx; or, with emitters, claims segments
+    // until none are left (they vary a lot in cost).
+    uint32_t seg_idx = tidx;
+  MakePgenThread_next_seg:
+    if (emp) {
+      seg_idx = __atomic_fetch_add(&ctx->next_seg_idx, 1, __ATOMIC_RELAXED);
+    }
+    const uint32_t seg_start = seg_idx * seg_size;
+    uint32_t write_idx = seg_start;
+    const uint32_t write_idx_end = MINV(write_idx + seg_size, cur_block_write_ct);
+    uintptr_t* loadbuf_iter = (write_idx < write_idx_end)? ctx->loadbuf_thread_starts[parity][seg_idx] : nullptr;
     unsigned char* loaded_vrtypes = ctx->loaded_vrtypes[parity];
     AlleleCode* loaded_allele_cts = ctx->loaded_allele_cts[parity];
+    PgenEmit* emits = ctx->emits[parity];
+    unsigned char* emit_arena = ctx->emit_arenas[parity];
+    const uintptr_t emit_max_byte_ct = ctx->emit_max_byte_ct;
     if (zero_cluster_entries) {
       zero_cluster_entries_iter = &(zero_cluster_entries[LowerBoundNonemptyU64(zero_cluster_entries, zero_cluster_entry_ct, S_CAST(uint64_t, write_idx + variant_idx_offset) << 32)]);
       next_zero_cluster_idx = (*zero_cluster_entries_iter >> 32) - variant_idx_offset;
@@ -8611,6 +8649,19 @@ THREAD_FUNC_DECL MakePgenThread(void* raw_arg) {
     uint32_t is_y = 0;
     uint32_t is_haploid_nonmt = 0;
     uint32_t is_mt = 0;
+    if (ctx->worker_pgrs) {
+      PgenReader* pgrp = &(ctx->worker_pgrs[tidx]);
+      const uint32_t* read_uidxs = ctx->read_uidxs[parity];
+      const PgenGlobalFlags read_gflags = ctx->read_gflags;
+      uintptr_t* raw_iter = loadbuf_iter;
+      for (uint32_t widx = write_idx; widx < write_idx_end; ++widx) {
+        const PglErr raw_reterr = PgrGetRaw(read_uidxs[widx], read_gflags, pgrp, &raw_iter, loaded_vrtypes? (&(loaded_vrtypes[widx])) : nullptr);
+        if (unlikely(raw_reterr)) {
+          new_err_info = (S_CAST(uint64_t, widx + variant_idx_offset) << 32) | S_CAST(uint32_t, raw_reterr);
+          goto MakePgenThread_err;
+        }
+      }
+    }
     // write_idx may start larger than write_idx_end
     for (; write_idx < write_idx_end; ++write_idx) {
       if (loaded_vrtypes) {
@@ -9154,7 +9205,13 @@ THREAD_FUNC_DECL MakePgenThread(void* raw_arg) {
         }
       }
       ZeroTrailingNyps(sample_ct, write_genovec);
-      if (spgwp) {
+      if (emp) {
+        PgenEmit* emitp = &(emits[write_idx]);
+        emitp->kind = kPgenEmitNone;
+        emp->emit = emitp;
+        emp->arena_iter = &(emit_arena[write_idx * emit_max_byte_ct]);
+        emp->arena_end = &(emp->arena_iter[emit_max_byte_ct]);
+      } else if (spgwp) {
         if (pwcp->fwrite_bufp >= &(pwcp->fwrite_buf[kPglFwriteBlockSize])) {
           const uintptr_t cur_byte_ct = pwcp->fwrite_bufp - pwcp->fwrite_buf;
           if (unlikely(fwrite_checked(pwcp->fwrite_buf, cur_byte_ct, GET_PRIVATE(*spgwp, pgen_outfile)))) {
@@ -9222,14 +9279,21 @@ THREAD_FUNC_DECL MakePgenThread(void* raw_arg) {
         pgv.dphase_present = write_dphasepresent;
         pgv.dphase_delta = write_dphasedeltas;
         pgv.dphase_ct = write_dphase_ct;
-        const PglErr write_reterr = PwcAppendMultiallelicGenovecDphase16(&pgv, write_allele_ct, pwcp);
+        PglErr write_reterr = kPglRetSuccess;
+        if (emp) {
+          PgenEmitMultiallelicGenovecDphase16(&pgv, write_allele_ct, emp);
+        } else {
+          write_reterr = PwcAppendMultiallelicGenovecDphase16(&pgv, write_allele_ct, pwcp);
+        }
         if (unlikely(write_reterr)) {
           new_err_info = (S_CAST(uint64_t, write_idx + variant_idx_offset) << 32) | S_CAST(uint32_t, write_reterr);
           goto MakePgenThread_err;
         }
       } else if ((!write_rare01_ct) && (!write_rare10_ct)) {
         if ((!is_hphase) && (!write_dphase_ct)) {
-          if (unlikely(PwcAppendBiallelicGenovecDosage16(write_genovec, write_dosagepresent, write_dosagevals, write_dosage_ct, pwcp))) {
+          if (emp) {
+            PgenEmitBiallelicGenovecDosage16(write_genovec, write_dosagepresent, write_dosagevals, write_dosage_ct, emp);
+          } else if (unlikely(PwcAppendBiallelicGenovecDosage16(write_genovec, write_dosagepresent, write_dosagevals, write_dosage_ct, pwcp))) {
             new_err_info = (S_CAST(uint64_t, write_idx + variant_idx_offset) << 32) | S_CAST(uint32_t, kPglRetVarRecordTooLarge);
             goto MakePgenThread_err;
           }
@@ -9238,7 +9302,9 @@ THREAD_FUNC_DECL MakePgenThread(void* raw_arg) {
             ZeroWArr(sample_ctl, write_phasepresent);
           }
           // extraneous phaseinfo bits may be set
-          if (unlikely(PwcAppendBiallelicGenovecDphase16(write_genovec, cur_write_phasepresent, write_phaseinfo, write_dosagepresent, write_dphasepresent, write_dosagevals, write_dphasedeltas, write_dosage_ct, write_dphase_ct, pwcp))) {
+          if (emp) {
+            PgenEmitBiallelicGenovecDphase16(write_genovec, cur_write_phasepresent, write_phaseinfo, write_dosagepresent, write_dphasepresent, write_dosagevals, write_dphasedeltas, write_dosage_ct, write_dphase_ct, emp);
+          } else if (unlikely(PwcAppendBiallelicGenovecDphase16(write_genovec, cur_write_phasepresent, write_phaseinfo, write_dosagepresent, write_dphasepresent, write_dosagevals, write_dphasedeltas, write_dosage_ct, write_dphase_ct, pwcp))) {
             new_err_info = (S_CAST(uint64_t, write_idx + variant_idx_offset) << 32) | S_CAST(uint32_t, kPglRetVarRecordTooLarge);
             goto MakePgenThread_err;
           }
@@ -9246,18 +9312,25 @@ THREAD_FUNC_DECL MakePgenThread(void* raw_arg) {
       } else {
         // multiallelic dosage not supported
         if (!is_hphase) {
-          if (unlikely(PwcAppendMultiallelicSparse(write_genovec, write_patch_01_set, write_patch_01_vals, write_patch_10_set, write_patch_10_vals, write_allele_ct, write_rare01_ct, write_rare10_ct, pwcp))) {
+          if (emp) {
+            PgenEmitMultiallelicSparse(write_genovec, write_patch_01_set, write_patch_01_vals, write_patch_10_set, write_patch_10_vals, write_allele_ct, write_rare01_ct, write_rare10_ct, emp);
+          } else if (unlikely(PwcAppendMultiallelicSparse(write_genovec, write_patch_01_set, write_patch_01_vals, write_patch_10_set, write_patch_10_vals, write_allele_ct, write_rare01_ct, write_rare10_ct, pwcp))) {
             new_err_info = (S_CAST(uint64_t, write_idx + variant_idx_offset) << 32) | S_CAST(uint32_t, kPglRetVarRecordTooLarge);
             goto MakePgenThread_err;
           }
         } else {
-          if (unlikely(PwcAppendMultiallelicGenovecHphase(write_genovec, write_patch_01_set, write_patch_01_vals, write_patch_10_set, write_patch_10_vals, cur_write_phasepresent, write_phaseinfo, write_allele_ct, write_rare01_ct, write_rare10_ct, pwcp))) {
+          if (emp) {
+            PgenEmitMultiallelicGenovecHphase(write_genovec, write_patch_01_set, write_patch_01_vals, write_patch_10_set, write_patch_10_vals, cur_write_phasepresent, write_phaseinfo, write_allele_ct, write_rare01_ct, write_rare10_ct, emp);
+          } else if (unlikely(PwcAppendMultiallelicGenovecHphase(write_genovec, write_patch_01_set, write_patch_01_vals, write_patch_10_set, write_patch_10_vals, cur_write_phasepresent, write_phaseinfo, write_allele_ct, write_rare01_ct, write_rare10_ct, pwcp))) {
             new_err_info = (S_CAST(uint64_t, write_idx + variant_idx_offset) << 32) | S_CAST(uint32_t, kPglRetVarRecordTooLarge);
             goto MakePgenThread_err;
           }
         }
       }
       loadbuf_iter = cur_vrec_end;
+    }
+    if (emp && (seg_start < write_idx_end)) {
+      goto MakePgenThread_next_seg;
     }
     parity = 1 - parity;
     variant_idx_offset += cur_block_write_ct;
@@ -9356,6 +9429,203 @@ void SplitNonrefFlags(const uintptr_t* old_nonref_flags, const uintptr_t* varian
   }
 }
 
+// Parallel MakePgenRobust() segment-size cap, in variants.
+CONSTI32(kMakePgenRobustMaxSegSize, 64);
+
+static PglErr MakePgenRobustReplay(const PgenEmit* emits, uint32_t emit_ct, STPgenWriter* spgwp) {
+  for (uint32_t emit_idx = 0; emit_idx != emit_ct; ++emit_idx) {
+    const PglErr reterr = PgenEmitReplay(&(emits[emit_idx]), spgwp);
+    if (unlikely(reterr)) {
+      return reterr;
+    }
+  }
+  return kPglRetSuccess;
+}
+
+// Worker-side raw loading (see MakePgenCtx.worker_pgrs) sizing pre-pass:
+// sets *max_byte_ct_ptr to the largest span PgfiMultiread() must load for a
+// block of block_size consecutive output variants (starting from the first
+// one's LD base).  Returns 1 if some block's span covers over 4x as many
+// variant_include variants as the block needs; it's better to fall back on
+// per-variant reads for such scattered blocks (possible with --sort-vars).
+static BoolErr MakePgenRobustBlockSpans(const uintptr_t* variant_include, const uint32_t* new_variant_idx_to_old, const PgenFileInfo* pgfip, uint32_t variant_ct, uint32_t block_size, uint64_t* max_byte_ct_ptr) {
+  uint64_t max_byte_ct = 0;
+  uintptr_t variant_uidx_base = 0;
+  uintptr_t cur_bits = variant_include[0];
+  for (uint32_t block_start = 0; block_start < variant_ct; block_start += block_size) {
+    const uint32_t block_end = MINV(block_start + block_size, variant_ct);
+    uint32_t uidx_min;
+    uint32_t uidx_max;
+    if (!new_variant_idx_to_old) {
+      uidx_min = BitIter1(variant_include, &variant_uidx_base, &cur_bits);
+      uidx_max = uidx_min;
+      for (uint32_t variant_idx = block_start + 1; variant_idx != block_end; ++variant_idx) {
+        uidx_max = BitIter1(variant_include, &variant_uidx_base, &cur_bits);
+      }
+    } else {
+      uidx_min = UINT32_MAX;
+      uidx_max = 0;
+      for (uint32_t variant_idx = block_start; variant_idx != block_end; ++variant_idx) {
+        const uint32_t variant_uidx = new_variant_idx_to_old[variant_idx];
+        uidx_min = MINV(uidx_min, variant_uidx);
+        uidx_max = MAXV(uidx_max, variant_uidx);
+      }
+      if (PopcountBitRange(variant_include, uidx_min, uidx_max + 1) > 4 * S_CAST(uint64_t, block_end - block_start)) {
+        return 1;
+      }
+    }
+    const uint64_t byte_ct = GetPgfiFpos(pgfip, uidx_max + 1) - GetPgfiLdbaseFpos(pgfip, uidx_min);
+    if (byte_ct > max_byte_ct) {
+      max_byte_ct = byte_ct;
+    }
+  }
+  *max_byte_ct_ptr = max_byte_ct;
+  return 0;
+}
+
+// Allocates MakePgenThread()'s per-thread buffers for thread_ct threads.
+static BoolErr MakePgenAllocThreadBufs(uint32_t thread_ct, uint32_t raw_sample_ct, uint32_t sample_ct, uint32_t write_genovecs_needed, uint32_t erase_maps_needed, uint32_t set_me_missing, uint32_t write_mhc_needed, uint32_t wide_codes_needed, uint32_t ac_remap_needed, uint32_t duo_exists, uint32_t max_read_allele_ct, uint32_t read_or_write_phase_present, uint32_t read_phase_present, uint32_t read_or_write_dosage_present, uint32_t read_or_write_dphase_present, uint32_t max_md_allele_ct, MakePgenCtx* ctx) {
+  const uint32_t raw_sample_ctl = BitCtToWordCt(raw_sample_ct);
+  const uint32_t sample_ctl2 = NypCtToWordCt(sample_ct);
+  const uint32_t sample_ctl = BitCtToWordCt(sample_ct);
+  ctx->thread_write_genovecs = nullptr;
+  if (write_genovecs_needed) {
+    if (unlikely(bigstack_alloc_wp(thread_ct, &ctx->thread_write_genovecs))) {
+      return 1;
+    }
+    for (uint32_t tidx = 0; tidx != thread_ct; ++tidx) {
+      if (unlikely(bigstack_alloc_w(sample_ctl2, &(ctx->thread_write_genovecs[tidx])))) {
+        return 1;
+      }
+    }
+  }
+  ctx->thread_erase_maps = nullptr;
+  ctx->thread_genovec_bufs = nullptr;
+  ctx->thread_mendel_error_cts = nullptr;
+  if (erase_maps_needed) {
+    if (unlikely(bigstack_alloc_wp(thread_ct, &ctx->thread_erase_maps))) {
+      return 1;
+    }
+    for (uint32_t tidx = 0; tidx != thread_ct; ++tidx) {
+      if (unlikely(bigstack_alloc_w(sample_ctl, &(ctx->thread_erase_maps[tidx])))) {
+        return 1;
+      }
+    }
+    if (set_me_missing) {
+      if (unlikely(bigstack_calloc_u64(thread_ct, &ctx->thread_mendel_error_cts) ||
+                   bigstack_alloc_wp(thread_ct, &ctx->thread_genovec_bufs))) {
+        return 1;
+      }
+      for (uint32_t tidx = 0; tidx != thread_ct; ++tidx) {
+        if (unlikely(bigstack_alloc_w(sample_ctl2, &(ctx->thread_genovec_bufs[tidx])))) {
+          return 1;
+        }
+      }
+    }
+  }
+  ctx->thread_write_mhc = nullptr;
+  ctx->thread_ac_remap = nullptr;
+  ctx->thread_wide_codes = nullptr;
+  ctx->thread_ac_flipped = nullptr;
+  if (write_mhc_needed) {
+    const uintptr_t mhcwrite_word_ct = GetMhcWordCt(sample_ct);
+    if (unlikely(bigstack_alloc_wp(thread_ct, &ctx->thread_write_mhc))) {
+      return 1;
+    }
+    for (uint32_t tidx = 0; tidx != thread_ct; ++tidx) {
+      if (unlikely(bigstack_alloc_w(mhcwrite_word_ct, &(ctx->thread_write_mhc[tidx])))) {
+        return 1;
+      }
+    }
+    if (wide_codes_needed) {
+      if (unlikely(bigstack_alloc_acp(thread_ct, &ctx->thread_wide_codes))) {
+        return 1;
+      }
+      for (uint32_t tidx = 0; tidx != thread_ct; ++tidx) {
+        if (unlikely(bigstack_alloc_ac(2 * (sample_ct + duo_exists), &(ctx->thread_wide_codes[tidx])))) {
+          return 1;
+        }
+      }
+      if (ac_remap_needed) {
+        if (unlikely(bigstack_alloc_acp(thread_ct, &ctx->thread_ac_remap) ||
+                     bigstack_alloc_wp(thread_ct, &ctx->thread_ac_flipped))) {
+          return 1;
+        }
+        for (uint32_t tidx = 0; tidx != thread_ct; ++tidx) {
+          if (unlikely(bigstack_alloc_ac(max_read_allele_ct, &(ctx->thread_ac_remap[tidx])) ||
+                       bigstack_alloc_w(sample_ctl, &(ctx->thread_ac_flipped[tidx])))) {
+            return 1;
+          }
+        }
+      }
+    }
+  }
+  ctx->thread_write_phasepresents = nullptr;
+  ctx->thread_all_hets = nullptr;
+  if (read_or_write_phase_present) {
+    if (unlikely(bigstack_alloc_wp(thread_ct, &ctx->thread_write_phasepresents) ||
+                 bigstack_alloc_wp(thread_ct, &ctx->thread_write_phaseinfos))) {
+      return 1;
+    }
+    for (uint32_t tidx = 0; tidx != thread_ct; ++tidx) {
+      if (unlikely(bigstack_alloc_w(sample_ctl, &(ctx->thread_write_phasepresents[tidx])) ||
+                   bigstack_alloc_w(sample_ctl, &(ctx->thread_write_phaseinfos[tidx])))) {
+        return 1;
+      }
+    }
+    if (read_phase_present) {
+      if (unlikely(bigstack_alloc_wp(thread_ct, &ctx->thread_all_hets))) {
+        return 1;
+      }
+      for (uint32_t tidx = 0; tidx != thread_ct; ++tidx) {
+        if (unlikely(bigstack_alloc_w(raw_sample_ctl, &(ctx->thread_all_hets[tidx])))) {
+          return 1;
+        }
+      }
+    }
+  }
+  ctx->thread_write_dosagepresents = nullptr;
+  ctx->thread_write_dphasepresents = nullptr;
+  if (read_or_write_dosage_present) {
+    if (unlikely(bigstack_alloc_wp(thread_ct, &ctx->thread_write_dosagepresents) ||
+                 bigstack_alloc_dosagep(thread_ct, &ctx->thread_write_dosagevals))) {
+      return 1;
+    }
+    for (uint32_t tidx = 0; tidx != thread_ct; ++tidx) {
+      if (unlikely(bigstack_alloc_w(sample_ctl, &(ctx->thread_write_dosagepresents[tidx])) ||
+                   bigstack_alloc_dosage(sample_ct, &(ctx->thread_write_dosagevals[tidx])))) {
+        return 1;
+      }
+    }
+    if (read_or_write_dphase_present) {
+      if (unlikely(bigstack_alloc_wp(thread_ct, &ctx->thread_write_dphasepresents) ||
+                   bigstack_alloc_dphasep(thread_ct, &ctx->thread_write_dphasedeltas))) {
+        return 1;
+      }
+      for (uint32_t tidx = 0; tidx != thread_ct; ++tidx) {
+        if (unlikely(bigstack_alloc_w(sample_ctl, &(ctx->thread_write_dphasepresents[tidx])) ||
+                     bigstack_alloc_dphase(sample_ct + RoundUpPow2(sample_ct, kCacheline / 2), &(ctx->thread_write_dphasedeltas[tidx])))) {
+          return 1;
+        }
+      }
+    }
+  }
+  ctx->thread_md_bufs = nullptr;
+  if (max_md_allele_ct) {
+    if (unlikely(BIGSTACK_ALLOC_X(MakeMultidosageBufs, thread_ct, &ctx->thread_md_bufs))) {
+      return 1;
+    }
+    const uintptr_t md_byte_ct = MakeMultidosageBufsCachelineCt(sample_ct, max_md_allele_ct, read_or_write_dphase_present) * kCacheline;
+    for (uint32_t tidx = 0; tidx != thread_ct; ++tidx) {
+      if (unlikely(bigstack_left() < md_byte_ct)) {
+        return 1;
+      }
+      AllocMakeMultidosageBufs(sample_ct, max_md_allele_ct, read_or_write_dphase_present, &(ctx->thread_md_bufs[tidx]));
+    }
+  }
+  return 0;
+}
+
 // Single-output-thread implementation.  Allows variants to be unsorted.
 // (Note that MakePlink2NoVsort() currently requires enough memory for 64k * 2
 // variants per output thread, due to LD compression.  This is faster in the
@@ -9365,7 +9635,7 @@ void SplitNonrefFlags(const uintptr_t* old_nonref_flags, const uintptr_t* varian
 // sex_male_collapsed_interleaved, sex_female_collapsed_interleaved,
 // write_allele_permute, flip_subset_*, raw_sample_ct, sample_ct,
 // plink2_write_flags
-PglErr MakePgenRobust(const uintptr_t* sample_include, const uint32_t* new_sample_idx_to_old, const uintptr_t* variant_include, const uintptr_t* allele_idx_offsets, const uintptr_t* write_allele_idx_offsets, const char* const* allele_storage, const uint32_t* new_variant_idx_to_old, const uintptr_t* sex_female_collapsed, const char* writer_ver, uint32_t raw_variant_ct, uint32_t variant_ct, uint32_t write_variant_ct, uint32_t max_read_allele_ct, uint32_t hard_call_thresh, uint32_t dosage_erase_thresh, MakePlink2Flags make_plink2_flags, MakeCommon* mcp, PgenReader* simple_pgrp, char* outname, char* outname_end) {
+PglErr MakePgenRobust(const uintptr_t* sample_include, const uint32_t* new_sample_idx_to_old, const uintptr_t* variant_include, const uintptr_t* allele_idx_offsets, const uintptr_t* write_allele_idx_offsets, const char* const* allele_storage, const uint32_t* new_variant_idx_to_old, const uintptr_t* sex_female_collapsed, const char* writer_ver, uint32_t raw_variant_ct, uint32_t variant_ct, uint32_t write_variant_ct, uint32_t max_read_allele_ct, uint32_t hard_call_thresh, uint32_t dosage_erase_thresh, uint32_t max_thread_ct, MakePlink2Flags make_plink2_flags, MakeCommon* mcp, PgenFileInfo* pgfip, PgenReader* simple_pgrp, char* outname, char* outname_end) {
   // variant_uidx_new_to_old[] can be nullptr
 
   unsigned char* bigstack_mark = g_bigstack_base;
@@ -9382,10 +9652,6 @@ PglErr MakePgenRobust(const uintptr_t* sample_include, const uint32_t* new_sampl
     // sex_{fe}male_collapsed_interleaved assumed to be initialized if
     //   necessary
 
-    if (unlikely(SetThreadCt(1, &tg))) {
-      goto MakePgenRobust_ret_NOMEM;
-    }
-    ctx.spgwp = &spgw;
     const uint32_t raw_sample_ct = mcp->raw_sample_ct;
     const uint32_t sample_ct = mcp->sample_ct;
     const uint32_t subsetting_required = (sample_ct != raw_sample_ct);
@@ -9547,7 +9813,7 @@ PglErr MakePgenRobust(const uintptr_t* sample_include, const uint32_t* new_sampl
       }
       uintptr_t spgw_alloc_cacheline_ct;
       uint32_t max_vrec_len;
-      reterr = SpgwInitPhase1Ex(outname, write_allele_idx_offsets, nonref_flags_write, header_exts, nullptr, write_variant_ct, sample_ct, 0, kPgenWriteBackwardSeek, write_gflags, nonref_flags_storage, ctx.spgwp, &spgw_alloc_cacheline_ct, &max_vrec_len);
+      reterr = SpgwInitPhase1Ex(outname, write_allele_idx_offsets, nonref_flags_write, header_exts, nullptr, write_variant_ct, sample_ct, 0, kPgenWriteBackwardSeek, write_gflags, nonref_flags_storage, &spgw, &spgw_alloc_cacheline_ct, &max_vrec_len);
       if (unlikely(reterr)) {
         if (reterr == kPglRetOpenFail) {
           logerrprintfww(kErrprintfFopen, outname, strerror(errno));
@@ -9555,26 +9821,19 @@ PglErr MakePgenRobust(const uintptr_t* sample_include, const uint32_t* new_sampl
         goto MakePgenRobust_ret_1;
       }
       unsigned char* spgw_alloc;
-      if (unlikely(bigstack_alloc_wp(1, &(ctx.loadbuf_thread_starts[0])) ||
-                   bigstack_alloc_wp(1, &(ctx.loadbuf_thread_starts[1])) ||
-                   bigstack_alloc_uc(spgw_alloc_cacheline_ct * kCacheline, &spgw_alloc))) {
+      if (unlikely(bigstack_alloc_uc(spgw_alloc_cacheline_ct * kCacheline, &spgw_alloc))) {
         goto MakePgenRobust_ret_NOMEM;
       }
-      SpgwInitPhase2(max_vrec_len, ctx.spgwp, spgw_alloc);
+      SpgwInitPhase2(max_vrec_len, &spgw, spgw_alloc);
 
-      const uint32_t sample_ctl2 = NypCtToWordCt(sample_ct);
-      const uint32_t sample_ctl = BitCtToWordCt(sample_ct);
-      ctx.thread_write_genovecs = nullptr;
       ctx.old_sample_uidx_to_new = nullptr;
       ctx.sample_include_interleaved_vec = nullptr;
       const AlleleCode* write_allele_permute = mcp->write_allele_permute;
       const uint32_t set_me_missing = (make_plink2_flags / kfMakePlink2SetMeMissing) & 1;
       const uint32_t wide_codes_needed = (!input_biallelic) && (set_me_missing || write_allele_permute || mcp->flip_subset_samples_interleaved);
       uint32_t write_mhc_needed = wide_codes_needed;
-      if (new_sample_idx_to_old || subsetting_required) {
-        if (unlikely(bigstack_alloc_wp(1, &ctx.thread_write_genovecs))) {
-          goto MakePgenRobust_ret_NOMEM;
-        }
+      const uint32_t write_genovecs_needed = new_sample_idx_to_old || subsetting_required;
+      if (write_genovecs_needed) {
         if (new_sample_idx_to_old) {
           if (unlikely(bigstack_alloc_u32(raw_sample_ct, &ctx.old_sample_uidx_to_new))) {
             goto MakePgenRobust_ret_NOMEM;
@@ -9590,99 +9849,11 @@ PglErr MakePgenRobust(const uintptr_t* sample_include, const uint32_t* new_sampl
             ctx.old_sample_uidx_to_new[new_sample_idx_to_old[new_sample_idx]] = new_sample_idx;
           }
         }
-        if (unlikely(bigstack_alloc_w(sample_ctl2, &(ctx.thread_write_genovecs[0])))) {
-          goto MakePgenRobust_ret_NOMEM;
-        }
         if (!input_biallelic) {
           write_mhc_needed = 1;
         }
       }
-      ctx.thread_erase_maps = nullptr;
-      ctx.thread_genovec_bufs = nullptr;
-      ctx.thread_mendel_error_cts = nullptr;
       const uint32_t erase_maps_needed = set_me_missing || mcp->zero_cluster_entry_ct;
-      if (erase_maps_needed) {
-        if (unlikely(bigstack_alloc_wp(1, &ctx.thread_erase_maps) ||
-                     bigstack_alloc_w(sample_ctl, &(ctx.thread_erase_maps[0])))) {
-          goto MakePgenRobust_ret_NOMEM;
-        }
-        if (set_me_missing) {
-          if (unlikely(bigstack_alloc_u64(1, &ctx.thread_mendel_error_cts) ||
-                       bigstack_alloc_wp(1, &ctx.thread_genovec_bufs) ||
-                       bigstack_alloc_w(sample_ctl2, &(ctx.thread_genovec_bufs[0])))) {
-            goto MakePgenRobust_ret_NOMEM;
-          }
-        }
-      }
-      ctx.thread_write_mhc = nullptr;
-      ctx.thread_ac_remap = nullptr;
-      ctx.thread_wide_codes = nullptr;
-      ctx.thread_ac_flipped = nullptr;
-      if (write_mhc_needed) {
-        if (unlikely(bigstack_alloc_wp(1, &ctx.thread_write_mhc))) {
-          goto MakePgenRobust_ret_NOMEM;
-        }
-        const uintptr_t mhcwrite_word_ct = GetMhcWordCt(sample_ct);
-        if (unlikely(bigstack_alloc_w(mhcwrite_word_ct, &(ctx.thread_write_mhc[0])))) {
-          goto MakePgenRobust_ret_NOMEM;
-        }
-        if (wide_codes_needed) {
-          if (unlikely(bigstack_alloc_acp(1, &ctx.thread_wide_codes) ||
-                       bigstack_alloc_ac(2 * (sample_ct + mcp->family_info.duo_exists), &(ctx.thread_wide_codes[0])))) {
-            goto MakePgenRobust_ret_NOMEM;
-          }
-          if (write_allele_permute) {
-            if (unlikely(bigstack_alloc_acp(1, &ctx.thread_ac_remap) ||
-                         bigstack_alloc_wp(1, &ctx.thread_ac_flipped) ||
-                         bigstack_alloc_ac(max_read_allele_ct, &(ctx.thread_ac_remap[0])) ||
-                         bigstack_alloc_w(sample_ctl, &(ctx.thread_ac_flipped[0])))) {
-              goto MakePgenRobust_ret_NOMEM;
-            }
-          }
-        }
-      }
-      ctx.thread_write_phasepresents = nullptr;
-      ctx.thread_all_hets = nullptr;
-      if (read_or_write_phase_present) {
-        if (unlikely(bigstack_alloc_wp(1, &ctx.thread_write_phasepresents) ||
-                     bigstack_alloc_wp(1, &ctx.thread_write_phaseinfos) ||
-                     bigstack_alloc_w(sample_ctl, &(ctx.thread_write_phasepresents[0])) ||
-                     bigstack_alloc_w(sample_ctl, &(ctx.thread_write_phaseinfos[0])))) {
-          goto MakePgenRobust_ret_NOMEM;
-        }
-        if (read_phase_present) {
-          if (unlikely(bigstack_alloc_wp(1, &ctx.thread_all_hets) ||
-                       bigstack_alloc_w(raw_sample_ctl, &(ctx.thread_all_hets[0])))) {
-            goto MakePgenRobust_ret_NOMEM;
-          }
-        }
-      }
-      ctx.thread_write_dosagepresents = nullptr;
-      ctx.thread_write_dphasepresents = nullptr;
-      if (read_or_write_dosage_present) {
-        if (unlikely(bigstack_alloc_wp(1, &ctx.thread_write_dosagepresents) ||
-                     bigstack_alloc_dosagep(1, &ctx.thread_write_dosagevals) ||
-                     bigstack_alloc_w(sample_ctl, &(ctx.thread_write_dosagepresents[0])) ||
-                     bigstack_alloc_dosage(sample_ct, &(ctx.thread_write_dosagevals[0])))) {
-          goto MakePgenRobust_ret_NOMEM;
-        }
-        if (read_or_write_dphase_present) {
-          if (unlikely(bigstack_alloc_wp(1, &ctx.thread_write_dphasepresents) ||
-                       bigstack_alloc_dphasep(1, &ctx.thread_write_dphasedeltas) ||
-                       bigstack_alloc_w(sample_ctl, &(ctx.thread_write_dphasepresents[0])) ||
-                       bigstack_alloc_dphase(sample_ct + RoundUpPow2(sample_ct, kCacheline / 2), &(ctx.thread_write_dphasedeltas[0])))) {
-            goto MakePgenRobust_ret_NOMEM;
-          }
-        }
-      }
-      ctx.thread_md_bufs = nullptr;
-      if (max_md_allele_ct) {
-        if (unlikely(BIGSTACK_ALLOC_X(MakeMultidosageBufs, 1, &ctx.thread_md_bufs) ||
-                     (bigstack_left() < MakeMultidosageBufsCachelineCt(sample_ct, max_md_allele_ct, read_or_write_dphase_present) * kCacheline))) {
-          goto MakePgenRobust_ret_NOMEM;
-        }
-        AllocMakeMultidosageBufs(sample_ct, max_md_allele_ct, read_or_write_dphase_present, ctx.thread_md_bufs);
-      }
       ctx.mcp = mcp;
       const uint32_t raw_sample_ctl2 = NypCtToWordCt(raw_sample_ct);
       PgenVariant pgv;
@@ -9809,38 +9980,198 @@ PglErr MakePgenRobust(const uintptr_t* sample_include, const uint32_t* new_sampl
         }
       }
 
-      uintptr_t bytes_left = bigstack_left();
-      if (unlikely(bytes_left < 9 * kCacheline)) {
-        goto MakePgenRobust_ret_NOMEM;
+      // Parallel mode: worker_ct threads transform seg_size-variant segments
+      // of each block and record their output (see plink2_pgen_emit.h),
+      // while this thread loads the next block's raw records and replays the
+      // previous block's output through the writer.  If that doesn't fit in
+      // memory, we fall back on a single thread which owns the writer.
+      const PgenGlobalFlags phase_dosage_gflags = GET_PRIVATE(spgw, pwc).phase_dosage_gflags;
+      uint32_t write_max_allele_ct = 2;
+      if (write_allele_idx_offsets) {
+        for (uint32_t write_variant_idx = 0; write_variant_idx != write_variant_ct; ++write_variant_idx) {
+          const uint32_t cur_allele_ct = write_allele_idx_offsets[write_variant_idx + 1] - write_allele_idx_offsets[write_variant_idx];
+          if (cur_allele_ct > write_max_allele_ct) {
+            write_max_allele_ct = cur_allele_ct;
+          }
+        }
       }
-      bytes_left -= 9 * kCacheline;  // defend against adverse rounding
-      uintptr_t ulii = bytes_left / (2 * (kBytesPerVec * load_variant_vec_ct + loaded_vrtypes_needed + loaded_allele_cts_needed * sizeof(AlleleCode)));
-      if (unlikely(!ulii)) {
-        goto MakePgenRobust_ret_NOMEM;
+      uint32_t worker_ct = max_thread_ct - 1;
+      if (worker_ct > write_variant_ct) {
+        worker_ct = write_variant_ct;
       }
-      if (ulii > MINV(kPglVblockSize, write_variant_ct)) {
-        ulii = MINV(kPglVblockSize, write_variant_ct);
+      if (worker_ct < 2) {
+        // (with one worker, the old two-thread division of labor is better)
+        worker_ct = 0;
       }
-      const uint32_t write_block_size = ulii;
+      const uintptr_t raw_variant_byte_ct = kBytesPerVec * load_variant_vec_ct + loaded_vrtypes_needed + loaded_allele_cts_needed * sizeof(AlleleCode);
+      // Worker-side raw loading (see MakePgenCtx.worker_pgrs) isn't
+      // implemented for multiallelic split.
+      uint32_t worker_raw_load = (worker_ct != 0) && (!(make_plink2_flags & (kfMakePlink2MSplitBase * 7))) && (!loaded_allele_cts_needed);
+      unsigned char* alloc_retry_mark = g_bigstack_base;
+      uint32_t write_block_size;
       uintptr_t* main_loadbufs[2];
-      main_loadbufs[0] = S_CAST(uintptr_t*, bigstack_alloc_raw_rd(load_variant_vec_ct * kBytesPerVec * write_block_size));
-      main_loadbufs[1] = S_CAST(uintptr_t*, bigstack_alloc_raw_rd(load_variant_vec_ct * kBytesPerVec * write_block_size));
+      PgenReader** worker_pgr_ptrs = nullptr;
+      unsigned char* raw_blocks[2];
+      uint64_t block_offsets[2];
+      while (1) {
+        {
+          BigstackReset(alloc_retry_mark);
+          const uint32_t thread_ct = worker_ct? worker_ct : 1;
+          if (unlikely(MakePgenAllocThreadBufs(thread_ct, raw_sample_ct, sample_ct, write_genovecs_needed, erase_maps_needed, set_me_missing, write_mhc_needed, wide_codes_needed, (write_allele_permute != nullptr), mcp->family_info.duo_exists, max_read_allele_ct, read_or_write_phase_present, read_phase_present, read_or_write_dosage_present, read_or_write_dphase_present, max_md_allele_ct, &ctx))) {
+            goto MakePgenRobust_alloc_fail;
+          }
+          ctx.spgwp = &spgw;
+          ctx.pwcs = nullptr;
+          ctx.emitters = nullptr;
+          ctx.emits[0] = nullptr;
+          ctx.emits[1] = nullptr;
+          ctx.emit_arenas[0] = nullptr;
+          ctx.emit_arenas[1] = nullptr;
+          ctx.emit_max_byte_ct = 0;
+          ctx.worker_pgrs = nullptr;
+          ctx.read_uidxs[0] = nullptr;
+          ctx.read_uidxs[1] = nullptr;
+          ctx.read_gflags = read_gflags;
+          // (with worker-side raw loading, the main thread doesn't write to
+          // the loadbuf, so one suffices)
+          // (the 2 * sizeof(intptr_t) is for loadbuf_thread_starts[])
+          uintptr_t per_variant_byte_ct = (2 - worker_raw_load) * raw_variant_byte_ct + 2 * sizeof(intptr_t);
+          if (worker_raw_load) {
+            const uintptr_t pgr_alloc_byte_ct = CountPgrAllocCachelinesRequired(raw_sample_ct, pgfip->gflags, pgfip->max_allele_ct, 0) * kCacheline;
+            if (unlikely(BIGSTACK_ALLOC_X(PgenReader, worker_ct, &ctx.worker_pgrs) ||
+                         BIGSTACK_ALLOC_X(PgenReader*, worker_ct, &worker_pgr_ptrs))) {
+              goto MakePgenRobust_alloc_fail;
+            }
+            for (uint32_t tidx = 0; tidx != worker_ct; ++tidx) {
+              unsigned char* pgr_alloc;
+              if (unlikely(bigstack_alloc_uc(pgr_alloc_byte_ct, &pgr_alloc))) {
+                goto MakePgenRobust_alloc_fail;
+              }
+              PgenReader* pgrp = &(ctx.worker_pgrs[tidx]);
+              worker_pgr_ptrs[tidx] = pgrp;
+              PreinitPgr(pgrp);
+              // PgrInit() branches on block_base being non-null.
+              pgfip->block_base = pgr_alloc;
+              const PglErr init_err = PgrInit(nullptr, 0, pgfip, pgrp, pgr_alloc);
+              pgfip->block_base = nullptr;
+              if (unlikely(init_err)) {
+                goto MakePgenRobust_alloc_fail;
+              }
+            }
+            per_variant_byte_ct += 2 * sizeof(int32_t);
+          }
+          if (worker_ct) {
+            ctx.spgwp = nullptr;
+            if (unlikely(BIGSTACK_ALLOC_X(PgenEmitter, worker_ct, &ctx.emitters))) {
+              goto MakePgenRobust_alloc_fail;
+            }
+            for (uint32_t tidx = 0; tidx != worker_ct; ++tidx) {
+              if (unlikely(PgenEmitterInit(sample_ct, phase_dosage_gflags, &(ctx.emitters[tidx])))) {
+                goto MakePgenRobust_alloc_fail;
+              }
+            }
+            ctx.emit_max_byte_ct = PgenEmitMaxByteCt(sample_ct, write_max_allele_ct, phase_dosage_gflags, max_vrec_len, 0);
+            per_variant_byte_ct += 2 * (ctx.emit_max_byte_ct + sizeof(PgenEmit));
+          }
+          uintptr_t bytes_left = bigstack_left();
+          // defend against adverse rounding
+          if (bytes_left < 15 * kCacheline) {
+            goto MakePgenRobust_alloc_fail;
+          }
+          bytes_left -= 15 * kCacheline;
+          uintptr_t ulii = bytes_left / per_variant_byte_ct;
+          if (worker_ct) {
+            uint32_t seg_size = MINV(ulii / worker_ct, kMakePgenRobustMaxSegSize);
+            if (!seg_size) {
+              goto MakePgenRobust_alloc_fail;
+            }
+            if (seg_size * S_CAST(uint64_t, worker_ct) > write_variant_ct) {
+              seg_size = DivUp(write_variant_ct, worker_ct);
+            }
+            uint64_t block_byte_ct = 0;
+            if (worker_raw_load) {
+              // Shrink the blocks until the two raw-block buffers fit too.
+              while (1) {
+                write_block_size = seg_size * worker_ct;
+                if (MakePgenRobustBlockSpans(variant_include, new_variant_idx_to_old, pgfip, write_variant_ct, write_block_size, &block_byte_ct)) {
+                  goto MakePgenRobust_alloc_fail;
+                }
+                block_byte_ct = RoundUpPow2U64(block_byte_ct, kCacheline);
+                if (2 * block_byte_ct + S_CAST(uint64_t, write_block_size) * per_variant_byte_ct <= bytes_left) {
+                  break;
+                }
+                seg_size /= 2;
+                if (!seg_size) {
+                  goto MakePgenRobust_alloc_fail;
+                }
+              }
+            }
+            write_block_size = seg_size * worker_ct;
+            // Claimed segments: about four per worker per block.
+            ctx.seg_size = DivUp(write_block_size, 4 * worker_ct);
+            if (worker_raw_load) {
+              raw_blocks[0] = S_CAST(unsigned char*, bigstack_alloc_raw(block_byte_ct));
+              raw_blocks[1] = S_CAST(unsigned char*, bigstack_alloc_raw(block_byte_ct));
+              ctx.read_uidxs[0] = S_CAST(uint32_t*, bigstack_alloc_raw_rd(write_block_size * sizeof(int32_t)));
+              ctx.read_uidxs[1] = S_CAST(uint32_t*, bigstack_alloc_raw_rd(write_block_size * sizeof(int32_t)));
+            }
+          } else {
+            if (!ulii) {
+              goto MakePgenRobust_alloc_fail;
+            }
+            if (ulii > MINV(kPglVblockSize, write_variant_ct)) {
+              ulii = MINV(kPglVblockSize, write_variant_ct);
+            }
+            write_block_size = ulii;
+            ctx.seg_size = write_block_size;
+          }
+          {
+            const uint32_t seg_ct = DivUp(write_block_size, ctx.seg_size);
+            ctx.loadbuf_thread_starts[0] = S_CAST(uintptr_t**, bigstack_alloc_raw_rd(seg_ct * sizeof(intptr_t)));
+            ctx.loadbuf_thread_starts[1] = S_CAST(uintptr_t**, bigstack_alloc_raw_rd(seg_ct * sizeof(intptr_t)));
+          }
+          main_loadbufs[0] = S_CAST(uintptr_t*, bigstack_alloc_raw_rd(load_variant_vec_ct * kBytesPerVec * write_block_size));
+          if (worker_raw_load) {
+            main_loadbufs[1] = main_loadbufs[0];
+          } else {
+            main_loadbufs[1] = S_CAST(uintptr_t*, bigstack_alloc_raw_rd(load_variant_vec_ct * kBytesPerVec * write_block_size));
+          }
 
-      // todo: multiallelic trim-alts support
+          // todo: multiallelic trim-alts support
 
-      if (loaded_vrtypes_needed) {
-        ctx.loaded_vrtypes[0] = S_CAST(unsigned char*, bigstack_alloc_raw_rd(write_block_size));
-        ctx.loaded_vrtypes[1] = S_CAST(unsigned char*, bigstack_alloc_raw_rd(write_block_size));
-      } else {
-        ctx.loaded_vrtypes[0] = nullptr;
-        ctx.loaded_vrtypes[1] = nullptr;
-      }
-      if (loaded_allele_cts_needed) {
-        ctx.loaded_allele_cts[0] = S_CAST(AlleleCode*, bigstack_alloc_raw_rd(write_block_size * sizeof(AlleleCode)));
-        ctx.loaded_allele_cts[1] = S_CAST(AlleleCode*, bigstack_alloc_raw_rd(write_block_size * sizeof(AlleleCode)));
-      } else {
-        ctx.loaded_allele_cts[0] = nullptr;
-        ctx.loaded_allele_cts[1] = nullptr;
+          if (loaded_vrtypes_needed) {
+            ctx.loaded_vrtypes[0] = S_CAST(unsigned char*, bigstack_alloc_raw_rd(write_block_size));
+            ctx.loaded_vrtypes[1] = S_CAST(unsigned char*, bigstack_alloc_raw_rd(write_block_size));
+          } else {
+            ctx.loaded_vrtypes[0] = nullptr;
+            ctx.loaded_vrtypes[1] = nullptr;
+          }
+          if (loaded_allele_cts_needed) {
+            ctx.loaded_allele_cts[0] = S_CAST(AlleleCode*, bigstack_alloc_raw_rd(write_block_size * sizeof(AlleleCode)));
+            ctx.loaded_allele_cts[1] = S_CAST(AlleleCode*, bigstack_alloc_raw_rd(write_block_size * sizeof(AlleleCode)));
+          } else {
+            ctx.loaded_allele_cts[0] = nullptr;
+            ctx.loaded_allele_cts[1] = nullptr;
+          }
+          if (worker_ct) {
+            for (uint32_t parity = 0; parity != 2; ++parity) {
+              ctx.emits[parity] = S_CAST(PgenEmit*, bigstack_alloc_raw_rd(write_block_size * sizeof(PgenEmit)));
+              ctx.emit_arenas[parity] = S_CAST(unsigned char*, bigstack_alloc_raw_rd(write_block_size * ctx.emit_max_byte_ct));
+            }
+          }
+          if (unlikely(SetThreadCt(thread_ct, &tg))) {
+            goto MakePgenRobust_alloc_fail;
+          }
+          break;
+        }
+      MakePgenRobust_alloc_fail:
+        if (worker_raw_load) {
+          worker_raw_load = 0;
+        } else if (worker_ct) {
+          worker_ct = 0;
+        } else {
+          goto MakePgenRobust_ret_NOMEM;
+        }
       }
       SetThreadFuncAndData(MakePgenThread, &ctx, &tg);
 
@@ -9862,6 +10193,8 @@ PglErr MakePgenRobust(const uintptr_t* sample_include, const uint32_t* new_sampl
       uint32_t pct = 0;
       uint32_t parity = 0;
       uint32_t cur_batch_size = write_block_size;
+      uint32_t prev_batch_size = 0;
+      uint32_t replayed_variant_ct = 0;
       uint32_t next_print_write_variant_idx = (write_variant_ct + 99) / 100;
       uint32_t cur_read_allele_ct = 2;
       uint32_t cur_write_allele_ct = 2;
@@ -9885,10 +10218,14 @@ PglErr MakePgenRobust(const uintptr_t* sample_include, const uint32_t* new_sampl
           uintptr_t* loadbuf_iter = cur_loadbuf;
           unsigned char* cur_loaded_vrtypes = ctx.loaded_vrtypes[parity];
           AlleleCode* cur_loaded_allele_cts = ctx.loaded_allele_cts[parity];
-          ctx.loadbuf_thread_starts[parity][0] = loadbuf_iter;
           if (write_allele_idx_offsets) {
             cur_write_allele_idx_offsets = &(write_allele_idx_offsets[read_batch_idx * write_block_size]);
           }
+          uintptr_t** cur_seg_starts = ctx.loadbuf_thread_starts[parity];
+          const uint32_t seg_size = ctx.seg_size;
+          uint32_t* cur_read_uidxs = ctx.read_uidxs[parity];
+          uint32_t batch_uidx_min = UINT32_MAX;
+          uint32_t batch_uidx_max = 0;
           for (uint32_t block_widx = 0; block_widx != cur_batch_size; ) {
             if (write_aidx == 1) {
               if (!new_variant_idx_to_old_iter) {
@@ -9915,6 +10252,16 @@ PglErr MakePgenRobust(const uintptr_t* sample_include, const uint32_t* new_sampl
               cur_write_allele_ct = cur_write_allele_idx_offsets[block_widx + 1] - cur_write_allele_idx_offsets[block_widx];
             }
             if ((cur_read_allele_ct == cur_write_allele_ct) || cur_loaded_allele_cts) {
+              if (worker_raw_load) {
+                cur_read_uidxs[block_widx] = read_variant_uidx;
+                batch_uidx_min = MINV(batch_uidx_min, read_variant_uidx);
+                batch_uidx_max = MAXV(batch_uidx_max, read_variant_uidx);
+                ++block_widx;
+                continue;
+              }
+              if (!(block_widx % seg_size)) {
+                cur_seg_starts[block_widx / seg_size] = loadbuf_iter;
+              }
               reterr = PgrGetRaw(read_variant_uidx, read_gflags, simple_pgrp, &loadbuf_iter, cur_loaded_vrtypes? (&(cur_loaded_vrtypes[block_widx])) : nullptr);
               if (unlikely(reterr)) {
                 PgenErrPrintNV(reterr, read_variant_uidx);
@@ -10150,6 +10497,9 @@ PglErr MakePgenRobust(const uintptr_t* sample_include, const uint32_t* new_sampl
                 //       <second_half_byte_ct phaseinfo contents>
                 //     ]
                 //     align up to vector boundary
+                if (!(block_widx % seg_size)) {
+                  cur_seg_starts[block_widx / seg_size] = loadbuf_iter;
+                }
                 uintptr_t* new_genovec = loadbuf_iter;
                 memcpy(new_genovec, pgv.genovec, raw_sample_ctl2 * sizeof(intptr_t));
                 loadbuf_iter = &(loadbuf_iter[raw_sample_ctv2 * kWordsPerVec]);
@@ -10303,22 +10653,66 @@ PglErr MakePgenRobust(const uintptr_t* sample_include, const uint32_t* new_sampl
               exit(1);
             }
           }
+          if (worker_raw_load) {
+            const uint32_t seg_ct = DivUp(cur_batch_size, seg_size);
+            for (uint32_t seg_idx = 0; seg_idx != seg_ct; ++seg_idx) {
+              cur_seg_starts[seg_idx] = &(cur_loadbuf[seg_idx * seg_size * load_variant_vec_ct * kWordsPerVec]);
+            }
+            const uint32_t load_variant_ct = new_variant_idx_to_old? PopcountBitRange(variant_include, batch_uidx_min, batch_uidx_max + 1) : cur_batch_size;
+            pgfip->block_base = raw_blocks[parity];
+            reterr = PgfiMultiread(variant_include, batch_uidx_min, batch_uidx_max + 1, load_variant_ct, pgfip);
+            block_offsets[parity] = pgfip->block_offset;
+            pgfip->block_base = nullptr;
+            if (unlikely(reterr)) {
+              logputs("\n");
+              logerrprintfww(kErrprintfFread, ".pgen file", rstrerror(errno));
+              goto MakePgenRobust_ret_1;
+            }
+          }
         }
+        // Parallel mode: the previous block's output, still to be replayed.
+        const PgenEmit* replay_emits = nullptr;
+        uint32_t replay_ct = 0;
         if (read_batch_idx) {
           JoinThreads(&tg);
+          if (worker_ct) {
+            replay_emits = ctx.emits[1 - parity];
+            replay_ct = prev_batch_size;
+          }
           reterr = S_CAST(PglErr, ctx.err_info);
           if (unlikely(reterr)) {
+            if (worker_ct) {
+              // Replay the variants before the failing one first, since
+              // they could fail too, and the serial version reports the
+              // first error in variant order.
+              const uint32_t err_write_idx = ctx.err_info >> 32;
+              const PglErr replay_reterr = MakePgenRobustReplay(replay_emits, err_write_idx - replayed_variant_ct, &spgw);
+              if (replay_reterr) {
+                reterr = replay_reterr;
+                goto MakePgenRobust_ret_1;
+              }
+            }
             if (reterr == kPglRetWriteFail) {
               errno = ctx.write_errno;
             } else if (reterr == kPglRetInconsistentInput) {
               logputs("\n");
               logerrprintfww("Error: --flip-subset: Cannot flip (0-based) output variant #%u.\n", S_CAST(uint32_t, ctx.err_info >> 32));
+            } else if (worker_raw_load) {
+              // PgrGetRaw() failure
+              PgenErrPrintNV(reterr, ctx.read_uidxs[1 - parity][S_CAST(uint32_t, ctx.err_info >> 32) - replayed_variant_ct]);
             }
             goto MakePgenRobust_ret_1;
           }
         }
         if (!IsLastBlock(&tg)) {
           ctx.cur_block_write_ct = cur_batch_size;
+          ctx.next_seg_idx = 0;
+          if (worker_raw_load) {
+            pgfip->block_base = raw_blocks[parity];
+            pgfip->block_offset = block_offsets[parity];
+            PgrCopyBaseAndOffset(pgfip, worker_ct, worker_pgr_ptrs);
+            pgfip->block_base = nullptr;
+          }
           if (read_batch_idx == batch_ct_m1) {
             DeclareLastThreadBlock(&tg);
           }
@@ -10326,6 +10720,14 @@ PglErr MakePgenRobust(const uintptr_t* sample_include, const uint32_t* new_sampl
             goto MakePgenRobust_ret_THREAD_CREATE_FAIL;
           }
         }
+        if (replay_ct) {
+          reterr = MakePgenRobustReplay(replay_emits, replay_ct, &spgw);
+          if (unlikely(reterr)) {
+            goto MakePgenRobust_ret_1;
+          }
+          replayed_variant_ct += replay_ct;
+        }
+        prev_batch_size = cur_batch_size;
         parity = 1 - parity;
         if (read_batch_idx) {
           if (read_batch_idx > batch_ct_m1) {
@@ -10343,7 +10745,7 @@ PglErr MakePgenRobust(const uintptr_t* sample_include, const uint32_t* new_sampl
           }
         }
       }
-      reterr = SpgwFinish(ctx.spgwp);
+      reterr = SpgwFinish(&spgw);
       if (unlikely(reterr)) {
         goto MakePgenRobust_ret_1;
       }
@@ -10353,7 +10755,11 @@ PglErr MakePgenRobust(const uintptr_t* sample_include, const uint32_t* new_sampl
       fputs("\b\b", stdout);
       logputs("done.\n");
       if (ctx.thread_mendel_error_cts) {
-        const uint64_t mendel_error_ct = ctx.thread_mendel_error_cts[0];
+        const uint32_t thread_ct = worker_ct? worker_ct : 1;
+        uint64_t mendel_error_ct = 0;
+        for (uint32_t tidx = 0; tidx != thread_ct; ++tidx) {
+          mendel_error_ct += ctx.thread_mendel_error_cts[tidx];
+        }
         logprintf("--set-me-missing: %" PRIu64 " Mendel error%s addressed.\n", mendel_error_ct, (mendel_error_ct == 1)? "" : "s");
       }
     }
@@ -12044,6 +12450,9 @@ PglErr MakePlink2NoVsort(const uintptr_t* sample_include, const PedigreeIdInfo* 
       mc.sample_include = subsetting_required? sample_include : nullptr;
       ctx.mcp = &mc;
       ctx.spgwp = nullptr;
+      ctx.emitters = nullptr;
+      ctx.worker_pgrs = nullptr;
+      ctx.seg_size = kPglVblockSize;
       ctx.err_info = (~0LLU) << 32;
       SetThreadFuncAndData(MakePgenThread, &ctx, &tg);
 
@@ -12158,7 +12567,7 @@ PglErr MakePlink2NoVsort(const uintptr_t* sample_include, const PedigreeIdInfo* 
       if (make_plink2_flags & kfMakePlink2MJoin) {
         reterr = MakePgenJoin(sample_include, new_sample_idx_to_old, variant_include, cip, variant_bps, allele_idx_offsets, allele_storage, allele_freqs, write_allele_idx_offsets, writer_ver, raw_sample_ct, sample_ct, raw_variant_ct, variant_ct, write_variant_ct, max_allele_ct, max_write_allele_ct, hard_call_thresh, dosage_erase_thresh, make_plink2_flags, simple_pgrp, outname, outname_end);
       } else {
-        reterr = MakePgenRobust(sample_include, new_sample_idx_to_old, variant_include, allele_idx_offsets, write_allele_idx_offsets, allele_storage, nullptr, ctx.sex_female_collapsed, writer_ver, raw_variant_ct, variant_ct, write_variant_ct, max_allele_ct, hard_call_thresh, dosage_erase_thresh, make_plink2_flags, &mc, simple_pgrp, outname, outname_end);
+        reterr = MakePgenRobust(sample_include, new_sample_idx_to_old, variant_include, allele_idx_offsets, write_allele_idx_offsets, allele_storage, nullptr, ctx.sex_female_collapsed, writer_ver, raw_variant_ct, variant_ct, write_variant_ct, max_allele_ct, hard_call_thresh, dosage_erase_thresh, max_thread_ct, make_plink2_flags, &mc, pgfip, simple_pgrp, outname, outname_end);
       }
       if (unlikely(reterr)) {
         goto MakePlink2NoVsort_ret_1;
@@ -13419,7 +13828,7 @@ PglErr WritePvarResorted(const uintptr_t* variant_include, const ChrInfo* write_
   return reterr;
 }
 
-PglErr MakePlink2Vsort(const uintptr_t* sample_include, const PedigreeIdInfo* piip, const uintptr_t* founder_info, const uintptr_t* sex_nm, const uintptr_t* sex_male, const PhenoCol* pheno_cols, const char* pheno_names, const uint32_t* new_sample_idx_to_old, const uintptr_t* variant_include, const uint32_t* variant_bps, const char* const* variant_ids, const uintptr_t* allele_idx_offsets, const char* const* allele_storage, const uintptr_t* allele_presents, const AlleleCode* allele_permute, const uintptr_t* pvar_qual_present, const float* pvar_quals, const uintptr_t* pvar_filter_present, const uintptr_t* pvar_filter_npass, const char* const* pvar_filter_storage, const char* pvar_info_reload, const double* variant_cms, const char* output_missing_pheno, const char* legacy_output_missing_pheno, const uint32_t* contig_lens, const char* rename_chrs_fname, const TwoColParams* update_chr_flag, const char* writer_ver, const char* zero_cluster_fname, const char* zero_cluster_phenoname, const FlipInfo* flip_info_ptr, uintptr_t xheader_blen, InfoFlags info_flags, uint32_t raw_sample_ct, uint32_t sample_ct, uint32_t male_ct, uint32_t nosex_ct, uint32_t pheno_ct, uintptr_t max_pheno_name_blen, uint32_t raw_variant_ct, uint32_t variant_ct, uint32_t max_allele_ct, uint32_t max_variant_id_slen, uint32_t max_allele_slen, uint32_t max_filter_slen, uint32_t info_reload_slen, char output_missing_geno_char, uint32_t max_thread_ct, uint32_t hard_call_thresh, uint32_t dosage_erase_thresh, MiscFlags misc_flags, MakePlink2Flags make_plink2_flags, uint32_t use_nsort, PvarPsamFlags pvar_psam_flags, uint32_t mendel_duos, ChrInfo* cip, char* xheader, ChrIdx* chr_idxs, PgenReader* simple_pgrp, char* outname, char* outname_end) {
+PglErr MakePlink2Vsort(const uintptr_t* sample_include, const PedigreeIdInfo* piip, const uintptr_t* founder_info, const uintptr_t* sex_nm, const uintptr_t* sex_male, const PhenoCol* pheno_cols, const char* pheno_names, const uint32_t* new_sample_idx_to_old, const uintptr_t* variant_include, const uint32_t* variant_bps, const char* const* variant_ids, const uintptr_t* allele_idx_offsets, const char* const* allele_storage, const uintptr_t* allele_presents, const AlleleCode* allele_permute, const uintptr_t* pvar_qual_present, const float* pvar_quals, const uintptr_t* pvar_filter_present, const uintptr_t* pvar_filter_npass, const char* const* pvar_filter_storage, const char* pvar_info_reload, const double* variant_cms, const char* output_missing_pheno, const char* legacy_output_missing_pheno, const uint32_t* contig_lens, const char* rename_chrs_fname, const TwoColParams* update_chr_flag, const char* writer_ver, const char* zero_cluster_fname, const char* zero_cluster_phenoname, const FlipInfo* flip_info_ptr, uintptr_t xheader_blen, InfoFlags info_flags, uint32_t raw_sample_ct, uint32_t sample_ct, uint32_t male_ct, uint32_t nosex_ct, uint32_t pheno_ct, uintptr_t max_pheno_name_blen, uint32_t raw_variant_ct, uint32_t variant_ct, uint32_t max_allele_ct, uint32_t max_variant_id_slen, uint32_t max_allele_slen, uint32_t max_filter_slen, uint32_t info_reload_slen, char output_missing_geno_char, uint32_t max_thread_ct, uint32_t hard_call_thresh, uint32_t dosage_erase_thresh, MiscFlags misc_flags, MakePlink2Flags make_plink2_flags, uint32_t use_nsort, PvarPsamFlags pvar_psam_flags, uint32_t mendel_duos, ChrInfo* cip, char* xheader, ChrIdx* chr_idxs, PgenFileInfo* pgfip, PgenReader* simple_pgrp, char* outname, char* outname_end) {
   unsigned char* bigstack_mark = g_bigstack_base;
   uint32_t* chr_remap = nullptr;
   unsigned char* bigstack_end_mark = g_bigstack_end;
@@ -13862,7 +14271,7 @@ PglErr MakePlink2Vsort(const uintptr_t* sample_include, const PedigreeIdInfo* pi
         mc.zero_cluster_bitmasks = nullptr;
         mc.zero_cluster_entry_ct = 0;
       }
-      reterr = MakePgenRobust(sample_include, new_sample_idx_to_old, variant_include, allele_idx_offsets, write_allele_idx_offsets, allele_storage, new_variant_idx_to_old, sex_female_collapsed, writer_ver, raw_variant_ct, variant_ct, variant_ct, max_allele_ct, hard_call_thresh, dosage_erase_thresh, make_plink2_flags, &mc, simple_pgrp, outname, outname_end);
+      reterr = MakePgenRobust(sample_include, new_sample_idx_to_old, variant_include, allele_idx_offsets, write_allele_idx_offsets, allele_storage, new_variant_idx_to_old, sex_female_collapsed, writer_ver, raw_variant_ct, variant_ct, variant_ct, max_allele_ct, hard_call_thresh, dosage_erase_thresh, max_thread_ct, make_plink2_flags, &mc, pgfip, simple_pgrp, outname, outname_end);
       if (unlikely(reterr)) {
         goto MakePlink2Vsort_ret_1;
       }
