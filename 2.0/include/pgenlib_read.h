@@ -461,6 +461,11 @@ PglErr PgfiInitLoadExts(PgenHeaderCtrl header_ctrl, PgenFileInfo* pgfip, PgenExt
 
 uint64_t GetPgfiLdbaseFpos(const PgenFileInfo* pgfip, uintptr_t vidx);
 
+// Number of cachelines PgrInit() needs for its pgr_alloc parameter.
+// fread_buf_byte_ct should be 0 for a block-load reader, and max_vrec_width
+// otherwise.  (PgfiInitPhase2() reports this for its use_blockload setting.)
+uintptr_t CountPgrAllocCachelinesRequired(uint32_t raw_sample_ct, PgenGlobalFlags gflags, uint32_t max_allele_ct, uint32_t fread_buf_byte_ct);
+
 uint64_t PgfiMultireadGetCachelineReq(const uintptr_t* variant_include, const PgenFileInfo* pgfip, uint32_t variant_ct, uint32_t block_size);
 
 // variant_include can be nullptr; in that case, we simply load all the
