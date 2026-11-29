@@ -2329,6 +2329,214 @@ PglErr PwcAppendMultiallelicGenovecDphase16(const PgenVariant* pgvp, uint32_t al
   return kPglRetSuccess;
 }
 
+void PwcInitAuxEncoder(uint32_t sample_ct, PgenGlobalFlags phase_dosage_gflags, uintptr_t* genovec_invert_buf, uintptr_t* genovec_hets_buf, PgenWriterCommon* auxp) {
+  // Only these fields are referenced by the aux-track encoders.
+  auxp->sample_ct = sample_ct;
+  auxp->phase_dosage_gflags = phase_dosage_gflags;
+  auxp->genovec_invert_buf = genovec_invert_buf;
+  auxp->genovec_hets_buf = genovec_hets_buf;
+  auxp->fwrite_bufp = nullptr;
+}
+
+// Same as the genovec_hets computation in PwcAppendMultiallelicMain().
+static const uintptr_t* MultiallelicGenovecHets(const uintptr_t* __restrict genovec, const uintptr_t* __restrict patch_10_set, const AlleleCode* __restrict patch_10_vals, uint32_t patch_10_ct, PgenWriterCommon* pwcp, uint32_t* het_ct_ptr) {
+  const uint32_t sample_ct = pwcp->sample_ct;
+  STD_ARRAY_DECL(uint32_t, 4, genocounts);
+  GenoarrCountFreqsUnsafe(genovec, sample_ct, genocounts);
+  uint32_t het_ct = genocounts[1];
+  if (!patch_10_ct) {
+    *het_ct_ptr = het_ct;
+    return genovec;
+  }
+  const uint32_t sample_ctl2 = NypCtToWordCt(sample_ct);
+  const Halfword* patch_10_set_alias = DowncastKWToHW(patch_10_set);
+  const AlleleCode* patch_10_vals_iter = patch_10_vals;
+  const AlleleCode* patch_10_vals_end = &(patch_10_vals[patch_10_ct * 2]);
+  uintptr_t* genovec_hets = nullptr;
+  for (uint32_t widx = 0; widx != sample_ctl2; ++widx) {
+    uint32_t patch_10_hw = patch_10_set_alias[widx];
+    if (patch_10_hw) {
+      do {
+        const AlleleCode val1 = *patch_10_vals_iter++;
+        const AlleleCode val2 = *patch_10_vals_iter++;
+        const uintptr_t lowbit = patch_10_hw & (-patch_10_hw);
+        if (val1 != val2) {
+          if (!genovec_hets) {
+            genovec_hets = pwcp->genovec_hets_buf;
+            memcpy(genovec_hets, genovec, sample_ctl2 * sizeof(intptr_t));
+          }
+          genovec_hets[widx] ^= lowbit * lowbit * 3;
+          ++het_ct;
+        }
+        patch_10_hw ^= lowbit;
+      } while (patch_10_hw);
+      if (patch_10_vals_iter == patch_10_vals_end) {
+        break;
+      }
+    }
+  }
+  *het_ct_ptr = het_ct;
+  return genovec_hets? genovec_hets : genovec;
+}
+
+PglErr PwcEncodeBiallelicHphaseAux(const uintptr_t* __restrict genovec, const uintptr_t* __restrict phasepresent, const uintptr_t* __restrict phaseinfo, PgenWriterCommon* auxp, unsigned char* dst, uint32_t* aux_byte_ct_ptr, unsigned char* aux_vrtype_ptr) {
+  const uint32_t sample_ct = auxp->sample_ct;
+  STD_ARRAY_DECL(uint32_t, 4, genocounts);
+  GenoarrCountFreqsUnsafe(genovec, sample_ct, genocounts);
+  const uint32_t het_ct = genocounts[1];
+  const uint32_t phasepresent_ct = phasepresent? PopcountWords(phasepresent, BitCtToWordCt(sample_ct)) : het_ct;
+  unsigned char vrtype = 0;
+  uint32_t aux_byte_ct = 0;
+  auxp->fwrite_bufp = dst;
+  if (phasepresent_ct) {
+    if (unlikely(AppendHphase(genovec, phasepresent, phaseinfo, het_ct, phasepresent_ct, auxp, &vrtype, &aux_byte_ct))) {
+      return kPglRetVarRecordTooLarge;
+    }
+  }
+  *aux_byte_ct_ptr = aux_byte_ct;
+  *aux_vrtype_ptr = vrtype;
+  return kPglRetSuccess;
+}
+
+PglErr PwcEncodeBiallelicDphase16Aux(const uintptr_t* __restrict genovec, const uintptr_t* __restrict phasepresent, const uintptr_t* __restrict phaseinfo, const uintptr_t* __restrict dosage_present, const uintptr_t* __restrict dphase_present, const uint16_t* dosage_main, const int16_t* dphase_delta, uint32_t dosage_ct, uint32_t dphase_ct, PgenWriterCommon* auxp, unsigned char* dst, uint32_t* aux_byte_ct_ptr, unsigned char* aux_vrtype_ptr) {
+  unsigned char vrtype = 0;
+  uint32_t aux_byte_ct = 0;
+  auxp->fwrite_bufp = dst;
+  const uint32_t sample_ct = auxp->sample_ct;
+  STD_ARRAY_DECL(uint32_t, 4, genocounts);
+  GenoarrCountFreqsUnsafe(genovec, sample_ct, genocounts);
+  const uint32_t het_ct = genocounts[1];
+  const uint32_t phasepresent_ct = phasepresent? PopcountWords(phasepresent, BitCtToWordCt(sample_ct)) : het_ct;
+  if (phasepresent_ct) {
+    if (unlikely(AppendHphase(genovec, phasepresent, phaseinfo, het_ct, phasepresent_ct, auxp, &vrtype, &aux_byte_ct))) {
+      return kPglRetVarRecordTooLarge;
+    }
+  }
+  if (dosage_ct) {
+    if (unlikely(AppendDosage16(dosage_present, dosage_main, dosage_ct, dphase_ct, auxp, &vrtype, &aux_byte_ct))) {
+      return kPglRetVarRecordTooLarge;
+    }
+    if (dphase_ct) {
+      if (unlikely(AppendDphase16(dosage_present, dphase_present, dphase_delta, dosage_ct, dphase_ct, auxp, &vrtype, &aux_byte_ct))) {
+        return kPglRetVarRecordTooLarge;
+      }
+    }
+  }
+  *aux_byte_ct_ptr = aux_byte_ct;
+  *aux_vrtype_ptr = vrtype;
+  return kPglRetSuccess;
+}
+
+PglErr PwcEncodeBiallelicDosage16Aux(const uintptr_t* __restrict dosage_present, const uint16_t* dosage_main, uint32_t dosage_ct, PgenWriterCommon* auxp, unsigned char* dst, uint32_t* aux_byte_ct_ptr, unsigned char* aux_vrtype_ptr) {
+  unsigned char vrtype = 0;
+  uint32_t aux_byte_ct = 0;
+  auxp->fwrite_bufp = dst;
+  if (dosage_ct) {
+    if (unlikely(AppendDosage16(dosage_present, dosage_main, dosage_ct, 0, auxp, &vrtype, &aux_byte_ct))) {
+      return kPglRetVarRecordTooLarge;
+    }
+  }
+  *aux_byte_ct_ptr = aux_byte_ct;
+  *aux_vrtype_ptr = vrtype;
+  return kPglRetSuccess;
+}
+
+PglErr PwcEncodeMultiallelicHphaseAux(const uintptr_t* __restrict genovec, const uintptr_t* __restrict patch_10_set, const AlleleCode* __restrict patch_10_vals, uint32_t patch_10_ct, const uintptr_t* __restrict phasepresent, const uintptr_t* __restrict phaseinfo, PgenWriterCommon* auxp, unsigned char* dst, uint32_t* aux_byte_ct_ptr, unsigned char* aux_vrtype_ptr) {
+  uint32_t het_ct;
+  const uintptr_t* genovec_hets = MultiallelicGenovecHets(genovec, patch_10_set, patch_10_vals, patch_10_ct, auxp, &het_ct);
+  const uint32_t phasepresent_ct = phasepresent? PopcountWords(phasepresent, BitCtToWordCt(auxp->sample_ct)) : het_ct;
+  unsigned char vrtype = 0;
+  uint32_t aux_byte_ct = 0;
+  auxp->fwrite_bufp = dst;
+  if (phasepresent_ct) {
+    if (unlikely(AppendHphase(genovec_hets, phasepresent, phaseinfo, het_ct, phasepresent_ct, auxp, &vrtype, &aux_byte_ct))) {
+      return kPglRetVarRecordTooLarge;
+    }
+  }
+  *aux_byte_ct_ptr = aux_byte_ct;
+  *aux_vrtype_ptr = vrtype;
+  return kPglRetSuccess;
+}
+
+PglErr PwcEncodeMultiallelicDphase16Aux(const PgenVariant* pgvp, uint32_t allele_ct, PgenWriterCommon* auxp, unsigned char* dst, uint32_t* aux_byte_ct_ptr, unsigned char* aux_vrtype_ptr) {
+  uint32_t het_ct;
+  const uintptr_t* genovec_hets = MultiallelicGenovecHets(pgvp->genovec, pgvp->patch_10_set, pgvp->patch_10_vals, pgvp->patch_10_ct, auxp, &het_ct);
+  unsigned char vrtype = 0;
+  uint32_t aux_byte_ct = 0;
+  auxp->fwrite_bufp = dst;
+  const uint32_t phasepresent_ct = pgvp->phasepresent_ct;
+  if (phasepresent_ct) {
+    if (unlikely(AppendHphase(genovec_hets, pgvp->phasepresent, pgvp->phaseinfo, het_ct, phasepresent_ct, auxp, &vrtype, &aux_byte_ct))) {
+      return kPglRetVarRecordTooLarge;
+    }
+  }
+  const uint32_t dosage_ct = pgvp->dosage_ct;
+  if (dosage_ct) {
+    const uint32_t dphase_ct = pgvp->dphase_ct;
+    if (phasepresent_ct && (dphase_ct != dosage_ct)) {
+      if (unlikely(PhasedHetDosageLacksDphase(genovec_hets, pgvp->phasepresent, pgvp->dosage_present, pgvp->dphase_present, auxp->sample_ct, het_ct, phasepresent_ct, dphase_ct))) {
+        return kPglRetMalformedInput;
+      }
+    }
+    if (unlikely(AppendDosage16(pgvp->dosage_present, pgvp->dosage_main, dosage_ct, dphase_ct, auxp, &vrtype, &aux_byte_ct))) {
+      return kPglRetVarRecordTooLarge;
+    }
+    PglErr reterr = AppendMultidosageTracks(pgvp->multidosage_present, pgvp->multidosage_cts, pgvp->multidosage_codes, pgvp->multidosage_vals, pgvp->multidosage_sample_ct, allele_ct, auxp, &aux_byte_ct);
+    if (unlikely(reterr)) {
+      return reterr;
+    }
+    if (dphase_ct) {
+      if (unlikely(AppendDphase16(pgvp->dosage_present, pgvp->dphase_present, pgvp->dphase_delta, dosage_ct, dphase_ct, auxp, &vrtype, &aux_byte_ct))) {
+        return kPglRetVarRecordTooLarge;
+      }
+      reterr = AppendMultidosageTracks(pgvp->multidphase_present, pgvp->multidphase_cts, pgvp->multidphase_codes, pgvp->multidphase_delta, pgvp->multidphase_sample_ct, allele_ct, auxp, &aux_byte_ct);
+      if (unlikely(reterr)) {
+        return reterr;
+      }
+    }
+  }
+  *aux_byte_ct_ptr = aux_byte_ct;
+  *aux_vrtype_ptr = vrtype;
+  return kPglRetSuccess;
+}
+
+BoolErr PwcAppendBiallelicGenovecWithAux(const uintptr_t* __restrict genovec, const unsigned char* aux, uint32_t aux_byte_ct, uint32_t aux_vrtype, PgenWriterCommon* pwcp) {
+  const uint32_t vidx = pwcp->vidx;
+  unsigned char vrtype;
+  uint32_t vrec_len = PwcAppendBiallelicGenovecMain(genovec, vidx, pwcp, nullptr, nullptr, &vrtype);
+  if (unlikely(CheckedVrecLenIncr(aux_byte_ct, &vrec_len))) {
+    return 1;
+  }
+  pwcp->fwrite_bufp = memcpyua(pwcp->fwrite_bufp, aux, aux_byte_ct);
+  vrtype += aux_vrtype;
+  pwcp->vidx += 1;
+  const uintptr_t vrec_len_byte_ct = pwcp->vrec_len_byte_ct;
+  SubU32Store(vrec_len, vrec_len_byte_ct, &(pwcp->vrec_len_buf[vidx * vrec_len_byte_ct]));
+  if (!pwcp->phase_dosage_gflags) {
+    pwcp->vrtype_buf[vidx / kBitsPerWordD4] |= S_CAST(uintptr_t, vrtype) << (4 * (vidx % kBitsPerWordD4));
+  } else {
+    DowncastToUc(pwcp->vrtype_buf)[vidx] = vrtype;
+  }
+  return 0;
+}
+
+BoolErr PwcAppendMultiallelicWithAux(const uintptr_t* __restrict genovec, const uintptr_t* __restrict patch_01_set, const AlleleCode* __restrict patch_01_vals, const uintptr_t* __restrict patch_10_set, const AlleleCode* __restrict patch_10_vals, uint32_t allele_ct, uint32_t patch_01_ct, uint32_t patch_10_ct, const unsigned char* aux, uint32_t aux_byte_ct, uint32_t aux_vrtype, PgenWriterCommon* pwcp) {
+  assert(pwcp->phase_dosage_gflags);
+  const uint32_t vidx = pwcp->vidx;
+  unsigned char vrtype;
+  uint32_t vrec_len;
+  if (unlikely(PwcAppendMultiallelicMain(genovec, patch_01_set, patch_01_vals, patch_10_set, patch_10_vals, allele_ct, patch_01_ct, patch_10_ct, vidx, pwcp, nullptr, nullptr, &vrtype, &vrec_len) ||
+               CheckedVrecLenIncr(aux_byte_ct, &vrec_len))) {
+    return 1;
+  }
+  pwcp->fwrite_bufp = memcpyua(pwcp->fwrite_bufp, aux, aux_byte_ct);
+  DowncastToUc(pwcp->vrtype_buf)[vidx] = vrtype + aux_vrtype;
+  pwcp->vidx += 1;
+  const uintptr_t vrec_len_byte_ct = pwcp->vrec_len_byte_ct;
+  SubU32Store(vrec_len, vrec_len_byte_ct, &(pwcp->vrec_len_buf[vidx * vrec_len_byte_ct]));
+  return 0;
+}
+
 uint32_t PhaseOrDosagePresent(const uintptr_t* vrtype_buf, uint32_t variant_ct) {
   // Assumes trailing bits of vrtype_buf are zeroed out.  (PwcZeroVblockVrtypes()
   // does this for the last variant block.)
