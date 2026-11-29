@@ -8991,6 +8991,12 @@ static void MakeSplitAppendRaw(uint32_t write_aidx, MakeSplitState* ssp, uintptr
   *loadbuf_iterp = loadbuf_iter;
 }
 
+// Marks a MakePgenCtx.err_info error as a raw-record load failure (worker-
+// side raw loading), so that it's reported as such even when its code is
+// shared with a transformation error (kPglRetInconsistentInput from both
+// PgrGetRaw() and --flip-subset).
+CONSTI32(kMakePgenRawErrFlag, 0x40000000);
+
 typedef struct MakePgenCtxStruct {
   MakeCommon* mcp;
 
@@ -9265,7 +9271,7 @@ THREAD_FUNC_DECL MakePgenThread(void* raw_arg) {
           }
         }
         if (unlikely(raw_reterr)) {
-          new_err_info = (S_CAST(uint64_t, widx + variant_idx_offset) << 32) | S_CAST(uint32_t, raw_reterr);
+          new_err_info = (S_CAST(uint64_t, widx + variant_idx_offset) << 32) | kMakePgenRawErrFlag | S_CAST(uint32_t, raw_reterr);
           goto MakePgenThread_err;
         }
       }
@@ -10891,7 +10897,8 @@ PglErr MakePgenRobust(const uintptr_t* sample_include, const uint32_t* new_sampl
             replay_emits = ctx.emits[1 - parity];
             replay_ct = prev_batch_size;
           }
-          reterr = S_CAST(PglErr, ctx.err_info);
+          const uint32_t err_low = S_CAST(uint32_t, ctx.err_info);
+          reterr = S_CAST(PglErr, err_low & (~kMakePgenRawErrFlag));
           if (unlikely(reterr)) {
             if (worker_ct) {
               // Replay the variants before the failing one's segment first,
@@ -10909,14 +10916,14 @@ PglErr MakePgenRobust(const uintptr_t* sample_include, const uint32_t* new_sampl
                 goto MakePgenRobust_ret_1;
               }
             }
-            if (reterr == kPglRetWriteFail) {
+            if (err_low & kMakePgenRawErrFlag) {
+              // PgrGetRaw() or split-load failure
+              PgenErrPrintNV(reterr, ctx.read_uidxs[1 - parity][S_CAST(uint32_t, ctx.err_info >> 32) - replayed_variant_ct]);
+            } else if (reterr == kPglRetWriteFail) {
               errno = ctx.write_errno;
             } else if (reterr == kPglRetInconsistentInput) {
               logputs("\n");
               logerrprintfww("Error: --flip-subset: Cannot flip (0-based) output variant #%u.\n", S_CAST(uint32_t, ctx.err_info >> 32));
-            } else if (worker_raw_load) {
-              // PgrGetRaw() failure
-              PgenErrPrintNV(reterr, ctx.read_uidxs[1 - parity][S_CAST(uint32_t, ctx.err_info >> 32) - replayed_variant_ct]);
             }
             goto MakePgenRobust_ret_1;
           }
