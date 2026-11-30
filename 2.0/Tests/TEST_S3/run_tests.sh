@@ -23,7 +23,8 @@ if [[ ! -x "$PLINK2" ]]; then
     exit 1
 fi
 
-MINIO_IMAGE=${MINIO_IMAGE:-quay.io/minio/minio:latest}
+# Pinned to the tested MinIO release; override for an alternate registry/image.
+MINIO_IMAGE=${MINIO_IMAGE:-quay.io/minio/minio@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e}
 MINIO_CONTAINER=${MINIO_CONTAINER:-plink2-s3-test-minio}
 MINIO_PORT=${MINIO_PORT:-9000}
 MINIO_ROOT_USER=${MINIO_ROOT_USER:-minioadmin}
