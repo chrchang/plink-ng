@@ -11151,6 +11151,8 @@ typedef struct InfoWriteTmpStruct {
 
 CONSTI32(kMaxPvarInfoTmp, kMaxOpenFiles - 12);
 
+uint32_t g_debug_sort_vars_info_batch_size = 0;
+
 PglErr PvarInfoSplitTmp(const uint32_t* old_variant_uidx_to_new, uint32_t variant_ct, uint32_t batch_size, uint32_t batch_ct, uint32_t info_reload_blen, TextStream* pvar_reload_txsp, char* outname, char* outname_end) {
   InfoWriteTmp* info_write_tmps = nullptr;
   uint32_t outfile_ct = 0;
@@ -11277,13 +11279,19 @@ PglErr PvarInfoResplitTmp(const uint32_t* new_variant_idx_to_old, uint32_t varia
     char* outname_continued = strcpya(outname_end, ".info.tmp.");
     char* prev_inname = g_textbuf;
     char* prev_inname_continued = memcpya(prev_inname, outname, outname_continued - outname);
+    // bugfix: TextRetarget() only saves the filename pointer (the reader
+    // thread opens the file later), so the current input filename needs a
+    // buffer of its own: outname is overwritten with the output filenames
+    // right away.
+    char cur_inname[kPglFnamesize];
+    char* cur_inname_continued = memcpya(cur_inname, outname, outname_continued - outname);
     const uintptr_t overflow_buf_size = kCompressStreamBlock + info_reload_blen;
     uint32_t prev_batch_idx_end = 0;
     for (uint32_t outer_outfile_idx = 0; outer_outfile_idx != kMaxPvarInfoTmp; ++outer_outfile_idx) {
       const uint32_t batch_idx_end = (S_CAST(uint64_t, outer_outfile_idx + 1) * batch_ct) / kMaxPvarInfoTmp;
       const uint32_t cur_outfile_ct = batch_idx_end - prev_batch_idx_end;
       if (cur_outfile_ct > 1) {
-        char* inname_iter = u32toa_x(prev_batch_idx_end, '-', outname_continued);
+        char* inname_iter = u32toa_x(prev_batch_idx_end, '-', cur_inname_continued);
         inname_iter = u32toa(batch_idx_end - 1, inname_iter);
         inname_iter = memcpya(inname_iter, ".zst", strlen(".zst") + 1);
         if (!info_write_tmps) {
@@ -11291,7 +11299,7 @@ PglErr PvarInfoResplitTmp(const uint32_t* new_variant_idx_to_old, uint32_t varia
           // We wait until this point so we can initialize pvar_reload_txs to
           // the first temporary file we need to resplit, and then make
           // temporary allocations on top of it.
-          reterr = InitTextStream(outname, MAXV(info_reload_blen, kTextStreamBlenFast), 1, pvar_reload_txsp);
+          reterr = InitTextStream(cur_inname, MAXV(info_reload_blen, kTextStreamBlenFast), 1, pvar_reload_txsp);
           if (unlikely(reterr)) {
             goto PvarInfoResplitTmp_ret_TSTREAM_FAIL;
           }
@@ -11307,7 +11315,7 @@ PglErr PvarInfoResplitTmp(const uint32_t* new_variant_idx_to_old, uint32_t varia
           }
         } else {
           BigstackReset(bigstack_mark2);
-          reterr = TextRetarget(outname, pvar_reload_txsp);
+          reterr = TextRetarget(cur_inname, pvar_reload_txsp);
           if (unlikely(reterr)) {
             goto PvarInfoResplitTmp_ret_TSTREAM_FAIL;
           }
@@ -11318,7 +11326,7 @@ PglErr PvarInfoResplitTmp(const uint32_t* new_variant_idx_to_old, uint32_t varia
           }
         }
         // Save filename so we can unlink it later.
-        memcpy(prev_inname_continued, outname_continued, inname_iter - outname_continued);
+        memcpy(prev_inname_continued, cur_inname_continued, inname_iter - cur_inname_continued);
         for (uint32_t outfile_idx = 0; outfile_idx != cur_outfile_ct; ++outfile_idx) {
           char* outname_iter = u32toa(outfile_idx + prev_batch_idx_end, outname_continued);
           strcpy_k(outname_iter, ".zst");
@@ -11727,16 +11735,19 @@ PglErr WritePvarResorted(const uintptr_t* variant_include, const ChrInfo* write_
       const uintptr_t no_reload_bytes_left = bigstack_left();
       uint32_t single_variant_byte_ct = info_reload_blen + sizeof(intptr_t);
       // bugfix (2 Oct 2023): left term needs to be uintptr_t, not uint32_t
-      if (S_CAST(uintptr_t, variant_ct) * single_variant_byte_ct + kCacheline <= no_reload_bytes_left) {
+      if ((!g_debug_sort_vars_info_batch_size) && (S_CAST(uintptr_t, variant_ct) * single_variant_byte_ct + kCacheline <= no_reload_bytes_left)) {
         pvar_info_strs = S_CAST(char**, bigstack_alloc_raw_rd(batch_size * sizeof(intptr_t)));
         reterr = PvarInfoLoadAll(old_variant_uidx_to_new, variant_ct, &pvar_reload_txs, pvar_info_strs);
         if (unlikely(reterr)) {
           goto WritePvarResorted_ret_TSTREAM_FAIL;
         }
       } else {
-        if (info_reload_blen < sizeof(int64_t) + sizeof(int32_t)) {
-          single_variant_byte_ct = sizeof(int64_t) + sizeof(int32_t) + sizeof(intptr_t);
-        }
+        // bugfix: variant_order_in_shard wasn't accounted for, so each batch
+        // overran the workspace (e.g. clobbering variant IDs).  Per variant,
+        // PvarInfoReloadInterval() needs an old_variant_idx_map entry, later
+        // overwritten by the INFO string, plus variant_order_in_shard and
+        // pvar_info_strs entries.
+        single_variant_byte_ct = MAXV(info_reload_blen, sizeof(int64_t)) + sizeof(int32_t) + sizeof(intptr_t);
         const uintptr_t expected_text_stream_alloc = MAXV(RoundUpPow2(info_reload_blen + kDecompressChunkSize, kCacheline), kTextStreamBlenFast + kDecompressChunkSize);
         if (unlikely(bytes_left < expected_text_stream_alloc + 2 * kCacheline + single_variant_byte_ct)) {
           goto WritePvarResorted_ret_NOMEM;
@@ -11744,8 +11755,11 @@ PglErr WritePvarResorted(const uintptr_t* variant_include, const ChrInfo* write_
         bytes_left -= expected_text_stream_alloc + 2 * kCacheline;
         if (S_CAST(uintptr_t, variant_ct) * single_variant_byte_ct > bytes_left) {
           batch_size = bytes_left / single_variant_byte_ct;
-          batch_ct = 1 + (variant_ct - 1) / batch_size;
         }
+        if (g_debug_sort_vars_info_batch_size && (g_debug_sort_vars_info_batch_size < batch_size)) {
+          batch_size = g_debug_sort_vars_info_batch_size;
+        }
+        batch_ct = 1 + (variant_ct - 1) / batch_size;
         const uint32_t usual_zst_level = g_zst_level;
         g_zst_level = 1;
         reterr = PvarInfoSplitTmp(old_variant_uidx_to_new, variant_ct, batch_size, batch_ct, info_reload_blen, &pvar_reload_txs, outname, outname_end);

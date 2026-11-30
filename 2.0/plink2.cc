@@ -6603,6 +6603,16 @@ int main(int argc, char** argv) {
                 snprintf(g_logbuf, kLogbufSize, "Error: Invalid --debug lgen-block-size= argument '%s'.\n", size_str);
                 goto main_ret_INVALID_CMDLINE_WWA;
               }
+            } else if (StrStartsWithUnsafe(cur_modif, "sort-vars-info-batch=")) {
+              if (unlikely(g_debug_sort_vars_info_batch_size)) {
+                logerrputs("Error: Multiple --debug sort-vars-info-batch= modifiers.\n");
+                goto main_ret_INVALID_CMDLINE;
+              }
+              const char* size_str = &(cur_modif[strlen("sort-vars-info-batch=")]);
+              if (unlikely(ScanPosintDefcapx(size_str, &g_debug_sort_vars_info_batch_size))) {
+                snprintf(g_logbuf, kLogbufSize, "Error: Invalid --debug sort-vars-info-batch= argument '%s'.\n", size_str);
+                goto main_ret_INVALID_CMDLINE_WWA;
+              }
             } else if (likely(StrStartsWithUnsafe(cur_modif, "pmerge-pass-size="))) {
               if (unlikely(pmerge_info.max_pass_fileset_ct)) {
                 logerrputs("Error: Multiple --debug pmerge-pass-size= modifiers.\n");
