@@ -436,6 +436,9 @@ bool Perform(const Request& req, Response* out) {
 }
 
 bool RetryInRedirectedRegion(Request* req, Response* out) {
+  if (!req->sign || req->region.empty()) {
+    return false;
+  }
   if ((out->status != 301) && (out->status != 400)) {
     return false;
   }

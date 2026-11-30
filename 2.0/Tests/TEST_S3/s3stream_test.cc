@@ -22,6 +22,7 @@ class HttpServer {
  public:
   std::atomic<int> connections{0};
   std::atomic<int> metadata_requests{0};
+  std::atomic<int> redirect_requests{0};
   std::atomic<int> generation{1};
   std::atomic<bool> metadata_failure{false};
   std::atomic<bool> metadata_expired{false};
@@ -89,6 +90,48 @@ class HttpServer {
                "T00:00:00Z\"}";
       }
       length = body.size();
+    } else if (request.find("/redirect") != std::string::npos) {
+      ++redirect_requests;
+      status_code = 301;
+      headers = "x-amz-bucket-region: eu-west-1\r\n";
+      length = 0;
+    } else if (request.find("/weaketag") != std::string::npos) {
+      headers = "ETag: W/\\\"weak-fixture\\\"\r\n";
+      const size_t range = request.find("\r\nRange: bytes=");
+      if (!head && (range != std::string::npos)) {
+        size_t first = 0;
+        size_t last = 0;
+        sscanf(request.c_str() + range, "\r\nRange: bytes=%zu-%zu", &first, &last);
+        if (request.find("If-Match: W/") != std::string::npos) {
+          status_code = 412;
+          length = 0;
+        } else if ((first >= length) || (last < first) || (last >= length)) {
+          status_code = 416;
+          length = 0;
+        } else {
+          status_code = 206;
+          headers += "Content-Range: bytes " + std::to_string(first) + "-" +
+                     std::to_string(last) + "/" + std::to_string(length) + "\r\n";
+          length = last - first + 1;
+          body.assign(length, 'w');
+        }
+      }
+    } else if (request.find("/wrong-range") != std::string::npos) {
+      const size_t range = request.find("\r\nRange: bytes=");
+      if (head) {
+        status_code = 206;
+        headers = "Content-Range: bytes 123-123/1048576\r\n";
+        length = 0;
+      } else if (range != std::string::npos) {
+        size_t first = 0;
+        size_t last = 0;
+        sscanf(request.c_str() + range, "\r\nRange: bytes=%zu-%zu", &first, &last);
+        status_code = 206;
+        headers = "Content-Range: bytes 123-" + std::to_string(last) +
+                  "/" + std::to_string(length) + "\r\n";
+        length = last - first + 1;
+        body.assign(length, 'r');
+      }
     } else if (request.find("/missing") != std::string::npos) {
       status_code = 404;
       length = 0;
@@ -217,6 +260,21 @@ int main() {
     assert(errno == failure.second);
     assert(std::string(s3stream_last_error()).find("HTTP ") != std::string::npos);
   }
+
+  errno = 0;
+  assert(s3stream_open((server.url + "/s3./redirect").c_str()) == nullptr);
+  assert(errno == EIO);
+  assert(server.redirect_requests == 2);
+
+  FILE* weak_handle = s3stream_open((server.url + "/weaketag").c_str());
+  assert(weak_handle != nullptr);
+  char weak_byte;
+  assert(fread(&weak_byte, 1, 1, weak_handle) == 1);
+  assert(weak_byte == 'w');
+  assert(fclose(weak_handle) == 0);
+
+  assert(s3stream_open((server.url + "/wrong-range").c_str()) == nullptr);
+  assert(std::string(s3stream_last_error()).find("Content-Range") != std::string::npos);
 
   s3stream_set_chunk_size(262144);
   const int connections_before = server.connections;
