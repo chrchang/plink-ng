@@ -11052,6 +11052,8 @@ THREAD_FUNC_DECL VcorMatrixWriteThread(void* raw_arg) {
   THREAD_RETURN;
 }
 
+uint32_t g_debug_vcor_window_size = 0;
+
 PglErr VcorMatrix(const uintptr_t* orig_variant_include, const ChrInfo* cip, const char* const* variant_ids, const AlleleCode* maj_alleles, const uintptr_t* founder_info, const uintptr_t* sex_nm, const uintptr_t* sex_male, const VcorInfo* vcip, const char* flagname, uint32_t raw_variant_ct, uint32_t orig_variant_ct, uint32_t raw_sample_ct, uint32_t founder_ct, uint32_t parallel_idx, uint32_t parallel_tot, uint32_t max_thread_ct, PgenReader* simple_pgrp, char* outname, char* outname_end) {
   // todo: take a real look at BLIS
   // todo: if we can't just rework the whole function around BLIS, try using
@@ -11416,7 +11418,10 @@ PglErr VcorMatrix(const uintptr_t* orig_variant_include, const ChrInfo* cip, con
     }
     {
       const uintptr_t row_byte_cost = unpacked_variant_byte_stride + variant_ct * (4 * k1LU) * (2 - is_bin4);
-      const uintptr_t row_capacity = bigstack_left() / (4 * row_byte_cost);
+      uintptr_t row_capacity = bigstack_left() / (4 * row_byte_cost);
+      if (g_debug_vcor_window_size && (row_capacity > g_debug_vcor_window_size)) {
+        row_capacity = g_debug_vcor_window_size;
+      }
       if (row_capacity < usual_row_window_size) {
         // If multipass, may as well make usual_row_window_size a multiple of
         // thread_ct.
@@ -11475,6 +11480,9 @@ PglErr VcorMatrix(const uintptr_t* orig_variant_include, const ChrInfo* cip, con
       }
       if (variant_ct * S_CAST(uint64_t, unpacked_variant_byte_stride) > half_bytes_avail) {
         usual_col_window_size = half_bytes_avail / unpacked_variant_byte_stride;
+      }
+      if (g_debug_vcor_window_size && (usual_col_window_size > g_debug_vcor_window_size)) {
+        usual_col_window_size = g_debug_vcor_window_size;
       }
     }
     if (unlikely(bigstack_alloc_uc(usual_col_window_size * unpacked_variant_byte_stride, &(ctx.unpacked_col_variants[0])) ||

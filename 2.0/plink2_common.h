@@ -793,6 +793,23 @@ char* AppendSpacedXid(const char* sample_ids, const char* sids, uint32_t write_f
 
 extern const unsigned char g_char_to_sex[256];
 
+// --debug smaj-pass-samples= (testing only): when nonzero, the sample-major
+// exports (which transpose the genotype matrix) process at most about this
+// many samples per pass and per write batch, as if memory were short.
+extern uint32_t g_debug_smaj_pass_sample_ct;
+
+// Applies --debug smaj-pass-samples= to a per-pass or per-batch sample count,
+// rounding the cap up to granularity (a power of 2).
+HEADER_INLINE uint32_t DebugCapSmajSampleCt(uint32_t sample_ct, uint32_t granularity) {
+  if (g_debug_smaj_pass_sample_ct) {
+    const uint32_t cap = RoundUpPow2(g_debug_smaj_pass_sample_ct, granularity);
+    if (sample_ct > cap) {
+      return cap;
+    }
+  }
+  return sample_ct;
+}
+
 HEADER_INLINE uint32_t CharToSex(char cc) {
   return g_char_to_sex[S_CAST(unsigned char, cc)];
 }

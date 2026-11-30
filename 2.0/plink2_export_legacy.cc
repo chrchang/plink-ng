@@ -237,6 +237,7 @@ PglErr ExportIndMajorBed(const uintptr_t* orig_sample_include, const uintptr_t* 
           goto ExportIndMajorBed_ret_NOMEM;
         }
       }
+      sample_batch_size = DebugCapSmajSampleCt(sample_batch_size, kBitsPerWordD2);
       write_ctx.smaj_writebufs[0] = S_CAST(uintptr_t*, bigstack_alloc_raw(variant_cacheline_ct * kCacheline * sample_batch_size));
       write_ctx.smaj_writebufs[1] = S_CAST(uintptr_t*, bigstack_alloc_raw(variant_cacheline_ct * kCacheline * sample_batch_size));
       const uintptr_t readbuf_vecs_avail = (bigstack_left() / kCacheline) * kVecsPerCacheline;
@@ -251,6 +252,7 @@ PglErr ExportIndMajorBed(const uintptr_t* orig_sample_include, const uintptr_t* 
       } else {
         read_sample_ct = read_sample_ctv2 * kNypsPerVec;
       }
+      read_sample_ct = DebugCapSmajSampleCt(read_sample_ct, kNypsPerVec);
       uintptr_t read_sample_ctaw2 = NypCtToAlignedWordCt(read_sample_ct);
       uintptr_t* vmaj_readbuf = S_CAST(uintptr_t*, bigstack_alloc_raw_rd(variant_ct * read_sample_ctaw2 * kBytesPerWord));
       read_ctx.vmaj_readbuf = vmaj_readbuf;
@@ -2012,6 +2014,7 @@ PglErr ExportPed(const char* outname, const uintptr_t* orig_sample_include, cons
         goto ExportPed_ret_NOMEM;
       }
     }
+    sample_batch_size = DebugCapSmajSampleCt(sample_batch_size, kBitsPerWordD2);
     transpose_ctx.smaj_writebufs[0] = S_CAST(uintptr_t*, bigstack_alloc_raw(variant_cacheline_ct * kCacheline * sample_batch_size));
     transpose_ctx.smaj_writebufs[1] = S_CAST(uintptr_t*, bigstack_alloc_raw(variant_cacheline_ct * kCacheline * sample_batch_size));
 
@@ -2026,6 +2029,7 @@ PglErr ExportPed(const char* outname, const uintptr_t* orig_sample_include, cons
     } else {
       read_sample_ct = read_sample_ctv2 * kNypsPerVec;
     }
+    read_sample_ct = DebugCapSmajSampleCt(read_sample_ct, kNypsPerVec);
     uintptr_t read_sample_ctaw2 = NypCtToAlignedWordCt(read_sample_ct);
     uintptr_t* vmaj_readbuf = S_CAST(uintptr_t*, bigstack_alloc_raw_rd(variant_ct * read_sample_ctaw2 * kBytesPerWord));
     read_ctx.vmaj_readbuf = vmaj_readbuf;

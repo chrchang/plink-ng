@@ -2096,6 +2096,8 @@ char* AppendSpacedXid(const char* sample_ids, const char* sids, uint32_t write_f
 
 // accept 'M'/'F'/'m'/'f' since that's more readable without being any less
 // efficient
+uint32_t g_debug_smaj_pass_sample_ct = 0;
+
 const unsigned char g_char_to_sex[256] =
   {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,

@@ -10559,6 +10559,7 @@ PglErr MakePgenRobust(const uintptr_t* sample_include, const uint32_t* new_sampl
       // Worker-side raw loading: see MakePgenCtx.worker_pgrs.
       uint32_t worker_raw_load = (worker_ct != 0) && (!loaded_allele_cts_needed);
       unsigned char* alloc_retry_mark = g_bigstack_base;
+      uint32_t debug_alloc_fail_ct = 0;
       uint32_t write_block_size;
       uintptr_t* main_loadbufs[2];
       PgenReader** worker_pgr_ptrs = nullptr;
@@ -10730,6 +10731,10 @@ PglErr MakePgenRobust(const uintptr_t* sample_include, const uint32_t* new_sampl
             }
           }
           if (unlikely(SetThreadCt(thread_ct, &tg))) {
+            goto MakePgenRobust_alloc_fail;
+          }
+          if (debug_alloc_fail_ct < g_debug_make_pgen_alloc_fail_ct) {
+            ++debug_alloc_fail_ct;
             goto MakePgenRobust_alloc_fail;
           }
           break;
@@ -13362,6 +13367,7 @@ typedef struct InfoWriteTmpStruct {
 CONSTI32(kMaxPvarInfoTmp, kMaxOpenFiles - 12);
 
 uint32_t g_debug_sort_vars_info_batch_size = 0;
+uint32_t g_debug_make_pgen_alloc_fail_ct = 0;
 
 PglErr PvarInfoSplitTmp(const uint32_t* old_variant_uidx_to_new, uint32_t variant_ct, uint32_t batch_size, uint32_t batch_ct, uint32_t info_reload_blen, TextStream* pvar_reload_txsp, char* outname, char* outname_end) {
   InfoWriteTmp* info_write_tmps = nullptr;

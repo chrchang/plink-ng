@@ -10352,8 +10352,9 @@ PglErr Export012Smaj(const char* outname, const uintptr_t* orig_sample_include, 
       if (read_sample_ct > 4) {
         read_sample_ct = RoundDownPow2(read_sample_ct, 4);
       }
-      pass_ct = 1 + (sample_ct - 1) / read_sample_ct;
     }
+    read_sample_ct = DebugCapSmajSampleCt(read_sample_ct, 4);
+    pass_ct = 1 + (sample_ct - 1) / read_sample_ct;
     uintptr_t read_sample_ctaw = BitCtToAlignedWordCt(read_sample_ct);
     uintptr_t read_sample_ctaw2 = NypCtToAlignedWordCt(read_sample_ct);
     for (uint32_t tidx = 0; tidx != calc_thread_ct; ++tidx) {
@@ -11400,6 +11401,7 @@ PglErr ExportPhylip(const uintptr_t* orig_sample_include, const SampleIdInfo* si
         goto ExportPhylip_ret_NOMEM;
       }
     }
+    write_sample_batch_size = DebugCapSmajSampleCt(write_sample_batch_size, kBitsPerWordD4);
     transpose_ctx.smaj_writebufs[0] = S_CAST(uintptr_t*, bigstack_alloc_raw(variant_write_cacheline_ct * kCacheline * write_sample_batch_size));
     transpose_ctx.smaj_writebufs[1] = S_CAST(uintptr_t*, bigstack_alloc_raw(variant_write_cacheline_ct * kCacheline * write_sample_batch_size));
 
@@ -11415,6 +11417,7 @@ PglErr ExportPhylip(const uintptr_t* orig_sample_include, const SampleIdInfo* si
     } else {
       read_sample_ct = (read_sample_ctv4 * kNybblesPerVec) >> export_phased;
     }
+    read_sample_ct = DebugCapSmajSampleCt(read_sample_ct, kNybblesPerVec >> export_phased);
     uintptr_t read_sample_ctaw4 = NybbleCtToAlignedWordCt(read_sample_ct << export_phased);
     uintptr_t* vmaj_readbuf = S_CAST(uintptr_t*, bigstack_alloc_raw_rd(variant_ct * read_sample_ctaw4 * kBytesPerWord));
     read_ctx.vmaj_readbuf = vmaj_readbuf;
@@ -12413,6 +12416,7 @@ PglErr ExportEigTgeno(const char* outname, const uintptr_t* orig_sample_include,
         goto ExportEigTgeno_ret_NOMEM;
       }
     }
+    sample_batch_size = DebugCapSmajSampleCt(sample_batch_size, kBitsPerWordD2);
     write_ctx.smaj_writebufs[0] = S_CAST(uintptr_t*, bigstack_alloc_raw(variant_cacheline_ct * kCacheline * sample_batch_size));
     write_ctx.smaj_writebufs[1] = S_CAST(uintptr_t*, bigstack_alloc_raw(variant_cacheline_ct * kCacheline * sample_batch_size));
     const uintptr_t readbuf_vecs_avail = (bigstack_left() / kCacheline) * kVecsPerCacheline;
@@ -12426,6 +12430,7 @@ PglErr ExportEigTgeno(const char* outname, const uintptr_t* orig_sample_include,
     } else {
       read_sample_ct = read_sample_ctv2 * kNypsPerVec;
     }
+    read_sample_ct = DebugCapSmajSampleCt(read_sample_ct, kNypsPerVec);
     uintptr_t read_sample_ctaw2 = NypCtToAlignedWordCt(read_sample_ct);
     uintptr_t* vmaj_readbuf = S_CAST(uintptr_t*, bigstack_alloc_raw_rd(variant_ct * read_sample_ctaw2 * kBytesPerWord));
     read_ctx.vmaj_readbuf = vmaj_readbuf;

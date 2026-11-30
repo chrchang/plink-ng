@@ -683,6 +683,31 @@ cd TEST_SORT_VARS_INFO
 cd ..
 echo "TEST_SORT_VARS_INFO passed."
 
+cd TEST_SMAJ_EXPORT_PASSES
+./run_tests.sh $d $2 $3 > TEST_SMAJ_EXPORT_PASSES.log
+cd ..
+echo "TEST_SMAJ_EXPORT_PASSES passed."
+
+cd TEST_KING_PASSES
+./run_tests.sh $d $2 $3 > TEST_KING_PASSES.log
+cd ..
+echo "TEST_KING_PASSES passed."
+
+cd TEST_VCOR_WINDOWS
+./run_tests.sh $d $2 $3 > TEST_VCOR_WINDOWS.log
+cd ..
+echo "TEST_VCOR_WINDOWS passed."
+
+cd TEST_EIG_IMPORT_PASSES
+./run_tests.sh $d $2 $3 > TEST_EIG_IMPORT_PASSES.log
+cd ..
+echo "TEST_EIG_IMPORT_PASSES passed."
+
+cd TEST_MAKE_PGEN_ALLOC_FALLBACK
+./run_tests.sh $d $2 $3 > TEST_MAKE_PGEN_ALLOC_FALLBACK.log
+cd ..
+echo "TEST_MAKE_PGEN_ALLOC_FALLBACK passed."
+
 cd TEST_BGEN13_SHORT_CHR_THREADS
 ./run_tests.sh $d $2 $3 > TEST_BGEN13_SHORT_CHR_THREADS.log
 cd ..
