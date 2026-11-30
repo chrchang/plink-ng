@@ -8088,23 +8088,19 @@ static void ApplyBiallelicDosageCallOps(uint32_t sample_ct, uint32_t hard_call_h
     }
   }
   if (dosage_erase_halfdist < kDosage4th) {
-    if (!is_hphase) {
-      ZeroWArr(sample_ctl, write_phasepresent);
-    }
+    // Hardcall-phase with an implicit dosage-phase value needs no special
+    // handling: the phased rule (BiallelicDphaseErasable()) reduces to the
+    // unphased one there.
     uint32_t dosage_read_idx = 0;
     uintptr_t sample_widx = 0;
     uintptr_t cur_bits = write_dosagepresent[0];
     uint32_t dosage_write_idx;
     if (!write_dphase_ct) {
-      // If hardcall-phase and dosage present, threshold/2 applies
-      // thanks to implicit dosage-phase value
-      // const uint32_t dosage_erase_halfdist2 = (dosage_erase_halfdist + kDosage4th + 1) / 2;
-      const uint32_t halfdist_extra = (kDosage4th + 1 - dosage_erase_halfdist) / 2;
       for (; dosage_read_idx != write_dosage_ct; ++dosage_read_idx) {
         const uint32_t sample_uidx_lowbits = BitIter1x(write_dosagepresent, &sample_widx, &cur_bits);
         const uint32_t dosage_int = write_dosagevals[dosage_read_idx];
         const uint32_t halfdist = BiallelicDosageHalfdist(dosage_int);
-        if (halfdist >= dosage_erase_halfdist + ((write_phasepresent[sample_widx] >> sample_uidx_lowbits) & 1) * halfdist_extra) {
+        if (halfdist >= dosage_erase_halfdist) {
           write_dosagepresent[sample_widx] ^= k1LU << sample_uidx_lowbits;
           break;
         }
@@ -8114,17 +8110,14 @@ static void ApplyBiallelicDosageCallOps(uint32_t sample_ct, uint32_t hard_call_h
         const uint32_t sample_uidx_lowbits = BitIter1x(write_dosagepresent, &sample_widx, &cur_bits);
         const uint32_t dosage_int = write_dosagevals[dosage_read_idx];
         const uint32_t halfdist = BiallelicDosageHalfdist(dosage_int);
-        if (halfdist < dosage_erase_halfdist + ((write_phasepresent[sample_widx] >> sample_uidx_lowbits) & 1) * halfdist_extra) {
+        if (halfdist < dosage_erase_halfdist) {
           write_dosagevals[dosage_write_idx++] = dosage_int;
         } else {
           write_dosagepresent[sample_widx] ^= k1LU << sample_uidx_lowbits;
         }
       }
     } else {
-      // Only erase dosage if both sides are less than threshold/2
-      // away from an integer.
-      const uint32_t halfdist_extra = (kDosage4th + 1 - dosage_erase_halfdist) / 2;
-      const uint32_t dosage_erase_halfdist2 = dosage_erase_halfdist + halfdist_extra;
+      // Explicit dosage-phase: see BiallelicDphaseErasable().
       uint32_t dphase_read_idx = 0;
       uintptr_t lowbit = 0;
       for (; dosage_read_idx != write_dosage_ct; ++dosage_read_idx) {
@@ -8134,14 +8127,12 @@ static void ApplyBiallelicDosageCallOps(uint32_t sample_ct, uint32_t hard_call_h
           // necessary for this to be separate to handle odd
           // dosage_int, missing phase case correctly
           const uint32_t halfdist = BiallelicDosageHalfdist(dosage_int);
-          if (halfdist >= dosage_erase_halfdist + ((write_phasepresent[sample_widx] & lowbit) != 0) * halfdist_extra) {
+          if (halfdist >= dosage_erase_halfdist) {
             break;
           }
         } else {
           const int32_t dphase_delta = write_dphasedeltas[dphase_read_idx++];
-          const uint32_t halfdist1 = HaploidDosageHalfdist((dosage_int + dphase_delta) >> 1);
-          const uint32_t halfdist2 = HaploidDosageHalfdist((dosage_int - dphase_delta) >> 1);
-          if ((halfdist1 >= dosage_erase_halfdist2) && (halfdist2 >= dosage_erase_halfdist2)) {
+          if (BiallelicDphaseErasable(dosage_int + dphase_delta, dosage_int - dphase_delta, dosage_erase_halfdist)) {
             break;
           }
         }
@@ -8159,16 +8150,14 @@ static void ApplyBiallelicDosageCallOps(uint32_t sample_ct, uint32_t hard_call_h
           const uint32_t dosage_int = write_dosagevals[dosage_read_idx];
           if (!(write_dphasepresent[sample_widx] & lowbit)) {
             const uint32_t halfdist = BiallelicDosageHalfdist(dosage_int);
-            if (halfdist < dosage_erase_halfdist + ((write_phasepresent[sample_widx] & lowbit) != 0) * halfdist_extra) {
+            if (halfdist < dosage_erase_halfdist) {
               write_dosagevals[dosage_write_idx++] = dosage_int;
             } else {
               write_dosagepresent[sample_widx] ^= lowbit;
             }
           } else {
             const int32_t dphase_delta = write_dphasedeltas[dphase_read_idx++];
-            const uint32_t halfdist1 = HaploidDosageHalfdist((dosage_int + dphase_delta) >> 1);
-            const uint32_t halfdist2 = HaploidDosageHalfdist((dosage_int - dphase_delta) >> 1);
-            if ((halfdist1 < dosage_erase_halfdist2) || (halfdist2 < dosage_erase_halfdist2)) {
+            if (!BiallelicDphaseErasable(dosage_int + dphase_delta, dosage_int - dphase_delta, dosage_erase_halfdist)) {
               write_dosagevals[dosage_write_idx++] = dosage_int;
               write_dphasedeltas[dphase_write_idx++] = dphase_delta;
             } else {

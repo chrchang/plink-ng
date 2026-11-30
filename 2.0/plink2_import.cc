@@ -1334,36 +1334,6 @@ ENUM_U31_DEF_START()
   kDosageParseInvalid
 ENUM_U31_DEF_END(DosageParseResult);
 
-// --dosage-erase-threshold for a phased dosage whose haplotype dosages are
-// all equal (h|h, or a phased haploid call h).  Phased dosages use a
-// per-haplotype rule: the dosage is erased only when every haplotype is
-// within [threshold/2] of an integer.  Applying the unphased rule (diploid
-// dosage within [threshold] of an integer) here instead would erase
-// 0.498|0.498 while keeping 0.498|0.499.
-// dosage_int is the haplotype dosage times 32768 (equivalently, the diploid
-// dosage on the usual 0..32768 scale).  Dosage exactly 1 with no phase delta
-// is saved as an ordinary unphased het.
-// Returns 1 iff the dosage should be saved; *geno_ptr is set to the hardcall
-// (subject to --hard-call-threshold when the dosage is saved).
-HEADER_INLINE uint32_t PhasedEqualDosageGeno(uint32_t dosage_int, uint32_t hard_call_halfdist, uint32_t dosage_erase_halfdist, uintptr_t* geno_ptr) {
-  if (dosage_int == kDosageMid) {
-    *geno_ptr = 1;
-    return 0;
-  }
-  if (DphaseHalfdist(dosage_int) >= dosage_erase_halfdist + kDosage4th) {
-    *geno_ptr = (dosage_int + kDosage4th) / kDosageMid;
-    return 0;
-  }
-  *geno_ptr = (BiallelicDosageHalfdist(dosage_int) < hard_call_halfdist)? 3 : ((dosage_int + kDosage4th) / kDosageMid);
-  return 1;
-}
-
-// Scan-pass counterpart: nonzero iff PhasedEqualDosageGeno() would save the
-// dosage.
-HEADER_INLINE uint32_t PhasedEqualDosageFound(uint32_t dosage_int, uint32_t dosage_erase_halfdist) {
-  return (dosage_int != kDosageMid) && (DphaseHalfdist(dosage_int) < dosage_erase_halfdist + kDosage4th);
-}
-
 BoolErr ParseVcfBiallelicGp(const char* gp_iter, uint32_t is_haploid, double import_dosage_certainty, DosageParseResult* dpr_ptr, double* alt_dosage_ptr) {
   // P(0/0), P(0/1), P(1/1), etc.
   // assumes dpr initialized to kDosageParseOk
@@ -1648,25 +1618,16 @@ VcfParseErr VcfScanBiallelicHdsLine(const VcfImportContext* vicp, const char* fo
         goto VcfScanBiallelicHdsLine_found;
       }
     } else if (cur_dphase_delta) {
-      const uint32_t dphase_side1 = dosage_int + cur_dphase_delta;
-      const uint32_t dphase_side2 = dosage_int - cur_dphase_delta;
-      const uint32_t dphase_halfdist1 = DphaseHalfdist(dphase_side1);
-      const uint32_t dphase_halfdist2 = DphaseHalfdist(dphase_side2);
-      const uint32_t dphase_erase_halfdist = dosage_erase_halfdist + kDosage4th;
-      if ((dphase_halfdist1 < dphase_erase_halfdist) ||
-          (dphase_halfdist2 < dphase_erase_halfdist) ||
-          (((dphase_side1 + kDosageMid) ^ (dphase_side2 + kDosageMid)) & kDosageMax)) {
-        goto VcfScanBiallelicHdsLine_found;
-      }
-    } else if (hds_valid) {
       // Must agree with VcfConvertPhasedBiallelicDosageLine().
-      if (PhasedEqualDosageFound(dosage_int, dosage_erase_halfdist)) {
+      if ((!BiallelicDphaseErasable(dosage_int + cur_dphase_delta, dosage_int - cur_dphase_delta, dosage_erase_halfdist)) ||
+          (abs_i32(cur_dphase_delta) > kDosage4th)) {
         goto VcfScanBiallelicHdsLine_found;
       }
     } else {
+      // (With HDS and no phase delta, the phased rule reduces to this.)
       const uint32_t cur_halfdist = BiallelicDosageHalfdist(dosage_int);
       if ((cur_halfdist < dosage_erase_halfdist) ||
-          (cur_gt_phased && VcfIsHetShort(cur_gtext_start, halfcall_mode))) {
+          ((!hds_valid) && cur_gt_phased && VcfIsHetShort(cur_gtext_start, halfcall_mode))) {
         goto VcfScanBiallelicHdsLine_found;
       }
     }
@@ -1697,7 +1658,6 @@ VcfParseErr VcfConvertPhasedBiallelicDosageLine(const VcfImportContext* vicp, co
   Halfword* phaseinfo_alias = R_CAST(Halfword*, phaseinfo);
   const uint32_t dosage_is_gp = vicp->dosage_is_gp;
   const uint32_t dosage_erase_halfdist = vicp->dosage_erase_halfdist;
-  const uint32_t dphase_erase_halfdist = dosage_erase_halfdist + kDosage4th;
   const double import_dosage_certainty = vicp->import_dosage_certainty;
   const uint32_t dosage_field_idx = vicp->dosage_field_idx;
   const uint32_t hds_field_idx = vicp->hds_field_idx;
@@ -1748,32 +1708,22 @@ VcfParseErr VcfConvertPhasedBiallelicDosageLine(const VcfImportContext* vicp, co
         uint32_t dosage_int;
         if (!ParseVcfBiallelicHds(linebuf_iter, cur_gtext_end, dosage_field_idx, hds_field_idx, is_haploid, dosage_is_gp, import_dosage_certainty, &dpr, &dosage_int, &cur_dphase_delta, &hds_valid)) {
           if (hds_valid) {
-            const uint32_t dphase_halfdist1 = DphaseHalfdist(dosage_int + cur_dphase_delta);
-            const uint32_t dphase_halfdist2 = DphaseHalfdist(dosage_int - cur_dphase_delta);
-            if ((dphase_halfdist1 < dphase_erase_halfdist) || (dphase_halfdist2 < dphase_erase_halfdist)) {
+            if (!BiallelicDphaseErasable(dosage_int + cur_dphase_delta, dosage_int - cur_dphase_delta, dosage_erase_halfdist)) {
               // Usually no need to fill cur_geno here, since it'll get
               // corrected by --hard-call-threshold.
               if (cur_dphase_delta) {
                 dphase_present_hw |= shifted_bit;
                 *dphase_delta_iter++ = cur_dphase_delta;
-              } else if (dosage_int == kDosageMid) {
-                // As in BcfConvertPhasedBiallelicDosage() and .bgen import:
-                // dosage 1 with no phased-dosage delta is just an ordinary
-                // unphased het, not an explicit dosage.
-                cur_geno = 1;
-                goto VcfConvertPhasedBiallelicDosageLine_geno_done;
               }
               dosage_present_hw |= shifted_bit;
               *dosage_main_iter++ = dosage_int;
             } else {
-              // Not saving dosage, since it's too close to an integer
+              // Not saving dosage, since it's too close to a hardcall
               // (--dosage-erase-threshold).  Just directly synthesize the
-              // hardcall we need.
+              // hardcall we need.  (This includes dosage 1 with no
+              // phased-dosage delta, which is an ordinary unphased het.)
               cur_geno = (dosage_int + kDosage4th) / kDosageMid;
-              if (cur_geno == 1) {
-                // Since dphase_erase_halfdist >= 8193, dphase_halfdist1 and
-                // dphase_halfdist2 are both in [0, 8191] or [24577, 32768], so
-                // it's always appropriate to save hardcall-phase.
+              if ((cur_geno == 1) && (abs_i32(cur_dphase_delta) > kDosage4th)) {
                 phasepresent_hw |= shifted_bit;
                 if (cur_dphase_delta > 0) {
                   phaseinfo_hw |= shifted_bit;
@@ -1871,21 +1821,15 @@ VcfParseErr VcfConvertPhasedBiallelicDosageLine(const VcfImportContext* vicp, co
             dosage_present_hw |= shifted_bit;
             *dosage_main_iter++ = dosage_int;
           } else {
-            // Not saving dosage, since it's too close to an integer, except
-            // possibly in the implicit-phased-dosage edge case.
+            // Not saving dosage, since it's too close to an integer.  (With
+            // an implicit phased dosage, e.g. 0|0.99, the phased rule reduces
+            // to the unphased one; see BiallelicDphaseErasable().)
             // If that integer actually conflicts with the hardcall, we must
             // override the hardcall.
             cur_geno = (dosage_int + kDosage4th) / kDosageMid;
-            if (phasepresent_hw & shifted_bit) {
-              if (cur_geno != 1) {
-                // Hardcall-phase no longer applies.
-                phasepresent_hw ^= shifted_bit;
-              } else if (cur_halfdist * 2 < dphase_erase_halfdist) {
-                // Implicit phased-dosage, e.g. 0|0.99.  More stringent
-                // dosage_erase_halfdist applies.
-                dosage_present_hw |= shifted_bit;
-                *dosage_main_iter++ = dosage_int;
-              }
+            if ((phasepresent_hw & shifted_bit) && (cur_geno != 1)) {
+              // Hardcall-phase no longer applies.
+              phasepresent_hw ^= shifted_bit;
             }
           }
         }
@@ -6999,27 +6943,16 @@ BcfParseErr BcfScanBiallelicHds(const BcfImportContext* bicp, const unsigned cha
         return kBcfParseOk;
       }
     } else if (cur_dphase_delta) {
-      const uint32_t dphase_side1 = dosage_int + cur_dphase_delta;
-      const uint32_t dphase_side2 = dosage_int - cur_dphase_delta;
-      const uint32_t dphase_halfdist1 = DphaseHalfdist(dphase_side1);
-      const uint32_t dphase_halfdist2 = DphaseHalfdist(dphase_side2);
-      const uint32_t dphase_erase_halfdist = dosage_erase_halfdist + kDosage4th;
-      if ((dphase_halfdist1 < dphase_erase_halfdist) ||
-          (dphase_halfdist2 < dphase_erase_halfdist) ||
-          (((dphase_side1 + kDosageMid) ^ (dphase_side2 + kDosageMid)) & kDosageMax)) {
-        *phase_or_dosage_found_ptr = 1;
-        return kBcfParseOk;
-      }
-    } else if (hds_valid) {
       // Must agree with BcfConvertPhasedBiallelicDosage().
-      if (PhasedEqualDosageFound(dosage_int, dosage_erase_halfdist)) {
+      if ((!BiallelicDphaseErasable(dosage_int + cur_dphase_delta, dosage_int - cur_dphase_delta, dosage_erase_halfdist)) ||
+          (abs_i32(cur_dphase_delta) > kDosage4th)) {
         *phase_or_dosage_found_ptr = 1;
         return kBcfParseOk;
       }
     } else {
       const uint32_t cur_halfdist = BiallelicDosageHalfdist(dosage_int);
       if ((cur_halfdist < dosage_erase_halfdist) ||
-          BcfGtIsPhasedHet(gt_first, gt_second, 0x80, halfcall_mode)) {
+          ((!hds_valid) && BcfGtIsPhasedHet(gt_first, gt_second, 0x80, halfcall_mode))) {
         *phase_or_dosage_found_ptr = 1;
         return kBcfParseOk;
       }
@@ -8601,7 +8534,6 @@ BcfParseErr BcfConvertPhasedBiallelicDosage(const BcfImportContext* bicp, const 
   const uint32_t sample_ctl2_m1 = sample_ctl2 - 1;
   const uint32_t dosage_is_gp = bicp->dosage_is_gp;
   const uint32_t dosage_erase_halfdist = bicp->dosage_erase_halfdist;
-  const uint32_t dphase_erase_halfdist = dosage_erase_halfdist + kDosage4th;
   const double import_dosage_certainty = bicp->import_dosage_certainty;
   uint32_t loop_len = kBitsPerWordD2;
   uint16_t gt_raw = 0;
@@ -8641,32 +8573,22 @@ BcfParseErr BcfConvertPhasedBiallelicDosage(const BcfImportContext* bicp, const 
       uint32_t dosage_int;
       if (!ParseBcfBiallelicHds(dosage_main, hds_main, dosage_value_ct, hds_value_ct, sample_idx, is_haploid_or_0ploid, dosage_is_gp, import_dosage_certainty, &dpr, &dosage_int, &cur_dphase_delta, &hds_valid)) {
         if (hds_valid) {
-          const uint32_t dphase_halfdist1 = DphaseHalfdist(dosage_int + cur_dphase_delta);
-          const uint32_t dphase_halfdist2 = DphaseHalfdist(dosage_int - cur_dphase_delta);
-          if ((dphase_halfdist1 < dphase_erase_halfdist) || (dphase_halfdist2 < dphase_erase_halfdist)) {
+          if (!BiallelicDphaseErasable(dosage_int + cur_dphase_delta, dosage_int - cur_dphase_delta, dosage_erase_halfdist)) {
             // Usually no need to fill cur_geno here, since it'll get corrected
             // by --hard-call-threshold.
             if (cur_dphase_delta) {
               dphase_present_hw |= shifted_bit;
               *dphase_delta_iter++ = cur_dphase_delta;
-            } else if (dosage_int == kDosageMid) {
-              // quasi-bugfix (18 Jun 2023): if dosage_int == kDosageMid and
-              // cur_dphase_delta == 0, we shouldn't save an explicit dosage at
-              // all; this is just an ordinary unphased het.
-              cur_geno = 1;
-              goto BcfConvertPhasedBiallelicDosage_geno_done;
             }
             dosage_present_hw |= shifted_bit;
             *dosage_main_iter++ = dosage_int;
           } else {
-            // Not saving dosage, since it's too close to an integer
+            // Not saving dosage, since it's too close to a hardcall
             // (--dosage-erase-threshold).  Just directly synthesize the
-            // hardcall we need.
+            // hardcall we need.  (This includes dosage 1 with no phased-dosage
+            // delta, which is an ordinary unphased het.)
             cur_geno = (dosage_int + kDosage4th) / kDosageMid;
-            if (cur_geno == 1) {
-              // Since dphase_erase_halfdist >= 8193, dphase_halfdist1 and
-              // dphase_halfdist2 are both in [0, 8191] or [24577, 32768], so
-              // it's always appropraite to save hardcall-phase.
+            if ((cur_geno == 1) && (abs_i32(cur_dphase_delta) > kDosage4th)) {
               phasepresent_hw |= shifted_bit;
               if (cur_dphase_delta > 0) {
                 phaseinfo_hw |= shifted_bit;
@@ -8720,21 +8642,15 @@ BcfParseErr BcfConvertPhasedBiallelicDosage(const BcfImportContext* bicp, const 
           dosage_present_hw |= shifted_bit;
           *dosage_main_iter++ = dosage_int;
         } else {
-          // Not saving dosage, since it's too close to an integer, except
-          // possibly in the implicit-phased-dosage edge case.
+          // Not saving dosage, since it's too close to an integer.  (With an
+          // implicit phased dosage, e.g. 0|0.99, the phased rule reduces to the
+          // unphased one; see BiallelicDphaseErasable().)
           // If that integer actually conflicts with the hardcall, we must
           // override the hardcall.
           cur_geno = (dosage_int + kDosage4th) / kDosageMid;
-          if (phasepresent_hw & shifted_bit) {
-            if (cur_geno != 1) {
-              // Hardcall-phase no longer applies.
-              phasepresent_hw ^= shifted_bit;
-            } else if (cur_halfdist * 2 < dphase_erase_halfdist) {
-              // Implicit phased-dosage, e.g. 0|0.99.  More stringent
-              // dosage_erase_halfdist applies.
-              dosage_present_hw |= shifted_bit;
-              *dosage_main_iter++ = dosage_int;
-            }
+          if ((phasepresent_hw & shifted_bit) && (cur_geno != 1)) {
+            // Hardcall-phase no longer applies.
+            phasepresent_hw ^= shifted_bit;
           }
         }
       }
@@ -13417,12 +13333,10 @@ uint32_t Bgen13ScanBiallelicPhased(uintptr_t numer_a1, uintptr_t numer_a2, uintp
   const uint32_t write_dosage_int = (magic_preadd + magic_mult * numer_sum) >> magic_postshift;
   if (numer_a1 != numer_a2) {
     // 'Found' if we save phase OR dosage info.
-    // * Dosage is erased if phasedist1 and phasedist2 are both >=
-    //   dphase_erase_halfdist.  But we still save phase if the two sides don't
-    //   round to the same integer.
-    // * Otherwise, we usually save dosage.  However, there's one exception:
-    //   write_dphase_delta_val == 0 and the dosage_erase_halfdist inequality
-    //   holds.  Then we just save an unphased hardcall.
+    // * Dosage is erased iff BiallelicDphaseErasable() holds.  But we still
+    //   save phase if the hardcall is a phased het.
+    // * (When write_dphase_delta_val == 0, BiallelicDphaseErasable() reduces
+    //   to the unphased rule below.)
 
     // +numer_mask to force this to be nonnegative
     const uint32_t write_dphase_delta_p1 = (magic_preadd + magic_mult * (numer_a1 + numer_mask - numer_a2)) >> magic_postshift;
@@ -13432,17 +13346,15 @@ uint32_t Bgen13ScanBiallelicPhased(uintptr_t numer_a1, uintptr_t numer_a2, uintp
     const uint32_t dphase_side1 = write_dosage_int + write_dphase_delta_val;
     const uint32_t dphase_side2 = write_dosage_int - write_dphase_delta_val;
 
-    const uint32_t dphase_halfdist1 = DphaseHalfdist(dphase_side1);
-    const uint32_t dphase_halfdist2 = DphaseHalfdist(dphase_side2);
-    const uint32_t dphase_erase_halfdist = dosage_erase_halfdist + kDosage4th;
-    if ((dphase_halfdist1 >= dphase_erase_halfdist) && (dphase_halfdist2 >= dphase_erase_halfdist)) {
-      return (((dphase_side1 + kDosageMid) ^ (dphase_side2 + kDosageMid)) & kDosageMax);
+    if (BiallelicDphaseErasable(dphase_side1, dphase_side2, dosage_erase_halfdist)) {
+      return (abs_i32(write_dphase_delta_val) > kDosage4th);
     }
     if (write_dphase_delta_val != 0) {
       return 1;
     }
   }
-  return PhasedEqualDosageFound(write_dosage_int, dosage_erase_halfdist);
+  const uint32_t halfdist = BiallelicDosageHalfdist(write_dosage_int);
+  return (halfdist < dosage_erase_halfdist);
 }
 
 /*
@@ -14090,12 +14002,6 @@ THREAD_FUNC_DECL Bgen13DosageOrPhaseScanThread(void* raw_arg) {
                 continue;
               }
               const uint32_t write_dosage_int = (magic_preadd + magic_mult * 2 * numer_a) >> magic_postshift;
-              if (is_phased) {
-                if (PhasedEqualDosageFound(write_dosage_int, dosage_erase_halfdist)) {
-                  goto Bgen13DosageOrPhaseScanThread_found;
-                }
-                continue;
-              }
               const uint32_t halfdist = BiallelicDosageHalfdist(write_dosage_int);
               if (halfdist < dosage_erase_halfdist) {
                 goto Bgen13DosageOrPhaseScanThread_found;
@@ -14279,7 +14185,8 @@ THREAD_FUNC_DECL Bgen13DosageOrPhaseScanThread(void* raw_arg) {
                 continue;
               }
               const uint32_t write_dosage_int = (magic_preadd + magic_mult * numer_a * 2) >> magic_postshift;
-              if (PhasedEqualDosageFound(write_dosage_int, dosage_erase_halfdist)) {
+              const uint32_t halfdist = BiallelicDosageHalfdist(write_dosage_int);
+              if (halfdist < dosage_erase_halfdist) {
                 goto Bgen13DosageOrPhaseScanThread_found;
               }
             } else {
@@ -14336,11 +14243,14 @@ uint32_t Bgen13ConvertBiallelicPhased(uint32_t sample_idx_lowbits, uintptr_t num
   }
   const uint32_t write_dosage_int = (magic_preadd + magic_mult * (numer_a1 + numer_a2)) >> magic_postshift;
   if (numer_a1 == numer_a2) {
-    uintptr_t cur_geno;
-    const uint32_t save_dosage = PhasedEqualDosageGeno(write_dosage_int, hard_call_halfdist, dosage_erase_halfdist, &cur_geno);
-    *genovec_word_ptr |= cur_geno << sample_idx_lowbits_x2;
-    if (!save_dosage) {
-      return 1;
+    const uint32_t halfdist = BiallelicDosageHalfdist(write_dosage_int);
+    if (halfdist < hard_call_halfdist) {
+      *genovec_word_ptr |= (3 * k1LU) << sample_idx_lowbits_x2;
+    } else {
+      *genovec_word_ptr |= ((write_dosage_int + (kDosage4th * k1LU)) / kDosageMid) << sample_idx_lowbits_x2;
+      if (halfdist >= dosage_erase_halfdist) {
+        return 1;
+      }
     }
     *write_dosage_int_ptr = write_dosage_int;
     return 0;
@@ -14352,29 +14262,22 @@ uint32_t Bgen13ConvertBiallelicPhased(uint32_t sample_idx_lowbits, uintptr_t num
   const uint32_t dphase_side1 = write_dosage_int + write_dphase_delta_val;
   const uint32_t dphase_side2 = write_dosage_int - write_dphase_delta_val;
 
-  const uint32_t dphase_halfdist1 = DphaseHalfdist(dphase_side1);
-  const uint32_t dphase_halfdist2 = DphaseHalfdist(dphase_side2);
-  const uint32_t dphase_erase_halfdist = dosage_erase_halfdist + kDosage4th;
-  if ((dphase_halfdist1 >= dphase_erase_halfdist) && (dphase_halfdist2 >= dphase_erase_halfdist)) {
-    // --dosage-erase-threshold only applies to phased dosage when both sides
-    // are within [threshold/2] of an integer; otherwise we have a
-    // discontinuity between
+  if (BiallelicDphaseErasable(dphase_side1, dphase_side2, dosage_erase_halfdist)) {
+    // See BiallelicDphaseErasable() for the phased --dosage-erase-threshold
+    // rule.  It's continuous across e.g.
     //   dosage=0.103=0.0515|0.0515 (dphase omitted) and
-    //   dosage=0.103=0.051|0.052.
-    // Note that, since we don't allow the --dosage-erase-threshold value
-    // to exceed the --hard-call-threshold value, the dosage component of
-    // 0|1:0.85 cannot be erased by any --dosage-erase-threshold setting when
-    // importing with --hard-call-threshold 0.2; it is necessary to use e.g.
-    // "--make-pgen erase-dosage" instead.
-    const uintptr_t geno1 = (dphase_side1 + kDosageMid) / kDosageMax;
-    const uintptr_t geno2 = (dphase_side2 + kDosageMid) / kDosageMax;
-    uintptr_t cur_geno = geno1 + geno2;
+    //   dosage=0.103=0.051|0.052,
+    // and treats 0.498|0.499 like an unphased 0.997.
+    // Since the diploid dosage is within the threshold of an integer, and we
+    // don't allow the --dosage-erase-threshold value to exceed the
+    // --hard-call-threshold value, the hardcall is never missing.
+    const uintptr_t cur_geno = (write_dosage_int + (kDosage4th * k1LU)) / kDosageMid;
     // This duplicate code isn't strictly necessary, but I expect it to pay off
     // since all phased-het hardcalls go here.
     *genovec_word_ptr |= cur_geno << sample_idx_lowbits_x2;
-    if (cur_geno == 1) {
+    if ((cur_geno == 1) && (abs_i32(write_dphase_delta_val) > kDosage4th)) {
       *phasepresent_hw_ptr |= 1U << sample_idx_lowbits;
-      *phaseinfo_hw_ptr |= geno1 << sample_idx_lowbits;
+      *phaseinfo_hw_ptr |= S_CAST(uint32_t, write_dphase_delta_val > 0) << sample_idx_lowbits;
     }
     return 1;
   }
@@ -14405,10 +14308,9 @@ uint32_t Bgen13ConvertBiallelicPhased(uint32_t sample_idx_lowbits, uintptr_t num
           // can omit explicit dphase_delta in this case
           write_dphase_delta_val = 0;
         }
-      } else if ((halfdist >= dosage_erase_halfdist) && (!write_dphase_delta_val)) {
-        // unphased het hardcall special case
-        return 1;
       }
+      // (Unphased het hardcall with no dphase delta and dosage within the
+      // erase threshold is handled by BiallelicDphaseErasable() above.)
     }
   }
   // we should never get here in bit_precision == 1 case
@@ -14738,22 +14640,13 @@ THREAD_FUNC_DECL Bgen13GenoToPgenThread(void* raw_arg) {
                   goto Bgen13GenoToPgenThread_haploid_missing;
                 }
                 const uint32_t write_dosage_int = (magic_preadd + magic_mult * numer_a * 2) >> magic_postshift;
-                if (is_phased) {
-                  uintptr_t cur_geno;
-                  const uint32_t save_dosage = PhasedEqualDosageGeno(write_dosage_int, hard_call_halfdist, dosage_erase_halfdist, &cur_geno);
-                  genovec_word |= cur_geno << (2 * sample_idx_lowbits);
-                  if (!save_dosage) {
-                    continue;
-                  }
+                const uint32_t halfdist = BiallelicDosageHalfdist(write_dosage_int);
+                if (halfdist < hard_call_halfdist) {
+                  genovec_word |= (3 * k1LU) << (2 * sample_idx_lowbits);
                 } else {
-                  const uint32_t halfdist = BiallelicDosageHalfdist(write_dosage_int);
-                  if (halfdist < hard_call_halfdist) {
-                    genovec_word |= (3 * k1LU) << (2 * sample_idx_lowbits);
-                  } else {
-                    genovec_word |= ((write_dosage_int + (kDosage4th * k1LU)) / kDosageMid) << (2 * sample_idx_lowbits);
-                    if (halfdist >= dosage_erase_halfdist) {
-                      continue;
-                    }
+                  genovec_word |= ((write_dosage_int + (kDosage4th * k1LU)) / kDosageMid) << (2 * sample_idx_lowbits);
+                  if (halfdist >= dosage_erase_halfdist) {
+                    continue;
                   }
                 }
                 dosage_present_hw |= 1U << sample_idx_lowbits;
@@ -14899,11 +14792,15 @@ THREAD_FUNC_DECL Bgen13GenoToPgenThread(void* raw_arg) {
                     goto Bgen13GenoToPgenThread_generic_phased_missing;
                   }
                   write_dosage_int = (magic_preadd + magic_mult * numer_a * 2) >> magic_postshift;
-                  uintptr_t cur_geno;
-                  const uint32_t save_dosage = PhasedEqualDosageGeno(write_dosage_int, hard_call_halfdist, dosage_erase_halfdist, &cur_geno);
-                  genovec_word |= cur_geno << (2 * sample_idx_lowbits);
-                  if (!save_dosage) {
-                    continue;
+                  const uint32_t halfdist = BiallelicDosageHalfdist(write_dosage_int);
+                  if (halfdist < hard_call_halfdist) {
+                    genovec_word |= (3 * k1LU) << (2 * sample_idx_lowbits);
+                  } else {
+                    genovec_word |= ((write_dosage_int + (kDosage4th * k1LU)) / kDosageMid) << (2 * sample_idx_lowbits);
+                    // bugfix (22 Apr 2018): forgot this check
+                    if (halfdist >= dosage_erase_halfdist) {
+                      continue;
+                    }
                   }
                 }
                 dosage_present_hw |= 1U << sample_idx_lowbits;

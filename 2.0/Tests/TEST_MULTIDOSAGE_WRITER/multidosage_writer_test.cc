@@ -1863,17 +1863,45 @@ static void ApplyExpectedCallOps(const CallOps& ops, uint32_t allele_ct, SampleD
       }
       erase = (dist_x2 <= 2 * ops.erase_thresh);
     } else {
-      // haplotype dosages in 32768ths of a copy; distance in 16384ths is
-      // 0.25 * sum_i |hap_i - 32768 * round|
-      int64_t dist1 = 0;
-      int64_t dist2 = 0;
+      // x_1 = u + d, x_2 = u - d: doubled haplotype dosages (32768 = one
+      // copy).  Distance in 16384ths is
+      //   0.25 * min sum_{j,i} |x_ji - 16384 * r_ji|
+      // over targets r_j = e_a + e_b (each summing to 2) with r_1 + r_2 even
+      // in every component; brute force over all target pairs.  Targets
+      // using an allele with x = 0 on both haplotypes cost >= 32768 >
+      // 4 * erase_thresh, so only the other alleles are enumerated.
+      std::vector<uint32_t> present;
       for (uint32_t aidx = 0; aidx != allele_ct; ++aidx) {
-        const int32_t hap1 = u[aidx] + d[aidx];
-        const int32_t hap2 = u[aidx] - d[aidx];
-        dist1 += abs(hap1 - 32768 * ((hap1 + 16384) / 32768));
-        dist2 += abs(hap2 - 32768 * ((hap2 + 16384) / 32768));
+        if (u[aidx] || d[aidx]) {
+          present.push_back(aidx);
+        }
       }
-      erase = (dist1 <= 2 * ops.erase_thresh) && (dist2 <= 2 * ops.erase_thresh);
+      const uint32_t pct = present.size();
+      int64_t best = INT64_MAX;
+      for (uint32_t a1 = 0; a1 != pct; ++a1) {
+        for (uint32_t b1 = a1; b1 != pct; ++b1) {
+          for (uint32_t a2 = 0; a2 != pct; ++a2) {
+            for (uint32_t b2 = a2; b2 != pct; ++b2) {
+              int64_t dist = 0;
+              uint32_t parity_ok = 1;
+              for (uint32_t pidx = 0; pidx != pct; ++pidx) {
+                const uint32_t aidx = present[pidx];
+                const int32_t r1 = (pidx == a1) + (pidx == b1);
+                const int32_t r2 = (pidx == a2) + (pidx == b2);
+                if ((r1 + r2) % 2) {
+                  parity_ok = 0;
+                  break;
+                }
+                dist += abs(u[aidx] + d[aidx] - 16384 * r1) + abs(u[aidx] - d[aidx] - 16384 * r2);
+              }
+              if (parity_ok && (dist < best)) {
+                best = dist;
+              }
+            }
+          }
+        }
+      }
+      erase = (best <= 4 * ops.erase_thresh);
     }
     if (erase) {
       sd.has_dosage = 0;
