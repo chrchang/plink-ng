@@ -108,6 +108,30 @@ HEADER_INLINE uint32_t DphaseHalfdist(uint32_t dphase_side) {
   return abs_i32(S_CAST(int32_t, dphase_side) - kDosageMid);
 }
 
+// --dosage-erase-threshold test for a biallelic phased dosage.  side1 and
+// side2 are the haplotype ALT dosages on the 0..32768 scale (dosage_int +/-
+// dphase_delta), i.e. x_j * 16384 where x_j is twice haplotype j's dosage.
+// The dosage is erasable iff
+//   |x_1 - r_1| + |x_2 - r_2| <= 2t
+// for some integers r_1, r_2 of equal parity (both haplotypes rounded to a
+// single allele, or both to half-REF/half-ALT, which yields an unphased het),
+// where t is the threshold and dosage_erase_halfdist = kDosage4th - t * 16384.
+// With equal sides, this is the unphased rule; it also reduces to the
+// unphased rule for an implicit dosage-phase (0|d or d|1).  When it holds,
+// the diploid dosage is within t of an integer, and the hardcall is phased
+// iff |dphase_delta| > kDosage4th.
+HEADER_INLINE uint32_t BiallelicDphaseErasable(uint32_t side1, uint32_t side2, uint32_t dosage_erase_halfdist) {
+  const uint32_t dist1 = kDosage4th - BiallelicDosageHalfdist(side1);
+  const uint32_t dist2 = kDosage4th - BiallelicDosageHalfdist(side2);
+  uint32_t dist = dist1 + dist2;
+  if (((side1 + kDosage4th) ^ (side2 + kDosage4th)) & kDosageMid) {
+    // nearest roundings have opposite parity; move the side farther from its
+    // nearest integer to its other neighbor
+    dist = kDosageMid - abs_i32(S_CAST(int32_t, dist1) - S_CAST(int32_t, dist2));
+  }
+  return (dist + 2 * dosage_erase_halfdist <= kDosageMid);
+}
+
 // this is a bit arbitrary
 CONSTI32(kMaxPhenoCt, 524287);
 #define MAX_PHENO_CT_STR "524287"
@@ -1761,8 +1785,10 @@ uint32_t MultiallelicHetPhased(const SampleAlleleVals* savp, uint32_t a1, uint32
 
 // --dosage-erase-threshold test for a multiallelic dosage; erase_thresh is in
 // dosage units (16384 = one copy).  Without dosage-phase, the hardcall
-// distance must be <= erase_thresh; with it, both haplotypes must be within
-// erase_thresh / 2.
+// distance must be <= erase_thresh; with it, the L1 distance from the doubled
+// haplotype dosages to the nearest valid phased or unphased hardcall must be
+// <= 4 * erase_thresh (see the definition in plink2_help.cc).  With two
+// alleles, this matches BiallelicDphaseErasable().
 uint32_t MultiallelicDosageErasable(const SampleAlleleVals* savp, uint32_t has_dphase, uint32_t erase_thresh);
 
 #ifdef __cplusplus

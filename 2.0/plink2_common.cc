@@ -5890,18 +5890,48 @@ uint32_t MultiallelicDosageErasable(const SampleAlleleVals* savp, uint32_t has_d
     uint32_t dummy2;
     return (RoundAlleleVals(savp, &dummy1, &dummy2) <= 2 * erase_thresh);
   }
-  // haplotype dosages, doubled: 32768 = one copy
-  uint32_t dist1 = 0;
-  uint32_t dist2 = 0;
+  // x_ji = twice haplotype j's allele-i dosage, on the 16384 scale (so 32768
+  // = one copy on a haplotype).  The targets are integer vectors r_1, r_2
+  // with sum_i r_ji = 2 and r_1 + r_2 even in every component: both
+  // haplotypes single alleles (r_j = 2e_{a_j}), or both half a, half b
+  // (r_1 = r_2 = e_a + e_b; an unphased a/b het).  Erasable iff
+  //   min sum_{j,i} |x_ji - 16384 * r_ji| <= 4 * erase_thresh.
+  // Alleles absent from savp have x = 0; a half target on one of them costs
+  // at least 32768 > 4 * erase_thresh, so they can be skipped.
+  // Each target's cost is sum_{j,i} |x_ji| plus per-allele adjustments.
+  int32_t base = 0;
+  int32_t whole1_best = INT32_MAX;
+  int32_t whole2_best = INT32_MAX;
+  int32_t half_best = INT32_MAX;
+  int32_t half_second = INT32_MAX;
   for (uint32_t uii = 0; uii != savp->ct; ++uii) {
-    const int32_t hap1 = savp->u[uii] + savp->d[uii];
-    const int32_t hap2 = savp->u[uii] - savp->d[uii];
-    dist1 += abs_i32(hap1 - 32768 * ((hap1 + 16384) / 32768));
-    dist2 += abs_i32(hap2 - 32768 * ((hap2 + 16384) / 32768));
+    const int32_t x1 = savp->u[uii] + savp->d[uii];
+    const int32_t x2 = savp->u[uii] - savp->d[uii];
+    const int32_t abs1 = abs_i32(x1);
+    const int32_t abs2 = abs_i32(x2);
+    base += abs1 + abs2;
+    const int32_t whole1 = S_CAST(int32_t, abs_i32(x1 - 32768)) - abs1;
+    const int32_t whole2 = S_CAST(int32_t, abs_i32(x2 - 32768)) - abs2;
+    if (whole1 < whole1_best) {
+      whole1_best = whole1;
+    }
+    if (whole2 < whole2_best) {
+      whole2_best = whole2;
+    }
+    const int32_t half = S_CAST(int32_t, abs_i32(x1 - 16384)) - abs1 + S_CAST(int32_t, abs_i32(x2 - 16384)) - abs2;
+    if (half < half_best) {
+      half_second = half_best;
+      half_best = half;
+    } else if (half < half_second) {
+      half_second = half;
+    }
   }
-  // haplotype distance (in 16384 units) is dist / 4; erasable iff both are <=
-  // erase_thresh / 2
-  return (dist1 <= 2 * erase_thresh) && (dist2 <= 2 * erase_thresh);
+  int32_t best_adj = whole1_best + whole2_best;
+  // REF and ALT1 are always present, so half_second is set
+  if (half_best + half_second < best_adj) {
+    best_adj = half_best + half_second;
+  }
+  return (base + best_adj <= S_CAST(int32_t, 4 * erase_thresh));
 }
 
 #ifdef __cplusplus

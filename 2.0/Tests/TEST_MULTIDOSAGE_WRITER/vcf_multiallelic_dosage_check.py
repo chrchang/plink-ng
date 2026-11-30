@@ -169,6 +169,34 @@ def gt_split(u, gt_info):
     return d
 
 
+def phased_erase_dist(u, d):
+    """sum_{j,i} |x_ji - 16384 * r_ji| minimized over valid hardcall targets,
+    where x_1 = u + d and x_2 = u - d are the doubled haplotype dosages (32768
+    = one copy), each r_j sums to 2, and r_1 + r_2 is even for every allele
+    (brute force over all pairs).  Targets using an allele with x = 0 on
+    both haplotypes cost >= 32768 > 4 * erase, so only the other alleles are
+    enumerated."""
+    present = [i for i in range(len(u)) if u[i] or d[i]]
+    u = [u[i] for i in present]
+    d = [d[i] for i in present]
+    k = len(u)
+    targets = []
+    for a in range(k):
+        for b in range(a, k):
+            r = [0] * k
+            r[a] += 1
+            r[b] += 1
+            targets.append(r)
+    best = None
+    for r1 in targets:
+        for r2 in targets:
+            if any((r1[i] + r2[i]) % 2 for i in range(k)):
+                continue
+            dist = sum(abs(u[i] + d[i] - 16384 * r1[i]) + abs(u[i] - d[i] - 16384 * r2[i]) for i in range(k))
+            if (best is None) or (dist < best):
+                best = dist
+    return best
+
 def expected_token(u, d, hct, erase):
     k = len(u)
     r = [(x + 8192) // 16384 for x in u]
@@ -186,11 +214,7 @@ def expected_token(u, d, hct, erase):
     if d is None:
         erased = err <= 2 * erase
     else:
-        erased = True
-        for sign in (1, -1):
-            hap = [u[i] + sign * d[i] for i in range(k)]
-            dist = sum(abs(h - 32768 * ((h + 16384) // 32768)) for h in hap)
-            erased = erased and (dist <= 2 * erase)
+        erased = phased_erase_dist(u, d) <= 4 * erase
     if a is None:
         call = "."
     elif phased:
