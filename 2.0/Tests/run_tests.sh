@@ -678,6 +678,11 @@ cd TEST_SET_ME_MISSING_PHASE
 cd ..
 echo "TEST_SET_ME_MISSING_PHASE passed."
 
+cd TEST_SORT_VARS_INFO
+./run_tests.sh $d $2 $3 > TEST_SORT_VARS_INFO.log
+cd ..
+echo "TEST_SORT_VARS_INFO passed."
+
 cd TEST_BGEN13_SHORT_CHR_THREADS
 ./run_tests.sh $d $2 $3 > TEST_BGEN13_SHORT_CHR_THREADS.log
 cd ..

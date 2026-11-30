@@ -4108,6 +4108,7 @@ PglErr DispHelp(const char* const* argvk, uint32_t param_ct) {
                );
     HelpPrint("debug\0randmem\0", &help_ctrl, 0,
 "  --debug <lgen-block-size=[n]> <pmerge-pass-size=[n]>\n"
+"          <sort-vars-info-batch=[n]>\n"
 "    Use slower, more crash-resistant logging method.  The optional modifiers\n"
 "    are test configurations which force code paths normally reached only with\n"
 "    much larger inputs:\n"
@@ -4115,6 +4116,8 @@ PglErr DispHelp(const char* const* argvk, uint32_t param_ct) {
 "      memory at once.\n"
 "    * 'pmerge-pass-size=' caps the number of filesets a non-concatenating\n"
 "      --pmerge[-list] merges per pass (must be at least 2).\n"
+"    * 'sort-vars-info-batch=' makes --sort-vars reload the INFO column\n"
+"      through temporary files of this many variants each.\n"
 "  --randmem          : Randomize initial workspace memory (helps catch\n"
 "                       uninitialized-memory bugs).\n"
                );
