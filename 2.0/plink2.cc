@@ -4402,6 +4402,7 @@ int main(int argc, char** argv) {
   LlStr* file_delete_list = nullptr;
   uint32_t s3_no_sign_request = 0;
   uint32_t s3_requester_pays = 0;
+  uint32_t s3_flags_seen = 0;
   const char* s3_expected_bucket_owner = nullptr;
   uint32_t arg_idx = 0;
   uint32_t print_end_time = 0;
@@ -13750,12 +13751,15 @@ int main(int argc, char** argv) {
 
       case 's':
         if (strequal_k_unsafe(flagname_p2, "3-no-sign-request")) {
+          s3_flags_seen = 1;
           s3_no_sign_request = 1;
           goto main_param_zero;
         } else if (strequal_k_unsafe(flagname_p2, "3-requester-pays")) {
+          s3_flags_seen = 1;
           s3_requester_pays = 1;
           goto main_param_zero;
         } else if (strequal_k_unsafe(flagname_p2, "3-expected-bucket-owner")) {
+          s3_flags_seen = 1;
           if (unlikely(EnforceParamCtRange(argvk[arg_idx], param_ct, 1, 1))) {
             goto main_ret_INVALID_CMDLINE_2A;
           }
@@ -16110,7 +16114,7 @@ int main(int argc, char** argv) {
           break;
         }
       }
-      if (any_s3) {
+      if (any_s3 || s3_flags_seen) {
 #ifdef USE_S3
         S3SetNoSignRequest(s3_no_sign_request);
         S3SetRequesterPays(s3_requester_pays);
@@ -16120,7 +16124,10 @@ int main(int argc, char** argv) {
         }
         EnsureS3Ready();
 #else
-        logerrputs("Error: S3 URI detected but plink2 was not compiled with S3 support.\n"
+        (void)s3_no_sign_request;
+        (void)s3_requester_pays;
+        (void)s3_expected_bucket_owner;
+        logerrputs("Error: S3 URI or --s3-* flag detected but plink2 was not compiled with S3 support.\n"
                    "Rebuild with USE_S3=1 to enable S3 support.\n");
         goto main_ret_INVALID_CMDLINE;
 #endif  // USE_S3

@@ -450,6 +450,17 @@ plink2_s3 "AWS_ACCESS_KEY_ID=$RO_USER" "AWS_SECRET_ACCESS_KEY=$RO_SECRET" \
 diff -q local_ref.afreq mixed.afreq > /dev/null || fail "mixed local/S3 inputs: output mismatch"
 pass "mixed local and S3 inputs"
 
+printf 's3://%s/data/ref\n' "$PRIVATE_BUCKET" > "$WORK/pmerge-nosign-list.txt"
+if plink2_s3 "AWS_ACCESS_KEY_ID=$RO_USER" "AWS_SECRET_ACCESS_KEY=$RO_SECRET" \
+    "$PLINK2" --pmerge-list "$WORK/pmerge-nosign-list.txt" \
+    --s3-no-sign-request --freq --out pmerge-nosign --silent \
+    > "$WORK/pmerge-nosign.log" 2>&1; then
+    fail "--s3-no-sign-request not applied to pmerge-list entries"
+fi
+grep -Eq "HTTP 403|access denied" "$WORK/pmerge-nosign.log" || \
+    fail "pmerge-list no-sign test did not report access denial"
+pass "S3 flags apply to pmerge-list entries"
+
 plink2_s3 "AWS_ACCESS_KEY_ID=$RO_USER" "AWS_SECRET_ACCESS_KEY=$RO_SECRET" \
     "$PLINK2" --pgen "s3://$PRIVATE_BUCKET/data/indexed.pgen" \
     --pvar ref.pvar --psam ref.psam --freq --out indexed_remote --silent > /dev/null ||
