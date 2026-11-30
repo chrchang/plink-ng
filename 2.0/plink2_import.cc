@@ -20095,6 +20095,8 @@ THREAD_FUNC_DECL EigTgenoTransposeThread(void* raw_arg) {
 }
 
 static_assert((kPglNypTransposeBatch % kNypsPerVec == 0) && (kPglNypTransposeBatch % kBitsPerWord == 0) && ((kPglNypTransposeBatch & (kPglNypTransposeBatch - 1)) == 0), "EigTgenoToPgen() needs to be updated.");
+uint32_t g_debug_eig_load_variant_ct = 0;
+
 PglErr EigTgenoToPgen(const char* outname, const char* genoname, const uintptr_t* variant_include, uint32_t raw_variant_ct, uint32_t variant_ct, uint32_t sample_ct, uint32_t max_thread_ct, FILE* genofile) {
   // See Plink1SampleMajorToPgen().
   // Wouldn't be ridiculous to merge into a single function.
@@ -20148,7 +20150,8 @@ PglErr EigTgenoToPgen(const char* outname, const char* genoname, const uintptr_t
     uintptr_t* tgeno_loadbuf = nullptr;
     uint32_t write_thread_ct = 0;
     unsigned char* bigstack_mark2 = g_bigstack_base;
-    while ((max_thread_ct > 1) && (variant_ct == raw_variant_ct) && (variant_ct > kPglVblockSize * 2)) {
+    // (The multithreaded writer needs every variant loaded at once.)
+    while ((max_thread_ct > 1) && (variant_ct == raw_variant_ct) && (variant_ct > kPglVblockSize * 2) && (!g_debug_eig_load_variant_ct)) {
       if (bigstack_alloc_w(sample_ct * cur_vidx_ctaw2, &tgeno_loadbuf)) {
         break;
       }
@@ -20250,6 +20253,12 @@ PglErr EigTgenoToPgen(const char* outname, const char* genoname, const uintptr_t
           goto EigTgenoToPgen_ret_NOMEM;
         }
         cur_vidx_ct = vbatches_per_load * kPglNypTransposeBatch;
+      }
+      if (g_debug_eig_load_variant_ct) {
+        const uint32_t debug_cap = RoundUpPow2(g_debug_eig_load_variant_ct, kPglNypTransposeBatch);
+        if (cur_vidx_ct > debug_cap) {
+          cur_vidx_ct = debug_cap;
+        }
       }
       if (cur_vidx_ct > variant_ct) {
         // Possible with --chr.  Avoid loading way too much in this case.

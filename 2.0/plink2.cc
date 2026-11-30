@@ -6604,6 +6604,68 @@ int main(int argc, char** argv) {
                 snprintf(g_logbuf, kLogbufSize, "Error: Invalid --debug lgen-block-size= argument '%s'.\n", size_str);
                 goto main_ret_INVALID_CMDLINE_WWA;
               }
+            } else if (StrStartsWithUnsafe(cur_modif, "eig-load-variants=")) {
+              if (unlikely(g_debug_eig_load_variant_ct)) {
+                logerrputs("Error: Multiple --debug eig-load-variants= modifiers.\n");
+                goto main_ret_INVALID_CMDLINE;
+              }
+              const char* size_str = &(cur_modif[strlen("eig-load-variants=")]);
+              if (unlikely(ScanPosintDefcapx(size_str, &g_debug_eig_load_variant_ct))) {
+                snprintf(g_logbuf, kLogbufSize, "Error: Invalid --debug eig-load-variants= argument '%s'.\n", size_str);
+                goto main_ret_INVALID_CMDLINE_WWA;
+              }
+            } else if (StrStartsWithUnsafe(cur_modif, "make-pgen-alloc-fails=")) {
+              if (unlikely(g_debug_make_pgen_alloc_fail_ct)) {
+                logerrputs("Error: Multiple --debug make-pgen-alloc-fails= modifiers.\n");
+                goto main_ret_INVALID_CMDLINE;
+              }
+              const char* size_str = &(cur_modif[strlen("make-pgen-alloc-fails=")]);
+              if (unlikely(ScanPosintDefcapx(size_str, &g_debug_make_pgen_alloc_fail_ct))) {
+                snprintf(g_logbuf, kLogbufSize, "Error: Invalid --debug make-pgen-alloc-fails= argument '%s'.\n", size_str);
+                goto main_ret_INVALID_CMDLINE_WWA;
+              }
+            } else if (StrStartsWithUnsafe(cur_modif, "vcor-window=")) {
+              if (unlikely(g_debug_vcor_window_size)) {
+                logerrputs("Error: Multiple --debug vcor-window= modifiers.\n");
+                goto main_ret_INVALID_CMDLINE;
+              }
+              const char* size_str = &(cur_modif[strlen("vcor-window=")]);
+              if (unlikely(ScanPosintDefcapx(size_str, &g_debug_vcor_window_size))) {
+                snprintf(g_logbuf, kLogbufSize, "Error: Invalid --debug vcor-window= argument '%s'.\n", size_str);
+                goto main_ret_INVALID_CMDLINE_WWA;
+              }
+            } else if (StrStartsWithUnsafe(cur_modif, "king-cells=")) {
+              if (unlikely(g_debug_king_cell_ct)) {
+                logerrputs("Error: Multiple --debug king-cells= modifiers.\n");
+                goto main_ret_INVALID_CMDLINE;
+              }
+              const char* size_str = &(cur_modif[strlen("king-cells=")]);
+              uint32_t cell_ct;
+              if (unlikely(ScanPosintDefcapx(size_str, &cell_ct))) {
+                snprintf(g_logbuf, kLogbufSize, "Error: Invalid --debug king-cells= argument '%s'.\n", size_str);
+                goto main_ret_INVALID_CMDLINE_WWA;
+              }
+              g_debug_king_cell_ct = cell_ct;
+            } else if (StrStartsWithUnsafe(cur_modif, "king-pairs=")) {
+              if (unlikely(g_debug_king_pair_ct)) {
+                logerrputs("Error: Multiple --debug king-pairs= modifiers.\n");
+                goto main_ret_INVALID_CMDLINE;
+              }
+              const char* size_str = &(cur_modif[strlen("king-pairs=")]);
+              if (unlikely(ScanPosintDefcapx(size_str, &g_debug_king_pair_ct))) {
+                snprintf(g_logbuf, kLogbufSize, "Error: Invalid --debug king-pairs= argument '%s'.\n", size_str);
+                goto main_ret_INVALID_CMDLINE_WWA;
+              }
+            } else if (StrStartsWithUnsafe(cur_modif, "smaj-pass-samples=")) {
+              if (unlikely(g_debug_smaj_pass_sample_ct)) {
+                logerrputs("Error: Multiple --debug smaj-pass-samples= modifiers.\n");
+                goto main_ret_INVALID_CMDLINE;
+              }
+              const char* size_str = &(cur_modif[strlen("smaj-pass-samples=")]);
+              if (unlikely(ScanPosintDefcapx(size_str, &g_debug_smaj_pass_sample_ct))) {
+                snprintf(g_logbuf, kLogbufSize, "Error: Invalid --debug smaj-pass-samples= argument '%s'.\n", size_str);
+                goto main_ret_INVALID_CMDLINE_WWA;
+              }
             } else if (StrStartsWithUnsafe(cur_modif, "sort-vars-info-batch=")) {
               if (unlikely(g_debug_sort_vars_info_batch_size)) {
                 logerrputs("Error: Multiple --debug sort-vars-info-batch= modifiers.\n");

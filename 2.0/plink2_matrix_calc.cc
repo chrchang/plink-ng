@@ -213,6 +213,9 @@ void TriangleFill2(uint32_t ct, uint32_t piece_ct, uint32_t parallel_idx, uint32
 }
 
 // Returns 0 if cells_avail is insufficient.
+uintptr_t g_debug_king_cell_ct = 0;
+uint32_t g_debug_king_pair_ct = 0;
+
 uint32_t CountTrianglePasses(uintptr_t start_idx, uintptr_t end_idx, uintptr_t is_no_diag, uintptr_t cells_avail) {
   start_idx -= is_no_diag;
   end_idx -= is_no_diag;
@@ -2171,7 +2174,11 @@ PglErr CalcKing(const PedigreeIdInfo* piip, const uintptr_t* founder_info, const
       }
     }
     uint64_t king_table_filter_ct = 0;
-    const uintptr_t cells_avail = bigstack_left() / (sizeof(int32_t) * homhom_needed_p4);
+    uintptr_t cells_avail = bigstack_left() / (sizeof(int32_t) * homhom_needed_p4);
+    if (g_debug_king_cell_ct && (cells_avail > g_debug_king_cell_ct)) {
+      // (a pass must have room for at least one row)
+      cells_avail = MAXV(g_debug_king_cell_ct, grand_row_end_idx);
+    }
     const uint32_t pass_ct = CountTrianglePasses(grand_row_start_idx, grand_row_end_idx, 1, cells_avail);
     if (unlikely(!pass_ct)) {
       goto CalcKing_ret_NOMEM;
@@ -3833,6 +3840,9 @@ PglErr CalcKingTableSubset(const uintptr_t* orig_sample_include, const PedigreeI
     if (pair_buf_capacity > 0xffffffffU) {
       // 32-bit ctx.thread_start[] for now
       pair_buf_capacity = 0xffffffffU;
+    }
+    if (g_debug_king_pair_ct && (pair_buf_capacity > g_debug_king_pair_ct)) {
+      pair_buf_capacity = g_debug_king_pair_ct;
     }
     ctx.loaded_sample_idx_pairs = S_CAST(uint32_t*, bigstack_alloc_raw_rd(pair_buf_capacity * 2 * sizeof(int32_t)));
     ctx.king_counts = R_CAST(uint32_t*, g_bigstack_base);

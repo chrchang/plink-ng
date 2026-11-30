@@ -253,6 +253,13 @@ PglErr KingCutoffBatchBinary(const SampleIdInfo* siip, uint32_t raw_sample_ct, d
 
 PglErr KingCutoffBatchTable(const SampleIdInfo* siip, const char* kin0_fname, uint32_t raw_sample_ct, double king_cutoff, uintptr_t* sample_include, uint32_t* sample_ct_ptr);
 
+// --debug king-cells= / king-pairs= (testing only): when nonzero, --king
+// computes at most about this many cells of its sample-pair triangle per pass
+// (but always at least one row), and --king-table-subset / rel-check load at
+// most this many sample pairs at a time, as if memory were short.
+extern uintptr_t g_debug_king_cell_ct;
+extern uint32_t g_debug_king_pair_ct;
+
 PglErr CalcKing(const PedigreeIdInfo* piip, const uintptr_t* founder_info, const uintptr_t* variant_include_orig, const ChrInfo* cip, uint32_t raw_sample_ct, uint32_t orig_sample_ct, uint32_t raw_variant_ct, uint32_t variant_ct, double king_cutoff, double king_table_filter, KingFlags king_flags, uint32_t parallel_idx, uint32_t parallel_tot, uint32_t max_thread_ct, uintptr_t pgr_alloc_cacheline_ct, PgenFileInfo* pgfip, PgenReader* simple_pgrp, uintptr_t* sample_include, uint32_t* sample_ct_ptr, char* outname, char* outname_end);
 
 ENUM_U31_DEF_START()
