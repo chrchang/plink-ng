@@ -197,7 +197,7 @@ PglErr PvarInfoOpenAndReloadHeader(const char* pvar_info_reload, uint32_t calc_t
 }
 
 void PvarInfoWrite(uint32_t info_pr_flag_present, uint32_t is_pr, char* info_token, char** write_iter_ptr) {
-  char* info_token_end = CurTokenEnd(info_token);
+  char* info_token_end = CurTokenEndFar(info_token);
   uint32_t info_token_slen = info_token_end - info_token;
   char* info_token_pr = nullptr;
   if (info_pr_flag_present) {
@@ -264,7 +264,7 @@ PglErr PvarInfoReloadAndWrite(uint32_t info_pr_flag_present, uint32_t info_col_i
 }
 
 PglErr PvarInfoPermuteWrite(const AlleleCode* cur_allele_permute, const char* const* info_keys, const uint32_t* info_keys_htable, const char* variant_id, const char* info_subtoken_iter, uint32_t info_keys_htable_size, uint32_t allele_ct, uint32_t is_pr, char** write_iter_ptr, const char** info_allele_val_starts, uint32_t* info_allele_val_slens) {
-  const char* info_token_end = CurTokenEnd(info_subtoken_iter);
+  const char* info_token_end = CurTokenEndFar(info_subtoken_iter);
   const uint32_t info_token_slen = info_token_end - info_subtoken_iter;
   char* write_iter = *write_iter_ptr;
   if ((info_token_slen == 1) && (info_subtoken_iter[0] == '.')) {
@@ -13341,7 +13341,7 @@ PglErr PvarInfoLoadAll(const uint32_t* old_variant_uidx_to_new, uint32_t variant
     if (!line_iter) {
       return kPglRetRewindFail;
     }
-    char* info_end = CurTokenEnd(line_iter);
+    char* info_end = CurTokenEndFar(line_iter);
     const uint32_t info_slen = info_end - line_iter;
     pvar_info_strs[new_variant_idx_offset] = str_store_iter;
     str_store_iter = memcpyax(str_store_iter, line_iter, info_slen, '\0');
@@ -13430,7 +13430,7 @@ PglErr PvarInfoSplitTmp(const uint32_t* old_variant_uidx_to_new, uint32_t varian
       if (!line_iter) {
         return kPglRetRewindFail;
       }
-      char* info_end = CurTokenEnd(line_iter);
+      char* info_end = CurTokenEndFar(line_iter);
       const uint32_t info_slen = info_end - line_iter;
       const uint32_t batch_idx = (mult * ((new_variant_idx >> pre_shift) + incr)) >> post_shift;
       const uint32_t outfile_idx = batch_offset_to_outfile_idx[batch_idx];
