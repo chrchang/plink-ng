@@ -96,14 +96,14 @@ with open("README.md", "r", encoding="utf-8") as fh:
 # presigned https:// URLs.  Off by default; enable with PGENLIB_USE_S3=1,
 # which requires libcurl >= 7.75.0 (for CURLOPT_AWS_SIGV4) discoverable via
 # the compiler's normal include/library search paths, e.g. via CPATH and
-# LIBRARY_PATH as set up by 2.0/pixi_activate.sh.
+# LIBRARY_PATH is populated by the active build environment.
 if os.environ.get('PGENLIB_USE_S3') == '1':
     ext_modules[0].define_macros.append(('USE_S3', None))
     ext_modules[0].define_macros.append(('S3STREAM_ENABLE', None))
     ext_modules[0].libraries += ['curl']
     # pip installs don't run install_name_tool/patchelf the way conda-forge's
     # recipe does, so bake in an rpath pointing at the same library directory
-    # the linker used (LIBRARY_PATH, e.g. set by 2.0/pixi_activate.sh).
+    # the linker used (for example via LIBRARY_PATH).
     for lib_dir in os.environ.get('LIBRARY_PATH', '').split(os.pathsep):
         if lib_dir:
             ext_modules[0].extra_link_args.append(f'-Wl,-rpath,{lib_dir}')

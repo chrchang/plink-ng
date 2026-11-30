@@ -18,6 +18,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <condition_variable>
+#include <mutex>
 #include <sys/stat.h>
 
 #include <chrono>
@@ -794,6 +796,8 @@ struct CredentialContext {
 
 struct CredentialCache {
   std::mutex mutex;
+  std::condition_variable cond;
+  bool resolving = false;
   CredentialContext context;
   Credentials creds;
   std::chrono::steady_clock::time_point valid_until{};
@@ -837,20 +841,36 @@ bool ResolveCredentials(Credentials* out, bool force_refresh) {
     return true;
   }
   static CredentialCache cache;
-  std::lock_guard<std::mutex> lock(cache.mutex);
   CredentialContext context;
-  if (!force_refresh && (cache.context.values == context.values) &&
-      (std::chrono::steady_clock::now() < cache.valid_until) &&
-      !cache.creds.Expired()) {
-    *out = cache.creds;
-    return cache.found;
+  while (true) {
+    std::unique_lock<std::mutex> lock(cache.mutex);
+    if (!force_refresh && (cache.context.values == context.values) &&
+        (std::chrono::steady_clock::now() < cache.valid_until) &&
+        !cache.creds.Expired()) {
+      *out = cache.creds;
+      return cache.found;
+    }
+    if (cache.resolving) {
+      cache.cond.wait(lock);
+      continue;
+    }
+    cache.resolving = true;
+    lock.unlock();
+
+    Credentials resolved;
+    const bool found = ResolveCredentialsUncached(&resolved);
+
+    lock.lock();
+    cache.found = found;
+    cache.creds = resolved;
+    cache.context.values = context.values;
+    cache.valid_until = std::chrono::steady_clock::now() +
+                        std::chrono::seconds(found ? 60 : 5);
+    cache.resolving = false;
+    cache.cond.notify_all();
+    *out = resolved;
+    return found;
   }
-  cache.found = ResolveCredentialsUncached(out);
-  cache.creds = *out;
-  cache.context.values.swap(context.values);
-  cache.valid_until = std::chrono::steady_clock::now() +
-                      std::chrono::seconds(cache.found ? 60 : 5);
-  return cache.found;
 }
 
 }  // namespace s3stream

@@ -24,7 +24,7 @@
 // S3 objects and presigned HTTP(S) URLs are streamed on demand via HTTP range
 // requests -- no temporary files are written to disk.  The implementation
 // lives in s3stream/, which is self-contained and knows nothing about plink2;
-// this header is the plink2-facing adapter.  See S3_README.md.
+// This header is the plink2-facing adapter over s3stream/.
 
 #include <stdio.h>
 
