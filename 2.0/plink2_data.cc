@@ -6122,6 +6122,11 @@ THREAD_FUNC_DECL MakePgenThread(void* raw_arg) {
           }
           if (is_y) {
             InterleavedSetMissingCleardosage(sex_female_collapsed, sex_female_collapsed_interleaved, sample_ctv2, write_genovec, &write_dosage_ct, write_dosagepresent, write_dosagevals);
+            // bugfix: drop the patch entries of female altx/altx calls that
+            // were just set to missing
+            if (write_rare10_ct) {
+              ClearGenoarrMissing1bit16Unsafe(write_genovec, &write_rare10_ct, write_patch_10_set, write_patch_10_vals);
+            }
           }
           is_hphase = 0;
           write_rare01_ct = 0;
@@ -6406,6 +6411,11 @@ PglErr MakePgenRobust(const uintptr_t* sample_include, const uint32_t* new_sampl
         reterr = kPglRetNotYetSupported;
         goto MakePgenRobust_ret_1;
       }
+      // bugfix: the writer takes only the phase/dosage flags; any other
+      // nonzero flag made it store 8-bit vrtypes, so multiallelic
+      // hardcall-only output was larger than (and not byte-identical to)
+      // MakePlink2NoVsort()'s.
+      write_gflags &= ~kfPgenGlobalMultiallelicHardcallFound;
 
       uint32_t nonref_flags_storage = 3;
       uintptr_t* nonref_flags_write = PgrGetNonrefFlags(simple_pgrp);
@@ -6645,7 +6655,9 @@ PglErr MakePgenRobust(const uintptr_t* sample_include, const uint32_t* new_sampl
         //     patch_10_vals (raw_sample_ct * 2 * sizeof(AlleleCode)), round up
         //       to word boundary
         const uintptr_t multiallelic_raw_vec_ct = WordCtToVecCt(2) + WordCtToVecCt(raw_sample_ctl + DivUp(raw_sample_ct * sizeof(AlleleCode), kBytesPerWord)) + WordCtToVecCt(raw_sample_ctl + DivUp(raw_sample_ct * 2 * sizeof(AlleleCode), kBytesPerWord));
-        load_variant_vec_ct += WordCtToVecCt(multiallelic_raw_vec_ct);
+        // bugfix: this was passed through WordCtToVecCt() again, undercounting
+        // dense multiallelic records
+        load_variant_vec_ct += multiallelic_raw_vec_ct;
       }
       if (read_phase_present || read_dosage_present) {
         loaded_vrtypes_needed = 1;
@@ -6979,7 +6991,9 @@ PglErr MakePgenRobust(const uintptr_t* sample_include, const uint32_t* new_sampl
                   genovec[widx] = Word11(genovec[widx]) * 3;
                 }
               }
-              const uint32_t split_stop = MINV(cur_batch_size + 1 - block_widx, cur_read_allele_ct);
+              // bugfix: when a split resumes in a new block (write_aidx > 1),
+              // only the remaining records count against the block
+              const uint32_t split_stop = MINV(write_aidx + cur_batch_size - block_widx, cur_read_allele_ct);
               for (; write_aidx != split_stop; ++write_aidx, ++block_widx) {
                 // 3. synthesize raw
                 //   (save to loaded_vrtypes if necessary)

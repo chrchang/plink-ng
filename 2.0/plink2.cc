@@ -276,10 +276,28 @@ PglErr PgenInfoStandalone(const char* pgenname, const char* pginame) {
       goto PgenInfoStandalone_ret_1;
     }
     uint32_t max_allele_ct = 2;
-    if (pgfi.gflags & kfPgenGlobalMultiallelicHardcallFound) {
-      max_allele_ct = UINT32_MAX;
-    } else if (pgfi.gflags & kfPgenGlobalDosagePresent) {
-      max_allele_ct = UINT32_MAXM1;
+    if ((header_ctrl >> 4) & 3) {
+      // allele counts stored in header
+      max_allele_ct = pgfi.max_allele_ct;
+    } else {
+      uint32_t multiallelic_hc_found = (pgfi.gflags / kfPgenGlobalMultiallelicHardcallFound) & 1;
+      if ((!multiallelic_hc_found) && (!pgfi.const_vrec_width) && ((header_ctrl & 15) < 4)) {
+        // bugfix: PgfiInitPhase2() only checks for multiallelic hardcalls
+        // when variant record types are stored with 8 bits, but bit 3 can
+        // also be set in the 4-bit case.
+        const unsigned char* vrtypes = pgfi.vrtypes;
+        for (uint32_t variant_uidx = 0; variant_uidx != raw_variant_ct; ++variant_uidx) {
+          if (vrtypes[variant_uidx] & 8) {
+            multiallelic_hc_found = 1;
+            break;
+          }
+        }
+      }
+      if (multiallelic_hc_found) {
+        max_allele_ct = UINT32_MAX;
+      } else if (pgfi.gflags & kfPgenGlobalDosagePresent) {
+        max_allele_ct = UINT32_MAXM1;
+      }
     }
     PgenInfoPrint(pgenname, &pgfi, header_ctrl, max_allele_ct);
   }
@@ -1123,7 +1141,7 @@ PglErr Plink2Core(const Plink2Cmdline* pcp, MakePlink2Flags make_plink2_flags, c
           }
           logprintfww5("Validating %s... ", pgenname);
           fflush(stdout);
-          reterr = PgrValidate(&simple_pgr, genovec_buf, g_logbuf);
+          reterr = PgrValidate(&simple_pgr, pgenname, pcp->pginame, genovec_buf, g_logbuf);
           if (unlikely(reterr)) {
             logputs("\n");
             WordWrapB(0);
@@ -3778,7 +3796,7 @@ int main(int argc, char** argv) {
     pc.keep_col_match_num = 0;
     pc.filter_min_allele_ct = 0;
     pc.filter_max_allele_ct = UINT32_MAX;
-    pc.bed_border_bp = 0;
+    pc.bed_border_bp = UINT32_MAX;  // set to 0 after parsing if not specified
     pc.input_missing_geno_char = '0';
     pc.output_missing_geno_char = '.';
     pc.legacy_output_missing_geno_char = '0';
@@ -4317,7 +4335,7 @@ int main(int argc, char** argv) {
             pc.bed_border_bp = S_CAST(int32_t, dxx * (1 + kSmallEpsilon));
           }
         } else if (strequal_k_unsafe(flagname_p2, "ed-border-kb")) {
-          if (unlikely(pc.bed_border_bp)) {
+          if (unlikely(pc.bed_border_bp != UINT32_MAX)) {
             logerrputs("Error: --bed-border-kb cannot be used with --bed-border-bp.\n");
             goto main_ret_INVALID_CMDLINE;
           }
@@ -4836,6 +4854,9 @@ int main(int argc, char** argv) {
                 logerrputs("Error: --clump-bins values >= 1 do not make sense.\n");
                 goto main_ret_INVALID_CMDLINE_A;
               }
+              // bugfix: prev_ln was never updated, so the order check never
+              // fired
+              prev_ln = cur_ln;
               *ln_bin_boundaries_iter++ = cur_ln * (1.0 + kSmallEpsilon);
               if (*arg_iter == '\0') {
                 break;
@@ -8201,6 +8222,8 @@ int main(int argc, char** argv) {
             }
           } else {
             pc.mach_r2_min = 0.1;
+            // bugfix: mach_r2_max != 0.0 is what marks the filter as active
+            pc.mach_r2_max = 2.0;
           }
           pc.filter_flags |= kfFilterPvarReq;
           pc.dependency_flags |= kfFilterAllReq | kfFilterNoSplitChr;
@@ -11390,6 +11413,14 @@ int main(int argc, char** argv) {
           goto main_ret_INVALID_CMDLINE_A;
         }
       }
+    }
+
+    if (pc.bed_border_bp == UINT32_MAX) {
+      pc.bed_border_bp = 0;
+    } else if (unlikely(!(pc.filter_flags & (kfFilterExtractBed0 | kfFilterExtractBed1 | kfFilterExtractIntersectBed0 | kfFilterExtractIntersectBed1 | kfFilterExcludeBed0 | kfFilterExcludeBed1)))) {
+      // bugfix: these flags were silently ignored without a BED filter
+      logerrputs("Error: --bed-border-bp/--bed-border-kb must be used with a BED-file\n--extract/--extract-intersect/--exclude.\n");
+      goto main_ret_INVALID_CMDLINE_A;
     }
 
     pc.dependency_flags |= pc.filter_flags;
