@@ -255,6 +255,7 @@ int main() {
     assert(s3stream_open(url.c_str()) == nullptr);
     assert(errno == failure.second);
     assert(std::string(s3stream_last_error()).find("HTTP ") != std::string::npos);
+    assert(std::string(s3stream_last_error()).find(url) == std::string::npos);
     errno = 0;
     assert(s3stream_open_with_credentials(uri.c_str(), &failure_creds) == nullptr);
     assert(errno == failure.second);

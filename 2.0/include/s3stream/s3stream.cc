@@ -347,7 +347,7 @@ void DescribeHttpFailure(const StreamState* state, const Response& response) {
     default:
       break;
   }
-  SetError("%s: HTTP %ld%s", state->display.c_str(), response.status, hint);
+  SetError("HTTP %ld%s", response.status, hint);
   if (response.status == 404) {
     errno = ENOENT;
   } else if ((response.status == 401) || (response.status == 403)) {
@@ -376,9 +376,8 @@ bool PerformWithRefresh(StreamState* state, const Request& req,
       ((fresh.access_key == state->creds.access_key) &&
        (fresh.session_token == state->creds.session_token))) {
     SetError(
-        "%s: credentials have expired (ExpiredToken) and no newer ones were "
-        "found; refresh them and rerun",
-        state->display.c_str());
+        "credentials have expired (ExpiredToken) and no newer ones were "
+        "found; refresh them and rerun");
     return false;
   }
   state->creds = fresh;
