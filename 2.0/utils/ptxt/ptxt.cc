@@ -34,7 +34,6 @@
 #include <string.h>
 #include <strings.h>
 #include <ctype.h>
-#include <pthread.h>
 #include <time.h>
 #ifdef __cplusplus
 #  include <algorithm>
@@ -181,18 +180,30 @@ typedef struct RangeTaskStruct {
   uint32_t tidx;
 } RangeTask;
 
-static void* RangeTaskMain(void* arg) {
+// plink2_thread.h supplies pthreads on Unix and the native Win32 API on
+// Windows (where pthread_t is #defined to HANDLE).
+static THREAD_FUNC_DECL RangeTaskMain(void* arg) {
   RangeTask* t = S_CAST(RangeTask*, arg);
   t->fn(t->shared, t->lo, t->hi, t->tidx);
-  return nullptr;
+  THREAD_RETURN;
 }
 
 static void RunTasks(RangeTask* tasks, uint32_t ct) {
   pthread_t* tids = S_CAST(pthread_t*, XMalloc(ct * sizeof(pthread_t)));
   for (uint32_t t = 0; t < ct; ++t) {
+#ifdef _WIN32
+    tids[t] = R_CAST(HANDLE, _beginthreadex(nullptr, 0, RangeTaskMain, &(tasks[t]), 0, nullptr));
+    if (!tids[t]) Die("failed to create thread");
+#else
     if (pthread_create(&(tids[t]), nullptr, RangeTaskMain, &(tasks[t]))) Die("failed to create thread");
+#endif
   }
+#ifdef _WIN32
+  WaitForAllObjects(ct, tids);
+  for (uint32_t t = 0; t < ct; ++t) CloseHandle(tids[t]);
+#else
   for (uint32_t t = 0; t < ct; ++t) pthread_join(tids[t], nullptr);
+#endif
   free(tids);
 }
 
