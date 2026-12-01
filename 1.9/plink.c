@@ -97,7 +97,7 @@
 
 static const char ver_str[] =
 #ifdef STABLE_BUILD
-  "PLINK v1.9.1"
+  "PLINK v1.9.2-pre"
 #else
   "PLINK v1.9.2-dev"
 #endif
@@ -109,7 +109,7 @@ static const char ver_str[] =
 #else
   " 32-bit"
 #endif
-  " (11 Nov 2026)";
+  " (30 Nov 2026)";
 static const char ver_str2[] =
   // include leading space if day < 10, so character length stays the same
   ""
