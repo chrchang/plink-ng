@@ -11,6 +11,10 @@
 #         reproduce the original statistic exactly
 #   CL    one category per sample, for identity "permutations" with
 #         --permute-within
+#   SXC   sex category ("male"/"nonmale")
+#   RC    three arbitrary categories
+#   RCS   RC x sex ("r0_m", "r0_n", ...), in the order sex-stratified RC
+#         permutation uses
 # Covariates: COV1, COV2.
 import random
 
@@ -66,8 +70,10 @@ with open("tmp_data.vcf", "w") as f:
 
 median = sorted(y)[n // 2]
 with open("tmp_data.psam", "w") as f:
-    f.write("#IID\tSEX\tQT\tCC\tTWO\tCL\tCOV1\tCOV2\n")
+    f.write("#IID\tSEX\tQT\tCC\tTWO\tCL\tCOV1\tCOV2\tSXC\tRC\tRCS\n")
     for i in range(n):
         cc = 2 if y[i] > median else 1
         two = 10 + random.randint(0, 1)
-        f.write("s%d\t%d\t%.6f\t%d\t%d\tk%d\t%.6f\t%.6f\n" % (i, sexes[i], y[i], cc, two, i, random.random(), 2 * random.random()))
+        f.write("s%d\t%d\t%.6f\t%d\t%d\tk%d\t%.6f\t%.6f" % (i, sexes[i], y[i], cc, two, i, random.random(), 2 * random.random()))
+        male = sexes[i] == 1
+        f.write("\t%s\tr%d\tr%d_%s\n" % ("male" if male else "nonmale", i % 3, i % 3, "m" if male else "n"))

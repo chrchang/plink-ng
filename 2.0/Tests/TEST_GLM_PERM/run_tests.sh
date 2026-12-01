@@ -73,3 +73,16 @@ python3 check_perm.py identity tmp_fident.CC.glm.firth.mperm 40
 covars=""
 glm two TWO allow-no-covars mperm=1000 --mperm-save-all
 python3 check_perm.py ties tmp_two.TWO.glm.linear.mperm.dump.all tmp_two.TWO.glm.linear.mperm
+
+# 4. Label swaps between the sexes aren't exchangeable on chrX/chrY when the
+# phenotype is associated with sex, so a permutation test covering chrX/chrY
+# warns unless the --permute-within categories separate males and females.
+covars="--covar tmp_data.psam --covar-name COV1,COV2"
+glm sxw QT,SXC mperm=20
+grep -q "not stratified by sex" tmp_sxw.log
+glm sxw_rc QT,RC mperm=20 -- --permute-within RC
+grep -q "not stratified by sex" tmp_sxw_rc.log
+glm sxw_sxc QT,SXC mperm=20 -- --permute-within SXC
+if grep -q "not stratified by sex" tmp_sxw_sxc.log; then exit 1; fi
+glm sxw_noxy QT,SXC mperm=20 -- --chr 1,2
+if grep -q "not stratified by sex" tmp_sxw_noxy.log; then exit 1; fi

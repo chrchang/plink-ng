@@ -139,6 +139,25 @@ BoolErr PermuteWithinInit(const uintptr_t* sample_include, const PhenoCol* permu
   return 0;
 }
 
+uint32_t PermMixesSexesOnXy(const ChrInfo* cip, const uintptr_t* variant_include, const uintptr_t* sex_male, const uint32_t* perm_idx_to_orig_uidx, const uint32_t* cat_cumulative_sizes, uint32_t cat_ct) {
+  if ((!XymtIsNonempty(variant_include, cip, kChrOffsetX)) && (!XymtIsNonempty(variant_include, cip, kChrOffsetY))) {
+    return 0;
+  }
+  uint32_t cat_start = 0;
+  for (uint32_t cat_idx = 0; cat_idx != cat_ct; ++cat_idx) {
+    const uint32_t cat_end = cat_cumulative_sizes[cat_idx + 1];
+    uint32_t male_ct = 0;
+    for (uint32_t perm_idx = cat_start; perm_idx != cat_end; ++perm_idx) {
+      male_ct += IsSet(sex_male, perm_idx_to_orig_uidx[perm_idx]);
+    }
+    if (male_ct && (male_ct != cat_end - cat_start)) {
+      return 1;
+    }
+    cat_start = cat_end;
+  }
+  return 0;
+}
+
 void PermuteWithinB(const uint32_t* perm_idx_to_orig_uidx, const uint32_t* cat_cumulative_sizes, const uint32_t* cat_case_cts, uint32_t raw_sample_ctl, uint32_t cat_ct, sfmt_t* sfmtp, uintptr_t* permuted_pheno_cc) {
   // not currently a bottleneck, so we don't replicate plink 1.9's
   // more-than-half-cases branches
