@@ -92,6 +92,7 @@ static const u8 MAYBE_UNUSED shift_tab[48] = {
 #endif
 
 #if (GCC_PREREQ(10, 1) || CLANG_PREREQ(6, 0, 10000000) || MSVC_PREREQ(1920)) && \
+	!(CLANG_PREREQ(18, 0, 18000000) && !CLANG_PREREQ(19, 0, 19000000)) && \
 	!defined(LIBDEFLATE_ASSEMBLER_DOES_NOT_SUPPORT_VPCLMULQDQ)
 /*
  * VPCLMULQDQ/AVX512 implementation using 256-bit vectors.  This is very similar
@@ -121,6 +122,10 @@ static const u8 MAYBE_UNUSED shift_tab[48] = {
 #  define VL			64
 #  define USE_AVX512		1
 #  include "crc32_pclmul_template.h"
+#endif
+
+#if defined(crc32_x86_pclmulqdq) && HAVE_PCLMULQDQ_NATIVE
+#  define DEFAULT_IMPL	crc32_x86_pclmulqdq
 #endif
 
 static inline crc32_func_t
