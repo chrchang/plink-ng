@@ -315,7 +315,7 @@ expect_failure() {
     if [[ $rc -eq 0 ]]; then
         fail "$label: expected nonzero exit, got 0"
     fi
-    if ! grep -Eq 'HTTP (403|404)' "$out.log"; then
+    if ! tr '\n' ' ' < "$out.log" | grep -Eq 'HTTP[[:space:]]+(403|404)([^[:digit:]]|$)'; then
         fail "$label: HTTP failure detail missing from the log"
     fi
     if grep -q 'Undefined error: 0' "$out.log"; then
