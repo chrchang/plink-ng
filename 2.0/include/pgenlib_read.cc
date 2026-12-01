@@ -688,6 +688,23 @@ uintptr_t CountPgrAllocCachelinesRequired(uint32_t raw_sample_ct, PgenGlobalFlag
   return cachelines_required;
 }
 
+// Returns pgi_fname if it's non-null.  Otherwise, writes fname with ".pgi"
+// appended to pgi_fname_buf (which must have space for kPglFnamesize bytes)
+// and returns that, or returns nullptr if the result would be too long.
+static const char* PgiFnameOrDefault(const char* fname, const char* pgi_fname, char* pgi_fname_buf) {
+  if (pgi_fname) {
+    return pgi_fname;
+  }
+  const uint32_t fname_slen = strlen(fname);
+  // need space to append ".pgi" plus null-terminator
+  if (unlikely(fname_slen > kPglFnamesize - 5)) {
+    return nullptr;
+  }
+  char* fname_iter = memcpya(pgi_fname_buf, fname, fname_slen);
+  strcpy_k(fname_iter, ".pgi");
+  return pgi_fname_buf;
+}
+
 static_assert(kPglMaxAlleleCt == 255, "Need to update PgfiInitPhase1().");
 PglErr PgfiInitPhase1(const char* fname, const char* pgi_fname, uint32_t raw_variant_ct, uint32_t raw_sample_ct, PgenHeaderCtrl* header_ctrl_ptr, PgenFileInfo* pgfip, uintptr_t* pgfi_alloc_cacheline_ct_ptr, char* errstr_buf, const S3Credentials* s3_creds) {
   pgfip->var_fpos = nullptr;
@@ -812,17 +829,10 @@ PglErr PgfiInitPhase1(const char* fname, const char* pgi_fname, uint32_t raw_var
       return kPglRetMalformedInput;
     }
   } else {
-    header_fname = pgi_fname;
-    if (!header_fname) {
-      const uint32_t fname_slen = strlen(fname);
-      // need space to append ".pgi" plus null-terminator
-      if (unlikely(fname_slen > kPglFnamesize - 5)) {
-        snprintf(errstr_buf, kPglErrstrBufBlen, "Error: .pgen filename too long.\n");
-        return kPglRetMalformedInput;
-      }
-      char* fname_iter = memcpya(pgi_fname_buf, fname, fname_slen);
-      strcpy_k(fname_iter, ".pgi");
-      header_fname = pgi_fname_buf;
+    header_fname = PgiFnameOrDefault(fname, pgi_fname, pgi_fname_buf);
+    if (unlikely(!header_fname)) {
+      snprintf(errstr_buf, kPglErrstrBufBlen, "Error: .pgen filename too long.\n");
+      return kPglRetMalformedInput;
     }
     header_ff = s3_creds? OpenS3WithCredentials(header_fname, s3_creds) : OpenMaybeS3(header_fname);
     pgfip->pgi_ff = header_ff;
@@ -950,7 +960,7 @@ PglErr PgfiInitPhase1(const char* fname, const char* pgi_fname, uint32_t raw_var
     //       3 = vrtype 16 with 1 phaseinfo byte, 4 = vrtype 0x45 with 2 bytes,
     //       5 = vrtype 0x40 with 3 total bytes, 12 = vrtype 0xc5 with 4 total
     //       bytes, 13 = vrtype 0xc0 with 5 total bytes, 15 = vrtype 0xe0 with
-    //       6 total bytes
+    //       7 total bytes
     //   15: reserved for single-sample multiallelic + phased dosage.
     const uint32_t header_ctrl_low3 = header_ctrl & 7;
     // this can be a table lookup once 13/15 are implemented
@@ -1104,6 +1114,48 @@ PglErr PgfiInitPhase2FillExtSizes(uint32_t is_pgi, FILE* ff, PgenExtensionLl* ex
   return kPglRetMalformedInput;
 }
 
+// log2 of the bit width of each header vrtype entry (the first array in each
+// vblock's part of the header body).  For the fused vrtype/length encodings
+// (vrtype_and_fpos_storage >= 8), there is no separate length array: 1 bit
+// per entry for 8, 4 bits for 11 and 14, 2 bits otherwise.
+static uint32_t HeaderVrtypeLog2BitWidth(uint32_t vrtype_and_fpos_storage) {
+  if (vrtype_and_fpos_storage < 8) {
+    return (vrtype_and_fpos_storage < 4)? 2 : 3;
+  }
+  if (vrtype_and_fpos_storage == 8) {
+    return 0;
+  }
+  return ((vrtype_and_fpos_storage == 11) || (vrtype_and_fpos_storage == 14))? 2 : 1;
+}
+
+// Byte size of the header body for one full (2^16-variant) vblock.
+static uint64_t HeaderVblockByteCt(PgenHeaderCtrl header_ctrl) {
+  const uint32_t vrtype_and_fpos_storage = header_ctrl & 15;
+  uint64_t byte_ct = (kPglVblockSize << HeaderVrtypeLog2BitWidth(vrtype_and_fpos_storage)) / CHAR_BIT;
+  if (vrtype_and_fpos_storage < 8) {
+    byte_ct += kPglVblockSize * (1 + (vrtype_and_fpos_storage & 3));
+  }
+  byte_ct += kPglVblockSize * ((header_ctrl >> 4) & 3);
+  if ((header_ctrl >> 6) == 3) {
+    byte_ct += kPglVblockSize / CHAR_BIT;
+  }
+  return byte_ct;
+}
+
+// PglHeaderBaseEndOffset() plus the allele-count array and the fused
+// vrtype/length encodings.
+static uint64_t PgfiHeaderBaseEndOffset(PgenHeaderCtrl header_ctrl, uint32_t variant_ct) {
+  const uint32_t vrtype_and_fpos_storage = header_ctrl & 15;
+  const uint32_t nonref_flags_stored = ((header_ctrl >> 6) == 3);
+  uint64_t offset;
+  if (vrtype_and_fpos_storage < 8) {
+    offset = PglHeaderBaseEndOffset(variant_ct, 1 + (vrtype_and_fpos_storage & 3), vrtype_and_fpos_storage >= 4, nonref_flags_stored);
+  } else {
+    offset = PglHeaderBaseEndOffset(variant_ct, 0, 1, nonref_flags_stored) - variant_ct + DivUpU64(S_CAST(uint64_t, variant_ct) << HeaderVrtypeLog2BitWidth(vrtype_and_fpos_storage), 8);
+  }
+  return offset + S_CAST(uint64_t, variant_ct) * ((header_ctrl >> 4) & 3);
+}
+
 static_assert(kPglMaxAlleleCt == 255, "Need to update PgfiInitPhase2Ex().");
 PglErr PgfiInitPhase2Ex(PgenHeaderCtrl header_ctrl, uint32_t allele_cts_already_loaded, uint32_t nonref_flags_already_loaded, uint32_t use_blockload, uint32_t vblock_idx_start, uint32_t vidx_end, uint32_t* max_vrec_width_ptr, PgenFileInfo* pgfip, unsigned char* pgfi_alloc, PgenExtensionLl* header_exts, PgenExtensionLl* footer_exts, uintptr_t* pgr_alloc_cacheline_ct_ptr, char* errstr_buf) {
   // *max_vrec_width_ptr technically only needs to be set in single-variant
@@ -1145,12 +1197,11 @@ PglErr PgfiInitPhase2Ex(PgenHeaderCtrl header_ctrl, uint32_t allele_cts_already_
     assert(!is_pgi);
     // no allele counts to verify if fixed-width
     // always need ldbase_raw_genovec
-    *pgr_alloc_cacheline_ct_ptr = NypCtToCachelineCt(pgfip->raw_sample_ct);
+    // bugfix (26 Nov 2026): this used max_allele_ct = 2 even when the caller
+    // had set pgfip->max_allele_ct higher, while PgrInit() lays out its
+    // workspace according to pgfip->max_allele_ct.
+    *pgr_alloc_cacheline_ct_ptr = CountPgrAllocCachelinesRequired(pgfip->raw_sample_ct, pgfip->gflags, pgfip->max_allele_ct, use_blockload? 0 : const_vrec_width);
     *max_vrec_width_ptr = const_vrec_width;
-    if (!use_blockload) {
-      // using fread() single-variant-at-a-time, need pgr.fread_buf
-      *pgr_alloc_cacheline_ct_ptr += DivUp(const_vrec_width, kCacheline);
-    }
     if ((!(header_ctrl & 192)) || (pgfip->const_vrtype == kPglVrtypePlink1)) {
       return kPglRetSuccess;
     }
@@ -1237,21 +1288,7 @@ PglErr PgfiInitPhase2Ex(PgenHeaderCtrl header_ctrl, uint32_t allele_cts_already_
   uint32_t vblock_idx = vblock_idx_start;
   vblock_ct_m1 = (vidx_end - 1) / kPglVblockSize;
   if (vblock_idx) {
-    uintptr_t header_vblock_byte_ct = kPglVblockSize * alt_allele_ct_byte_ct;
-    if (nonref_flags_stored) {
-      header_vblock_byte_ct += kPglVblockSize / CHAR_BIT;
-    }
-    if (vrtype_and_fpos_storage & 8) {
-      header_vblock_byte_ct += kPglVblockSize >> (10 - vrtype_and_fpos_storage);
-    } else {
-      if (!(vrtype_and_fpos_storage & 4)) {
-        header_vblock_byte_ct += kPglVblockSize / 2;
-      } else {
-        header_vblock_byte_ct += kPglVblockSize;
-      }
-      header_vblock_byte_ct += kPglVblockSize * (1 + (vrtype_and_fpos_storage & 3));
-    }
-    if (unlikely(fseeko(header_ff, header_vblock_byte_ct * S_CAST(uint64_t, vblock_idx), SEEK_CUR))) {
+    if (unlikely(fseeko(header_ff, HeaderVblockByteCt(header_ctrl) * vblock_idx, SEEK_CUR))) {
       FillPgenHeaderReadErrstrFromNzErrno(is_pgi, errstr_buf);
       return kPglRetReadFail;
     }
@@ -1276,6 +1313,10 @@ PglErr PgfiInitPhase2Ex(PgenHeaderCtrl header_ctrl, uint32_t allele_cts_already_
       vrec_len_table[0] = 0;
       const uint32_t raw_sample_ct4 = NypCtToByteCt(raw_sample_ct);
       vrec_len_table[1] = raw_sample_ct4;
+      for (uint32_t uii = 2; uii != 16; ++uii) {
+        // undefined entries
+        vrec_len_table[uii] = UINT32_MAX;
+      }
       if (vrtype_and_fpos_storage == 8) {
         log2_entry_bit_width = 0;
       } else if (vrtype_and_fpos_storage == 9) {
@@ -1330,7 +1371,9 @@ PglErr PgfiInitPhase2Ex(PgenHeaderCtrl header_ctrl, uint32_t allele_cts_already_
         vrec_len_table[5] = 3;
         vrec_len_table[12] = 4;
         vrec_len_table[13] = 5;
-        vrec_len_table[15] = 6;
+        // genotype byte, dosage-present byte, dosage, dphase-present byte,
+        // dphase delta
+        vrec_len_table[15] = 7;
       }
       const uint32_t entry_bit_width = 1 << log2_entry_bit_width;
       const uint32_t entry_mask = (1 << entry_bit_width) - 1;
@@ -1356,9 +1399,14 @@ PglErr PgfiInitPhase2Ex(PgenHeaderCtrl header_ctrl, uint32_t allele_cts_already_
         CopyFromUnalignedIncrW(&input_word, &loadbuf_biter);
         for (; cur_vblock_idx != cur_vblock_idx_stop; ++cur_vblock_idx) {
           const uint32_t input_word_masked = input_word & entry_mask;
+          const uint32_t cur_vrec_len = vrec_len_table[input_word_masked];
+          if (unlikely(cur_vrec_len == UINT32_MAX)) {
+            snprintf(errstr_buf, kPglErrstrBufBlen, "Error: Invalid vrtype/length code in .pgen header.\n");
+            return kPglRetMalformedInput;
+          }
           *vrtypes_iter++ = vrtype_table[input_word_masked];
           *var_fpos_iter++ = variant_fpos;
-          variant_fpos += vrec_len_table[input_word_masked];
+          variant_fpos += cur_vrec_len;
           input_word >>= entry_bit_width;
         }
       }
@@ -1514,9 +1562,7 @@ PglErr PgfiInitPhase2Ex(PgenHeaderCtrl header_ctrl, uint32_t allele_cts_already_
   uint64_t footer_extensions_fpos = 0;
   if (pgfip->extensions_present && (header_exts || footer_exts)) {
     if (vidx_end < raw_variant_ct) {
-      const uint32_t vrec_len_byte_ct = 1 + (vrtype_and_fpos_storage & 3);
-      const uint32_t phase_or_dosage_present = (vrtype_and_fpos_storage >= 4);
-      const uint64_t ext_fpos = PglHeaderBaseEndOffset(raw_variant_ct, vrec_len_byte_ct, phase_or_dosage_present, nonref_flags_stored);
+      const uint64_t ext_fpos = PgfiHeaderBaseEndOffset(header_ctrl, raw_variant_ct);
       if (unlikely(fseeko(header_ff, ext_fpos, SEEK_SET))) {
         FillPgenHeaderReadErrstrFromNzErrno(is_pgi, errstr_buf);
         return kPglRetReadFail;
@@ -1640,8 +1686,8 @@ PglErr PgfiInitPhase2Ex(PgenHeaderCtrl header_ctrl, uint32_t allele_cts_already_
       }
       const VecW or_vvec_bit3 = vecw_slli(or_vvec, 4);
       if (vecw_movemask(or_vvec_bit3)) {
-        // note that, if no phase or dosage data is present, we don't
-        // look for multiallelic hardcalls.
+        // note that, if no phase or dosage data is present, we don't look for
+        // multiallelic hardcalls.
         new_gflags |= kfPgenGlobalMultiallelicHardcallFound;
       }
       const VecW or_vvec_bit4 = vecw_slli(or_vvec, 3);
@@ -1679,7 +1725,8 @@ PglErr PgfiInitPhase2Ex(PgenHeaderCtrl header_ctrl, uint32_t allele_cts_already_
       if (vrtype_and_fpos_storage == 12) {
         max_vrec_width = 3;
       } else if (vrtype_and_fpos_storage == 14) {
-        max_vrec_width = 6;
+        // entry value 15: record type 0xe0, 7 bytes
+        max_vrec_width = 7;
       } else {
         max_vrec_width = NypCtToByteCt(raw_sample_ct);
         if (vrtype_and_fpos_storage == 9) {
@@ -1730,7 +1777,7 @@ PglErr PgfiInitReloadExtSet(uint32_t is_pgi, FILE* ff, uintptr_t* ext_bitarr, ui
       ext_bitarr[widx] = cur_output_word;
       nonzero_present |= cur_output_word;
       ++widx;
-      ext_bitarr_cumulative_popcounts[widx] = PopcountWord(cur_output_word);
+      ext_bitarr_cumulative_popcounts[widx] = ext_bitarr_cumulative_popcounts[widx - 1] + PopcountWord(cur_output_word);
       cur_output_word = cur_masked_bits >> (kBitsPerWord - write_idx_lowbits);
       new_write_idx_lowbits -= kBitsPerWord;
     }
@@ -1818,11 +1865,7 @@ PglErr PgfiInitLoadExts(PgenHeaderCtrl header_ctrl, PgenFileInfo* pgfip, PgenExt
     assert(header_ff);
   }
   {
-    const uint32_t vrtype_and_fpos_storage = header_ctrl & 15;
-    const uint32_t vrec_len_byte_ct = 1 + (vrtype_and_fpos_storage & 3);
-    const uint32_t phase_or_dosage_present = (vrtype_and_fpos_storage >= 4);
-    const uint32_t nonref_flags_stored = ((header_ctrl >> 6) == 3);
-    const uint64_t ext_fpos = PglHeaderBaseEndOffset(pgfip->raw_variant_ct, vrec_len_byte_ct, phase_or_dosage_present, nonref_flags_stored);
+    const uint64_t ext_fpos = PgfiHeaderBaseEndOffset(header_ctrl, pgfip->raw_variant_ct);
     if (unlikely(fseeko(header_ff, ext_fpos, SEEK_SET))) {
       FillPgenHeaderReadErrstrFromNzErrno(is_pgi, errstr_buf);
       return kPglRetReadFail;
@@ -2779,7 +2822,13 @@ uint32_t LdLoadNecessary(uint32_t cur_vidx, PgenReaderMain* pgrp) {
   // bit 2 set.
   const uint32_t old_ldbase_vidx = pgrp->ldbase_vidx;
   pgrp->ldbase_vidx = GetLdbaseVidx(pgrp->fi.vrtypes, cur_vidx);
-  return (pgrp->ldbase_vidx != old_ldbase_vidx);
+  if (pgrp->ldbase_stypes && (pgrp->ldbase_vidx == old_ldbase_vidx)) {
+    return 0;
+  }
+  // Callers only set this after a successful load, so a load that fails on a
+  // corrupt or short file can't leave a stale cache for later reads to trust.
+  pgrp->ldbase_stypes = kfPgrLdcache0;
+  return 1;
 }
 
 BoolErr InitReadPtrs(uint32_t vidx, PgenReaderMain* pgrp, const unsigned char** fread_pp, const unsigned char** fread_endp) {
@@ -2840,7 +2889,7 @@ PglErr LdLoadAndCopyGenovecSubset(const uintptr_t* __restrict sample_include, co
     }
     const uint32_t vrtype = pgrp->fi.vrtypes[ldbase_vidx];
     PglErr reterr = ParseNonLdGenovecSubsetUnsafe(fread_end, sample_include, sample_include_cumulative_popcounts, sample_ct, vrtype, &fread_ptr, pgrp, dest);
-    pgrp->ldbase_stypes = ((sample_ct != raw_sample_ct) && (!(vrtype & 4)))? (kfPgrLdcacheNyp | kfPgrLdcacheRawNyp) : kfPgrLdcacheNyp;
+    pgrp->ldbase_stypes = reterr? kfPgrLdcache0 : (((sample_ct != raw_sample_ct) && (!(vrtype & 4)))? (kfPgrLdcacheNyp | kfPgrLdcacheRawNyp) : kfPgrLdcacheNyp);
     CopyNyparr(dest, sample_ct, pgrp->ldbase_genovec);
     return reterr;
   }
@@ -2954,17 +3003,19 @@ PglErr LdLoadAndCopyRawGenovec(uint32_t subsetting_required, uint32_t vidx, Pgen
       return kPglRetReadFail;
     }
     const uint32_t vrtype = pgrp->fi.vrtypes[ldbase_vidx];
-    pgrp->ldbase_stypes = kfPgrLdcacheRawNyp;
-    assert((vrtype & 7) != 5); // all-hom-ref can't be ldbase
     uintptr_t* raw_genovec = pgrp->ldbase_raw_genovec;
-    PglErr reterr;
+    PglErr reterr = kPglRetSuccess;
     if (!(vrtype & 4)) {
       reterr = Parse1or2bitGenoarrUnsafe(fread_end, vrtype, &fread_ptr, pgrp, raw_genovec);
+    } else if ((vrtype & 3) == 1) {
+      // all-hom-ref base
+      ZeroWArr(NypCtToWordCt(pgrp->fi.raw_sample_ct), raw_genovec);
     } else {
       const uint32_t vrtype_low2 = vrtype & 3;
       vecset(raw_genovec, vrtype_low2 * kMask5555, DivUp(genovec_byte_ct, kBytesPerVec));
       reterr = ParseAndApplyDifflist(fread_end, &fread_ptr, pgrp, raw_genovec);
     }
+    pgrp->ldbase_stypes = reterr? kfPgrLdcache0 : kfPgrLdcacheRawNyp;
     memcpy(dest, raw_genovec, genovec_byte_ct);
     return reterr;
   }
@@ -3016,19 +3067,20 @@ PglErr ReadRawGenovec(uint32_t subsetting_required, uint32_t vidx, PgenReaderMai
   } else {
     const uint32_t vrtype_low2 = vrtype & 3;
     if (vrtype_low2 == 1) {
+      // all-hom-ref; may still be an LD base
       ZeroWArr(NypCtToWordCt(raw_sample_ct), raw_genovec);
-      // all-hom-ref can't be ldbase
-      return kPglRetSuccess;
+      reterr = kPglRetSuccess;
+    } else {
+      const uint32_t vec_ct = NypCtToVecCt(raw_sample_ct);
+      vecset(raw_genovec, vrtype_low2 * kMask5555, vec_ct);
+      reterr = ParseAndApplyDifflist(fread_end, fread_pp, pgrp, raw_genovec);
     }
-    const uint32_t vec_ct = NypCtToVecCt(raw_sample_ct);
-    vecset(raw_genovec, vrtype_low2 * kMask5555, vec_ct);
-    reterr = ParseAndApplyDifflist(fread_end, fread_pp, pgrp, raw_genovec);
   }
   if (vrtype == kPglVrtypePlink1) {
     PgrPlink1ToPlink2InplaceUnsafe(raw_sample_ct, raw_genovec);
   } else {
     const uint32_t is_ldbase = pgrp->fi.vrtypes && VrtypeLdCompressed(pgrp->fi.vrtypes[vidx + 1]);
-    if (is_ldbase) {
+    if (is_ldbase && (!reterr)) {
       CopyNyparr(raw_genovec, raw_sample_ct, pgrp->ldbase_raw_genovec);
       pgrp->ldbase_vidx = vidx;
       pgrp->ldbase_stypes = kfPgrLdcacheRawNyp;
@@ -3095,6 +3147,13 @@ PglErr LdLoadMinimalSubsetIfNecessary(const uintptr_t* __restrict sample_include
   const uint32_t ldbase_vidx = pgrp->ldbase_vidx;
   const uint64_t cur_vidx_fpos = pgrp->fi.var_fpos[ldbase_vidx];
   const uint32_t ldbase_vrtype = pgrp->fi.vrtypes[ldbase_vidx];
+  if ((ldbase_vrtype & 7) == 5) {
+    // All-hom-ref base: empty record, so the difflist code below doesn't
+    // apply.
+    ZeroWArr(NypCtToWordCt(sample_ct), pgrp->ldbase_genovec);
+    pgrp->ldbase_stypes = kfPgrLdcacheNyp;
+    return kPglRetSuccess;
+  }
   const uint32_t raw_sample_ct = pgrp->fi.raw_sample_ct;
   const uint32_t subsetting_required = (sample_ct != raw_sample_ct);
   uintptr_t* raw_genovec = subsetting_required? pgrp->ldbase_raw_genovec : pgrp->ldbase_genovec;
@@ -3111,9 +3170,12 @@ PglErr LdLoadMinimalSubsetIfNecessary(const uintptr_t* __restrict sample_include
     if (!(ldbase_vrtype & 4)) {
       reterr = Parse1or2bitGenoarrUnsafe(fread_end, ldbase_vrtype, &fread_ptr, pgrp, raw_genovec);
     LdLoadMinimalSubsetIfNecessary_genovec_finish:
-      pgrp->ldbase_stypes = subsetting_required? (kfPgrLdcacheNyp | kfPgrLdcacheRawNyp) : kfPgrLdcacheNyp;
-      if ((!subsetting_required) || reterr) {
+      if (unlikely(reterr)) {
         return reterr;
+      }
+      pgrp->ldbase_stypes = subsetting_required? (kfPgrLdcacheNyp | kfPgrLdcacheRawNyp) : kfPgrLdcacheNyp;
+      if (!subsetting_required) {
+        return kPglRetSuccess;
       }
       CopyNyparrNonemptySubset(raw_genovec, sample_include, raw_sample_ct, sample_ct, pgrp->ldbase_genovec);
       return kPglRetSuccess;
@@ -3216,6 +3278,10 @@ PglErr ReadDifflistOrGenovecSubsetUnsafe(const uintptr_t* __restrict sample_incl
           *difflist_common_geno_ptr = (6 - ldbase_common_geno) & 3;
           GenovecInvertUnsafe(*difflist_len_ptr, main_raregeno);
         }
+        if (fread_pp) {
+          *fread_pp = fread_ptr;
+          *fread_endp = fread_end;
+        }
         return kPglRetSuccess;
       }
       if (!(pgrp->ldbase_stypes & kfPgrLdcacheNyp)) {
@@ -3254,6 +3320,7 @@ PglErr ReadDifflistOrGenovecSubsetUnsafe(const uintptr_t* __restrict sample_incl
   const uint32_t is_ldbase = pgrp->fi.vrtypes && VrtypeLdCompressed(pgrp->fi.vrtypes[vidx + 1]);
   const uint32_t saved_difflist_len = VrtypeDifflist(vrtype)? PeekVint31(fread_ptr, fread_end) : raw_sample_ct;
   pgrp->ldbase_vidx = vidx;
+  pgrp->ldbase_stypes = kfPgrLdcache0;
   // no limit is slightly better than /16 but substantially worse than /32 on
   // the large test dataset (/64 is slightly worse than /32)
   // no limit is best on the small test dataset
@@ -3640,8 +3707,11 @@ PglErr LdLoadGenovecSubsetIfNecessary(const uintptr_t* __restrict sample_include
     const uint32_t vrtype = pgrp->fi.vrtypes[ldbase_vidx];
     // bugfix (6 Mar 2019): ldbase_raw_genovec is only filled in (!difflist) &&
     //   subsetting_required case; (!difflist) isn't enough
-    pgrp->ldbase_stypes = ((vrtype & 4) || (sample_ct == pgrp->fi.raw_sample_ct))? kfPgrLdcacheNyp : (kfPgrLdcacheNyp | kfPgrLdcacheRawNyp);
-    return ParseNonLdGenovecSubsetUnsafe(fread_end, sample_include, sample_include_cumulative_popcounts, sample_ct, vrtype, &fread_ptr, pgrp, pgrp->ldbase_genovec);
+    const PglErr reterr = ParseNonLdGenovecSubsetUnsafe(fread_end, sample_include, sample_include_cumulative_popcounts, sample_ct, vrtype, &fread_ptr, pgrp, pgrp->ldbase_genovec);
+    if (likely(!reterr)) {
+      pgrp->ldbase_stypes = ((vrtype & 4) || (sample_ct == pgrp->fi.raw_sample_ct))? kfPgrLdcacheNyp : (kfPgrLdcacheNyp | kfPgrLdcacheRawNyp);
+    }
+    return reterr;
   }
   if (!(pgrp->ldbase_stypes & kfPgrLdcacheNyp)) {
     if (pgrp->ldbase_stypes & kfPgrLdcacheDifflist) {
@@ -3717,7 +3787,7 @@ PglErr GetBasicGenotypeCounts(const uintptr_t* __restrict sample_include, const 
       ZeroTrailingNyps(sample_ct, pgrp->ldbase_genovec);
       GenoarrCountFreqsUnsafe(pgrp->ldbase_genovec, sample_ct, genocounts);
       STD_ARRAY_COPY(genocounts, 4, pgrp->ldbase_basic_genocounts);
-      pgrp->ldbase_stypes = (subsetting_required && (!(vrtype & 4)))? (kfPgrLdcacheNyp | kfPgrLdcacheRawNyp | kfPgrLdcacheBasicGenocounts) : (kfPgrLdcacheNyp | kfPgrLdcacheBasicGenocounts);
+      pgrp->ldbase_stypes = reterr? kfPgrLdcache0 : ((subsetting_required && (!(vrtype & 4)))? (kfPgrLdcacheNyp | kfPgrLdcacheRawNyp | kfPgrLdcacheBasicGenocounts) : (kfPgrLdcacheNyp | kfPgrLdcacheBasicGenocounts));
     } else if (vrtype & 4) {
       const uint32_t vrtype_low2 = vrtype & 3;
       if (vrtype_low2 != 1) {
@@ -4096,10 +4166,10 @@ PglErr CountDeltalistIntersect(const unsigned char* fread_end, const uintptr_t* 
         return kPglRetMalformedInput;
       }
       intersect_ct += IsSet(sample_include, raw_sample_idx);
+      min_sample_idx = raw_sample_idx + 1;
       if (raw_deltalist_idx_lowbits == group_len_m1) {
         break;
       }
-      min_sample_idx = raw_sample_idx + 1;
       raw_sample_idx += GetVint31(fread_end, fread_pp);
     }
   }
@@ -4302,7 +4372,7 @@ PglErr CountAux1a(const unsigned char* fread_end, const uintptr_t* __restrict sa
     if (unlikely((rare01_ct > raw_01_ct) || (!rare01_ct))) {
       return kPglRetMalformedInput;
     }
-    reterr = SkipNonemptyDeltalistIds(fread_end, group_info_iter, rare01_ct, raw_sample_ct, 1, fread_pp);
+    reterr = SkipNonemptyDeltalistIds(fread_end, group_info_iter, rare01_ct, raw_sample_ct, 0, fread_pp);
     if (unlikely(reterr)) {
       return reterr;
     }
@@ -4402,16 +4472,18 @@ void CountAux1bDense(const unsigned char* patch_10_fvals, uint32_t allele_ct, ui
       }
     } else {
       // 8+8 bits
-      het_incr = CountByte(patch_10_fvals, allele_idx_m1 * 0x11, rare10_ct * 2);
+      het_incr = CountByte(patch_10_fvals, allele_idx_m1, rare10_ct * 2);
       if (allele_idx_m1) {
-        matching_hom_ct = CountU16(patch_10_fvals, allele_idx_m1 * 0x1111, rare10_ct);
+        matching_hom_ct = CountU16(patch_10_fvals, allele_idx_m1 * 0x0101, rare10_ct);
       }
     }
   }
   if (!allele_idx_m1) {
     *hom_ctp = raw_10_ct - rare10_ct;
   } else {
-    het_incr -= 2 * matching_hom_ct;
+    if (allele_ct != 3) {
+      het_incr -= 2 * matching_hom_ct;
+    }
     *hom_ctp = matching_hom_ct;
   }
   *het_ctp += het_incr;
@@ -5610,6 +5682,18 @@ PglErr Get1Multiallelic(const uintptr_t* __restrict sample_include, const uint32
   // If all_hets is non-null, subsetted_lowcode_hets (sample_ct bits) is set to
   // the allele_idx/y hets with y > allele_idx when *lowcode_het_presentp is
   // set; see GetAux1bLowcodeHets().
+
+  // This check must precede ReadRawGenovec(), since workspace_vec is null when
+  // max_allele_ct == 2 and no phase/dosage data is present.
+  const uintptr_t* allele_idx_offsets = pgrp->fi.allele_idx_offsets;
+  if (unlikely(!allele_idx_offsets)) {
+    return kPglRetInconsistentInput;
+  }
+  const uint32_t allele_ct = allele_idx_offsets[vidx + 1] - allele_idx_offsets[vidx];
+  if (unlikely((allele_idx >= allele_ct) || (allele_ct == 2))) {
+    return kPglRetInconsistentInput;
+  }
+
   const uint32_t raw_sample_ct = pgrp->fi.raw_sample_ct;
   const uint32_t subsetting_required = (sample_ct != raw_sample_ct);
   uintptr_t* raw_genovec = pgrp->workspace_vec;
@@ -5620,7 +5704,7 @@ PglErr Get1Multiallelic(const uintptr_t* __restrict sample_include, const uint32
     return reterr;
   }
 
-  const uint32_t vrtype = pgrp->fi.vrtypes[vidx];
+  const uint32_t vrtype = GetPgfiVrtype(&(pgrp->fi), vidx);
   const uint32_t multiallelic_hc_present = VrtypeMultiallelicHc(vrtype);
   CopyNyparrNonemptySubset(raw_genovec, sample_include, raw_sample_ct, sample_ct, allele_countvec);
   ZeroTrailingNyps(raw_sample_ct, raw_genovec);
@@ -5638,11 +5722,6 @@ PglErr Get1Multiallelic(const uintptr_t* __restrict sample_include, const uint32
       }
       return kPglRetSuccess;
     }
-  }
-  const uintptr_t* allele_idx_offsets = pgrp->fi.allele_idx_offsets;
-  const uint32_t allele_ct = allele_idx_offsets[vidx + 1] - allele_idx_offsets[vidx];
-  if (unlikely(allele_ct == 2)) {
-    return kPglRetInconsistentInput;
   }
   const uint32_t aux1_first_byte = *fread_ptr++;
   const uint32_t aux1a_mode = aux1_first_byte & 15;
@@ -7415,14 +7494,17 @@ PglErr PgrGetP(const uintptr_t* __restrict sample_include, PgrSampleSubsetIndex 
   return ReadGenovecHphaseSubsetUnsafe(sample_include, GetSicp(pssi), sample_ct, vidx, pgrp, nullptr, nullptr, genovec, phasepresent, phaseinfo, phasepresent_ct_ptr);
 }
 
-// eventually want to return fread_ptr/fread_end, but not relevant until
-// multiallelic dosage working
-PglErr Get1MP(const uintptr_t* __restrict sample_include, const uint32_t* __restrict sample_include_cumulative_popcounts, uint32_t sample_ct, uint32_t vidx, uint32_t allele_idx, PgenReaderMain* pgrp, uintptr_t* __restrict allele_countvec, uintptr_t* __restrict phasepresent, uintptr_t* __restrict phaseinfo, uint32_t* __restrict phasepresent_ct_ptr) {
+// If fread_pp is non-null, *fread_pp and *fread_endp are set to the end of
+// aux2 and the end of the record, respectively, for further parsing.
+PglErr Get1MP(const uintptr_t* __restrict sample_include, const uint32_t* __restrict sample_include_cumulative_popcounts, uint32_t sample_ct, uint32_t vidx, uint32_t allele_idx, PgenReaderMain* pgrp, const unsigned char** fread_pp, const unsigned char** fread_endp, uintptr_t* __restrict allele_countvec, uintptr_t* __restrict phasepresent, uintptr_t* __restrict phaseinfo, uint32_t* __restrict phasepresent_ct_ptr) {
   // sample_ct > 0; either allele_idx > 1 or ((allele_idx == 1) &&
   // multiallelic_hc_present)
-  const uint32_t vrtype = pgrp->fi.vrtypes[vidx];
+  const uint32_t vrtype = GetPgfiVrtype(&(pgrp->fi), vidx);
   if (!VrtypeHphase(vrtype)) {
     *phasepresent_ct_ptr = 0;
+    if (fread_pp) {
+      return Get1Multiallelic(sample_include, sample_include_cumulative_popcounts, sample_ct, vidx, allele_idx, pgrp, fread_pp, fread_endp, nullptr, allele_countvec, nullptr, nullptr, nullptr);
+    }
     return IMPLPgrGet1(sample_include, sample_include_cumulative_popcounts, sample_ct, vidx, allele_idx, pgrp, allele_countvec);
   }
   uintptr_t* all_hets = pgrp->workspace_all_hets;
@@ -7448,9 +7530,10 @@ PglErr Get1MP(const uintptr_t* __restrict sample_include, const uint32_t* __rest
   if (unlikely(reterr)) {
     return reterr;
   }
-  // Might push this check into the callers after multiallelic-dosage logic
-  // implemented.
-  if (unlikely((!(vrtype & 0xe0)) && (fread_ptr != fread_end))) {
+  if (fread_pp) {
+    *fread_pp = fread_ptr;
+    *fread_endp = fread_end;
+  } else if (unlikely((!(vrtype & 0xe0)) && (fread_ptr != fread_end))) {
     return kPglRetInconsistentInput;
   }
   // bugfix (7 Sep 2018): Need to postprocess phasepresent when collapsing
@@ -7492,7 +7575,7 @@ PglErr PgrGet1P(const uintptr_t* __restrict sample_include, PgrSampleSubsetIndex
     }
     return reterr;
   }
-  return Get1MP(sample_include, sample_include_cumulative_popcounts, sample_ct, vidx, allele_idx, pgrp, allele_countvec, phasepresent, phaseinfo, phasepresent_ct_ptr);
+  return Get1MP(sample_include, sample_include_cumulative_popcounts, sample_ct, vidx, allele_idx, pgrp, nullptr, nullptr, allele_countvec, phasepresent, phaseinfo, phasepresent_ct_ptr);
 }
 
 PglErr IMPLPgrGetInv1P(const uintptr_t* __restrict sample_include, const uint32_t* __restrict sample_include_cumulative_popcounts, uint32_t sample_ct, uint32_t vidx, uint32_t allele_idx, PgenReaderMain* pgrp, uintptr_t* __restrict allele_invcountvec, uintptr_t* __restrict phasepresent, uintptr_t* __restrict phaseinfo, uint32_t* __restrict phasepresent_ct_ptr) {
@@ -7512,7 +7595,7 @@ PglErr IMPLPgrGetInv1P(const uintptr_t* __restrict sample_include, const uint32_
     }
     return reterr;
   }
-  PglErr reterr = Get1MP(sample_include, sample_include_cumulative_popcounts, sample_ct, vidx, allele_idx, pgrp, allele_invcountvec, phasepresent, phaseinfo, phasepresent_ct_ptr);
+  PglErr reterr = Get1MP(sample_include, sample_include_cumulative_popcounts, sample_ct, vidx, allele_idx, pgrp, nullptr, nullptr, allele_invcountvec, phasepresent, phaseinfo, phasepresent_ct_ptr);
   if (unlikely(reterr)) {
     return reterr;
   }
@@ -7702,9 +7785,394 @@ PglErr PgrGetMP(const uintptr_t* __restrict sample_include, PgrSampleSubsetIndex
 
 // ok for sample_include to be nullptr if not subsetting, though this is not
 // required
-PglErr ParseDosage16Unchecked(const unsigned char* fread_ptr, const unsigned char* fread_end, const uintptr_t* __restrict sample_include, uint32_t sample_ct, uint32_t vidx, uint32_t allele_ct, PgenReaderMain* pgrp, uint32_t* __restrict dosage_ct_ptr, uintptr_t* __restrict dphase_present, int16_t* dphase_delta, uint32_t* __restrict dphase_ct_ptr, uintptr_t* __restrict dosage_present, uint16_t* dosage_main) {
+// Like PtrAddCk(), but takes a 64-bit increment, so 32-bit builds can't wrap.
+// *basep must not be past end.
+static inline BoolErr PtrAddCk64(const unsigned char* end, uint64_t incr, const unsigned char** basep) {
+  if (unlikely(S_CAST(uint64_t, end - (*basep)) < incr)) {
+    return 1;
+  }
+  *basep += incr;
+  return 0;
+}
+
+// Streaming reader for a multiallelic-dosage track pair (#5-6 or #9-10; see
+// pgenlib_misc.h): a 64-bit deltalist of
+//   k = (sample_uidx << b) | (allele index - 2),
+// followed by one 16-bit value per entry.  Unlike ParseDeltalist64(), this
+// doesn't need an index buffer, which could have up to
+// raw_sample_ct * min(allele_ct - 2, 255) entries.
+typedef struct RareAltTrackReaderStruct {
+  const unsigned char* group_starts_iter;
+  const unsigned char* group_byte_cts_iter;
+  const unsigned char* vints_iter;
+  const unsigned char* group_vints_start;
+  // Value array; also the end of the deltas.
+  const unsigned char* vals;
+  uint64_t idx_end;
+  uint64_t cur_idx;
+  uint32_t len;
+  uint32_t list_idx;
+  uint32_t idx_byte_ct;
+  uint32_t rare_alt_bit_ct;
+  uint32_t rare_alt_ct;
+} RareAltTrackReader;
+
+// Parses the deltalist header and locates the value array; only the last
+// group's deltas are decoded here, since the group byte counts let us skip
+// the others.  On success, *fread_pp points to the end of the track pair.
+static BoolErr RareAltTrackReaderInit(const unsigned char* fread_end, uint32_t raw_sample_ct, uint32_t allele_ct, const unsigned char** fread_pp, RareAltTrackReader* rrp) {
+  const uint32_t rare_alt_bit_ct = RareAltIdxBitCt(allele_ct);
+  const uint64_t idx_end = S_CAST(uint64_t, raw_sample_ct) << rare_alt_bit_ct;
+  rrp->idx_end = idx_end;
+  rrp->cur_idx = 0;
+  rrp->list_idx = 0;
+  rrp->rare_alt_bit_ct = rare_alt_bit_ct;
+  rrp->rare_alt_ct = allele_ct - 2;
+  uint64_t len64;
+  // Entries are distinct <sample, rare alt> pairs, and each needs a 2-byte
+  // value in a record shorter than 2^32 bytes.
+  if (unlikely(GetVint63Ck(fread_end, fread_pp, &len64) || (len64 > S_CAST(uint64_t, raw_sample_ct) * (allele_ct - 2)) || (len64 >= 0x80000000U))) {
+    return 1;
+  }
+  const uint32_t len = len64;
+  rrp->len = len;
+  if (!len) {
+    rrp->vals = *fread_pp;
+    return 0;
+  }
+  const uint32_t idx_byte_ct = Deltalist64IdxByteCt(idx_end);
+  rrp->idx_byte_ct = idx_byte_ct;
+  const uint32_t group_ct = DivUp(len, kPglDifflistGroupSize);
+  rrp->group_starts_iter = *fread_pp;
+  rrp->group_byte_cts_iter = &((*fread_pp)[group_ct * idx_byte_ct]);
+  if (unlikely(PtrAddCk64(fread_end, group_ct * S_CAST(uint64_t, idx_byte_ct) + 2 * (group_ct - 1), fread_pp))) {
+    return 1;
+  }
+  rrp->vints_iter = *fread_pp;
+  rrp->group_vints_start = *fread_pp;
+  uint64_t skip_byte_ct = 0;
+  for (uint32_t group_idx = 0; group_idx != group_ct - 1; ++group_idx) {
+    skip_byte_ct += CopyFromUnalignedOffsetU16ZX(rrp->group_byte_cts_iter, group_idx);
+  }
+  if (unlikely(PtrAddCk64(fread_end, skip_byte_ct, fread_pp))) {
+    return 1;
+  }
+  const uint32_t last_group_delta_ct = (len - 1) % kPglDifflistGroupSize;
+  for (uint32_t delta_idx = 0; delta_idx != last_group_delta_ct; ++delta_idx) {
+    uint64_t delta;
+    if (unlikely(GetVint63Ck(fread_end, fread_pp, &delta))) {
+      return 1;
+    }
+  }
+  rrp->vals = *fread_pp;
+  return PtrAddCk64(fread_end, 2 * S_CAST(uint64_t, len), fread_pp);
+}
+
+// Must be called at most len times.  Every group byte count is checked
+// against the deltas actually decoded, so the value array located by
+// RareAltTrackReaderInit() is the right one.
+static BoolErr RareAltTrackReaderNext(RareAltTrackReader* rrp, uint32_t* sample_uidx_ptr, uint32_t* rare_alt_idx_ptr, uint16_t* val_ptr) {
+  const uint32_t list_idx = rrp->list_idx;
+  uint64_t cur_idx;
+  if (!(list_idx % kPglDifflistGroupSize)) {
+    cur_idx = SubU64Load(rrp->group_starts_iter, rrp->idx_byte_ct);
+    rrp->group_starts_iter = &(rrp->group_starts_iter[rrp->idx_byte_ct]);
+    if (list_idx) {
+      if (unlikely(cur_idx <= rrp->cur_idx)) {
+        return 1;
+      }
+      const uint32_t group_byte_ct = CopyFromUnalignedOffsetU16ZX(rrp->group_byte_cts_iter, 0);
+      rrp->group_byte_cts_iter = &(rrp->group_byte_cts_iter[2]);
+      if (unlikely(S_CAST(uintptr_t, rrp->vints_iter - rrp->group_vints_start) != group_byte_ct)) {
+        return 1;
+      }
+      rrp->group_vints_start = rrp->vints_iter;
+    }
+  } else {
+    uint64_t delta;
+    if (unlikely(GetVint63Ck(rrp->vals, &(rrp->vints_iter), &delta) || (!delta) || (delta >= rrp->idx_end - rrp->cur_idx))) {
+      return 1;
+    }
+    cur_idx = rrp->cur_idx + delta;
+  }
+  if (unlikely(cur_idx >= rrp->idx_end)) {
+    return 1;
+  }
+  const uint32_t rare_alt_idx = cur_idx & ((1U << rrp->rare_alt_bit_ct) - 1);
+  if (unlikely(rare_alt_idx >= rrp->rare_alt_ct)) {
+    return 1;
+  }
+  rrp->cur_idx = cur_idx;
+  rrp->list_idx = list_idx + 1;
+  if (unlikely((list_idx + 1 == rrp->len) && (rrp->vints_iter != rrp->vals))) {
+    return 1;
+  }
+  *sample_uidx_ptr = cur_idx >> rrp->rare_alt_bit_ct;
+  *rare_alt_idx_ptr = rare_alt_idx;
+  *val_ptr = CopyFromUnalignedOffsetU16ZX(rrp->vals, list_idx);
+  return 0;
+}
+
+// Tracks the position of successive (nondecreasing) set bits within a
+// bitarray, i.e. their index in the corresponding packed value array.
+typedef struct BitRankerStruct {
+  const uintptr_t* bitarr;
+  uint32_t widx;
+  uint32_t base;
+} BitRanker;
+
+static inline void BitRankerInit(const uintptr_t* bitarr, BitRanker* brp) {
+  brp->bitarr = bitarr;
+  brp->widx = 0;
+  brp->base = 0;
+}
+
+static inline uint32_t BitRankerGet(uint32_t idx, BitRanker* brp) {
+  const uint32_t target_widx = idx / kBitsPerWord;
+  while (brp->widx != target_widx) {
+    brp->base += PopcountWord(brp->bitarr[brp->widx]);
+    brp->widx += 1;
+  }
+  return brp->base + PopcountWord(bzhi(brp->bitarr[target_widx], idx % kBitsPerWord));
+}
+
+// Iterates over the dosage entries of a record, in sample order, skipping
+// missing (65535) unconditional dosages.
+typedef struct DosageEntryIterStruct {
+  const uintptr_t* dosage_present;  // nullptr for unconditional dosage
+  const unsigned char* dosage_main;
+  uintptr_t sample_idx_base;
+  uintptr_t cur_bits;
+  uint32_t dosage_ct;
+  uint32_t dosage_idx;
+} DosageEntryIter;
+
+static void DosageEntryIterInit(const uintptr_t* dosage_present, const unsigned char* dosage_main, uint32_t dosage_ct, DosageEntryIter* dip) {
+  dip->dosage_present = dosage_present;
+  dip->dosage_main = dosage_main;
+  dip->sample_idx_base = 0;
+  dip->cur_bits = dosage_present? dosage_present[0] : 0;
+  dip->dosage_ct = dosage_ct;
+  dip->dosage_idx = 0;
+}
+
+// Returns 0 when there are no more entries.  *dosage_idx_ptr is the entry's
+// index in track #4 (= sample_idx for unconditional dosage).
+static uint32_t DosageEntryIterNext(DosageEntryIter* dip, uint32_t* sample_idx_ptr, uint32_t* dosage_idx_ptr, uint32_t* dosage_val_ptr) {
+  while (dip->dosage_idx != dip->dosage_ct) {
+    const uint32_t dosage_idx = dip->dosage_idx++;
+    const uint32_t dosage_val = CopyFromUnalignedOffsetU16ZX(dip->dosage_main, dosage_idx);
+    uint32_t sample_idx = dosage_idx;
+    if (dip->dosage_present) {
+      sample_idx = BitIter1(dip->dosage_present, &(dip->sample_idx_base), &(dip->cur_bits));
+    } else if (dosage_val == 65535) {
+      continue;
+    }
+    *sample_idx_ptr = sample_idx;
+    *dosage_idx_ptr = dosage_idx;
+    *dosage_val_ptr = dosage_val;
+    return 1;
+  }
+  return 0;
+}
+
+// Pending-entry wrapper around RareAltTrackReader, so that a sample's entries
+// can be collected without overrunning into the next sample's.
+typedef struct RareAltPeekerStruct {
+  RareAltTrackReader rr;
+  uint32_t next_sample_idx;  // UINT32_MAX when exhausted
+  uint32_t next_code;
+  uint16_t next_val;
+} RareAltPeeker;
+
+static BoolErr RareAltPeekerAdvance(RareAltPeeker* rpp) {
+  if (rpp->rr.list_idx == rpp->rr.len) {
+    rpp->next_sample_idx = UINT32_MAX;
+    return 0;
+  }
+  uint32_t rare_alt_idx;
+  if (unlikely(RareAltTrackReaderNext(&(rpp->rr), &(rpp->next_sample_idx), &rare_alt_idx, &(rpp->next_val)))) {
+    return 1;
+  }
+  rpp->next_code = rare_alt_idx + 2;
+  return 0;
+}
+
+static BoolErr RareAltPeekerInit(const unsigned char* fread_end, uint32_t sample_ct, uint32_t allele_ct, const unsigned char** fread_pp, RareAltPeeker* rpp) {
+  return RareAltTrackReaderInit(fread_end, sample_ct, allele_ct, fread_pp, &(rpp->rr)) || RareAltPeekerAdvance(rpp);
+}
+
+// Collects sample_idx's entries (at most allele_ct - 2 <= 253, since entries
+// are distinct).  Returns 1 on malformed input.
+static BoolErr RareAltPeekerCollect(uint32_t sample_idx, RareAltPeeker* rpp, uint32_t* codes, uint32_t* vals, uint32_t* ct_ptr) {
+  uint32_t ct = 0;
+  while (rpp->next_sample_idx == sample_idx) {
+    codes[ct] = rpp->next_code;
+    vals[ct] = rpp->next_val;
+    ++ct;
+    if (unlikely(RareAltPeekerAdvance(rpp))) {
+      return 1;
+    }
+  }
+  *ct_ptr = ct;
+  return 0;
+}
+
+static_assert(sizeof(AlleleCode) == 1, "ExportRareAltTracks() needs to enforce the 255-entries-per-sample limit.");
+// Exports a track pair to PgenVariant-style (present, cts, codes, vals)
+// arrays, subsetted to sample_include (nullptr = no subsetting).
+// parent_present is the (subsetted) dosage_present bitarray for tracks #5-6,
+// or dphase_present for #9-10; every entry must belong to a sample in it.
+// For tracks #5-6 (parent_vals = dosage_main non-null), values must be in
+// [1, 32768] and sum to at most the sample's dosage_main value; for #9-10
+// (parent_vals == nullptr), values are int16s that must be nonzero and not
+// -32768.  Other constraints are left to PgrValidate().
+static PglErr ExportRareAltTracks(const unsigned char* fread_end, const unsigned char* fread_ptr, const uintptr_t* __restrict sample_include, const uint32_t* __restrict sample_include_cumulative_popcounts, uint32_t raw_sample_ct, uint32_t sample_ct, uint32_t allele_ct, const uintptr_t* __restrict parent_present, const uint16_t* __restrict parent_vals, uintptr_t* __restrict present, unsigned char* __restrict cts, AlleleCode* __restrict codes, uint16_t* __restrict vals, uint32_t* __restrict present_sample_ct_ptr) {
+  RareAltTrackReader rr;
+  if (unlikely(RareAltTrackReaderInit(fread_end, raw_sample_ct, allele_ct, &fread_ptr, &rr))) {
+    return kPglRetMalformedInput;
+  }
+  ZeroWArr(BitCtToWordCt(sample_ct), present);
+  BitRanker parent_ranker;
+  BitRankerInit(parent_present, &parent_ranker);
+  uint32_t present_sample_ct = 0;
+  uint32_t prev_sample_idx = UINT32_MAX;
+  uint32_t cur_ct = 0;
+  uint32_t cur_sum = 0;
+  uint32_t cur_limit = 0;
+  for (uint32_t list_idx = 0; list_idx != rr.len; ++list_idx) {
+    uint32_t sample_uidx;
+    uint32_t rare_alt_idx;
+    uint16_t val;
+    if (unlikely(RareAltTrackReaderNext(&rr, &sample_uidx, &rare_alt_idx, &val))) {
+      return kPglRetMalformedInput;
+    }
+    uint32_t sample_idx = sample_uidx;
+    if (sample_include) {
+      if (!IsSet(sample_include, sample_uidx)) {
+        continue;
+      }
+      sample_idx = RawToSubsettedPos(sample_include, sample_include_cumulative_popcounts, sample_uidx);
+    }
+    if (sample_idx != prev_sample_idx) {
+      if (unlikely(!IsSet(parent_present, sample_idx))) {
+        return kPglRetMalformedInput;
+      }
+      if (cur_ct) {
+        cts[present_sample_ct++] = cur_ct;
+      }
+      SetBit(sample_idx, present);
+      prev_sample_idx = sample_idx;
+      cur_ct = 0;
+      cur_sum = 0;
+      if (parent_vals) {
+        cur_limit = parent_vals[BitRankerGet(sample_idx, &parent_ranker)];
+      }
+    }
+    if (parent_vals) {
+      cur_sum += val;
+      if (unlikely((!val) || (cur_sum > cur_limit))) {
+        return kPglRetMalformedInput;
+      }
+    } else if (unlikely((!val) || (val == 0x8000))) {
+      return kPglRetMalformedInput;
+    }
+    *codes++ = rare_alt_idx + 2;
+    *vals++ = val;
+    ++cur_ct;
+  }
+  if (cur_ct) {
+    cts[present_sample_ct++] = cur_ct;
+  }
+  *present_sample_ct_ptr = present_sample_ct;
+  return kPglRetSuccess;
+}
+
+// Converts (subsetted) main dosage or dosage-phase values, which cover all alt
+// alleles, to the values for a single alt allele:
+// - allele_idx == 1: each sample's rare-alt values are subtracted.  For
+//   dosages, the result must stay nonnegative.
+// - allele_idx >= 2: each value is replaced by the sample's value for that
+//   allele, or 0 if there's none.
+// is_dphase selects track-#9-10 semantics (main_vals are then int16s).
+// parent_present/parent_ct describe main_vals, as in ExportRareAltTracks().
+static PglErr ApplyRareAltTracks(const unsigned char* fread_end, const unsigned char* fread_ptr, const uintptr_t* __restrict sample_include, const uint32_t* __restrict sample_include_cumulative_popcounts, uint32_t raw_sample_ct, uint32_t allele_ct, uint32_t allele_idx, uint32_t is_dphase, const uintptr_t* __restrict parent_present, uint32_t parent_ct, uint16_t* main_vals) {
+  RareAltTrackReader rr;
+  if (unlikely(RareAltTrackReaderInit(fread_end, raw_sample_ct, allele_ct, &fread_ptr, &rr))) {
+    return kPglRetMalformedInput;
+  }
+  if (allele_idx != 1) {
+    memset(main_vals, 0, parent_ct * sizeof(int16_t));
+  }
+  BitRanker parent_ranker;
+  BitRankerInit(parent_present, &parent_ranker);
+  const uint32_t target_rare_alt_idx = allele_idx - 2;
+  for (uint32_t list_idx = 0; list_idx != rr.len; ++list_idx) {
+    uint32_t sample_uidx;
+    uint32_t rare_alt_idx;
+    uint16_t val;
+    if (unlikely(RareAltTrackReaderNext(&rr, &sample_uidx, &rare_alt_idx, &val))) {
+      return kPglRetMalformedInput;
+    }
+    uint32_t sample_idx = sample_uidx;
+    if (sample_include) {
+      if (!IsSet(sample_include, sample_uidx)) {
+        continue;
+      }
+      sample_idx = RawToSubsettedPos(sample_include, sample_include_cumulative_popcounts, sample_uidx);
+    }
+    if (unlikely((!val) || (!IsSet(parent_present, sample_idx)))) {
+      return kPglRetMalformedInput;
+    }
+    const uint32_t rank = BitRankerGet(sample_idx, &parent_ranker);
+    if (!is_dphase) {
+      if (unlikely(val > 32768)) {
+        return kPglRetMalformedInput;
+      }
+      if (allele_idx == 1) {
+        if (unlikely(val > main_vals[rank])) {
+          return kPglRetMalformedInput;
+        }
+        main_vals[rank] -= val;
+      } else if (rare_alt_idx == target_rare_alt_idx) {
+        main_vals[rank] = val;
+      }
+    } else {
+      const int32_t delta = S_CAST(int16_t, val);
+      if (unlikely(delta == -32768)) {
+        return kPglRetMalformedInput;
+      }
+      if (allele_idx == 1) {
+        const int32_t new_val = S_CAST(int32_t, S_CAST(int16_t, main_vals[rank])) - delta;
+        if (unlikely((new_val < -32767) || (new_val > 32767))) {
+          return kPglRetMalformedInput;
+        }
+        main_vals[rank] = S_CAST(uint16_t, new_val);
+      } else if (rare_alt_idx == target_rare_alt_idx) {
+        main_vals[rank] = val;
+      }
+    }
+  }
+  return kPglRetSuccess;
+}
+
+// In the multiallelic case, if multidosage_startp is non-null, it's set to
+// the start of tracks #5-6, or nullptr if no (subsetted) dosages are present.
+// Similarly, if multidphase_startp is non-null, it's set to the start of
+// tracks #9-10, or nullptr if no (subsetted) phased dosages were requested and
+// present.
+// In the multiallelic unconditional-dosage case, zero-valued phased-dosage
+// entries are retained (dphase_present stays set), since the sample may still
+// have nonzero rare-alt dosage-phase deltas.
+PglErr ParseDosage16Unchecked(const unsigned char* fread_ptr, const unsigned char* fread_end, const uintptr_t* __restrict sample_include, uint32_t sample_ct, uint32_t vidx, uint32_t allele_ct, PgenReaderMain* pgrp, uint32_t* __restrict dosage_ct_ptr, uintptr_t* __restrict dphase_present, int16_t* dphase_delta, uint32_t* __restrict dphase_ct_ptr, uintptr_t* __restrict dosage_present, uint16_t* dosage_main, const unsigned char** multidosage_startp, const unsigned char** multidphase_startp) {
   // Side effect: may use pgrp->workspace_dosage_present and
   // pgrp->workspace_dphase_present
+  if (multidosage_startp) {
+    *multidosage_startp = nullptr;
+  }
+  if (multidphase_startp) {
+    *multidphase_startp = nullptr;
+  }
   const uint32_t raw_sample_ct = pgrp->fi.raw_sample_ct;
   const uint32_t raw_sample_ctl = BitCtToWordCt(raw_sample_ct);
   const uint32_t subsetting_required = (sample_ct != raw_sample_ct);
@@ -7762,8 +8230,20 @@ PglErr ParseDosage16Unchecked(const unsigned char* fread_ptr, const unsigned cha
   uint32_t raw_dphase_ct = 0;
   uint32_t dphase_ct = 0;
   uintptr_t* raw_dphase_present = nullptr;
+  // Fixed-width storage modes have no rare-alt tracks.
+  const uint32_t has_rare_alt_tracks = (allele_ct > 2) && (pgrp->fi.const_vrtype == UINT32_MAX);
+  if (multidosage_startp && has_rare_alt_tracks) {
+    *multidosage_startp = &(fread_ptr[raw_dosage_ct * 2]);
+  }
   if (dphase_present && (vrtype & 0x80)) {
     fread_ptr = &(fread_ptr[raw_dosage_ct * 2]);
+    if (has_rare_alt_tracks) {
+      // skip tracks #5-6
+      RareAltTrackReader rr;
+      if (unlikely(RareAltTrackReaderInit(fread_end, raw_sample_ct, allele_ct, &fread_ptr, &rr))) {
+        return kPglRetMalformedInput;
+      }
+    }
     if (!is_unconditional_dosage) {
       const unsigned char* file_dphase_present = fread_ptr;
       if (PtrAddCk(fread_end, DivUp(raw_dosage_ct, CHAR_BIT), &fread_ptr)) {
@@ -7780,6 +8260,9 @@ PglErr ParseDosage16Unchecked(const unsigned char* fread_ptr, const unsigned cha
         CopyBitarrSubset(raw_dphase_present, sample_include, sample_ct, dphase_present);
         dphase_ct = PopcountWords(dphase_present, sample_ctl);
       }
+      if (multidphase_startp && dphase_ct && has_rare_alt_tracks) {
+        *multidphase_startp = &(fread_ptr[raw_dphase_ct * sizeof(int16_t)]);
+      }
     } else {
       // raw_dphase_present = raw_dosage_present;
       if (PtrCheck(fread_end, fread_ptr, raw_dosage_ct * sizeof(int16_t))) {
@@ -7787,204 +8270,189 @@ PglErr ParseDosage16Unchecked(const unsigned char* fread_ptr, const unsigned cha
       }
       dphase_ct = dosage_ct;
       SetAllBits(sample_ct, dphase_present);
+      if (multidphase_startp && has_rare_alt_tracks) {
+        *multidphase_startp = &(fread_ptr[raw_dosage_ct * sizeof(int16_t)]);
+      }
     }
   }
   if (!dphase_ct) {
-    if (allele_ct == 2) {
-      if (!is_unconditional_dosage) {
-        if (dosage_ct == raw_dosage_ct) {
-          memcpy(dosage_main_write_iter, dosage_main_read_biter, dosage_ct * sizeof(int16_t));
-        } else {
-          // bugfix (22 May 2017): dosage_entry_idx needs to iterate up to
-          // raw_dosage_ct, not dosage_ct
-          uintptr_t widx = ~k0LU;
-          uint32_t dosage_entry_idx = 0;
+    if (!is_unconditional_dosage) {
+      if (dosage_ct == raw_dosage_ct) {
+        memcpy(dosage_main_write_iter, dosage_main_read_biter, dosage_ct * sizeof(int16_t));
+      } else {
+        // bugfix (22 May 2017): dosage_entry_idx needs to iterate up to
+        // raw_dosage_ct, not dosage_ct
+        uintptr_t widx = ~k0LU;
+        uint32_t dosage_entry_idx = 0;
+        do {
+          uintptr_t cur_bits;
           do {
-            uintptr_t cur_bits;
-            do {
-              cur_bits = raw_dosage_present[++widx];
-            } while (!cur_bits);
-            const uintptr_t sample_include_word = sample_include[widx];
-            do {
-              const uintptr_t low_bit = cur_bits & (-cur_bits);
-              if (sample_include_word & low_bit) {
-                CopyFromUnalignedOffsetU16(dosage_main_write_iter, dosage_main_read_biter, dosage_entry_idx);
-                ++dosage_main_write_iter;
-              }
-              ++dosage_entry_idx;
-              cur_bits ^= low_bit;
-            } while (cur_bits);
-          } while (dosage_entry_idx != raw_dosage_ct);
+            cur_bits = raw_dosage_present[++widx];
+          } while (!cur_bits);
+          const uintptr_t sample_include_word = sample_include[widx];
+          do {
+            const uintptr_t low_bit = cur_bits & (-cur_bits);
+            if (sample_include_word & low_bit) {
+              CopyFromUnalignedOffsetU16(dosage_main_write_iter, dosage_main_read_biter, dosage_entry_idx);
+              ++dosage_main_write_iter;
+            }
+            ++dosage_entry_idx;
+            cur_bits ^= low_bit;
+          } while (cur_bits);
+        } while (dosage_entry_idx != raw_dosage_ct);
+      }
+    } else {
+      if (!subsetting_required) {
+        for (uint32_t sample_idx = 0; sample_idx != sample_ct; ++sample_idx) {
+          uint16_t cur_dosage;
+          CopyFromUnalignedIncrU16(&cur_dosage, &dosage_main_read_biter);
+          if (cur_dosage != 65535) {
+            *dosage_main_write_iter++ = cur_dosage;
+          } else {
+            ClearBit(sample_idx, dosage_present);
+          }
         }
       } else {
-        if (!subsetting_required) {
-          for (uint32_t sample_idx = 0; sample_idx != sample_ct; ++sample_idx) {
+        uintptr_t widx = ~k0LU;
+        uint32_t sample_idx = 0;
+        do {
+          uintptr_t cur_bits;
+          do {
+            cur_bits = sample_include[++widx];
+          } while (!cur_bits);
+          const uintptr_t sample_uidx_base = widx * kBitsPerWord;
+          const unsigned char* dosage_main_readp = &(dosage_main_read_biter[sample_uidx_base * sizeof(int16_t)]);
+          do {
+            const uint32_t sample_uidx_lowbits = ctzw(cur_bits);
             uint16_t cur_dosage;
-            CopyFromUnalignedIncrU16(&cur_dosage, &dosage_main_read_biter);
+            CopyFromUnalignedOffsetU16(&cur_dosage, dosage_main_readp, sample_uidx_lowbits);
             if (cur_dosage != 65535) {
               *dosage_main_write_iter++ = cur_dosage;
             } else {
               ClearBit(sample_idx, dosage_present);
             }
-          }
-        } else {
-          uintptr_t widx = ~k0LU;
-          uint32_t sample_idx = 0;
-          do {
-            uintptr_t cur_bits;
-            do {
-              cur_bits = sample_include[++widx];
-            } while (!cur_bits);
-            const uintptr_t sample_uidx_base = widx * kBitsPerWord;
-            const unsigned char* dosage_main_readp = &(dosage_main_read_biter[sample_uidx_base * sizeof(int16_t)]);
-            do {
-              const uint32_t sample_uidx_lowbits = ctzw(cur_bits);
-              uint16_t cur_dosage;
-              CopyFromUnalignedOffsetU16(&cur_dosage, dosage_main_readp, sample_uidx_lowbits);
-              if (cur_dosage != 65535) {
-                *dosage_main_write_iter++ = cur_dosage;
-              } else {
-                ClearBit(sample_idx, dosage_present);
-              }
-              ++sample_idx;
-              cur_bits &= cur_bits - 1;
-            } while (cur_bits);
-          } while (sample_idx != sample_ct);
-        }
-        if (dosage_ct_ptr) {
-          *dosage_ct_ptr = dosage_main_write_iter - dosage_main;
-        }
+            ++sample_idx;
+            cur_bits &= cur_bits - 1;
+          } while (cur_bits);
+        } while (sample_idx != sample_ct);
       }
-    } else {
-      // todo: multiallelic dosage
-      // need to support downcode to ref/nonref as well as raw load
-      // (dosage_ct_ptr should be nullptr iff we're doing a raw load)
-#ifndef PGENLIB_NOPRINT
-      fputs("multiallelic variants not yet supported by ParseDosage16()\n", stderr);
-#endif
-      return kPglRetNotYetSupported;
+      if (dosage_ct_ptr) {
+        *dosage_ct_ptr = dosage_main_write_iter - dosage_main;
+      }
     }
     if (dphase_ct_ptr) {
       *dphase_ct_ptr = 0;
     }
   } else {
     // phased dosage
-    if (allele_ct == 2) {
-      if (!is_unconditional_dosage) {
-        // bugfix (15 Sep 2023): dphase_ct == raw_dphase_ct doesn't guarantee
-        // dosage_ct == raw_dosage_ct
-        if (dosage_ct == raw_dosage_ct) {
-          memcpy(dosage_main_write_iter, dosage_main_read_biter, dosage_ct * sizeof(int16_t));
-        } else {
-          uintptr_t widx = ~k0LU;
-          uint32_t dosage_entry_idx = 0;
+    if (!is_unconditional_dosage) {
+      // bugfix (15 Sep 2023): dphase_ct == raw_dphase_ct doesn't guarantee
+      // dosage_ct == raw_dosage_ct
+      if (dosage_ct == raw_dosage_ct) {
+        memcpy(dosage_main_write_iter, dosage_main_read_biter, dosage_ct * sizeof(int16_t));
+      } else {
+        uintptr_t widx = ~k0LU;
+        uint32_t dosage_entry_idx = 0;
+        do {
+          uintptr_t cur_bits;
           do {
-            uintptr_t cur_bits;
-            do {
-              cur_bits = raw_dosage_present[++widx];
-            } while (!cur_bits);
-            const uintptr_t sample_include_word = sample_include[widx];
-            do {
-              const uintptr_t low_bit = cur_bits & (-cur_bits);
-              if (sample_include_word & low_bit) {
-                CopyFromUnalignedOffsetU16(dosage_main_write_iter, dosage_main_read_biter, dosage_entry_idx);
-                ++dosage_main_write_iter;
-              }
-              ++dosage_entry_idx;
-              cur_bits ^= low_bit;
-            } while (cur_bits);
-          } while (dosage_entry_idx != raw_dosage_ct);
-        }
-        if (dphase_ct == raw_dphase_ct) {
-          memcpy(dphase_delta, fread_ptr, dphase_ct * sizeof(int16_t));
-          if (dphase_ct_ptr) {
-            *dphase_ct_ptr = dphase_ct;
-          }
-        } else {
-          uintptr_t widx = ~k0LU;
-          uint32_t dphase_entry_idx = 0;
-          const unsigned char* dphase_delta_read = fread_ptr;
-          int16_t* dphase_delta_write_iter = dphase_delta;
+            cur_bits = raw_dosage_present[++widx];
+          } while (!cur_bits);
+          const uintptr_t sample_include_word = sample_include[widx];
           do {
-            uintptr_t cur_bits;
-            do {
-              cur_bits = raw_dphase_present[++widx];
-            } while (!cur_bits);
-            const uintptr_t sample_include_word = sample_include[widx];
-            do {
-              const uintptr_t low_bit = cur_bits & (-cur_bits);
-              if (sample_include_word & low_bit) {
-                CopyFromUnalignedOffsetI16(dphase_delta_write_iter, dphase_delta_read, dphase_entry_idx);
-                ++dphase_delta_write_iter;
-              }
-              ++dphase_entry_idx;
-              cur_bits ^= low_bit;
-            } while (cur_bits);
-          } while (dphase_entry_idx != raw_dphase_ct);
-          if (dphase_ct_ptr) {
-            *dphase_ct_ptr = dphase_delta_write_iter - dphase_delta;
-          }
+            const uintptr_t low_bit = cur_bits & (-cur_bits);
+            if (sample_include_word & low_bit) {
+              CopyFromUnalignedOffsetU16(dosage_main_write_iter, dosage_main_read_biter, dosage_entry_idx);
+              ++dosage_main_write_iter;
+            }
+            ++dosage_entry_idx;
+            cur_bits ^= low_bit;
+          } while (cur_bits);
+        } while (dosage_entry_idx != raw_dosage_ct);
+      }
+      if (dphase_ct == raw_dphase_ct) {
+        memcpy(dphase_delta, fread_ptr, dphase_ct * sizeof(int16_t));
+        if (dphase_ct_ptr) {
+          *dphase_ct_ptr = dphase_ct;
         }
       } else {
+        uintptr_t widx = ~k0LU;
+        uint32_t dphase_entry_idx = 0;
         const unsigned char* dphase_delta_read = fread_ptr;
         int16_t* dphase_delta_write_iter = dphase_delta;
-        if (!subsetting_required) {
-          for (uint32_t sample_idx = 0; sample_idx != sample_ct; ++sample_idx) {
-            uint16_t cur_dosage;
-            CopyFromUnalignedIncrU16(&cur_dosage, &dosage_main_read_biter);
-            if (cur_dosage != 65535) {
-              *dosage_main_write_iter++ = cur_dosage;
-              int16_t dphase_delta_val;
-              CopyFromUnalignedOffsetI16(&dphase_delta_val, dphase_delta_read, sample_idx);
-              if (dphase_delta_val) {
-                *dphase_delta_write_iter++ = dphase_delta_val;
-              } else {
-                ClearBit(sample_idx, dphase_present);
-              }
-            } else {
-              // assert(dphase_delta_read[sample_idx] == -32768);
-              ClearBit(sample_idx, dosage_present);
+        do {
+          uintptr_t cur_bits;
+          do {
+            cur_bits = raw_dphase_present[++widx];
+          } while (!cur_bits);
+          const uintptr_t sample_include_word = sample_include[widx];
+          do {
+            const uintptr_t low_bit = cur_bits & (-cur_bits);
+            if (sample_include_word & low_bit) {
+              CopyFromUnalignedOffsetI16(dphase_delta_write_iter, dphase_delta_read, dphase_entry_idx);
+              ++dphase_delta_write_iter;
             }
-          }
-        } else {
-          uintptr_t sample_uidx_base = 0;
-          uintptr_t sample_include_bits = sample_include[0];
-          for (uint32_t sample_idx = 0; sample_idx != sample_ct; ++sample_idx) {
-            const uintptr_t sample_uidx = BitIter1(sample_include, &sample_uidx_base, &sample_include_bits);
-            uint16_t cur_dosage;
-            CopyFromUnalignedOffsetU16(&cur_dosage, dosage_main_read_biter, sample_uidx);
-            if (cur_dosage != 65535) {
-              *dosage_main_write_iter++ = cur_dosage;
-              int16_t dphase_delta_val;
-              CopyFromUnalignedOffsetI16(&dphase_delta_val, dphase_delta_read, sample_uidx);
-              if (dphase_delta_val) {
-                *dphase_delta_write_iter++ = dphase_delta_val;
-              } else {
-                ClearBit(sample_idx, dphase_present);
-              }
-            } else {
-              // assert(dphase_delta_read[sample_uidx] == -32768);
-              ClearBit(sample_idx, dosage_present);
-            }
-          }
-        }
-        dosage_ct = dosage_main_write_iter - dosage_main;
-        if (dosage_ct != sample_ct) {
-          BitvecAnd(dosage_present, sample_ctl, dphase_present);
-        }
-        if (dosage_ct_ptr) {
-          *dosage_ct_ptr = dosage_ct;
-        }
+            ++dphase_entry_idx;
+            cur_bits ^= low_bit;
+          } while (cur_bits);
+        } while (dphase_entry_idx != raw_dphase_ct);
         if (dphase_ct_ptr) {
           *dphase_ct_ptr = dphase_delta_write_iter - dphase_delta;
         }
       }
     } else {
-      // multiallelic subcase
-#ifndef PGENLIB_NOPRINT
-      fputs("multiallelic variants not yet supported by ParseDosage16()\n", stderr);
-#endif
-      return kPglRetNotYetSupported;
+      const unsigned char* dphase_delta_read = fread_ptr;
+      int16_t* dphase_delta_write_iter = dphase_delta;
+      if (!subsetting_required) {
+        for (uint32_t sample_idx = 0; sample_idx != sample_ct; ++sample_idx) {
+          uint16_t cur_dosage;
+          CopyFromUnalignedIncrU16(&cur_dosage, &dosage_main_read_biter);
+          if (cur_dosage != 65535) {
+            *dosage_main_write_iter++ = cur_dosage;
+            int16_t dphase_delta_val;
+            CopyFromUnalignedOffsetI16(&dphase_delta_val, dphase_delta_read, sample_idx);
+            if (dphase_delta_val || (allele_ct > 2)) {
+              *dphase_delta_write_iter++ = dphase_delta_val;
+            } else {
+              ClearBit(sample_idx, dphase_present);
+            }
+          } else {
+            // assert(dphase_delta_read[sample_idx] == -32768);
+            ClearBit(sample_idx, dosage_present);
+          }
+        }
+      } else {
+        uintptr_t sample_uidx_base = 0;
+        uintptr_t sample_include_bits = sample_include[0];
+        for (uint32_t sample_idx = 0; sample_idx != sample_ct; ++sample_idx) {
+          const uintptr_t sample_uidx = BitIter1(sample_include, &sample_uidx_base, &sample_include_bits);
+          uint16_t cur_dosage;
+          CopyFromUnalignedOffsetU16(&cur_dosage, dosage_main_read_biter, sample_uidx);
+          if (cur_dosage != 65535) {
+            *dosage_main_write_iter++ = cur_dosage;
+            int16_t dphase_delta_val;
+            CopyFromUnalignedOffsetI16(&dphase_delta_val, dphase_delta_read, sample_uidx);
+            if (dphase_delta_val || (allele_ct > 2)) {
+              *dphase_delta_write_iter++ = dphase_delta_val;
+            } else {
+              ClearBit(sample_idx, dphase_present);
+            }
+          } else {
+            // assert(dphase_delta_read[sample_uidx] == -32768);
+            ClearBit(sample_idx, dosage_present);
+          }
+        }
+      }
+      dosage_ct = dosage_main_write_iter - dosage_main;
+      if (dosage_ct != sample_ct) {
+        BitvecAnd(dosage_present, sample_ctl, dphase_present);
+      }
+      if (dosage_ct_ptr) {
+        *dosage_ct_ptr = dosage_ct;
+      }
+      if (dphase_ct_ptr) {
+        *dphase_ct_ptr = dphase_delta_write_iter - dphase_delta;
+      }
     }
   }
   return kPglRetSuccess;
@@ -7995,8 +8463,8 @@ PglErr ParseDosage16Unchecked(const unsigned char* fread_ptr, const unsigned cha
 // values.  (dphase_delta ranges aren't checked here, since that requires
 // pairing them with dosages; see PglDosagesAreInvalid().)  The raw-load case
 // (dosage_ct_ptr == nullptr, --make-pgen) passes values through unchanged.
-PglErr ParseDosage16(const unsigned char* fread_ptr, const unsigned char* fread_end, const uintptr_t* __restrict sample_include, uint32_t sample_ct, uint32_t vidx, uint32_t allele_ct, PgenReaderMain* pgrp, uint32_t* __restrict dosage_ct_ptr, uintptr_t* __restrict dphase_present, int16_t* dphase_delta, uint32_t* __restrict dphase_ct_ptr, uintptr_t* __restrict dosage_present, uint16_t* dosage_main) {
-  PglErr reterr = ParseDosage16Unchecked(fread_ptr, fread_end, sample_include, sample_ct, vidx, allele_ct, pgrp, dosage_ct_ptr, dphase_present, dphase_delta, dphase_ct_ptr, dosage_present, dosage_main);
+PglErr ParseDosage16(const unsigned char* fread_ptr, const unsigned char* fread_end, const uintptr_t* __restrict sample_include, uint32_t sample_ct, uint32_t vidx, uint32_t allele_ct, PgenReaderMain* pgrp, uint32_t* __restrict dosage_ct_ptr, uintptr_t* __restrict dphase_present, int16_t* dphase_delta, uint32_t* __restrict dphase_ct_ptr, uintptr_t* __restrict dosage_present, uint16_t* dosage_main, const unsigned char** multidosage_startp, const unsigned char** multidphase_startp) {
+  PglErr reterr = ParseDosage16Unchecked(fread_ptr, fread_end, sample_include, sample_ct, vidx, allele_ct, pgrp, dosage_ct_ptr, dphase_present, dphase_delta, dphase_ct_ptr, dosage_present, dosage_main, multidosage_startp, multidphase_startp);
   if (reterr || (!dosage_ct_ptr)) {
     return reterr;
   }
@@ -8032,7 +8500,7 @@ PglErr IMPLPgrGetD(const uintptr_t* __restrict sample_include, const uint32_t* _
   }
   const uintptr_t* allele_idx_offsets = pgrp->fi.allele_idx_offsets;
   const uint32_t allele_ct = allele_idx_offsets? (allele_idx_offsets[vidx + 1] - allele_idx_offsets[vidx]) : 2;
-  return ParseDosage16(fread_ptr, fread_end, sample_include, sample_ct, vidx, allele_ct, pgrp, dosage_ct_ptr, nullptr, nullptr, nullptr, dosage_present, dosage_main);
+  return ParseDosage16(fread_ptr, fread_end, sample_include, sample_ct, vidx, allele_ct, pgrp, dosage_ct_ptr, nullptr, nullptr, nullptr, dosage_present, dosage_main, nullptr, nullptr);
 }
 
 static const uint16_t kGenoToDosage16[4] = {0, 16384, 32768, 65535};
@@ -8051,8 +8519,13 @@ PglErr IMPLPgrGetDMaybeSparse(const uintptr_t* __restrict sample_include, const 
   const uint32_t dosage_matters = dosage_present && VrtypeDosage(vrtype);
   const uint32_t raw_sample_ct = pgrp->fi.raw_sample_ct;
   const uint32_t subsetting_required = (sample_ct != raw_sample_ct);
-  if (dosage_matters && (((vrtype & 0x60) != 0x20) || (subsetting_required && VrtypeHphase(vrtype)))) {
+  const uintptr_t* allele_idx_offsets = pgrp->fi.allele_idx_offsets;
+  const uint32_t allele_ct = allele_idx_offsets? (allele_idx_offsets[vidx + 1] - allele_idx_offsets[vidx]) : 2;
+  if (dosage_matters && (((vrtype & 0x60) != 0x20) || (subsetting_required && VrtypeHphase(vrtype)) || (allele_ct != 2))) {
     // If dense dosages are present, we can immediately bail to PgrGetD().
+    //
+    // We also bail in the multiallelic case for now, since the sparse code
+    // path doesn't skip aux1.
     //
     // If a dosage-list is present, we punt the hardcall-phase + subsetting
     // subcase for now.  We can fill it in by calling
@@ -8075,7 +8548,7 @@ PglErr IMPLPgrGetDMaybeSparse(const uintptr_t* __restrict sample_include, const 
   const unsigned char* fread_ptr = nullptr;
   const unsigned char* fread_end = nullptr;
   uint32_t difflist_common_geno;
-  uint32_t subsetted_raregeno_ct;
+  uint32_t subsetted_raregeno_ct = 0;
   PglErr reterr = ReadDifflistOrGenovecSubsetUnsafe(sample_include, sample_include_cumulative_popcounts, sample_ct, max_sparse_dosage_ct, vidx, pgrp, &fread_ptr, &fread_end, genovec, &difflist_common_geno, subsetted_raregeno, subsetted_raregeno_sample_ids, &subsetted_raregeno_ct);
   if (unlikely(reterr)) {
     return reterr;
@@ -8088,18 +8561,19 @@ PglErr IMPLPgrGetDMaybeSparse(const uintptr_t* __restrict sample_include, const 
     }
     return kPglRetSuccess;
   }
-  const uintptr_t* allele_idx_offsets = pgrp->fi.allele_idx_offsets;
-  const uint32_t allele_ct = allele_idx_offsets? (allele_idx_offsets[vidx + 1] - allele_idx_offsets[vidx]) : 2;
-  if (allele_ct != 2) {
-    // Don't need aux1-skipping logic yet.
-#ifndef PGENLIB_NOPRINT
-    fputs("multiallelic dosages not yet supported by PgrGetDMaybeSparse()\n", stderr);
-#endif
-    return kPglRetNotYetSupported;
-  }
   if (VrtypeHphase(vrtype)) {
     assert(!subsetting_required);
-    const uint32_t raw_het_ct = CountNyp(subsetted_raregeno, kMask5555, raw_sample_ct);
+    // subsetted_raregeno only contains the non-common genotypes (and nothing
+    // if genovec was returned instead).
+    uint32_t raw_het_ct;
+    if (difflist_common_geno == UINT32_MAX) {
+      raw_het_ct = CountNyp(genovec, kMask5555, raw_sample_ct);
+    } else {
+      raw_het_ct = CountNyp(subsetted_raregeno, kMask5555, subsetted_raregeno_ct);
+      if (difflist_common_geno == 1) {
+        raw_het_ct += raw_sample_ct - subsetted_raregeno_ct;
+      }
+    }
     reterr = SkipAux2(fread_end, raw_het_ct, &fread_ptr, nullptr);
     if (unlikely(reterr)) {
       return reterr;
@@ -8108,11 +8582,11 @@ PglErr IMPLPgrGetDMaybeSparse(const uintptr_t* __restrict sample_include, const 
   // Only invoke sparse-return logic iff a sufficiently-short dosage-list is
   // stored.
   const uint32_t peek_raw_dosage_ct = PeekVint31(fread_ptr, fread_end);
-  if (peek_raw_dosage_ct + subsetted_raregeno_ct > max_sparse_dosage_ct) {
+  if ((difflist_common_geno == UINT32_MAX) || (peek_raw_dosage_ct + subsetted_raregeno_ct > max_sparse_dosage_ct)) {
     if (difflist_common_geno != UINT32_MAX) {
       PgrDifflistToGenovecUnsafe(subsetted_raregeno, subsetted_raregeno_sample_ids, difflist_common_geno, sample_ct, subsetted_raregeno_ct, genovec);
     }
-    return ParseDosage16(fread_ptr, fread_end, sample_include, sample_ct, vidx, allele_ct, pgrp, dosage_ct_ptr, nullptr, nullptr, nullptr, dosage_present, dosage_main);
+    return ParseDosage16(fread_ptr, fread_end, sample_include, sample_ct, vidx, allele_ct, pgrp, dosage_ct_ptr, nullptr, nullptr, nullptr, dosage_present, dosage_main, nullptr, nullptr);
   }
   *difflist_common_dosage_ptr = kGenoToDosage16[difflist_common_geno];
   if (!subsetting_required) {
@@ -8204,11 +8678,77 @@ PglErr IMPLPgrGetDMaybeSparse(const uintptr_t* __restrict sample_include, const 
   }
 }
 
-PglErr PgrGet1D(const uintptr_t* __restrict sample_include, PgrSampleSubsetIndex pssi, uint32_t sample_ct, uint32_t vidx, AlleleCode allele_idx, PgenReader* pgr_ptr, uintptr_t* __restrict allele_countvec, uintptr_t* __restrict dosage_present, uint16_t* dosage_main, uint32_t* dosage_ct_ptr) {
+// Single-allele load for a multiallelic variant with dosage data: allele_ct
+// > 2, 1 <= allele_idx < allele_ct, and sample_ct > 0.  allele_countvec gets
+// hardcall allele counts, and dosage_main/dphase_delta get that allele's
+// dosages/dosage-phase deltas, with the same dosage_present/dphase_present
+// sets as PgrGetDp().  (Some of those dosage values, or deltas, may be zero.)
+// phasepresent (and phaseinfo, phasepresent_ct_ptr) may be nullptr, in which
+// case hardcall phase is skipped; dphase_present (and dphase_delta,
+// dphase_ct_ptr) may also be nullptr.
+static PglErr Get1MultiallelicDp(const uintptr_t* __restrict sample_include, const uint32_t* __restrict sample_include_cumulative_popcounts, uint32_t sample_ct, uint32_t vidx, uint32_t allele_ct, uint32_t allele_idx, PgenReaderMain* pgrp, uintptr_t* __restrict allele_countvec, uintptr_t* __restrict phasepresent, uintptr_t* __restrict phaseinfo, uint32_t* __restrict phasepresent_ct_ptr, uintptr_t* __restrict dosage_present, uint16_t* dosage_main, uint32_t* __restrict dosage_ct_ptr, uintptr_t* __restrict dphase_present, int16_t* dphase_delta, uint32_t* __restrict dphase_ct_ptr) {
+  const uint32_t vrtype = GetPgfiVrtype(&(pgrp->fi), vidx);
+  const uint32_t raw_sample_ct = pgrp->fi.raw_sample_ct;
+  const unsigned char* fread_ptr;
+  const unsigned char* fread_end;
+  uint32_t phasepresent_ct = 0;
+  PglErr reterr;
+  if ((allele_idx == 1) && (!VrtypeMultiallelicHc(vrtype))) {
+    // alt1 hardcall counts are the main-track values
+    reterr = ReadGenovecHphaseSubsetUnsafe(sample_include, sample_include_cumulative_popcounts, sample_ct, vidx, pgrp, &fread_ptr, &fread_end, allele_countvec, phasepresent, phaseinfo, &phasepresent_ct);
+  } else if (phasepresent) {
+    reterr = Get1MP(sample_include, sample_include_cumulative_popcounts, sample_ct, vidx, allele_idx, pgrp, &fread_ptr, &fread_end, allele_countvec, phasepresent, phaseinfo, &phasepresent_ct);
+  } else {
+    uintptr_t* all_hets = VrtypeHphase(vrtype)? pgrp->workspace_all_hets : nullptr;
+    uintptr_t* subsetted_suppressed_het = nullptr;
+    uint32_t lowcode_het_present = 0;
+    reterr = Get1Multiallelic(sample_include, sample_include_cumulative_popcounts, sample_ct, vidx, allele_idx, pgrp, &fread_ptr, &fread_end, all_hets, allele_countvec, &subsetted_suppressed_het, pgrp->workspace_subset, &lowcode_het_present);
+    if ((!reterr) && all_hets) {
+      reterr = SkipAux2(fread_end, PopcountWords(all_hets, BitCtToWordCt(raw_sample_ct)), &fread_ptr, nullptr);
+    }
+  }
+  if (phasepresent_ct_ptr) {
+    *phasepresent_ct_ptr = phasepresent_ct;
+  }
+  if (unlikely(reterr)) {
+    return reterr;
+  }
+  const unsigned char* multidosage_start;
+  const unsigned char* multidphase_start;
+  uint32_t dphase_ct = 0;
+  reterr = ParseDosage16(fread_ptr, fread_end, sample_include, sample_ct, vidx, allele_ct, pgrp, dosage_ct_ptr, dphase_present, dphase_delta, &dphase_ct, dosage_present, dosage_main, &multidosage_start, &multidphase_start);
+  if (dphase_ct_ptr) {
+    *dphase_ct_ptr = dphase_ct;
+  }
+  if (unlikely(reterr)) {
+    return reterr;
+  }
+  const uintptr_t* subset = (sample_ct != raw_sample_ct)? sample_include : nullptr;
+  if (multidosage_start) {
+    reterr = ApplyRareAltTracks(fread_end, multidosage_start, subset, sample_include_cumulative_popcounts, raw_sample_ct, allele_ct, allele_idx, 0, dosage_present, *dosage_ct_ptr, dosage_main);
+    if (unlikely(reterr)) {
+      return reterr;
+    }
+  } else if (allele_idx >= 2) {
+    // No rare-alt tracks (fixed-width storage): rare-alt dosages are zero.
+    memset(dosage_main, 0, (*dosage_ct_ptr) * sizeof(int16_t));
+  }
+  if (multidphase_start) {
+    reterr = ApplyRareAltTracks(fread_end, multidphase_start, subset, sample_include_cumulative_popcounts, raw_sample_ct, allele_ct, allele_idx, 1, dphase_present, dphase_ct, R_CAST(uint16_t*, dphase_delta));
+  } else if ((allele_idx >= 2) && dphase_ct) {
+    memset(dphase_delta, 0, dphase_ct * sizeof(int16_t));
+  }
+  return reterr;
+}
+
+PglErr PgrGet1D(const uintptr_t* __restrict sample_include, PgrSampleSubsetIndex pssi, uint32_t sample_ct, uint32_t vidx, uint32_t allele_idx, PgenReader* pgr_ptr, uintptr_t* __restrict allele_countvec, uintptr_t* __restrict dosage_present, uint16_t* dosage_main, uint32_t* dosage_ct_ptr) {
   PgenReaderMain* pgrp = GetPgrp(pgr_ptr);
   const uint32_t* sample_include_cumulative_popcounts = GetSicp(pssi);
   const uintptr_t* allele_idx_offsets = pgrp->fi.allele_idx_offsets;
   const uint32_t allele_ct = allele_idx_offsets? (allele_idx_offsets[vidx + 1] - allele_idx_offsets[vidx]) : 2;
+  if (unlikely(allele_idx >= allele_ct)) {
+    return kPglRetInconsistentInput;
+  }
   if ((allele_ct == 2) || (!allele_idx)) {
     uint32_t dosage_ct;
     PglErr reterr = IMPLPgrGetD(sample_include, sample_include_cumulative_popcounts, sample_ct, vidx, pgrp, allele_countvec, dosage_present, dosage_main, &dosage_ct);
@@ -8225,15 +8765,12 @@ PglErr PgrGet1D(const uintptr_t* __restrict sample_include, PgrSampleSubsetIndex
     *dosage_ct_ptr = dosage_ct;
     return reterr;
   }
-  const uint32_t vrtype = pgrp->fi.vrtypes[vidx];
-  if (!VrtypeDosage(vrtype)) {
+  const uint32_t vrtype = GetPgfiVrtype(&(pgrp->fi), vidx);
+  if ((!VrtypeDosage(vrtype)) || (!sample_ct)) {
     *dosage_ct_ptr = 0;
     return IMPLPgrGet1(sample_include, sample_include_cumulative_popcounts, sample_ct, vidx, allele_idx, pgrp, allele_countvec);
   }
-#ifndef PGENLIB_NOPRINT
-  fputs("multiallelic variants not yet supported by PgrGet1D()\n", stderr);
-#endif
-  return kPglRetNotYetSupported;
+  return Get1MultiallelicDp(sample_include, sample_include_cumulative_popcounts, sample_ct, vidx, allele_ct, allele_idx, pgrp, allele_countvec, nullptr, nullptr, nullptr, dosage_present, dosage_main, dosage_ct_ptr, nullptr, nullptr, nullptr);
 }
 
 PglErr PgrGetInv1D(const uintptr_t* __restrict sample_include, PgrSampleSubsetIndex pssi, uint32_t sample_ct, uint32_t vidx, AlleleCode allele_idx, PgenReader* pgr_ptr, uintptr_t* __restrict allele_invcountvec, uintptr_t* __restrict dosage_present, uint16_t* dosage_main, uint32_t* dosage_ct_ptr) {
@@ -8257,15 +8794,23 @@ PglErr PgrGetInv1D(const uintptr_t* __restrict sample_include, PgrSampleSubsetIn
     *dosage_ct_ptr = dosage_ct;
     return reterr;
   }
-  const uint32_t vrtype = pgrp->fi.vrtypes[vidx];
-  if (!VrtypeDosage(vrtype)) {
+  const uint32_t vrtype = GetPgfiVrtype(&(pgrp->fi), vidx);
+  if ((!VrtypeDosage(vrtype)) || (!sample_ct)) {
     *dosage_ct_ptr = 0;
     return IMPLPgrGetInv1(sample_include, sample_include_cumulative_popcounts, sample_ct, vidx, allele_idx, pgrp, allele_invcountvec);
   }
-#ifndef PGENLIB_NOPRINT
-  fputs("multiallelic variants not yet supported by PgrGetInv1D()\n", stderr);
-#endif
-  return kPglRetNotYetSupported;
+  if (unlikely(allele_idx >= allele_ct)) {
+    return kPglRetInconsistentInput;
+  }
+  PglErr reterr = Get1MultiallelicDp(sample_include, sample_include_cumulative_popcounts, sample_ct, vidx, allele_ct, allele_idx, pgrp, allele_invcountvec, nullptr, nullptr, nullptr, dosage_present, dosage_main, dosage_ct_ptr, nullptr, nullptr, nullptr);
+  if (unlikely(reterr)) {
+    return reterr;
+  }
+  GenovecInvertUnsafe(sample_ct, allele_invcountvec);
+  if (*dosage_ct_ptr) {
+    BiallelicDosage16Invert(*dosage_ct_ptr, dosage_main);
+  }
+  return kPglRetSuccess;
 }
 
 PglErr GetAux1bHetIncr(const unsigned char* fread_end, uint32_t aux1b_mode, uint32_t raw_sample_ct, uint32_t allele_ct, uint32_t raw_10_ct, const unsigned char** fread_pp, uint32_t* __restrict raw_het_ctp) {
@@ -8533,6 +9078,18 @@ PglErr GetBasicGenotypeCountsAndDosage16s(const uintptr_t* __restrict sample_inc
   }
   const uintptr_t* allele_idx_offsets = pgrp->fi.allele_idx_offsets;
   const uint32_t allele_ct = allele_idx_offsets? (allele_idx_offsets[vidx + 1] - allele_idx_offsets[vidx]) : 2;
+  if (allele_ct != 2) {
+    // Multiallelic dosages are collapsed to ref vs. nonref: track #4 holds
+    // total alt dosages, and only tracks #3-4 are read below.  Imputation-r2
+    // isn't defined for the collapsed variant; PgrGetMDCounts() handles that.
+    if (unlikely(imp_r2_ptr)) {
+#ifndef PGENLIB_NOPRINT
+      fputs("imputation-r2 for multiallelic variants requires PgrGetMDCounts()\n", stderr);
+#endif
+      return kPglRetImproperFunctionCall;
+    }
+    is_minimac3_r2 = 0;
+  }
   const uint32_t raw_sample_ctl = BitCtToWordCt(raw_sample_ct);
   uintptr_t* raw_phasepresent = pgrp->workspace_subset;
   uint32_t raw_phasepresent_ct = 0;
@@ -8594,14 +9151,6 @@ PglErr GetBasicGenotypeCountsAndDosage16s(const uintptr_t* __restrict sample_inc
       return reterr;
     }
   }
-  if (allele_ct != 2) {
-    // Maybe make this an invalid function call?  If that happens, the
-    // VrtypeMultiallelicHc() branch above can be removed.
-#ifndef PGENLIB_NOPRINT
-    fputs("multiallelic dosages not yet supported by GetBasicGenotypeCountsAndDosage16s()\n", stderr);
-#endif
-    return kPglRetNotYetSupported;
-  }
 
   const uint32_t is_unconditional_dosage = ((vrtype & 0x60) == 0x40);
   uint64_t alt1_dosage = 0;
@@ -8660,6 +9209,9 @@ PglErr GetBasicGenotypeCountsAndDosage16s(const uintptr_t* __restrict sample_inc
         // dosage bitarray
         raw_dosage_present[raw_sample_ctl - 1] = 0;
         const uint32_t raw_sample_ctb = DivUp(raw_sample_ct, CHAR_BIT);
+        if (unlikely(PtrCheck(fread_end, fread_ptr, raw_sample_ctb))) {
+          return kPglRetMalformedInput;
+        }
         memcpy(raw_dosage_present, fread_ptr, raw_sample_ctb);
         fread_ptr = &(fread_ptr[raw_sample_ctb]);
         raw_dosage_ct = PopcountWords(raw_dosage_present, raw_sample_ctl);
@@ -8773,6 +9325,9 @@ PglErr GetBasicGenotypeCountsAndDosage16s(const uintptr_t* __restrict sample_inc
       // dosage bitarray
       raw_dosage_present[raw_sample_ctl - 1] = 0;
       const uint32_t raw_sample_ctb = DivUp(raw_sample_ct, CHAR_BIT);
+      if (unlikely(PtrCheck(fread_end, fread_ptr, raw_sample_ctb))) {
+        return kPglRetMalformedInput;
+      }
       memcpy(raw_dosage_present, fread_ptr, raw_sample_ctb);
       fread_ptr = &(fread_ptr[raw_sample_ctb]);
       raw_dosage_ct = PopcountWords(raw_dosage_present, raw_sample_ctl);
@@ -9538,12 +10093,293 @@ PglErr CountAllAux1b(const unsigned char* fread_end, const uintptr_t* __restrict
   return kPglRetSuccess;
 }
 
-PglErr GetMultiallelicCountsAndDosage16s(const uintptr_t* __restrict sample_include, const uintptr_t* __restrict sample_include_interleaved_vec, uint32_t sample_ct, uint32_t vidx, uint32_t allele_ct, __maybe_unused uint32_t is_minimac3_r2, PgenReaderMain* pgrp, double* __restrict imp_r2_ptr, uint32_t* __restrict het_ctp, STD_ARRAY_REF(uint32_t, 4) genocounts, uint64_t* all_dosages) {
+// GetMultiallelicCountsAndDosage16s() for records with dosage data.
+// sample_include must be nullptr when not subsetting.
+// genocounts and *het_ctp are hardcall-based (het_ct includes altx/alty
+// hets); all_dosages[] uses dosages where present, and hardcalls elsewhere.
+// For minimac3-r2, each dosage sample contributes u_i^2 + delta_i^2 to allele
+// i's hap_ssq_x2 (delta_i = 0 without an explicit dosage-phase value, since
+// implicit dosage-phase isn't defined for multiallelic variants); MaCH-r2
+// leaves out the delta_i^2 terms.
+static PglErr GetMultiallelicCountsWithDosage16s(const uintptr_t* __restrict sample_include, const uintptr_t* __restrict sample_include_interleaved_vec, uint32_t sample_ct, uint32_t vidx, uint32_t allele_ct, uint32_t is_minimac3_r2, PgenReaderMain* pgrp, double* __restrict imp_r2_ptr, uint32_t* __restrict het_ctp, STD_ARRAY_REF(uint32_t, 4) genocounts, uint64_t* all_dosages) {
+  const uint32_t vrtype = GetPgfiVrtype(&(pgrp->fi), vidx);
+  const uint32_t raw_sample_ct = pgrp->fi.raw_sample_ct;
+  const uint32_t raw_sample_ctl = BitCtToWordCt(raw_sample_ct);
+  uintptr_t* raw_genovec = pgrp->workspace_vec;
+  const unsigned char* fread_ptr;
+  const unsigned char* fread_end;
+  PglErr reterr = ReadRawGenovec(sample_include != nullptr, vidx, pgrp, &fread_ptr, &fread_end, raw_genovec);
+  if (unlikely(reterr)) {
+    return reterr;
+  }
+  ZeroTrailingNyps(raw_sample_ct, raw_genovec);
+  if (!sample_include) {
+    GenoarrCountFreqsUnsafe(raw_genovec, raw_sample_ct, genocounts);
+  } else {
+    GenoarrCountSubsetFreqs(raw_genovec, sample_include_interleaved_vec, raw_sample_ct, sample_ct, genocounts);
+  }
+  // Hets (including altx/alty) are needed for het_ct, and to skip aux2.
+  uintptr_t* all_hets = pgrp->workspace_all_hets;
+  PgrDetectGenoarrHets(raw_genovec, raw_sample_ct, all_hets);
+  uint32_t* deltalist_workspace = pgrp->workspace_difflist_sample_ids;
+  const unsigned char* aux1_body_start = nullptr;
+  uint32_t aux1a_mode = 15;
+  uint32_t aux1b_mode = 15;
+  uint32_t raw_01_ct = 0;
+  uint32_t raw_10_ct = 0;
+  if (VrtypeMultiallelicHc(vrtype)) {
+    if (unlikely(fread_ptr == fread_end)) {
+      return kPglRetMalformedInput;
+    }
+    const uint32_t aux1_first_byte = *fread_ptr++;
+    aux1a_mode = aux1_first_byte & 15;
+    aux1b_mode = aux1_first_byte >> 4;
+    aux1_body_start = fread_ptr;
+    GenovecCount12Unsafe(raw_genovec, raw_sample_ct, &raw_01_ct, &raw_10_ct);
+    reterr = SkipAux1a(fread_end, aux1a_mode, raw_sample_ct, allele_ct, raw_01_ct, &fread_ptr);
+    if (unlikely(reterr)) {
+      return reterr;
+    }
+    uintptr_t* aux1b_hets = pgrp->workspace_aux1x_present;
+    uint32_t aux1b_het_present;
+    reterr = GetAux1bHets(fread_end, raw_genovec, aux1b_mode, raw_sample_ct, allele_ct, raw_10_ct, &fread_ptr, aux1b_hets, &aux1b_het_present, deltalist_workspace);
+    if (unlikely(reterr)) {
+      return reterr;
+    }
+    if (aux1b_het_present) {
+      BitvecOr(aux1b_hets, raw_sample_ctl, all_hets);
+    }
+  }
+  const uint32_t raw_het_ct = PopcountWords(all_hets, raw_sample_ctl);
+  *het_ctp = sample_include? PopcountWordsIntersect(all_hets, sample_include, raw_sample_ctl) : raw_het_ct;
+  const uint32_t phase_matters = imp_r2_ptr && is_minimac3_r2;
+  uintptr_t* raw_phasepresent = nullptr;
+  if (VrtypeHphase(vrtype)) {
+    if (phase_matters) {
+      raw_phasepresent = pgrp->workspace_subset;
+      uint32_t raw_phasepresent_ct;
+      reterr = GetPhasepresentAndSkipPhaseinfo(fread_end, all_hets, raw_sample_ct, raw_het_ct, &fread_ptr, raw_phasepresent, &raw_phasepresent_ct);
+    } else {
+      reterr = SkipAux2(fread_end, raw_het_ct, &fread_ptr, nullptr);
+    }
+    if (unlikely(reterr)) {
+      return reterr;
+    }
+  }
+
+  // Tracks #3-4.
+  const uint32_t is_unconditional_dosage = ((vrtype & 0x60) == 0x40);
+  uintptr_t* raw_dosage_present = nullptr;
+  uint32_t raw_dosage_ct = raw_sample_ct;
+  if (!is_unconditional_dosage) {
+    raw_dosage_present = pgrp->workspace_dosage_present;
+    if ((vrtype & 0x60) == 0x20) {
+      if (unlikely(ParseAndSaveDeltalistAsBitarr(fread_end, nullptr, 0, raw_sample_ct, &fread_ptr, raw_dosage_present, &raw_dosage_ct))) {
+        return kPglRetMalformedInput;
+      }
+    } else {
+      raw_dosage_present[raw_sample_ctl - 1] = 0;
+      const uint32_t raw_sample_ctb = DivUp(raw_sample_ct, CHAR_BIT);
+      if (unlikely(PtrCheck(fread_end, fread_ptr, raw_sample_ctb))) {
+        return kPglRetMalformedInput;
+      }
+      memcpy(raw_dosage_present, fread_ptr, raw_sample_ctb);
+      fread_ptr = &(fread_ptr[raw_sample_ctb]);
+      raw_dosage_ct = PopcountWords(raw_dosage_present, raw_sample_ctl);
+    }
+  }
+  const unsigned char* dosage_main = fread_ptr;
+  if (PtrAddCk(fread_end, raw_dosage_ct * sizeof(int16_t), &fread_ptr)) {
+    return kPglRetMalformedInput;
+  }
+  // Fixed-width storage modes have no rare-alt tracks (all rare-alt dosages
+  // are zero).
+  const uint32_t has_rare_alt_tracks = (pgrp->fi.const_vrtype == UINT32_MAX);
+  const unsigned char* tracks56_start = has_rare_alt_tracks? fread_ptr : nullptr;
+  // Tracks #7-8 and the start of #9, if needed.
+  const unsigned char* file_dphase_present = nullptr;
+  const unsigned char* dphase_deltas = nullptr;
+  const unsigned char* tracks910_start = nullptr;
+  const uint32_t dphase_mode = ((vrtype & 0x80) && phase_matters)? (1 + is_unconditional_dosage) : 0;
+  if (dphase_mode) {
+    RareAltTrackReader rr;
+    if (has_rare_alt_tracks && unlikely(RareAltTrackReaderInit(fread_end, raw_sample_ct, allele_ct, &fread_ptr, &rr))) {
+      return kPglRetMalformedInput;
+    }
+    uint32_t raw_dphase_ct = raw_sample_ct;
+    if (dphase_mode == 1) {
+      file_dphase_present = fread_ptr;
+      const uint32_t dphase_present_byte_ct = DivUp(raw_dosage_ct, CHAR_BIT);
+      if (PtrAddCk(fread_end, dphase_present_byte_ct, &fread_ptr)) {
+        return kPglRetMalformedInput;
+      }
+      raw_dphase_ct = PopcountBytes(file_dphase_present, dphase_present_byte_ct);
+    }
+    dphase_deltas = fread_ptr;
+    if (PtrAddCk(fread_end, raw_dphase_ct * sizeof(int16_t), &fread_ptr)) {
+      return kPglRetMalformedInput;
+    }
+    if (has_rare_alt_tracks) {
+      tracks910_start = fread_ptr;
+    }
+  }
+
+  // Hardcall contributions, from the included samples without dosages.
+  // (With unconditional dosage, the remaining samples have missing dosages,
+  // and hence missing hardcalls.)
+  uint64_t* one_cts = pgrp->workspace_imp_r2;
+  uint64_t* two_cts = &(one_cts[allele_ct]);
+  ZeroU64Arr(2 * allele_ct, one_cts);
+  uint32_t hc_nm_ct = 0;
+  uint32_t extra_phased_het_ct = 0;
+  if (!is_unconditional_dosage) {
+    uintptr_t* hc_mask = pgrp->workspace_aux1x_present;
+    for (uint32_t widx = 0; widx != raw_sample_ctl; ++widx) {
+      const uintptr_t include_word = sample_include? sample_include[widx] : (~k0LU);
+      hc_mask[widx] = include_word & (~raw_dosage_present[widx]);
+    }
+    ZeroTrailingBits(raw_sample_ct, hc_mask);
+    const uint32_t hc_mask_ct = PopcountWords(hc_mask, raw_sample_ctl);
+    STD_ARRAY_DECL(uint32_t, 4, hc_genocounts);
+    GenoarrCountSubsetFreqs2(raw_genovec, hc_mask, raw_sample_ct, hc_mask_ct, hc_genocounts);
+    one_cts[0] = hc_genocounts[1];
+    one_cts[1] = hc_genocounts[1];
+    two_cts[0] = hc_genocounts[0];
+    two_cts[1] = hc_genocounts[2];
+    if (aux1_body_start) {
+      const unsigned char* aux1_iter = aux1_body_start;
+      reterr = CountAllAux1a(fread_end, hc_mask, raw_genovec, aux1a_mode, raw_sample_ct, allele_ct, raw_01_ct, &aux1_iter, one_cts, deltalist_workspace);
+      if (unlikely(reterr)) {
+        return reterr;
+      }
+      reterr = CountAllAux1b(fread_end, hc_mask, raw_genovec, aux1b_mode, raw_sample_ct, allele_ct, raw_10_ct, &aux1_iter, one_cts, two_cts, deltalist_workspace);
+      if (unlikely(reterr)) {
+        return reterr;
+      }
+    }
+    hc_nm_ct = hc_mask_ct - hc_genocounts[3];
+    if (raw_phasepresent) {
+      extra_phased_het_ct = PopcountWordsIntersect(raw_phasepresent, hc_mask, raw_sample_ctl);
+    }
+  }
+  for (uint32_t allele_idx = 0; allele_idx != allele_ct; ++allele_idx) {
+    const uint64_t two_dosage = two_cts[allele_idx] * 0x8000LLU;
+    const uint64_t dosage_sum = one_cts[allele_idx] * 0x4000LLU + two_dosage;
+    all_dosages[allele_idx] = dosage_sum;
+    // Repurpose two_cts[] to store hap_ssqs_x2.
+    two_cts[allele_idx] = (dosage_sum + two_dosage) * 0x4000LLU;
+  }
+
+  // Dosage contributions.
+  RareAltPeeker dosage_rp;
+  RareAltPeeker dphase_rp;
+  // An "empty" peeker stands in for absent tracks.
+  dosage_rp.next_sample_idx = UINT32_MAX;
+  dphase_rp.next_sample_idx = UINT32_MAX;
+  if (tracks56_start && unlikely(RareAltPeekerInit(fread_end, raw_sample_ct, allele_ct, &tracks56_start, &dosage_rp))) {
+    return kPglRetMalformedInput;
+  }
+  if (tracks910_start && unlikely(RareAltPeekerInit(fread_end, raw_sample_ct, allele_ct, &tracks910_start, &dphase_rp))) {
+    return kPglRetMalformedInput;
+  }
+  uint32_t rare_codes[256];
+  uint32_t rare_vals[256];
+  uint32_t dphase_codes[256];
+  uint32_t dphase_vals[256];
+  DosageEntryIter di;
+  DosageEntryIterInit(raw_dosage_present, dosage_main, raw_dosage_ct, &di);
+  uint32_t dosage_nm_ct = 0;
+  uint32_t dphase_idx = 0;
+  uint32_t sample_uidx;
+  uint32_t dosage_idx;
+  uint32_t dosage_val;
+  while (DosageEntryIterNext(&di, &sample_uidx, &dosage_idx, &dosage_val)) {
+    // Rare-alt entries for samples without (non-missing) dosages are
+    // malformed.
+    if (unlikely(dosage_rp.next_sample_idx < sample_uidx)) {
+      return kPglRetMalformedInput;
+    }
+    uint32_t rare_ct;
+    if (unlikely(RareAltPeekerCollect(sample_uidx, &dosage_rp, rare_codes, rare_vals, &rare_ct))) {
+      return kPglRetMalformedInput;
+    }
+    int32_t dphase_delta = 0;
+    uint32_t dphase_entry_ct = 0;
+    if (dphase_mode) {
+      uint32_t has_dphase = 1;
+      if (dphase_mode == 1) {
+        has_dphase = (file_dphase_present[dosage_idx / CHAR_BIT] >> (dosage_idx % CHAR_BIT)) & 1;
+      }
+      if (has_dphase) {
+        dphase_delta = S_CAST(int16_t, CopyFromUnalignedOffsetU16ZX(dphase_deltas, (dphase_mode == 1)? dphase_idx : sample_uidx));
+        dphase_idx += (dphase_mode == 1);
+      }
+      if (unlikely(dphase_rp.next_sample_idx < sample_uidx)) {
+        return kPglRetMalformedInput;
+      }
+      if (unlikely(RareAltPeekerCollect(sample_uidx, &dphase_rp, dphase_codes, dphase_vals, &dphase_entry_ct))) {
+        return kPglRetMalformedInput;
+      }
+    }
+    if (sample_include && (!IsSet(sample_include, sample_uidx))) {
+      continue;
+    }
+    if (unlikely(dosage_val > 32768)) {
+      return kPglRetMalformedInput;
+    }
+    uint32_t rare_sum = 0;
+    for (uint32_t entry_idx = 0; entry_idx != rare_ct; ++entry_idx) {
+      const uint32_t cur_val = rare_vals[entry_idx];
+      if (unlikely((!cur_val) || (cur_val > 32768))) {
+        return kPglRetMalformedInput;
+      }
+      rare_sum += cur_val;
+      all_dosages[rare_codes[entry_idx]] += cur_val;
+      two_cts[rare_codes[entry_idx]] += cur_val * cur_val;
+    }
+    if (unlikely(rare_sum > dosage_val)) {
+      return kPglRetMalformedInput;
+    }
+    const uint32_t ref_dosage = 32768 - dosage_val;
+    const uint32_t alt1_dosage = dosage_val - rare_sum;
+    all_dosages[0] += ref_dosage;
+    all_dosages[1] += alt1_dosage;
+    two_cts[0] += ref_dosage * ref_dosage;
+    two_cts[1] += alt1_dosage * alt1_dosage;
+    if (dphase_mode) {
+      // delta_0 = -dphase_delta, delta_1 = dphase_delta - sum_r delta_r
+      int32_t alt1_delta = dphase_delta;
+      for (uint32_t entry_idx = 0; entry_idx != dphase_entry_ct; ++entry_idx) {
+        const int32_t cur_delta = S_CAST(int16_t, dphase_vals[entry_idx]);
+        alt1_delta -= cur_delta;
+        two_cts[dphase_codes[entry_idx]] += S_CAST(int64_t, cur_delta) * cur_delta;
+      }
+      two_cts[0] += S_CAST(int64_t, dphase_delta) * dphase_delta;
+      two_cts[1] += S_CAST(int64_t, alt1_delta) * alt1_delta;
+    }
+    ++dosage_nm_ct;
+  }
+  if (unlikely((dosage_rp.next_sample_idx != UINT32_MAX) || (dphase_mode && (dphase_rp.next_sample_idx != UINT32_MAX)))) {
+    return kPglRetMalformedInput;
+  }
+  if (!imp_r2_ptr) {
+    return kPglRetSuccess;
+  }
+  *imp_r2_ptr = MultiallelicDiploidMinimac3R2(all_dosages, two_cts, hc_nm_ct + dosage_nm_ct, allele_ct, extra_phased_het_ct);
+  if (!is_minimac3_r2) {
+    *imp_r2_ptr *= 2;
+  }
+  return kPglRetSuccess;
+}
+
+PglErr GetMultiallelicCountsAndDosage16s(const uintptr_t* __restrict sample_include, const uintptr_t* __restrict sample_include_interleaved_vec, uint32_t sample_ct, uint32_t vidx, uint32_t allele_ct, uint32_t is_minimac3_r2, PgenReaderMain* pgrp, double* __restrict imp_r2_ptr, uint32_t* __restrict het_ctp, STD_ARRAY_REF(uint32_t, 4) genocounts, uint64_t* all_dosages) {
   // only called on multiallelic variants
-  // no dosages for now
   const uint32_t vrtype = GetPgfiVrtype(&(pgrp->fi), vidx);
   const uint32_t raw_sample_ct = pgrp->fi.raw_sample_ct;
   const uint32_t subsetting_required = (sample_ct != raw_sample_ct);
+  if (vrtype & 0x60) {
+    return GetMultiallelicCountsWithDosage16s(subsetting_required? sample_include : nullptr, sample_include_interleaved_vec, sample_ct, vidx, allele_ct, is_minimac3_r2, pgrp, imp_r2_ptr, het_ctp, genocounts, all_dosages);
+  }
   uintptr_t* raw_genovec = pgrp->workspace_vec;
   const unsigned char* fread_ptr;
   const unsigned char* fread_end;
@@ -9644,7 +10480,8 @@ PglErr GetMultiallelicCountsAndDosage16s(const uintptr_t* __restrict sample_incl
       if (unlikely(reterr)) {
         return reterr;
       }
-      if (sample_include) {
+      if (sample_include && is_minimac3_r2) {
+        // phased hets only matter for minimac3-r2
         extra_phased_het_ct = PopcountWordsIntersect(raw_phasepresent, sample_include, raw_sample_ctl);
       }
     }
@@ -9674,10 +10511,9 @@ PglErr GetMultiallelicCountsAndDosage16s(const uintptr_t* __restrict sample_incl
     }
     return kPglRetSuccess;
   }
-#ifndef PGENLIB_NOPRINT
-  fputs("dosages not yet supported by GetMultiallelicCountsAndDosage16s()\n", stderr);
-#endif
-  return kPglRetNotYetSupported;
+  // dosage case handled by GetMultiallelicCountsWithDosage16s()
+  assert(0);
+  return kPglRetInternalError;
 }
 
 PglErr PgrGetMDCounts(const uintptr_t* __restrict sample_include, const uintptr_t* __restrict sample_include_interleaved_vec, PgrSampleSubsetIndex pssi, uint32_t sample_ct, uint32_t vidx, uint32_t is_minimac3_r2, PgenReader* pgr_ptr, double* __restrict imp_r2_ptr, uint32_t* __restrict het_ctp, STD_ARRAY_REF(uint32_t, 4) genocounts, uint64_t* __restrict all_dosages) {
@@ -9704,6 +10540,38 @@ PglErr PgrGetMDCounts(const uintptr_t* __restrict sample_include, const uintptr_
   return GetMultiallelicCountsAndDosage16s(sample_include, sample_include_interleaved_vec, sample_ct, vidx, allele_ct, is_minimac3_r2, pgrp, imp_r2_ptr, het_ctp, genocounts, all_dosages);
 }
 
+// Tail of PgrGetMD() and PgrGetMDp(): parses the dosage tracks of a
+// multiallelic variant, starting at fread_ptr.
+static PglErr ParseMultiallelicDosage16(const unsigned char* fread_ptr, const unsigned char* fread_end, const uintptr_t* __restrict sample_include, const uint32_t* __restrict sample_include_cumulative_popcounts, uint32_t sample_ct, uint32_t vidx, uint32_t allele_ct, uint32_t load_dphase, PgenReaderMain* pgrp, PgenVariant* pgvp) {
+  const uint32_t vrtype = GetPgfiVrtype(&(pgrp->fi), vidx);
+  load_dphase = load_dphase && (vrtype & 0x80) && pgvp->dphase_present;
+  if (unlikely((!pgvp->multidosage_present) || (load_dphase && (!pgvp->multidphase_present)))) {
+    // Caller hasn't opted in to rare-alt dosages.
+#ifndef PGENLIB_NOPRINT
+    fputs("multiallelic dosages require PgenVariant.multidosage_present (and multidphase_present, for phased dosages) to be non-null\n", stderr);
+#endif
+    return kPglRetNotYetSupported;
+  }
+  const unsigned char* multidosage_start;
+  const unsigned char* multidphase_start = nullptr;
+  PglErr reterr = ParseDosage16(fread_ptr, fread_end, sample_include, sample_ct, vidx, allele_ct, pgrp, &(pgvp->dosage_ct), load_dphase? pgvp->dphase_present : nullptr, load_dphase? pgvp->dphase_delta : nullptr, &(pgvp->dphase_ct), pgvp->dosage_present, pgvp->dosage_main, &multidosage_start, load_dphase? (&multidphase_start) : nullptr);
+  if (unlikely(reterr)) {
+    return reterr;
+  }
+  const uint32_t raw_sample_ct = pgrp->fi.raw_sample_ct;
+  const uintptr_t* subset = (sample_ct != raw_sample_ct)? sample_include : nullptr;
+  if (multidosage_start) {
+    reterr = ExportRareAltTracks(fread_end, multidosage_start, subset, sample_include_cumulative_popcounts, raw_sample_ct, sample_ct, allele_ct, pgvp->dosage_present, pgvp->dosage_main, pgvp->multidosage_present, pgvp->multidosage_cts, pgvp->multidosage_codes, pgvp->multidosage_vals, &(pgvp->multidosage_sample_ct));
+    if (unlikely(reterr)) {
+      return reterr;
+    }
+  }
+  if (multidphase_start) {
+    reterr = ExportRareAltTracks(fread_end, multidphase_start, subset, sample_include_cumulative_popcounts, raw_sample_ct, sample_ct, allele_ct, pgvp->dphase_present, nullptr, pgvp->multidphase_present, pgvp->multidphase_cts, pgvp->multidphase_codes, R_CAST(uint16_t*, pgvp->multidphase_delta), &(pgvp->multidphase_sample_ct));
+  }
+  return reterr;
+}
+
 PglErr PgrGetMD(const uintptr_t* __restrict sample_include, PgrSampleSubsetIndex pssi, uint32_t sample_ct, uint32_t vidx, PgenReader* pgr_ptr, PgenVariant* pgvp) {
   pgvp->patch_01_ct = 0;
   pgvp->patch_10_ct = 0;
@@ -9720,21 +10588,27 @@ PglErr PgrGetMD(const uintptr_t* __restrict sample_include, PgrSampleSubsetIndex
   if ((allele_ct == 2) || (!(vrtype & 0x68))) {
     return IMPLPgrGetD(sample_include, sample_include_cumulative_popcounts, sample_ct, vidx, pgrp, pgvp->genovec, pgvp->dosage_present, pgvp->dosage_main, &(pgvp->dosage_ct));
   }
+  const uint32_t dosage_is_present = VrtypeDosage(vrtype);
   const unsigned char* fread_ptr;
   const unsigned char* fread_end;
-  uintptr_t* all_hets = VrtypeHphase(vrtype)? pgrp->workspace_all_hets : nullptr;
+  PglErr reterr;
   if (VrtypeMultiallelicHc(vrtype)) {
-    PglErr reterr = GetMultiallelicCodes(sample_include, sample_include_cumulative_popcounts, sample_ct, vidx, vrtype, pgrp, all_hets? (&fread_ptr) : nullptr, all_hets? (&fread_end) : nullptr, all_hets, pgvp);
-    if (!(vrtype & 0x60)) {
+    uintptr_t* all_hets = (dosage_is_present && VrtypeHphase(vrtype))? pgrp->workspace_all_hets : nullptr;
+    reterr = GetMultiallelicCodes(sample_include, sample_include_cumulative_popcounts, sample_ct, vidx, vrtype, pgrp, dosage_is_present? (&fread_ptr) : nullptr, dosage_is_present? (&fread_end) : nullptr, all_hets, pgvp);
+    if (reterr || (!dosage_is_present)) {
       return reterr;
     }
+    if (all_hets) {
+      reterr = SkipAux2(fread_end, PopcountWords(all_hets, BitCtToWordCt(pgrp->fi.raw_sample_ct)), &fread_ptr, nullptr);
+    }
   } else {
-    // todo: ReadRawGenovec, etc.
+    uint32_t phasepresent_ct;
+    reterr = ReadGenovecHphaseSubsetUnsafe(sample_include, sample_include_cumulative_popcounts, sample_ct, vidx, pgrp, &fread_ptr, &fread_end, pgvp->genovec, nullptr, nullptr, &phasepresent_ct);
   }
-#ifndef PGENLIB_NOPRINT
-  fputs("true multiallelic dosages not yet supported by PgrGetMD()\n", stderr);
-#endif
-  return kPglRetNotYetSupported;
+  if (unlikely(reterr)) {
+    return reterr;
+  }
+  return ParseMultiallelicDosage16(fread_ptr, fread_end, sample_include, sample_include_cumulative_popcounts, sample_ct, vidx, allele_ct, 0, pgrp, pgvp);
 }
 
 PglErr IMPLPgrGetDp(const uintptr_t* __restrict sample_include, const uint32_t* __restrict sample_include_cumulative_popcounts, uint32_t sample_ct, uint32_t vidx, PgenReaderMain* pgrp, PgenVariant* pgvp) {
@@ -9757,7 +10631,7 @@ PglErr IMPLPgrGetDp(const uintptr_t* __restrict sample_include, const uint32_t* 
   }
   const uintptr_t* allele_idx_offsets = pgrp->fi.allele_idx_offsets;
   const uint32_t allele_ct = allele_idx_offsets? (allele_idx_offsets[vidx + 1] - allele_idx_offsets[vidx]) : 2;
-  return ParseDosage16(fread_ptr, fread_end, sample_include, sample_ct, vidx, allele_ct, pgrp, &(pgvp->dosage_ct), pgvp->dphase_present, pgvp->dphase_delta, &(pgvp->dphase_ct), pgvp->dosage_present, pgvp->dosage_main);
+  return ParseDosage16(fread_ptr, fread_end, sample_include, sample_ct, vidx, allele_ct, pgrp, &(pgvp->dosage_ct), pgvp->dphase_present, pgvp->dphase_delta, &(pgvp->dphase_ct), pgvp->dosage_present, pgvp->dosage_main, nullptr, nullptr);
 }
 
 PglErr PgrGetInv1Dp(const uintptr_t* __restrict sample_include, PgrSampleSubsetIndex pssi, uint32_t sample_ct, uint32_t vidx, AlleleCode allele_idx, PgenReader* pgr_ptr, PgenVariant* pgvp) {
@@ -9785,16 +10659,30 @@ PglErr PgrGetInv1Dp(const uintptr_t* __restrict sample_include, PgrSampleSubsetI
     }
     return reterr;
   }
-  const uint32_t vrtype = pgrp->fi.vrtypes[vidx];
-  if (!VrtypeDosage(vrtype)) {
+  const uint32_t vrtype = GetPgfiVrtype(&(pgrp->fi), vidx);
+  if ((!VrtypeDosage(vrtype)) || (!sample_ct)) {
     pgvp->dosage_ct = 0;
     pgvp->dphase_ct = 0;
     return IMPLPgrGetInv1P(sample_include, sample_include_cumulative_popcounts, sample_ct, vidx, allele_idx, pgrp, pgvp->genovec, pgvp->phasepresent, pgvp->phaseinfo, &(pgvp->phasepresent_ct));
   }
-#ifndef PGENLIB_NOPRINT
-  fputs("multiallelic dosage not yet supported by GetInv1Dp()\n", stderr);
-#endif
-  return kPglRetNotYetSupported;
+  if (unlikely(allele_idx >= allele_ct)) {
+    return kPglRetInconsistentInput;
+  }
+  PglErr reterr = Get1MultiallelicDp(sample_include, sample_include_cumulative_popcounts, sample_ct, vidx, allele_ct, allele_idx, pgrp, pgvp->genovec, pgvp->phasepresent, pgvp->phaseinfo, &(pgvp->phasepresent_ct), pgvp->dosage_present, pgvp->dosage_main, &(pgvp->dosage_ct), pgvp->dphase_present, pgvp->dphase_delta, &(pgvp->dphase_ct));
+  if (unlikely(reterr)) {
+    return reterr;
+  }
+  GenovecInvertUnsafe(sample_ct, pgvp->genovec);
+  if (pgvp->phasepresent_ct) {
+    BitvecInvert(BitCtToWordCt(sample_ct), pgvp->phaseinfo);
+  }
+  if (pgvp->dosage_ct) {
+    BiallelicDosage16Invert(pgvp->dosage_ct, pgvp->dosage_main);
+    if (pgvp->dphase_ct) {
+      BiallelicDphase16Invert(pgvp->dphase_ct, pgvp->dphase_delta);
+    }
+  }
+  return kPglRetSuccess;
 }
 
 PglErr PgrGetMDp(const uintptr_t* __restrict sample_include, PgrSampleSubsetIndex pssi, uint32_t sample_ct, uint32_t vidx, PgenReader* pgr_ptr, PgenVariant* pgvp) {
@@ -9816,26 +10704,35 @@ PglErr PgrGetMDp(const uintptr_t* __restrict sample_include, PgrSampleSubsetInde
   if ((allele_ct == 2) || (!(vrtype & 0x68))) {
     return IMPLPgrGetDp(sample_include, sample_include_cumulative_popcounts, sample_ct, vidx, pgrp, pgvp);
   }
+  const uint32_t dosage_is_present = VrtypeDosage(vrtype);
   const unsigned char* fread_ptr;
   const unsigned char* fread_end;
-  uintptr_t* all_hets = VrtypeHphase(vrtype)? pgrp->workspace_all_hets : nullptr;
+  PglErr reterr;
   if (VrtypeMultiallelicHc(vrtype)) {
-    PglErr reterr = GetMultiallelicCodes(sample_include, sample_include_cumulative_popcounts, sample_ct, vidx, vrtype, pgrp, all_hets? (&fread_ptr) : nullptr, all_hets? (&fread_end) : nullptr, all_hets, pgvp);
-    if (reterr || (!all_hets)) {
-      pgvp->phasepresent_ct = 0;
+    uintptr_t* all_hets = VrtypeHphase(vrtype)? pgrp->workspace_all_hets : nullptr;
+    const uint32_t fread_needed = all_hets || dosage_is_present;
+    reterr = GetMultiallelicCodes(sample_include, sample_include_cumulative_popcounts, sample_ct, vidx, vrtype, pgrp, fread_needed? (&fread_ptr) : nullptr, fread_needed? (&fread_end) : nullptr, all_hets, pgvp);
+    if (reterr) {
       return reterr;
     }
-    if (!(vrtype & 0x60)) {
+    if (all_hets) {
       const uint32_t raw_sample_ct = pgrp->fi.raw_sample_ct;
-      return ParseAux2Subset(fread_end, (sample_ct != raw_sample_ct)? sample_include : nullptr, all_hets, nullptr, raw_sample_ct, sample_ct, &fread_ptr, pgvp->phasepresent, pgvp->phaseinfo, &(pgvp->phasepresent_ct), pgrp->workspace_subset);
+      reterr = ParseAux2Subset(fread_end, (sample_ct != raw_sample_ct)? sample_include : nullptr, all_hets, nullptr, raw_sample_ct, sample_ct, &fread_ptr, pgvp->phasepresent, pgvp->phaseinfo, &(pgvp->phasepresent_ct), pgrp->workspace_subset);
+      if (reterr) {
+        pgvp->phasepresent_ct = 0;
+        return reterr;
+      }
+    }
+    if (!dosage_is_present) {
+      return kPglRetSuccess;
     }
   } else {
-    // todo: ReadRawGenovec, etc.
+    reterr = ReadGenovecHphaseSubsetUnsafe(sample_include, sample_include_cumulative_popcounts, sample_ct, vidx, pgrp, &fread_ptr, &fread_end, pgvp->genovec, pgvp->phasepresent, pgvp->phaseinfo, &(pgvp->phasepresent_ct));
+    if (unlikely(reterr)) {
+      return reterr;
+    }
   }
-#ifndef PGENLIB_NOPRINT
-  fputs("true multiallelic dosages not yet supported by PgrGetMDp()\n", stderr);
-#endif
-  return kPglRetNotYetSupported;
+  return ParseMultiallelicDosage16(fread_ptr, fread_end, sample_include, sample_include_cumulative_popcounts, sample_ct, vidx, allele_ct, 1, pgrp, pgvp);
 }
 
 static_assert(sizeof(AlleleCode) == 1, "CountAux1bHets() must be updated.");
@@ -9889,11 +10786,46 @@ uintptr_t CountAux1bHets(const AlleleCode* patch_10_vals, uintptr_t rare10_ct) {
 #endif
 }
 
+// Appends one rare-alt track pair (#5-6 or #9-10) in PgrGetRaw()'s format
+// (see pgenlib_read.h).  fread_ptr == nullptr means the pair is empty.
+// parent_present/parent_vals are as in ExportRareAltTracks(), over all
+// samples.
+static PglErr ExportRareAltRaw(const unsigned char* fread_end, const unsigned char* fread_ptr, uint32_t raw_sample_ct, uint32_t allele_ct, const uintptr_t* __restrict parent_present, const uint16_t* __restrict parent_vals, uintptr_t** loadbuf_iter_ptr) {
+  uintptr_t* header = *loadbuf_iter_ptr;
+  const uint32_t raw_sample_ctaw = BitCtToAlignedWordCt(raw_sample_ct);
+  uintptr_t* present = &(header[kWordsPerVec]);
+  uint32_t entry_ct = 0;
+  if (fread_ptr) {
+    // Without subsetting, every entry is exported.
+    RareAltTrackReader rr;
+    const unsigned char* fread_iter = fread_ptr;
+    if (unlikely(RareAltTrackReaderInit(fread_end, raw_sample_ct, allele_ct, &fread_iter, &rr))) {
+      return kPglRetMalformedInput;
+    }
+    entry_ct = rr.len;
+  }
+  ZeroWArr(kWordsPerVec, header);
+  header[0] = entry_ct;
+  ZeroWArr(raw_sample_ctaw, present);
+  uintptr_t* codes_start = &(present[raw_sample_ctaw]);
+  uintptr_t* vals_start = &(codes_start[kWordsPerVec * DivUp(entry_ct, kBytesPerVec)]);
+  uintptr_t* cts_start = &(vals_start[kWordsPerVec * DivUp(2 * k1LU * entry_ct, kBytesPerVec)]);
+  uint32_t present_sample_ct = 0;
+  if (entry_ct) {
+    PglErr reterr = ExportRareAltTracks(fread_end, fread_ptr, nullptr, nullptr, raw_sample_ct, raw_sample_ct, allele_ct, parent_present, parent_vals, present, R_CAST(unsigned char*, cts_start), DowncastWToAC(codes_start), DowncastWToU16(vals_start), &present_sample_ct);
+    if (unlikely(reterr)) {
+      return reterr;
+    }
+  }
+  *loadbuf_iter_ptr = &(cts_start[kWordsPerVec * DivUp(present_sample_ct, kBytesPerVec)]);
+  return kPglRetSuccess;
+}
+
 PglErr PgrGetRaw(uint32_t vidx, PgenGlobalFlags read_gflags, PgenReader* pgr_ptr, uintptr_t** loadbuf_iter_ptr, unsigned char* loaded_vrtype_ptr) {
   PgenReaderMain* pgrp = GetPgrp(pgr_ptr);
-  // currently handles multiallelic hardcalls, hardcall phase, and biallelic
-  // dosage (both unphased and phased)
-  // todo: multiallelic dosage
+  // handles multiallelic hardcalls, hardcall phase, and dosage (both
+  // unphased and phased); multiallelic dosage requires
+  // kfPgenGlobalMultiallelicDosagePresent in read_gflags
   const uint32_t raw_sample_ct = pgrp->fi.raw_sample_ct;
   const uint32_t vrtype = GetPgfiVrtype(&(pgrp->fi), vidx);
   uintptr_t* genovec = (*loadbuf_iter_ptr);
@@ -9908,10 +10840,17 @@ PglErr PgrGetRaw(uint32_t vidx, PgenGlobalFlags read_gflags, PgenReader* pgr_ptr
   assert(save_dosage || (!save_dphase));
 
   uint32_t save_multiallelic_hc = multiallelic_hc_present;
-  uint32_t allele_ct = 2;
+  // Needed even without multiallelic hardcalls, to locate dosage tracks.
+  const uintptr_t* allele_idx_offsets = pgrp->fi.allele_idx_offsets;
+  const uint32_t allele_ct = allele_idx_offsets? (allele_idx_offsets[vidx + 1] - allele_idx_offsets[vidx]) : 2;
+  const uint32_t save_multidosage = save_dosage && (allele_ct > 2);
+  if (unlikely(save_multidosage && (!(read_gflags & kfPgenGlobalMultiallelicDosagePresent)))) {
+#ifndef PGENLIB_NOPRINT
+    fputs("PgrGetRaw() requires kfPgenGlobalMultiallelicDosagePresent to load multiallelic dosages\n", stderr);
+#endif
+    return kPglRetNotYetSupported;
+  }
   if (multiallelic_hc_present) {
-    const uintptr_t* allele_idx_offsets = pgrp->fi.allele_idx_offsets;
-    allele_ct = allele_idx_offsets? (allele_idx_offsets[vidx + 1] - allele_idx_offsets[vidx]) : 2;
     if (allele_ct == 2) {
       if (save_hphase || save_dosage) {
         return kPglRetInconsistentInput;
@@ -10096,7 +11035,9 @@ PglErr PgrGetRaw(uint32_t vidx, PgenGlobalFlags read_gflags, PgenReader* pgr_ptr
     dphase_present = &(loadbuf_iter[dosage_main_aligned_wordct]);
     dphase_delta = DowncastWToI16(&(dphase_present[raw_sample_ctaw]));
   }
-  reterr = ParseDosage16(fread_ptr, fread_end, nullptr, raw_sample_ct, vidx, allele_ct, pgrp, nullptr, dphase_present, dphase_delta, nullptr, dosage_present, dosage_main);
+  const unsigned char* multidosage_start = nullptr;
+  const unsigned char* multidphase_start = nullptr;
+  reterr = ParseDosage16(fread_ptr, fread_end, nullptr, raw_sample_ct, vidx, allele_ct, pgrp, nullptr, dphase_present, dphase_delta, nullptr, dosage_present, dosage_main, save_multidosage? (&multidosage_start) : nullptr, save_multidosage? (&multidphase_start) : nullptr);
   if (unlikely(reterr)) {
     return reterr;
   }
@@ -10109,6 +11050,21 @@ PglErr PgrGetRaw(uint32_t vidx, PgenGlobalFlags read_gflags, PgenReader* pgr_ptr
     loadbuf_iter = &(loadbuf_iter[raw_sample_ctaw]);
     memmove(loadbuf_iter, dphase_delta, dphase_ct * sizeof(int16_t));
     loadbuf_iter = &(loadbuf_iter[kWordsPerVec * DivUp(dphase_ct, (kBytesPerVec / sizeof(int16_t)))]);
+  }
+  if (save_multidosage) {
+    // dosage_main is already packed; dphase_present was moved to just after
+    // it.
+    reterr = ExportRareAltRaw(fread_end, multidosage_start, raw_sample_ct, allele_ct, dosage_present, dosage_main, &loadbuf_iter);
+    if (unlikely(reterr)) {
+      return reterr;
+    }
+    if (save_dphase) {
+      uintptr_t* packed_dphase_present = &(dosage_present[raw_sample_ctaw + kWordsPerVec * DivUp(dosage_ct, (kBytesPerVec / sizeof(int16_t)))]);
+      reterr = ExportRareAltRaw(fread_end, multidphase_start, raw_sample_ct, allele_ct, packed_dphase_present, nullptr, &loadbuf_iter);
+      if (unlikely(reterr)) {
+        return reterr;
+      }
+    }
   }
   *loadbuf_iter_ptr = loadbuf_iter;
   return kPglRetSuccess;
@@ -10243,6 +11199,9 @@ PglErr PgrGetMissingnessD(const uintptr_t* __restrict sample_include, PgrSampleS
     // unconditional dosage.  spot-check the appropriate entries for equality
     // to 65535.
     const unsigned char* dosage_main_read = fread_ptr;
+    if (unlikely(PtrCheck(fread_end, fread_ptr, raw_sample_ct * sizeof(int16_t)))) {
+      return kPglRetMalformedInput;
+    }
     // bugfix (18 Feb 2019): sample_include is permitted to be nullptr here
     if (!subsetting_required) {
       // probable todo: faster iteration over set bits
@@ -10289,6 +11248,9 @@ PglErr PgrGetMissingnessD(const uintptr_t* __restrict sample_include, PgrSampleS
     // dosage bitarray
     dosage_present[raw_sample_ctl - 1] = 0;
     const uint32_t raw_sample_ctb = DivUp(raw_sample_ct, CHAR_BIT);
+    if (unlikely(PtrCheck(fread_end, fread_ptr, raw_sample_ctb))) {
+      return kPglRetMalformedInput;
+    }
     memcpy(dosage_present, fread_ptr, raw_sample_ctb);
   }
   if (subsetting_required) {
@@ -10573,10 +11535,6 @@ BoolErr ValidateGeno(const unsigned char* fread_end, uint32_t vidx, PgenReaderMa
         return 1;
       }
     } else {
-      if (is_ldbase) {
-        snprintf(errstr_buf, kPglErrstrBufBlen, "Error: Invalid LD back-reference from variant #%u to all-hom-ref variant #%u.\n", vidx + 1, vidx);
-        return 1;
-      }
       ZeroWArr(NypCtToWordCt(sample_ct), genovec);
     }
   }
@@ -10586,8 +11544,10 @@ BoolErr ValidateGeno(const unsigned char* fread_end, uint32_t vidx, PgenReaderMa
   return 0;
 }
 
-BoolErr ValidateAndCountDeltalist(const unsigned char* fread_end, uint32_t sample_ct, const unsigned char** fread_pp, uint32_t* __restrict deltalist, uint32_t* deltalist_len_ptr) {
-  // pass deltalist == nullptr when actual bit positions aren't needed
+BoolErr ValidateAndCountDeltalist(const unsigned char* fread_end, uint32_t sample_ct, const unsigned char** fread_pp, uint32_t* __restrict deltalist, uintptr_t* __restrict deltalist_include, uint32_t* deltalist_len_ptr) {
+  // pass deltalist == nullptr when actual bit positions aren't needed.
+  // deltalist_include, if non-null, must be zero-initialized; a bit is set for
+  // each sample in the list.
   const unsigned char* group_info_iter;
   if (unlikely(ValidateDifflistHeader(fread_end, sample_ct, fread_pp, nullptr, &group_info_iter, deltalist_len_ptr))) {
     return 1;
@@ -10630,6 +11590,9 @@ BoolErr ValidateAndCountDeltalist(const unsigned char* fread_end, uint32_t sampl
       if (deltalist_iter) {
         *deltalist_iter++ = sample_idx;
       }
+      if (deltalist_include) {
+        SetBit(sample_idx, deltalist_include);
+      }
       if (deltalist_idx_lowbits == group_len_m1) {
         break;
       }
@@ -10648,6 +11611,10 @@ BoolErr ValidateMultiallelicHc(const unsigned char* fread_end, const uintptr_t* 
     return 1;
   }
   const uint32_t sample_ct = pgrp->fi.raw_sample_ct;
+  if (unlikely(*fread_pp == fread_end)) {
+    snprintf(errstr_buf, kPglErrstrBufBlen, "Error: Multiallelic hardcall track for (0-based) variant #%u is missing its mode byte.\n", vidx);
+    return 1;
+  }
   const uint32_t aux1_first_byte = **fread_pp;
   *fread_pp += 1;
   if (unlikely(aux1_first_byte &&
@@ -10693,7 +11660,7 @@ BoolErr ValidateMultiallelicHc(const unsigned char* fread_end, const uintptr_t* 
         }
       }
     } else {
-      if (unlikely(ValidateAndCountDeltalist(fread_end, sample_ct, fread_pp, deltalist_workspace, &rare01_ct) || (!rare01_ct))) {
+      if (unlikely(ValidateAndCountDeltalist(fread_end, sample_ct, fread_pp, deltalist_workspace, nullptr, &rare01_ct) || (!rare01_ct))) {
         snprintf(errstr_buf, kPglErrstrBufBlen, "Error: Invalid multiallelic het-ref hardcall deltalist-subset for (0-based) variant #%u.\n", vidx);
         return 1;
       }
@@ -10834,7 +11801,7 @@ BoolErr ValidateMultiallelicHc(const unsigned char* fread_end, const uintptr_t* 
         }
       }
     } else {
-      if (unlikely(ValidateAndCountDeltalist(fread_end, sample_ct, fread_pp, deltalist_workspace, &rare10_ct) || (!rare10_ct))) {
+      if (unlikely(ValidateAndCountDeltalist(fread_end, sample_ct, fread_pp, deltalist_workspace, nullptr, &rare10_ct) || (!rare10_ct))) {
         snprintf(errstr_buf, kPglErrstrBufBlen, "Error: Invalid multiallelic altxy hardcall deltalist-subset for (0-based) variant #%u.\n", vidx);
         return 1;
       }
@@ -10989,9 +11956,254 @@ BoolErr ValidateHphase(const unsigned char* fread_end, uint32_t vidx, uint32_t h
   return 0;
 }
 
-PglErr ValidateDosage16(const unsigned char* fread_end, uint32_t vidx, PgenReaderMain* pgrp, const unsigned char** fread_pp, char* errstr_buf) {
-  // similar to ParseDosage16().  doesn't support multiallelic data yet.
-  const uint32_t vrtype = pgrp->fi.vrtypes[vidx];
+// Dosages must be consistent with hardcalls: either the hardcall is missing,
+// or it is within 0.5 of the (total ALT) dosage.  Phase is not compared.
+// hardcall is a main-track genotype category (3 = missing), and dosage_val is
+// in [0, 32768].
+static inline BoolErr DosageHardcallInconsistent(uint32_t hardcall, uint32_t dosage_val) {
+  if (hardcall == 3) {
+    return 0;
+  }
+  // dosage_val 16384 = 1 ALT allele, so 0.5 = 8192.
+  const int32_t diff = S_CAST(int32_t, hardcall * 16384) - S_CAST(int32_t, dosage_val);
+  return (diff > 8192) || (diff < -8192);
+}
+
+static void FillDosageInconsistentErrstr(uint32_t sample_idx, uint32_t vidx, char* errstr_buf) {
+  snprintf(errstr_buf, kPglErrstrBufBlen, "Error: Dosage for (0-based) sample #%u in (0-based) variant #%u is more than 0.5 away from its (non-missing) hardcall.\n", sample_idx, vidx);
+}
+
+// Multiallelic hardcall information for ValidateDosage16(), when
+// allele_ct > 2.
+typedef struct ValidateMhcStruct {
+  // patch_01_set/patch_10_set may be nullptr when the corresponding count is
+  // zero.
+  const uintptr_t* patch_01_set;
+  const AlleleCode* patch_01_vals;
+  const uintptr_t* patch_10_set;
+  const AlleleCode* patch_10_vals;
+  // Samples with a phased heterozygous hardcall; nullptr if there are none.
+  const uintptr_t* phased_hets;
+  uint32_t patch_01_ct;
+  uint32_t patch_10_ct;
+} ValidateMhc;
+
+static void FillMultidosageErrstr(uint32_t vidx, const char* reason, char* errstr_buf) {
+  snprintf(errstr_buf, kPglErrstrBufBlen, "Error: Invalid multiallelic dosage track for (0-based) variant #%u (%s).\n", vidx, reason);
+}
+
+static inline uint32_t AbsDiffI32(int32_t a, int32_t b) {
+  return (a > b)? (a - b) : (b - a);
+}
+
+// Validates tracks #5-6, starting at *fread_pp, and checks allele-aware
+// hardcall consistency for every non-missing dosage:
+//   sum_i |16384 * h_i - u_i| <= 16384
+// over ref and all alts, where h_i is allele i's hardcall copy count and u_i
+// is its dosage.  dosage_present is nullptr for unconditional dosage.
+static PglErr ValidateMultiallelicDosages(const unsigned char* fread_end, uint32_t vidx, uint32_t allele_ct, const uintptr_t* __restrict genovec, const ValidateMhc* mhcp, const uintptr_t* __restrict dosage_present, const unsigned char* dosage_main, uint32_t dosage_ct, uint32_t sample_ct, const unsigned char** fread_pp, char* errstr_buf) {
+  RareAltPeeker rp;
+  if (unlikely(RareAltPeekerInit(fread_end, sample_ct, allele_ct, fread_pp, &rp))) {
+    FillMultidosageErrstr(vidx, "malformed rare-alt dosage list", errstr_buf);
+    return kPglRetMalformedInput;
+  }
+  BitRanker patch_01_ranker;
+  BitRanker patch_10_ranker;
+  BitRankerInit(mhcp->patch_01_set, &patch_01_ranker);
+  BitRankerInit(mhcp->patch_10_set, &patch_10_ranker);
+  uint32_t codes[256];
+  uint32_t vals[256];
+  DosageEntryIter di;
+  DosageEntryIterInit(dosage_present, dosage_main, dosage_ct, &di);
+  uint32_t sample_idx;
+  uint32_t dosage_idx;
+  uint32_t dosage_val;
+  while (DosageEntryIterNext(&di, &sample_idx, &dosage_idx, &dosage_val)) {
+    if (unlikely(rp.next_sample_idx < sample_idx)) {
+      // Also catches entries for missing unconditional dosages.
+      snprintf(errstr_buf, kPglErrstrBufBlen, "Error: Rare-alt dosage for (0-based) sample #%u in (0-based) variant #%u, which has no (non-missing) dosage.\n", rp.next_sample_idx, vidx);
+      return kPglRetMalformedInput;
+    }
+    uint32_t entry_ct;
+    if (unlikely(RareAltPeekerCollect(sample_idx, &rp, codes, vals, &entry_ct))) {
+      FillMultidosageErrstr(vidx, "malformed rare-alt dosage list", errstr_buf);
+      return kPglRetMalformedInput;
+    }
+    // dosage_val <= 32768 was already checked.
+    uint32_t rare_sum = 0;
+    for (uint32_t entry_idx = 0; entry_idx != entry_ct; ++entry_idx) {
+      const uint32_t cur_val = vals[entry_idx];
+      rare_sum += cur_val;
+      if (unlikely((!cur_val) || (cur_val > 32768))) {
+        FillMultidosageErrstr(vidx, "rare-alt dosage is zero or greater than 2", errstr_buf);
+        return kPglRetMalformedInput;
+      }
+    }
+    if (unlikely(rare_sum > dosage_val)) {
+      snprintf(errstr_buf, kPglErrstrBufBlen, "Error: Rare-alt dosages for (0-based) sample #%u in (0-based) variant #%u sum to more than its total alt dosage.\n", sample_idx, vidx);
+      return kPglRetMalformedInput;
+    }
+    const uint32_t geno = GetNyparrEntry(genovec, sample_idx);
+    if (geno == 3) {
+      continue;
+    }
+    uint32_t ac0 = 0;
+    uint32_t ac1 = 1;
+    if (geno == 0) {
+      ac1 = 0;
+    } else if (geno == 1) {
+      if (mhcp->patch_01_ct && IsSet(mhcp->patch_01_set, sample_idx)) {
+        ac1 = mhcp->patch_01_vals[BitRankerGet(sample_idx, &patch_01_ranker)];
+      }
+    } else {
+      ac0 = 1;
+      if (mhcp->patch_10_ct && IsSet(mhcp->patch_10_set, sample_idx)) {
+        const uint32_t rank = BitRankerGet(sample_idx, &patch_10_ranker);
+        ac0 = mhcp->patch_10_vals[2 * rank];
+        ac1 = mhcp->patch_10_vals[2 * rank + 1];
+      }
+    }
+    // ref and alt1 terms
+    uint32_t tot = AbsDiffI32(16384 * ((ac0 == 0) + (ac1 == 0)), 32768 - dosage_val);
+    tot += AbsDiffI32(16384 * ((ac0 == 1) + (ac1 == 1)), dosage_val - rare_sum);
+    // rare alts with nonzero dosage
+    uint32_t ac0_seen = (ac0 < 2);
+    uint32_t ac1_seen = (ac1 < 2);
+    for (uint32_t entry_idx = 0; entry_idx != entry_ct; ++entry_idx) {
+      const uint32_t cur_code = codes[entry_idx];
+      tot += AbsDiffI32(16384 * ((ac0 == cur_code) + (ac1 == cur_code)), vals[entry_idx]);
+      ac0_seen |= (ac0 == cur_code);
+      ac1_seen |= (ac1 == cur_code);
+    }
+    // rare alts in the hardcall with zero dosage
+    tot += 16384 * ((!ac0_seen) + (!ac1_seen));
+    if (unlikely(tot > 16384)) {
+      snprintf(errstr_buf, kPglErrstrBufBlen, "Error: Dosages for (0-based) sample #%u in (0-based) variant #%u are inconsistent with its (non-missing) hardcall.\n", sample_idx, vidx);
+      return kPglRetMalformedInput;
+    }
+  }
+  if (unlikely(rp.next_sample_idx != UINT32_MAX)) {
+    snprintf(errstr_buf, kPglErrstrBufBlen, "Error: Rare-alt dosage for (0-based) sample #%u in (0-based) variant #%u, which has no (non-missing) dosage.\n", rp.next_sample_idx, vidx);
+    return kPglRetMalformedInput;
+  }
+  return kPglRetSuccess;
+}
+
+// Validates tracks #9-10 (when dphase_mode != 0), starting at *fread_pp, and
+// the multiallelic implicit-dosage-phase ban.
+// dphase_mode: 0 = no track #8, 1 = track #7 bitarray (file_dphase_present,
+// over dosage entries), 2 = unconditional.
+// tracks56_start must point to the (already validated) track #5.
+static PglErr ValidateMultiallelicDphases(const unsigned char* fread_end, uint32_t vidx, uint32_t allele_ct, const uintptr_t* __restrict phased_hets, const uintptr_t* __restrict dosage_present, const unsigned char* dosage_main, uint32_t dosage_ct, uint32_t dphase_mode, const unsigned char* file_dphase_present, const unsigned char* dphase_deltas, const unsigned char* tracks56_start, uint32_t sample_ct, const unsigned char** fread_pp, char* errstr_buf) {
+  RareAltPeeker dosage_rp;
+  RareAltPeeker dphase_rp;
+  if (dphase_mode) {
+    if (unlikely(RareAltPeekerInit(fread_end, sample_ct, allele_ct, &tracks56_start, &dosage_rp))) {
+      // shouldn't happen, since this was validated
+      FillMultidosageErrstr(vidx, "malformed rare-alt dosage list", errstr_buf);
+      return kPglRetMalformedInput;
+    }
+    if (unlikely(RareAltPeekerInit(fread_end, sample_ct, allele_ct, fread_pp, &dphase_rp))) {
+      FillMultidosageErrstr(vidx, "malformed rare-alt dosage-phase list", errstr_buf);
+      return kPglRetMalformedInput;
+    }
+  }
+  uint32_t dosage_codes[256];
+  uint32_t dosage_vals[256];
+  uint32_t dphase_codes[256];
+  uint32_t dphase_vals[256];
+  DosageEntryIter di;
+  DosageEntryIterInit(dosage_present, dosage_main, dosage_ct, &di);
+  uint32_t dphase_idx = 0;
+  uint32_t sample_idx;
+  uint32_t dosage_idx;
+  uint32_t dosage_val;
+  while (DosageEntryIterNext(&di, &sample_idx, &dosage_idx, &dosage_val)) {
+    uint32_t has_dphase = 0;
+    int32_t dphase_delta = 0;
+    if (dphase_mode == 2) {
+      has_dphase = 1;
+      dphase_delta = S_CAST(int16_t, CopyFromUnalignedOffsetU16ZX(dphase_deltas, sample_idx));
+    } else if (dphase_mode == 1) {
+      has_dphase = (file_dphase_present[dosage_idx / CHAR_BIT] >> (dosage_idx % CHAR_BIT)) & 1;
+      if (has_dphase) {
+        dphase_delta = S_CAST(int16_t, CopyFromUnalignedOffsetU16ZX(dphase_deltas, dphase_idx));
+        ++dphase_idx;
+      }
+    }
+    if (unlikely((!has_dphase) && phased_hets && IsSet(phased_hets, sample_idx))) {
+      snprintf(errstr_buf, kPglErrstrBufBlen, "Error: (0-based) sample #%u in (0-based) variant #%u has a dosage and a phased heterozygous hardcall, but no explicit dosage-phase value (required when there are more than two alleles).\n", sample_idx, vidx);
+      return kPglRetMalformedInput;
+    }
+    if (!dphase_mode) {
+      continue;
+    }
+    if (unlikely(dphase_rp.next_sample_idx < sample_idx)) {
+      snprintf(errstr_buf, kPglErrstrBufBlen, "Error: Rare-alt dosage-phase value for (0-based) sample #%u in (0-based) variant #%u, which has no (non-missing) explicit dosage-phase value.\n", dphase_rp.next_sample_idx, vidx);
+      return kPglRetMalformedInput;
+    }
+    uint32_t dosage_entry_ct;
+    uint32_t dphase_entry_ct;
+    // dosage_rp entries for samples with missing unconditional dosages were
+    // already rejected.
+    if (unlikely(RareAltPeekerCollect(sample_idx, &dosage_rp, dosage_codes, dosage_vals, &dosage_entry_ct) ||
+                 RareAltPeekerCollect(sample_idx, &dphase_rp, dphase_codes, dphase_vals, &dphase_entry_ct))) {
+      FillMultidosageErrstr(vidx, "malformed rare-alt dosage-phase list", errstr_buf);
+      return kPglRetMalformedInput;
+    }
+    if (!has_dphase) {
+      if (unlikely(dphase_entry_ct)) {
+        snprintf(errstr_buf, kPglErrstrBufBlen, "Error: Rare-alt dosage-phase value for (0-based) sample #%u in (0-based) variant #%u, which has no (non-missing) explicit dosage-phase value.\n", sample_idx, vidx);
+        return kPglRetMalformedInput;
+      }
+      continue;
+    }
+    // Each haplotype's share of each allele must be nonnegative.  Track #8
+    // values were already checked against track #4.
+    int32_t rare_plus = 0;
+    int32_t rare_minus = 0;
+    uint32_t dosage_entry_idx = 0;
+    for (uint32_t dphase_entry_idx = 0; dphase_entry_idx != dphase_entry_ct; ++dphase_entry_idx) {
+      const uint32_t cur_code = dphase_codes[dphase_entry_idx];
+      while ((dosage_entry_idx != dosage_entry_ct) && (dosage_codes[dosage_entry_idx] < cur_code)) {
+        ++dosage_entry_idx;
+      }
+      if (unlikely((dosage_entry_idx == dosage_entry_ct) || (dosage_codes[dosage_entry_idx] != cur_code))) {
+        snprintf(errstr_buf, kPglErrstrBufBlen, "Error: Rare-alt dosage-phase value for (0-based) sample #%u in (0-based) variant #%u has no corresponding rare-alt dosage.\n", sample_idx, vidx);
+        return kPglRetMalformedInput;
+      }
+      const int32_t cur_delta = S_CAST(int16_t, dphase_vals[dphase_entry_idx]);
+      const int32_t cur_dosage = dosage_vals[dosage_entry_idx];
+      if (unlikely((!cur_delta) || (cur_delta > cur_dosage) || (cur_delta < -cur_dosage))) {
+        FillMultidosageErrstr(vidx, "rare-alt dosage-phase value is zero or inconsistent with its dosage", errstr_buf);
+        return kPglRetMalformedInput;
+      }
+      rare_plus += cur_delta;
+      rare_minus -= cur_delta;
+    }
+    for (uint32_t entry_idx = 0; entry_idx != dosage_entry_ct; ++entry_idx) {
+      rare_plus += dosage_vals[entry_idx];
+      rare_minus += dosage_vals[entry_idx];
+    }
+    const int32_t main_dosage = dosage_val;
+    if (unlikely((rare_plus > main_dosage + dphase_delta) || (rare_minus > main_dosage - dphase_delta))) {
+      snprintf(errstr_buf, kPglErrstrBufBlen, "Error: Phased rare-alt dosages for (0-based) sample #%u in (0-based) variant #%u leave a negative alt1 dosage on one haplotype.\n", sample_idx, vidx);
+      return kPglRetMalformedInput;
+    }
+  }
+  if (unlikely(dphase_mode && (dphase_rp.next_sample_idx != UINT32_MAX))) {
+    snprintf(errstr_buf, kPglErrstrBufBlen, "Error: Rare-alt dosage-phase value for (0-based) sample #%u in (0-based) variant #%u, which has no (non-missing) explicit dosage-phase value.\n", dphase_rp.next_sample_idx, vidx);
+    return kPglRetMalformedInput;
+  }
+  return kPglRetSuccess;
+}
+
+// Checks the dosage tracks (#3-10).  genovec must contain the main-track
+// genotype categories, with trailing bits zeroed.  When allele_ct > 2, mhcp
+// must describe the multiallelic hardcalls and phased hets.  Similar to
+// ParseDosage16().
+// May use pgrp->workspace_dosage_present.
+PglErr ValidateDosage16(const unsigned char* fread_end, uint32_t vidx, uint32_t vrtype, uint32_t allele_ct, const uintptr_t* __restrict genovec, const ValidateMhc* mhcp, PgenReaderMain* pgrp, const unsigned char** fread_pp, char* errstr_buf) {
   const uint32_t sample_ct = pgrp->fi.raw_sample_ct;
   if ((vrtype & 0x60) == 0x40) {
     // unconditional dosage.  handle separately from other two cases since
@@ -11001,18 +12213,36 @@ PglErr ValidateDosage16(const unsigned char* fread_end, uint32_t vidx, PgenReade
       snprintf(errstr_buf, kPglErrstrBufBlen, "Error: Invalid unconditional dosage track for (0-based) variant #%u.\n", vidx);
       return kPglRetMalformedInput;
     }
-    // todo: verify genotype and dosage are consistent
     for (uint32_t sample_idx = 0; sample_idx != sample_ct; ++sample_idx) {
-      uint16_t cur_dosage_val_p1;
-      CopyFromUnalignedOffsetU16(&cur_dosage_val_p1, dosage_main_read, sample_idx);
-      cur_dosage_val_p1 += 1;  // intentional overflow on 65535
-      if (unlikely(cur_dosage_val_p1 > 32769)) {
+      uint16_t dosage_val;
+      CopyFromUnalignedOffsetU16(&dosage_val, dosage_main_read, sample_idx);
+      const uint32_t hardcall = GetNyparrEntry(genovec, sample_idx);
+      if (dosage_val == 65535) {
+        if (unlikely(hardcall != 3)) {
+          snprintf(errstr_buf, kPglErrstrBufBlen, "Error: Dosage for (0-based) sample #%u in (0-based) variant #%u is missing, but its hardcall is not.\n", sample_idx, vidx);
+          return kPglRetMalformedInput;
+        }
+        continue;
+      }
+      if (unlikely(dosage_val > 32768)) {
         snprintf(errstr_buf, kPglErrstrBufBlen, "Error: Invalid unconditional dosage track for (0-based) variant #%u (dosage is greater than 2).\n", vidx);
         return kPglRetMalformedInput;
       }
+      if (unlikely(DosageHardcallInconsistent(hardcall, dosage_val))) {
+        FillDosageInconsistentErrstr(sample_idx, vidx, errstr_buf);
+        return kPglRetMalformedInput;
+      }
     }
+    const unsigned char* tracks56_start = *fread_pp;
+    if (allele_ct > 2) {
+      PglErr reterr = ValidateMultiallelicDosages(fread_end, vidx, allele_ct, genovec, mhcp, nullptr, dosage_main_read, sample_ct, sample_ct, fread_pp, errstr_buf);
+      if (unlikely(reterr)) {
+        return reterr;
+      }
+    }
+    const unsigned char* dphase_delta_read = nullptr;
     if (vrtype & 0x80) {
-      const unsigned char* dphase_delta_read = *fread_pp;
+      dphase_delta_read = *fread_pp;
       if (PtrAddCk(fread_end, sample_ct * sizeof(int16_t), fread_pp)) {
         snprintf(errstr_buf, kPglErrstrBufBlen, "Error: Invalid unconditional phased-dosages for (0-based) variant #%u.\n", vidx);
         return kPglRetMalformedInput;
@@ -11025,20 +12255,32 @@ PglErr ValidateDosage16(const unsigned char* fread_end, uint32_t vidx, PgenReade
         const uint16_t dpiece0_x2 = dosage_val + dphase_delta_val;
         const uint16_t dpiece1_x2 = dosage_val - dphase_delta_val;
         // Update (11 May 2018): parity condition removed.
-        if ((dpiece0_x2 > 32768) || (dpiece1_x2 > 32768)) {
-          if (unlikely((dphase_delta_val != -32768) || (dosage_val != 65535))) {
+        if (dosage_val == 65535) {
+          // missing dosage; dpiece{0,1}_x2 wrap around, so check delta first
+          if (unlikely(dphase_delta_val != -32768)) {
             snprintf(errstr_buf, kPglErrstrBufBlen, "Error: Invalid unconditional phased-dosages for (0-based) variant #%u.\n", vidx);
             return kPglRetMalformedInput;
           }
+        } else if (unlikely((dphase_delta_val == -32768) || (dpiece0_x2 > 32768) || (dpiece1_x2 > 32768))) {
+          // -32768 must be special-cased: with dosage_val 0 or 32768, both
+          // dpieces wrap around to values <= 32768.
+          snprintf(errstr_buf, kPglErrstrBufBlen, "Error: Invalid unconditional phased-dosages for (0-based) variant #%u.\n", vidx);
+          return kPglRetMalformedInput;
         }
       }
     }
+    if (allele_ct > 2) {
+      return ValidateMultiallelicDphases(fread_end, vidx, allele_ct, mhcp->phased_hets, nullptr, dosage_main_read, sample_ct, (vrtype & 0x80)? 2 : 0, nullptr, dphase_delta_read, tracks56_start, sample_ct, fread_pp, errstr_buf);
+    }
     return kPglRetSuccess;
   }
+  const uint32_t sample_ctl = BitCtToWordCt(sample_ct);
+  uintptr_t* dosage_present = pgrp->workspace_dosage_present;
+  ZeroWArr(sample_ctl, dosage_present);
   uint32_t dosage_ct;
   if ((vrtype & 0x60) == 0x20) {
     // dosage list
-    if (unlikely(ValidateAndCountDeltalist(fread_end, sample_ct, fread_pp, nullptr, &dosage_ct))) {
+    if (unlikely(ValidateAndCountDeltalist(fread_end, sample_ct, fread_pp, nullptr, dosage_present, &dosage_ct))) {
       snprintf(errstr_buf, kPglErrstrBufBlen, "Error: Invalid dosage list for (0-based) variant #%u.\n", vidx);
       return kPglRetMalformedInput;
     }
@@ -11048,6 +12290,7 @@ PglErr ValidateDosage16(const unsigned char* fread_end, uint32_t vidx, PgenReade
       snprintf(errstr_buf, kPglErrstrBufBlen, "Error: Invalid dosage subset for (0-based) variant #%u.\n", vidx);
       return kPglRetMalformedInput;
     }
+    memcpy(dosage_present, *fread_pp, sample_ctb);
     dosage_ct = PopcountBytes(*fread_pp, sample_ctb);
     *fread_pp += sample_ctb;
     const uint32_t sample_ct_mod8 = sample_ct % 8;
@@ -11063,16 +12306,37 @@ PglErr ValidateDosage16(const unsigned char* fread_end, uint32_t vidx, PgenReade
     snprintf(errstr_buf, kPglErrstrBufBlen, "Error: Invalid dosage track for (0-based) variant #%u.\n", vidx);
     return kPglRetMalformedInput;
   }
+  uintptr_t sample_idx_base = 0;
+  uintptr_t cur_bits = dosage_present[0];
   for (uint32_t dosage_idx = 0; dosage_idx != dosage_ct; ++dosage_idx) {
-    uint16_t cur_dosage_u16;
-    CopyFromUnalignedOffsetU16(&cur_dosage_u16, dosage_main_read, dosage_idx);
-    if (unlikely(cur_dosage_u16 > 32768)) {
+    const uint32_t sample_idx = BitIter1(dosage_present, &sample_idx_base, &cur_bits);
+    uint16_t dosage_val;
+    CopyFromUnalignedOffsetU16(&dosage_val, dosage_main_read, dosage_idx);
+    if (unlikely(dosage_val > 32768)) {
       snprintf(errstr_buf, kPglErrstrBufBlen, "Error: Invalid dosage track for (0-based) variant #%u (dosage is greater than 2).\n", vidx);
       return kPglRetMalformedInput;
     }
+    if (unlikely(DosageHardcallInconsistent(GetNyparrEntry(genovec, sample_idx), dosage_val))) {
+      FillDosageInconsistentErrstr(sample_idx, vidx, errstr_buf);
+      return kPglRetMalformedInput;
+    }
   }
+  const unsigned char* tracks56_start = *fread_pp;
+  if (allele_ct > 2) {
+    PglErr reterr = ValidateMultiallelicDosages(fread_end, vidx, allele_ct, genovec, mhcp, dosage_present, dosage_main_read, dosage_ct, sample_ct, fread_pp, errstr_buf);
+    if (unlikely(reterr)) {
+      return reterr;
+    }
+  }
+  const unsigned char* file_dphase_present = nullptr;
+  const unsigned char* dphase_deltas = nullptr;
   if (vrtype & 0x80) {
-    const unsigned char* file_dphase_present = *fread_pp;
+    if (unlikely(!dosage_ct)) {
+      // can't have any phased entries
+      snprintf(errstr_buf, kPglErrstrBufBlen, "Error: Invalid phased-dosage track for (0-based) variant #%u.\n", vidx);
+      return kPglRetMalformedInput;
+    }
+    file_dphase_present = *fread_pp;
     const uint32_t dphase_present_byte_ct = DivUp(dosage_ct, CHAR_BIT);
     if (PtrAddCk(fread_end, dphase_present_byte_ct, fread_pp)) {
       snprintf(errstr_buf, kPglErrstrBufBlen, "Error: Invalid phased-dosage track for (0-based) variant #%u.\n", vidx);
@@ -11084,6 +12348,7 @@ PglErr ValidateDosage16(const unsigned char* fread_end, uint32_t vidx, PgenReade
       return kPglRetMalformedInput;
     }
     const unsigned char* dosage_main_read_biter = dosage_main_read;
+    dphase_deltas = *fread_pp;
     const unsigned char* dphase_delta_read_biter = *fread_pp;
     const uint32_t dphase_widx_last = (dphase_present_byte_ct - 1) / kBytesPerWord;
     uint32_t loop_end = kBitsPerWord;
@@ -11106,10 +12371,15 @@ PglErr ValidateDosage16(const unsigned char* fread_end, uint32_t vidx, PgenReade
         uint16_t dosage_val;
         CopyFromUnalignedU16(&dosage_val, dosage_main_read_biter);
         int16_t dphase_delta_val;
+        if (unlikely(PtrCheck(fread_end, dphase_delta_read_biter, sizeof(int16_t)))) {
+          snprintf(errstr_buf, kPglErrstrBufBlen, "Error: Invalid phased-dosage track for (0-based) variant #%u.\n", vidx);
+          return kPglRetMalformedInput;
+        }
         CopyFromUnalignedIncrI16(&dphase_delta_val, &dphase_delta_read_biter);
         const uint16_t dpiece0_x2 = dosage_val + dphase_delta_val;
         const uint16_t dpiece1_x2 = dosage_val - dphase_delta_val;
-        if (unlikely((dpiece0_x2 > 32768) || (dpiece1_x2 > 32768))) {
+        // -32768 must be special-cased; see the unconditional-dosage case.
+        if (unlikely((dphase_delta_val == -32768) || (dpiece0_x2 > 32768) || (dpiece1_x2 > 32768))) {
           snprintf(errstr_buf, kPglErrstrBufBlen, "Error: Invalid phased-dosage track for (0-based) variant #%u.\n", vidx);
           return kPglRetMalformedInput;
         }
@@ -11125,24 +12395,339 @@ PglErr ValidateDosage16(const unsigned char* fread_end, uint32_t vidx, PgenReade
       return kPglRetMalformedInput;
     }
   }
+  if (allele_ct > 2) {
+    return ValidateMultiallelicDphases(fread_end, vidx, allele_ct, mhcp->phased_hets, dosage_present, dosage_main_read, dosage_ct, file_dphase_present? 1 : 0, file_dphase_present, dphase_deltas, tracks56_start, sample_ct, fread_pp, errstr_buf);
+  }
+  return kPglRetSuccess;
+}
+
+// Header extension type indexes (bit positions in the header-extension flag
+// varint) defined by the spec.
+CONSTI32(kPgenHeaderExtWriterId, 1);
+CONSTI32(kPgenHeaderExtPadding, 2);
+
+static void FillExpectedActualErrstr(const char* prefix, uint64_t expected, uint64_t actual, char* errstr_buf) {
+  char* write_iter = strcpya(errstr_buf, prefix);
+  write_iter = strcpya_k(write_iter, " (expected ");
+  write_iter = i64toa(expected, write_iter);
+  write_iter = strcpya_k(write_iter, ", actual ");
+  write_iter = i64toa(actual, write_iter);
+  strcpy_k(write_iter, ").\n");
+}
+
+// Flag bits past 255 are not permitted.
+static uint32_t ExtSetHasBitsPast255(const uintptr_t* ext_bitarr, uint32_t word_ct) {
+  return (word_ct > 256 / kBitsPerWord) && ext_bitarr[256 / kBitsPerWord];
+}
+
+typedef struct Utf8CheckerStruct {
+  uint32_t need;  // continuation bytes still expected
+  uint32_t lo;  // allowed range of the next continuation byte
+  uint32_t hi;
+} Utf8Checker;
+
+// Returns 1 on an invalid byte (overlong encodings, surrogates, and code
+// points past U+10FFFF are invalid).  Call with a fresh (zeroed) checker; the
+// input is valid iff no call fails and need == 0 at the end.
+static BoolErr Utf8CheckerUpdate(const unsigned char* buf, uintptr_t len, Utf8Checker* ucp) {
+  uint32_t need = ucp->need;
+  uint32_t lo = ucp->lo;
+  uint32_t hi = ucp->hi;
+  for (uintptr_t ulii = 0; ulii != len; ++ulii) {
+    const uint32_t cc = buf[ulii];
+    if (need) {
+      if ((cc < lo) || (cc > hi)) {
+        return 1;
+      }
+      --need;
+      lo = 0x80;
+      hi = 0xbf;
+      continue;
+    }
+    if (cc < 0x80) {
+      continue;
+    }
+    lo = 0x80;
+    hi = 0xbf;
+    if ((cc >= 0xc2) && (cc <= 0xdf)) {
+      need = 1;
+    } else if ((cc >= 0xe0) && (cc <= 0xef)) {
+      need = 2;
+      if (cc == 0xe0) {
+        lo = 0xa0;
+      } else if (cc == 0xed) {
+        hi = 0x9f;
+      }
+    } else if ((cc >= 0xf0) && (cc <= 0xf4)) {
+      need = 3;
+      if (cc == 0xf0) {
+        lo = 0x90;
+      } else if (cc == 0xf4) {
+        hi = 0x8f;
+      }
+    } else {
+      return 1;
+    }
+  }
+  ucp->need = need;
+  ucp->lo = lo;
+  ucp->hi = hi;
+  return 0;
+}
+
+// Validates the contents of a header extension body of known type, starting
+// at the current position of ff; or skips it if the type has no defined
+// constraints.  Caller must already have verified that byte_ct bytes remain.
+static PglErr ValidateHeaderExtBody(FILE* ff, uint32_t is_pgi, uint32_t type_idx, uint64_t byte_ct, char* errstr_buf) {
+  if ((type_idx != kPgenHeaderExtWriterId) && (type_idx != kPgenHeaderExtPadding)) {
+    if (unlikely(fseeko(ff, byte_ct, SEEK_CUR))) {
+      FillPgenHeaderReadErrstrFromNzErrno(is_pgi, errstr_buf);
+      return kPglRetReadFail;
+    }
+    return kPglRetSuccess;
+  }
+  unsigned char buf[4096];
+  Utf8Checker uc;
+  uc.need = 0;
+  uc.lo = 0x80;
+  uc.hi = 0xbf;
+  while (byte_ct) {
+    const uintptr_t cur_byte_ct = MINV(byte_ct, sizeof(buf));
+    if (unlikely(!fread_unlocked(buf, cur_byte_ct, 1, ff))) {
+      FillPgenHeaderReadErrstr(ff, is_pgi, errstr_buf);
+      return kPglRetReadFail;
+    }
+    if (type_idx == kPgenHeaderExtPadding) {
+      for (uintptr_t ulii = 0; ulii != cur_byte_ct; ++ulii) {
+        if (unlikely(buf[ulii])) {
+          snprintf(errstr_buf, kPglErrstrBufBlen, "Error: .pgen%s padding header extension contains a nonzero byte.\n", is_pgi? ".pgi file" : "");
+          return kPglRetMalformedInput;
+        }
+      }
+    } else if (unlikely(Utf8CheckerUpdate(buf, cur_byte_ct, &uc))) {
+      break;
+    }
+    byte_ct -= cur_byte_ct;
+  }
+  if (unlikely(uc.need || byte_ct)) {
+    snprintf(errstr_buf, kPglErrstrBufBlen, "Error: .pgen%s writer-identifier header extension is not valid UTF-8.\n", is_pgi? ".pgi file" : "");
+    return kPglRetMalformedInput;
+  }
+  return kPglRetSuccess;
+}
+
+// Reads ext_ct base-128 varint sizes from ff, then checks that the extension
+// bodies that follow fit in the file; *end_fpos_ptr is set to the end of the
+// last body.  If ext_bitarr is non-null, the bodies are also validated (this
+// is only done for header extensions).
+static PglErr ValidateExtSizesAndBodies(FILE* ff, uint32_t is_pgi, const uintptr_t* ext_bitarr, uint32_t ext_ct, uint64_t fsize, uint64_t* end_fpos_ptr, char* errstr_buf) {
+  uint64_t sizes[256];
+  for (uint32_t seq_idx = 0; seq_idx != ext_ct; ++seq_idx) {
+    const uint64_t cur_size = FGetVint63(ff);
+    if (unlikely(cur_size == (1LLU << 63))) {
+      if (ferror_unlocked(ff)) {
+        FillPgenHeaderReadErrstrFromNzErrno(is_pgi, errstr_buf);
+        return kPglRetReadFail;
+      }
+      snprintf(errstr_buf, kPglErrstrBufBlen, "Error: Invalid .pgen%s extension size.\n", is_pgi? ".pgi file" : "");
+      return kPglRetMalformedInput;
+    }
+    sizes[seq_idx] = cur_size;
+  }
+  uint64_t fpos = ftello(ff);
+  uint32_t seq_idx = 0;
+  for (uint32_t type_idx = 0; seq_idx != ext_ct; ++type_idx) {
+    if (ext_bitarr && (!IsSet(ext_bitarr, type_idx))) {
+      continue;
+    }
+    const uint64_t cur_size = sizes[seq_idx++];
+    if (unlikely(cur_size > fsize - fpos)) {
+      snprintf(errstr_buf, kPglErrstrBufBlen, "Error: .pgen%s extension extends past the end of the file.\n", is_pgi? ".pgi file" : "");
+      return kPglRetMalformedInput;
+    }
+    if (ext_bitarr) {
+      PglErr reterr = ValidateHeaderExtBody(ff, is_pgi, type_idx, cur_size, errstr_buf);
+      if (unlikely(reterr)) {
+        return reterr;
+      }
+    }
+    fpos += cur_size;
+  }
+  *end_fpos_ptr = fpos;
+  return kPglRetSuccess;
+}
+
+// Re-reads the parts of the header (or .pgi file) which PgfiInitPhase2Ex()
+// skips or doesn't validate: the vblock-start index, trailing bits of the
+// final vrtype byte, and header/footer extensions.  Also checks that variant
+// records start immediately after the header (and its extensions), and that
+// the .pgen ends immediately after the last record (or the footer, if there
+// is one).  header_ff must be the .pgi file when is_pgi is set.
+static PglErr ValidateHeaderIndex(FILE* header_ff, uint32_t is_pgi, FILE* pgen_ff, uint64_t pgen_fsize, const PgenReaderMain* pgrp, char* errstr_buf) {
+  const uint32_t variant_ct = pgrp->fi.raw_variant_ct;
+  const uint32_t vblock_ct = DivUp(variant_ct, kPglVblockSize);
+  uint32_t header_ctrl = 0;
+  if (unlikely(fseeko(header_ff, 11, SEEK_SET))) {
+    FillPgenHeaderReadErrstrFromNzErrno(is_pgi, errstr_buf);
+    return kPglRetReadFail;
+  }
+  header_ctrl = getc_unlocked(header_ff);
+  if (unlikely(header_ctrl > 255)) {
+    FillPgenHeaderReadErrstr(header_ff, is_pgi, errstr_buf);
+    return kPglRetReadFail;
+  }
+  for (uint32_t vblock_idx = 0; vblock_idx != vblock_ct; ++vblock_idx) {
+    uint64_t vblock_start_fpos;
+    if (unlikely(!fread_unlocked(&vblock_start_fpos, sizeof(int64_t), 1, header_ff))) {
+      FillPgenHeaderReadErrstr(header_ff, is_pgi, errstr_buf);
+      return kPglRetReadFail;
+    }
+    if (unlikely(vblock_start_fpos != pgrp->fi.var_fpos[vblock_idx * kPglVblockSize])) {
+      snprintf(errstr_buf, kPglErrstrBufBlen, "Error: .pgen%s vblock-start index is inconsistent with variant record length index.\n", is_pgi? ".pgi file" : " header");
+      return kPglRetMalformedInput;
+    }
+  }
+  // Each vblock's vrtype array ends at a byte boundary, and since vblocks are
+  // a multiple of 8 variants long, only the last one can have trailing bits.
+  const uint32_t log2_entry_bit_width = HeaderVrtypeLog2BitWidth(header_ctrl & 15);
+  const uint32_t log2_entries_per_byte = 3 - log2_entry_bit_width;
+  const uint32_t trailing_entry_ct = variant_ct & ((1U << log2_entries_per_byte) - 1);
+  uint64_t last_vrtype_byte_offset = 0;
+  const uint32_t trailing_shift = trailing_entry_ct << log2_entry_bit_width;
+  if (trailing_entry_ct) {
+    // vblock offsets end at 12 + 8 * vblock_ct
+    last_vrtype_byte_offset = 12 + vblock_ct * sizeof(int64_t) + (vblock_ct - 1) * HeaderVblockByteCt(header_ctrl) + ((variant_ct % kPglVblockSize) >> log2_entries_per_byte);
+  }
+  if (last_vrtype_byte_offset) {
+    uint32_t last_vrtype_byte = 0;
+    if (unlikely(fseeko(header_ff, last_vrtype_byte_offset, SEEK_SET))) {
+      FillPgenHeaderReadErrstrFromNzErrno(is_pgi, errstr_buf);
+      return kPglRetReadFail;
+    }
+    last_vrtype_byte = getc_unlocked(header_ff);
+    if (unlikely(last_vrtype_byte > 255)) {
+      FillPgenHeaderReadErrstr(header_ff, is_pgi, errstr_buf);
+      return kPglRetReadFail;
+    }
+    if (unlikely(last_vrtype_byte >> trailing_shift)) {
+      snprintf(errstr_buf, kPglErrstrBufBlen, "Error: Nonzero trailing bits in last vrtype index byte of .pgen%s.\n", is_pgi? ".pgi file" : " header");
+      return kPglRetMalformedInput;
+    }
+  }
+
+  uint64_t header_fsize = pgen_fsize;
+  if (is_pgi) {
+    if (unlikely(fseeko(header_ff, 0, SEEK_END))) {
+      FillPgenHeaderReadErrstrFromNzErrno(1, errstr_buf);
+      return kPglRetReadFail;
+    }
+    header_fsize = ftello(header_ff);
+  }
+  uint64_t header_end = PgfiHeaderBaseEndOffset(header_ctrl, variant_ct);
+  uint64_t footer_fpos = 0;
+  uint32_t footer_ext_ct = 0;
+  if (pgrp->fi.extensions_present) {
+    if (unlikely(fseeko(header_ff, header_end, SEEK_SET))) {
+      FillPgenHeaderReadErrstrFromNzErrno(is_pgi, errstr_buf);
+      return kPglRetReadFail;
+    }
+    uintptr_t header_bitarr[(256 / kBitsPerWord) + 1];
+    uint32_t header_bitarr_cumulative_popcounts[(256 / kBitsPerWord) + 1];
+    uint32_t header_word_ct;
+    PglErr reterr = PgfiInitReloadExtSet(is_pgi, header_ff, header_bitarr, header_bitarr_cumulative_popcounts, nullptr, &header_word_ct, errstr_buf);
+    if (unlikely(reterr)) {
+      return reterr;
+    }
+    uintptr_t footer_bitarr[(256 / kBitsPerWord) + 1];
+    uint32_t footer_bitarr_cumulative_popcounts[(256 / kBitsPerWord) + 1];
+    uint32_t footer_word_ct;
+    reterr = PgfiInitReloadExtSet(is_pgi, header_ff, footer_bitarr, footer_bitarr_cumulative_popcounts, &footer_fpos, &footer_word_ct, errstr_buf);
+    if (unlikely(reterr)) {
+      return reterr;
+    }
+    if (unlikely(ExtSetHasBitsPast255(header_bitarr, header_word_ct) || ExtSetHasBitsPast255(footer_bitarr, footer_word_ct))) {
+      snprintf(errstr_buf, kPglErrstrBufBlen, "Error: .pgen%s extension flag varint has a bit past 255 set.\n", is_pgi? ".pgi file" : " header");
+      return kPglRetMalformedInput;
+    }
+    footer_ext_ct = PopcountWords(footer_bitarr, footer_word_ct);
+    reterr = ValidateExtSizesAndBodies(header_ff, is_pgi, header_bitarr, PopcountWords(header_bitarr, header_word_ct), header_fsize, &header_end, errstr_buf);
+    if (unlikely(reterr)) {
+      return reterr;
+    }
+  }
+  const uint64_t records_start = pgrp->fi.var_fpos[0];
+  if (is_pgi) {
+    if (unlikely(header_fsize != header_end)) {
+      FillExpectedActualErrstr("Error: .pgen.pgi file size is inconsistent with its contents", header_end, header_fsize, errstr_buf);
+      return kPglRetMalformedInput;
+    }
+    if (unlikely(records_start != 3)) {
+      FillExpectedActualErrstr("Error: First variant record in .pgen file does not start immediately after the 3-byte file header", 3, records_start, errstr_buf);
+      return kPglRetMalformedInput;
+    }
+  } else if (unlikely(records_start != header_end)) {
+    FillExpectedActualErrstr(pgrp->fi.extensions_present? "Error: First variant record in .pgen file does not start immediately after the header extensions" : "Error: First variant record in .pgen file does not start immediately after the header", header_end, records_start, errstr_buf);
+    return kPglRetMalformedInput;
+  }
+  const uint64_t records_end = pgrp->fi.var_fpos[variant_ct];
+  uint64_t expected_fsize = records_end;
+  if (footer_ext_ct) {
+    if (unlikely(footer_fpos != records_end)) {
+      FillExpectedActualErrstr("Error: .pgen footer does not start immediately after the last variant record", records_end, footer_fpos, errstr_buf);
+      return kPglRetMalformedInput;
+    }
+    if (unlikely(fseeko(pgen_ff, footer_fpos, SEEK_SET))) {
+      FillPgenReadErrstrFromNzErrno(errstr_buf);
+      return kPglRetReadFail;
+    }
+    PglErr reterr = ValidateExtSizesAndBodies(pgen_ff, 0, nullptr, footer_ext_ct, pgen_fsize, &expected_fsize, errstr_buf);
+    if (unlikely(reterr)) {
+      return reterr;
+    }
+  }
+  if (unlikely(pgen_fsize != expected_fsize)) {
+    FillExpectedActualErrstr(footer_ext_ct? "Error: .pgen file has extra bytes after its footer" : "Error: .pgen file has extra bytes after the last variant record", expected_fsize, pgen_fsize, errstr_buf);
+    return kPglRetMalformedInput;
+  }
   return kPglRetSuccess;
 }
 
 static_assert(kPglVblockSize == 65536, "PgrValidate() needs to have an error message updated.");
-PglErr PgrValidate(PgenReader* pgr_ptr, uintptr_t* genovec_buf, char* errstr_buf) {
+uintptr_t PgrValidateWorkspaceWordCt(uint32_t raw_sample_ct, uint32_t max_allele_ct) {
+  uintptr_t word_ct = NypCtToAlignedWordCt(raw_sample_ct);
+  if (max_allele_ct > 2) {
+    // patch_01_set, patch_10_set, all_hets, phased_hets
+    word_ct += 4 * BitCtToAlignedWordCt(raw_sample_ct);
+    // patch_01_vals, patch_10_vals
+    word_ct += kWordsPerVec * (DivUp(raw_sample_ct, kBytesPerVec) + DivUp(2 * k1LU * raw_sample_ct, kBytesPerVec));
+  }
+  return word_ct;
+}
+
+PglErr PgrValidate(PgenReader* pgr_ptr, const char* pgen_fname, const char* pgi_fname, uintptr_t* workspace, char* errstr_buf) {
   PgenReaderMain* pgrp = GetPgrp(pgr_ptr);
+  uintptr_t* genovec_buf = workspace;
   // Performs all validation which isn't done by pgfi_init_phase{1,2}() and
   // PgrInit().
   const uintptr_t* allele_idx_offsets = pgrp->fi.allele_idx_offsets;
   const uint32_t variant_ct = pgrp->fi.raw_variant_ct;
   const uint32_t sample_ct = pgrp->fi.raw_sample_ct;
   const uint32_t const_vrtype = pgrp->fi.const_vrtype;
-  if (const_vrtype != UINT32_MAX) {
-    if (unlikely(allele_idx_offsets && (allele_idx_offsets[variant_ct] != 2 * variant_ct))) {
-      snprintf(errstr_buf, kPglErrstrBufBlen, "Error: .pvar file contains multiallelic variant(s), but .%s file does not.\n", (const_vrtype == kPglVrtypePlink1)? "bed" : "pgen");
-      return kPglRetInconsistentInput;
+  const uintptr_t* nonref_flags = pgrp->fi.nonref_flags;
+  if (nonref_flags) {
+    const uint32_t variant_ct_modl = variant_ct % kBitsPerWord;
+    if (variant_ct % CHAR_BIT) {
+      if (unlikely(nonref_flags[variant_ct / kBitsPerWord] >> variant_ct_modl)) {
+        snprintf(errstr_buf, kPglErrstrBufBlen, "Error: Nonzero trailing bits in last nonref_flags byte.\n");
+        return kPglRetMalformedInput;
+      }
     }
-    // const uintptr_t const_vrec_width = pgrp->fi.const_vrec_width;
+  }
+  if (const_vrtype != UINT32_MAX) {
+    // Fixed-width records can't store calls involving ALT2+, but a .pvar
+    // multiallelic variant with no such calls is fine (as it is with a
+    // variable-width record lacking a multiallelic hardcall track).
+    // PgfiInitPhase1() has already verified the file size.
     if ((!const_vrtype) || (const_vrtype == kPglVrtypePlink1)) {
       // only thing that can go wrong is nonzero trailing bits
       const uint32_t dbl_sample_ct_mod4 = 2 * (sample_ct % 4);
@@ -11164,9 +12749,32 @@ PglErr PgrValidate(PgenReader* pgr_ptr, uintptr_t* genovec_buf, char* errstr_buf
       }
       return kPglRetSuccess;
     }
-    // todo: 16-bit dosage entries can't be in [32769,65534]
-    snprintf(errstr_buf, kPglErrstrBufBlen, "Error: Validation of fixed-width dosage formats is not implemented yet.\n");
-    return kPglRetNotYetSupported;
+    // Fixed-width unconditional dosage (0x40) or phased dosage (0xc0).
+    const uint32_t genovec_byte_ct = NypCtToByteCt(sample_ct);
+    const uint32_t sample_ct_mod4 = sample_ct % 4;
+    for (uint32_t vidx = 0; vidx != variant_ct; ++vidx) {
+      const unsigned char* fread_ptr;
+      const unsigned char* fread_end = nullptr;
+      if (unlikely(InitReadPtrs(vidx, pgrp, &fread_ptr, &fread_end))) {
+        FillPgenReadErrstrFromErrno(errstr_buf);
+        return kPglRetReadFail;
+      }
+      memcpy(genovec_buf, fread_ptr, genovec_byte_ct);
+      fread_ptr = &(fread_ptr[genovec_byte_ct]);
+      if (sample_ct_mod4 && unlikely(fread_ptr[-1] >> (2 * sample_ct_mod4))) {
+        snprintf(errstr_buf, kPglErrstrBufBlen, "Error: Last genotype byte for (0-based) variant #%u has nonzero trailing bits.\n", vidx);
+        return kPglRetMalformedInput;
+      }
+      ZeroTrailingNyps(sample_ct, genovec_buf);
+      // Fixed-width records have no tracks #5-6 (all rare-alt dosages are
+      // zero) and no multiallelic hardcalls, so the biallelic checks suffice.
+      PglErr reterr = ValidateDosage16(fread_end, vidx, const_vrtype, 2, genovec_buf, nullptr, pgrp, &fread_ptr, errstr_buf);
+      if (unlikely(reterr)) {
+        return reterr;
+      }
+      assert(fread_ptr == fread_end);
+    }
+    return kPglRetSuccess;
   }
   const unsigned char* vrtypes = pgrp->fi.vrtypes;
   for (uint32_t vidx = 0; vidx < variant_ct; vidx += kPglVblockSize) {
@@ -11184,8 +12792,7 @@ PglErr PgrValidate(PgenReader* pgr_ptr, uintptr_t* genovec_buf, char* errstr_buf
   }
   fsize = ftello(ff);
   pgrp->fp_vidx = 1;  // force fseek when loading first variant
-  // todo: verify equality if no mode-0x11 footer; and if there is a footer,
-  // validate it
+  // ValidateHeaderIndex() checks for equality (allowing for a footer).
   const uint64_t expected_fsize_min = pgrp->fi.var_fpos[variant_ct];
   if (unlikely(expected_fsize_min > fsize)) {
     char* write_iter = strcpya_k(errstr_buf, "Error: .pgen header indicates that file size should be at least ");
@@ -11195,90 +12802,63 @@ PglErr PgrValidate(PgenReader* pgr_ptr, uintptr_t* genovec_buf, char* errstr_buf
     strcpy_k(write_iter, " bytes.\n");
     return kPglRetMalformedInput;
   }
-  const uint32_t vblock_ct = DivUp(variant_ct, kPglVblockSize);
-  uint32_t header_ctrl = 0;
-  if (unlikely(fseeko(ff, 11, SEEK_SET))) {
+  // With storage modes 0x20/0x21, the header is in the external .pgi file.
+  if (unlikely(fseeko(ff, 2, SEEK_SET))) {
     FillPgenReadErrstrFromNzErrno(errstr_buf);
     return kPglRetReadFail;
   }
-  header_ctrl = getc_unlocked(ff);
-  if (unlikely(header_ctrl > 255)) {
+  const int32_t file_type_code = getc_unlocked(ff);
+  if (unlikely(file_type_code == EOF)) {
     FillPgenReadErrstr(ff, errstr_buf);
     return kPglRetReadFail;
   }
-  for (uint32_t vblock_idx = 0; vblock_idx != vblock_ct; ++vblock_idx) {
-    uint64_t vblock_start_fpos;
-    if (unlikely(!fread_unlocked(&vblock_start_fpos, sizeof(int64_t), 1, ff))) {
-      FillPgenReadErrstr(ff, errstr_buf);
-      return kPglRetReadFail;
-    }
-    if (unlikely(vblock_start_fpos != pgrp->fi.var_fpos[vblock_idx * kPglVblockSize])) {
-      snprintf(errstr_buf, kPglErrstrBufBlen, "Error: .pgen header vblock-start index is inconsistent with variant record length index.\n");
+  const uint32_t is_pgi = ((S_CAST(uint32_t, file_type_code) & 0xfe) == 0x20);
+  FILE* header_ff = ff;
+  if (is_pgi) {
+    char pgi_fname_buf[kPglFnamesize];
+    const char* header_fname = PgiFnameOrDefault(pgen_fname, pgi_fname, pgi_fname_buf);
+    if (unlikely(!header_fname)) {
+      snprintf(errstr_buf, kPglErrstrBufBlen, "Error: .pgen filename too long.\n");
       return kPglRetMalformedInput;
     }
+    header_ff = fopen(header_fname, FOPEN_RB);
+    if (unlikely(!header_ff)) {
+      snprintf(errstr_buf, kPglErrstrBufBlen, "Error: Failed to open %s : %s.\n", header_fname, strerror(errno));
+      return kPglRetOpenFail;
+    }
   }
-  const uint32_t vrtype_and_fpos_storage = header_ctrl & 15;
-  const uint32_t alt_allele_ct_byte_ct = (header_ctrl >> 4) & 3;
-  const uint32_t nonref_flags_stored = ((header_ctrl >> 6) == 3);
+  PglErr reterr = ValidateHeaderIndex(header_ff, is_pgi, ff, fsize, pgrp, errstr_buf);
+  if (is_pgi) {
+    if (unlikely(fclose(header_ff) && (!reterr))) {
+      FillPgenHeaderReadErrstrFromNzErrno(1, errstr_buf);
+      reterr = kPglRetReadFail;
+    }
+  }
+  if (unlikely(reterr)) {
+    return reterr;
+  }
 
-  // does not include vrtypes yet
-  uint64_t vblock_index_byte_ct = kPglVblockSize * (1 + (vrtype_and_fpos_storage & 3) + alt_allele_ct_byte_ct);
-  if (nonref_flags_stored) {
-    vblock_index_byte_ct += kPglVblockSize / CHAR_BIT;
+  // Multiallelic-dosage workspace; see PgrValidateWorkspaceWordCt().
+  const uint32_t max_allele_ct = pgrp->fi.max_allele_ct;
+  ValidateMhc mhc;
+  uintptr_t* patch_01_set = nullptr;
+  AlleleCode* patch_01_vals = nullptr;
+  uintptr_t* patch_10_set = nullptr;
+  AlleleCode* patch_10_vals = nullptr;
+  uintptr_t* all_hets = nullptr;
+  uintptr_t* phased_hets = nullptr;
+  if (max_allele_ct > 2) {
+    const uintptr_t bitvec_word_ct = BitCtToAlignedWordCt(sample_ct);
+    uintptr_t* workspace_iter = &(workspace[NypCtToAlignedWordCt(sample_ct)]);
+    patch_01_set = workspace_iter;
+    patch_10_set = &(workspace_iter[bitvec_word_ct]);
+    all_hets = &(workspace_iter[2 * bitvec_word_ct]);
+    phased_hets = &(workspace_iter[3 * bitvec_word_ct]);
+    workspace_iter = &(workspace_iter[4 * bitvec_word_ct]);
+    patch_01_vals = DowncastWToAC(workspace_iter);
+    patch_10_vals = DowncastWToAC(&(workspace_iter[kWordsPerVec * DivUp(sample_ct, kBytesPerVec)]));
   }
-  uint64_t last_vrtype_byte_offset = 0;
-  uint32_t trailing_shift = 4;
-  if (vrtype_and_fpos_storage & 8) {
-    vblock_index_byte_ct += kPglVblockSize >> (10 - vrtype_and_fpos_storage);
-    if (vrtype_and_fpos_storage == 8) {
-      const uint32_t variant_ct_mod4 = variant_ct % 4;
-      if (variant_ct_mod4) {
-        last_vrtype_byte_offset = 20 + (vblock_ct - 1) * (vblock_index_byte_ct + sizeof(int64_t)) + ((variant_ct % kPglVblockSize) / 4);
-        trailing_shift = variant_ct_mod4 * 2;
-      }
-    } else {
-      assert(vrtype_and_fpos_storage == 9);
-      if (variant_ct % 2) {
-        last_vrtype_byte_offset = 20 + (vblock_ct - 1) * (vblock_index_byte_ct + sizeof(int64_t)) + ((variant_ct % kPglVblockSize) / 2);
-      }
-    }
-  } else if (!(vrtype_and_fpos_storage & 4)) {
-    vblock_index_byte_ct += kPglVblockSize / 2;
-    if (variant_ct % 2) {
-      // bugfix (22 Nov 2017): forgot to add offset in last block
-      last_vrtype_byte_offset = 20 + (vblock_ct - 1) * (vblock_index_byte_ct + sizeof(int64_t)) + ((variant_ct % kPglVblockSize) / 2);
-    }
-    /*
-  } else {
-    vblock_index_byte_ct += kPglVblockSize;
-    */
-  }
-  if (last_vrtype_byte_offset) {
-    uint32_t last_vrtype_byte = 0;
-    if (unlikely(fseeko(ff, last_vrtype_byte_offset, SEEK_SET))) {
-      FillPgenReadErrstrFromNzErrno(errstr_buf);
-      return kPglRetReadFail;
-    }
-    last_vrtype_byte = getc_unlocked(ff);
-    if (unlikely(last_vrtype_byte > 255)) {
-      FillPgenReadErrstr(ff, errstr_buf);
-      return kPglRetReadFail;
-    }
-    if (unlikely(last_vrtype_byte >> trailing_shift)) {
-      snprintf(errstr_buf, kPglErrstrBufBlen, "Error: Nonzero trailing bits in last vrtype index byte.\n");
-      return kPglRetMalformedInput;
-    }
-  }
-  const uintptr_t* nonref_flags = pgrp->fi.nonref_flags;
-  if (nonref_flags) {
-    const uint32_t variant_ct_modl = variant_ct % kBitsPerWord;
-    if (variant_ct % CHAR_BIT) {
-      if (unlikely(nonref_flags[variant_ct / kBitsPerWord] >> variant_ct_modl)) {
-        snprintf(errstr_buf, kPglErrstrBufBlen, "Error: Nonzero trailing bits in last nonref_flags byte.\n");
-        return kPglRetMalformedInput;
-      }
-    }
-  }
+  const uint32_t sample_ctl = BitCtToWordCt(sample_ct);
 
   // could move most of this into plink2_common and make it multithreaded, if
   // speed is ever an issue.
@@ -11300,15 +12880,69 @@ PglErr PgrValidate(PgenReader* pgr_ptr, uintptr_t* genovec_buf, char* errstr_buf
     if (allele_idx_offsets) {
       allele_ct = allele_idx_offsets[vidx + 1] - allele_idx_offsets[vidx];
     }
+    // Multiallelic dosage checks need the full hardcalls and the set of
+    // phased hets.
+    const uint32_t multiallelic_dosage = (allele_ct > 2) && (vrtype & 0x60);
+    if (unlikely(multiallelic_dosage && (max_allele_ct <= 2))) {
+      snprintf(errstr_buf, kPglErrstrBufBlen, "Error: PgrValidate() requires pgfi.max_allele_ct to be set.\n");
+      return kPglRetImproperFunctionCall;
+    }
+    mhc.patch_01_ct = 0;
+    mhc.patch_10_ct = 0;
+    mhc.phased_hets = nullptr;
     if (VrtypeMultiallelicHc(vrtype)) {
+      const unsigned char* aux1_start = fread_ptr;
       if (unlikely(ValidateMultiallelicHc(fread_end, genovec_buf, vidx, allele_ct, pgrp, &fread_ptr, &het_ct, errstr_buf))) {
         return kPglRetMalformedInput;
       }
+      if (multiallelic_dosage) {
+        // Already validated, so this can't fail.
+        const uint32_t aux1_first_byte = *aux1_start++;
+        const uint32_t aux1a_mode = aux1_first_byte & 15;
+        const uint32_t aux1b_mode = aux1_first_byte >> 4;
+        uint32_t raw_01_ct;
+        uint32_t raw_10_ct;
+        GenovecCount12Unsafe(genovec_buf, sample_ct, &raw_01_ct, &raw_10_ct);
+        if (aux1a_mode != 15) {
+          reterr = ExportAux1a(fread_end, genovec_buf, aux1a_mode, sample_ct, allele_ct, raw_01_ct, &aux1_start, patch_01_set, patch_01_vals, &mhc.patch_01_ct);
+          if (unlikely(reterr)) {
+            snprintf(errstr_buf, kPglErrstrBufBlen, "Error: Invalid multiallelic hardcall track for (0-based) variant #%u.\n", vidx);
+            return reterr;
+          }
+        }
+        if (aux1b_mode != 15) {
+          reterr = ExportAux1b(fread_end, genovec_buf, aux1b_mode, sample_ct, allele_ct, raw_10_ct, &aux1_start, patch_10_set, patch_10_vals, &mhc.patch_10_ct);
+          if (unlikely(reterr)) {
+            snprintf(errstr_buf, kPglErrstrBufBlen, "Error: Invalid multiallelic hardcall track for (0-based) variant #%u.\n", vidx);
+            return reterr;
+          }
+        }
+      }
     }
-    // don't need genovec_buf to store main genotypes past this point.
+    mhc.patch_01_set = mhc.patch_01_ct? patch_01_set : nullptr;
+    mhc.patch_01_vals = patch_01_vals;
+    mhc.patch_10_set = mhc.patch_10_ct? patch_10_set : nullptr;
+    mhc.patch_10_vals = patch_10_vals;
+    // genovec_buf must still hold the main-track genotypes when
+    // ValidateDosage16() is called.
     if (VrtypeHphase(vrtype)) {
+      const unsigned char* aux2_start = fread_ptr;
       if (unlikely(ValidateHphase(fread_end, vidx, het_ct, &fread_ptr, errstr_buf))) {
         return kPglRetMalformedInput;
+      }
+      if (multiallelic_dosage) {
+        if (mhc.patch_10_ct) {
+          PgrDetectGenoarrHetsMultiallelic(genovec_buf, patch_10_set, patch_10_vals, sample_ct, all_hets);
+        } else {
+          PgrDetectGenoarrHets(genovec_buf, sample_ct, all_hets);
+        }
+        if (aux2_start[0] & 1) {
+          // explicit phasepresent bitarray over hets
+          ExpandBytearr(aux2_start, all_hets, sample_ctl, het_ct, 1, phased_hets);
+          mhc.phased_hets = phased_hets;
+        } else {
+          mhc.phased_hets = all_hets;
+        }
       }
     }
     if (vrtype & 0xe0) {
@@ -11316,7 +12950,7 @@ PglErr PgrValidate(PgenReader* pgr_ptr, uintptr_t* genovec_buf, char* errstr_buf
         snprintf(errstr_buf, kPglErrstrBufBlen, "Error: Invalid record type for (0-based) variant #%u (phased dosage bit set, but main dosage bits unset).\n", vidx);
         return kPglRetMalformedInput;
       }
-      PglErr reterr = ValidateDosage16(fread_end, vidx, pgrp, &fread_ptr, errstr_buf);
+      reterr = ValidateDosage16(fread_end, vidx, vrtype, allele_ct, genovec_buf, &mhc, pgrp, &fread_ptr, errstr_buf);
       if (unlikely(reterr)) {
         return reterr;
       }

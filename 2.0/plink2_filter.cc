@@ -1002,6 +1002,20 @@ PglErr AttribFilterSample(const char* fname, const char* condition_str, const Sa
 }
 
 // could permit split-chromosome here
+// Compares two rare-alt dosage (or dosage-phase) tracks in PgenVariant form,
+// with the same nonzero present-sample count.
+static uint32_t MultidosageTracksEqual(const uintptr_t* present1, const unsigned char* cts1, const AlleleCode* codes1, const uint16_t* vals1, const uintptr_t* present2, const unsigned char* cts2, const AlleleCode* codes2, const uint16_t* vals2, uint32_t sample_ct, uint32_t present_sample_ct) {
+  if ((!memequal(present1, present2, BitCtToWordCt(sample_ct) * sizeof(intptr_t))) ||
+      (!memequal(cts1, cts2, present_sample_ct))) {
+    return 0;
+  }
+  uintptr_t entry_ct = 0;
+  for (uint32_t uii = 0; uii != present_sample_ct; ++uii) {
+    entry_ct += cts1[uii];
+  }
+  return memequal(codes1, codes2, entry_ct * sizeof(AlleleCode)) && memequal(vals1, vals2, entry_ct * sizeof(uint16_t));
+}
+
 PglErr RmDup(const uintptr_t* sample_include, const ChrInfo* cip, const uint32_t* variant_bps, const char* const* variant_ids, const uint32_t* variant_id_htable, const uint32_t* htable_dup_base, const uintptr_t* allele_idx_offsets, const char* const* allele_storage, const uintptr_t* pvar_qual_present, const float* pvar_quals, const uintptr_t* pvar_filter_present, const uintptr_t* pvar_filter_npass, const char* const* pvar_filter_storage, const char* pvar_info_reload, const double* variant_cms, const char* missing_varid_match, uint32_t raw_sample_ct, uint32_t sample_ct, uint32_t raw_variant_ct, uint32_t max_variant_id_slen, uintptr_t variant_id_htable_size, uint32_t orig_dup_ct, RmDupMode rmdup_mode, uint32_t save_list, uint32_t max_thread_ct, PgenReader* simple_pgrp, uintptr_t* variant_include, uint32_t* variant_ct_ptr, char* outname, char* outname_end) {
   unsigned char* bigstack_mark = g_bigstack_base;
   unsigned char* bigstack_end_mark = g_bigstack_end;
@@ -1164,9 +1178,17 @@ PglErr RmDup(const uintptr_t* sample_include, const ChrInfo* cip, const uint32_t
     if (simple_pgrp && (rmdup_mode < kRmDupExcludeAll)) {
       const uint32_t raw_sample_ctl = BitCtToWordCt(raw_sample_ct);
       uint32_t* sample_include_cumulative_popcounts;
+      // rare-alt dosage buffers, for multiallelic records with dosages
+      const PgenGlobalFlags gflags = PgrGetGflags(simple_pgrp);
+      const uint32_t md_allele_ct = (gflags & kfPgenGlobalDosagePresent)? MultiallelicDosageMaxAlleleCt(orig_dups, allele_idx_offsets, PgrGetVrtypes(simple_pgrp), orig_dup_ct) : 0;
+      const uint32_t load_dphase = (gflags / kfPgenGlobalDosagePhasePresent) & 1;
+      uint32_t* md_u_unused;
+      int32_t* md_d_unused;
       if (unlikely(bigstack_alloc_u32(raw_sample_ctl, &sample_include_cumulative_popcounts) ||
-                   BigstackAllocPgv(sample_ct, allele_idx_offsets != nullptr, PgrGetGflags(simple_pgrp), &first_pgv) ||
-                   BigstackAllocPgv(sample_ct, allele_idx_offsets != nullptr, PgrGetGflags(simple_pgrp), &cur_pgv))) {
+                   BigstackAllocPgv(sample_ct, allele_idx_offsets != nullptr, gflags, &first_pgv) ||
+                   BigstackAllocPgv(sample_ct, allele_idx_offsets != nullptr, gflags, &cur_pgv) ||
+                   BigstackAllocMultidosage(sample_ct, md_allele_ct, load_dphase, &first_pgv, &md_u_unused, &md_d_unused) ||
+                   BigstackAllocMultidosage(sample_ct, md_allele_ct, load_dphase, &cur_pgv, &md_u_unused, &md_d_unused))) {
         goto RmDup_ret_NOMEM;
       }
       FillCumulativePopcounts(sample_include, raw_sample_ctl, sample_include_cumulative_popcounts);
@@ -1361,12 +1383,13 @@ PglErr RmDup(const uintptr_t* sample_include, const ChrInfo* cip, const uint32_t
               PgenErrPrintNV(reterr, ll_variant_uidx);
               goto RmDup_ret_1;
             }
-            // todo: multidosage, multidphase
             if ((first_pgv.patch_01_ct != cur_pgv.patch_01_ct) ||
                 (first_pgv.patch_10_ct != cur_pgv.patch_10_ct) ||
                 (first_pgv.phasepresent_ct != cur_pgv.phasepresent_ct) ||
                 (first_pgv.dosage_ct != cur_pgv.dosage_ct) ||
-                (first_pgv.dphase_ct != cur_pgv.dphase_ct)) {
+                (first_pgv.dphase_ct != cur_pgv.dphase_ct) ||
+                (first_pgv.multidosage_sample_ct != cur_pgv.multidosage_sample_ct) ||
+                (first_pgv.multidphase_sample_ct != cur_pgv.multidphase_sample_ct)) {
               break;
             }
             ZeroTrailingNyps(sample_ct, cur_pgv.genovec);
@@ -1402,6 +1425,13 @@ PglErr RmDup(const uintptr_t* sample_include, const ChrInfo* cip, const uint32_t
                     (!memequal(first_pgv.dphase_delta, cur_pgv.dphase_delta, first_pgv.dphase_ct * sizeof(SDosage)))) {
                   break;
                 }
+              }
+              // rare-alt dosages and dosage-phase values
+              if (first_pgv.multidosage_sample_ct && (!MultidosageTracksEqual(first_pgv.multidosage_present, first_pgv.multidosage_cts, first_pgv.multidosage_codes, first_pgv.multidosage_vals, cur_pgv.multidosage_present, cur_pgv.multidosage_cts, cur_pgv.multidosage_codes, cur_pgv.multidosage_vals, sample_ct, first_pgv.multidosage_sample_ct))) {
+                break;
+              }
+              if (first_pgv.multidphase_sample_ct && (!MultidosageTracksEqual(first_pgv.multidphase_present, first_pgv.multidphase_cts, first_pgv.multidphase_codes, R_CAST(const uint16_t*, first_pgv.multidphase_delta), cur_pgv.multidphase_present, cur_pgv.multidphase_cts, cur_pgv.multidphase_codes, R_CAST(const uint16_t*, cur_pgv.multidphase_delta), sample_ct, first_pgv.multidphase_sample_ct))) {
+                break;
               }
             }
           }
@@ -1641,12 +1671,8 @@ void KeepOneId(const char* sample_id_flattened, const SampleIdInfo* siip, uint32
         cur_sid = nullptr;
         cur_sid_blen = 0;
       }
-    } else {
-      if (sids) {
-        cur_sid = &(g_one_char_strs[96]);  // "0"
-        cur_sid_blen = 2;
-      }
     }
+    // If no SID was provided, match all SIDs, consistent with --keep.
     const char* sample_ids = siip->sample_ids;
     const uintptr_t max_sample_id_blen = siip->max_sample_id_blen;
     const uintptr_t max_sid_blen = siip->max_sid_blen;
@@ -1943,7 +1969,7 @@ const PhenoCol* GetPhenoCovarCol(const char* cur_name, const KeepIfInternalT* ct
   const uintptr_t max_covar_name_blen = ctx->max_covar_name_blen;
   if (name_blen <= max_covar_name_blen) {
     const char* covar_names = ctx->covar_names;
-    const uint32_t covar_ct = ctx->pheno_ct;
+    const uint32_t covar_ct = ctx->covar_ct;
     for (uint32_t covar_idx = 0; covar_idx != covar_ct; ++covar_idx) {
       if (memequal(cur_name, &(covar_names[covar_idx * max_covar_name_blen]), name_blen)) {
         return &(ctx->covar_cols[covar_idx]);
@@ -2078,10 +2104,20 @@ PglErr KeepIfInternal(const CmpExpr* cmp_expr, const KeepIfInternalT* ctx, uintp
           snprintf(g_logbuf, kLogbufSize, "%sbinary phenotype/covariate must be compared to case/%c or control/ctrl/%c.\n", ctx->errmsg_start, '2' - affection_01, '1' - affection_01);
           goto KeepIfInternal_ret_INCONSISTENT_INPUT_WW;
         }
-        if (val_12 == 2) {
-          BitvecAnd(cur_pheno_col->data.cc, raw_sample_ctl, cur_include);
+        if (!is_neq) {
+          if (val_12 == 2) {
+            BitvecAnd(cur_pheno_col->data.cc, raw_sample_ctl, cur_include);
+          } else {
+            BitvecInvmask(cur_pheno_col->data.cc, raw_sample_ctl, cur_include);
+          }
         } else {
-          BitvecInvmask(cur_pheno_col->data.cc, raw_sample_ctl, cur_include);
+          // Missing-phenotype samples are kept, as in the other branches.
+          if (val_12 == 2) {
+            BitvecInvmask(cur_pheno_col->data.cc, raw_sample_ctl, cur_include);
+          } else {
+            BitvecInvmask(cur_pheno_col->data.cc, raw_sample_ctl, cur_include_intersect);
+            BitvecInvmask(cur_include_intersect, raw_sample_ctl, cur_include);
+          }
         }
       } else {
         assert(cur_pheno_col->type_code == kPhenoDtypeCat);
@@ -2260,7 +2296,7 @@ PglErr KeepRemoveCatsInternal(const PhenoCol* cur_pheno_col, const char* cats_fn
           char* token_end = CurTokenEnd(shard_iter);
           *token_end = '\0';
           // can't overread, category_names not in main workspace
-          const uint32_t cur_cat_idx = IdHtableFind(shard_iter, category_names, cat_id_htable, token_end - shard_iter, id_htable_size);
+          const uint32_t cur_cat_idx = IdHtableFindNoOverread(shard_iter, category_names, cat_id_htable, token_end - shard_iter, id_htable_size);
           if (cur_cat_idx == UINT32_MAX) {
             ++skip_ct;
           } else {
@@ -2284,7 +2320,7 @@ PglErr KeepRemoveCatsInternal(const PhenoCol* cur_pheno_col, const char* cats_fn
       const char* cat_names_iter = cat_names_flattened;
       do {
         const uint32_t cat_name_slen = strlen(cat_names_iter);
-        const uint32_t cur_cat_idx = IdHtableFind(cat_names_iter, category_names, cat_id_htable, cat_name_slen, id_htable_size);
+        const uint32_t cur_cat_idx = IdHtableFindNoOverread(cat_names_iter, category_names, cat_id_htable, cat_name_slen, id_htable_size);
         if (cur_cat_idx == UINT32_MAX) {
           ++skip_ct;
         } else {
@@ -2920,7 +2956,17 @@ PglErr ReadAlleleFreqs(const uintptr_t* variant_include, const char* const* vari
       if (!use_obs_ct) {
         header_cols &= ~kfReadFreqColsetObsCt;
       }
-      if (semifinal_header_cols != header_cols) {
+      // A list-form column appearing after the corresponding ALT1/single-value
+      // column cancels the latter, leaving a column whose type is no longer in
+      // header_cols.
+      uint32_t has_dropped_col = 0;
+      for (uint32_t relevant_col_idx = 0; relevant_col_idx != relevant_col_ct; ++relevant_col_idx) {
+        if (!((S_CAST(uint32_t, header_cols) >> col_types[relevant_col_idx]) & 1)) {
+          has_dropped_col = 1;
+          break;
+        }
+      }
+      if ((semifinal_header_cols != header_cols) || has_dropped_col) {
         // remove redundant columns
         uint32_t relevant_col_idx_read = 0;
         while ((S_CAST(uint32_t, header_cols) >> col_types[relevant_col_idx_read]) & 1) {
@@ -3066,7 +3112,7 @@ PglErr ReadAlleleFreqs(const uintptr_t* variant_include, const char* const* vari
         } else {
           allele_idx_offset_base = allele_idx_offsets[variant_uidx];
           cur_allele_ct = allele_idx_offsets[variant_uidx + 1] - allele_idx_offset_base;
-          if (biallelic_only) {
+          if (biallelic_only && (cur_allele_ct > 2)) {
             goto ReadAlleleFreqs_skip_variant;
           }
         }
@@ -3241,7 +3287,7 @@ PglErr ReadAlleleFreqs(const uintptr_t* variant_include, const char* const* vari
               het_refalt[het_refalt_slen] = ',';
               const char* het_refalt_iter = het_refalt;
               const char* het_refalt_end = &(het_refalt[het_refalt_slen]);
-              for (uint32_t alt_allele_idx = 1; alt_allele_idx != cur_allele_ct; ++alt_allele_idx) {
+              for (uint32_t alt_allele_idx = 1; alt_allele_idx != loaded_allele_idx_end; ++alt_allele_idx) {
                 if (unlikely(het_refalt_iter >= het_refalt_end)) {
                   goto ReadAlleleFreqs_ret_INVALID_FREQS;
                 }
@@ -3266,7 +3312,7 @@ PglErr ReadAlleleFreqs(const uintptr_t* variant_include, const char* const* vari
             diploid_cts[diploid_cts_slen] = ',';
             const char* diploid_cts_iter = diploid_cts;
             const char* diploid_cts_end = &(diploid_cts[diploid_cts_slen]);
-            for (uint32_t second_allele_idx = main_allele_idx_start; second_allele_idx != cur_allele_ct; ++second_allele_idx) {
+            for (uint32_t second_allele_idx = main_allele_idx_start; second_allele_idx != loaded_allele_idx_end; ++second_allele_idx) {
               uint32_t internalx = UINT32_MAX;
               if (IsSet(matched_loaded_alleles, second_allele_idx)) {
                 internalx = loaded_to_internal_allele_idx[second_allele_idx];
@@ -3308,7 +3354,7 @@ PglErr ReadAlleleFreqs(const uintptr_t* variant_include, const char* const* vari
             hap_alt[hap_alt_slen] = ',';
             const char* hap_alt_iter = hap_alt;
             const char* hap_alt_end = &(hap_alt[hap_alt_slen]);
-            for (uint32_t alt_allele_idx = 1; alt_allele_idx != cur_allele_ct; ++alt_allele_idx) {
+            for (uint32_t alt_allele_idx = 1; alt_allele_idx != loaded_allele_idx_end; ++alt_allele_idx) {
               if (unlikely(hap_alt_iter >= hap_alt_end)) {
                 goto ReadAlleleFreqs_ret_INVALID_FREQS;
               }
@@ -3356,13 +3402,13 @@ PglErr ReadAlleleFreqs(const uintptr_t* variant_include, const char* const* vari
                   goto ReadAlleleFreqs_ret_INVALID_FREQS;
                 }
                 if (!IsSet(matched_loaded_alleles, allele_idx)) {
-                  alt_freq_iter = AdvToDelim(alt_freq_iter, ',');
+                  alt_freq_iter = AdvToDelimShort(alt_freq_iter, ',');
                   continue;
                 }
                 double dxx;
                 const char* cur_freq_end = ScanadvDouble(alt_freq_iter, &dxx);
                 if (!cur_freq_end) {
-                  cur_freq_end = AdvToDelim(alt_freq_iter, ',');
+                  cur_freq_end = AdvToDelimShort(alt_freq_iter, ',');
                   if (likely(IsNanStr(alt_freq_iter, cur_freq_end - alt_freq_iter))) {
                     goto ReadAlleleFreqs_skip_variant;
                   }
@@ -3388,7 +3434,7 @@ PglErr ReadAlleleFreqs(const uintptr_t* variant_include, const char* const* vari
                   const uint32_t cap_mod_10 = (loaded_allele_idx_end - 1) % 10;
 #endif
                   while (1) {
-                    const char* cur_entry_end = AdvToDelim(alt_freq_iter, ',');
+                    const char* cur_entry_end = AdvToDelimShort(alt_freq_iter, ',');
                     uint32_t loaded_allele_idx;
 #ifdef __LP64__
                     if (unlikely(ScanmovUintCapped(loaded_allele_idx_end - 1, &alt_freq_iter, &loaded_allele_idx))) {
@@ -3435,7 +3481,7 @@ PglErr ReadAlleleFreqs(const uintptr_t* variant_include, const char* const* vari
                   char* alt_freq_iter = alt_freq_start;
                   char* alt_freq_end = &(alt_freq_start[full_slen]);
                   while (1) {
-                    char* cur_entry_end = AdvToDelim(alt_freq_iter, ',');
+                    char* cur_entry_end = AdvToDelimShort(alt_freq_iter, ',');
                     const uint32_t cur_entry_slen = cur_entry_end - alt_freq_iter;
                     char* eq_ptr = S_CAST(char*, memchr(alt_freq_iter, '=', cur_entry_slen));
                     if (unlikely(!eq_ptr)) {
@@ -3658,7 +3704,7 @@ void ComputeMajAlleles(const uintptr_t* variant_include, const uintptr_t* allele
   }
 }
 
-PglErr MindFilter(const uint32_t* sample_missing_cts, const uint32_t* sample_hethap_cts, const uint32_t* sample_oblig_nony_cts, const uint32_t* sample_oblig_y_cts, const SampleIdInfo* siip, uint32_t raw_sample_ct, uint32_t variant_ct, uint32_t variant_ct_y, double mind_thresh, uintptr_t* sample_include, uintptr_t* sex_male, uint32_t* sample_ct_ptr, char* outname, char* outname_end) {
+PglErr MindFilter(const uint32_t* sample_missing_cts, const uint32_t* sample_hethap_cts, const uint32_t* sample_oblig_nony_cts, const uint32_t* sample_oblig_y_cts, const SampleIdInfo* siip, uint32_t raw_sample_ct, uint32_t variant_ct, uint32_t variant_ct_y, double mind_thresh, uintptr_t* sample_include, const uintptr_t* sex_nm, uintptr_t* sex_male, uint32_t y_nosex_missing_stats, uint32_t* sample_ct_ptr, char* outname, char* outname_end) {
   unsigned char* bigstack_mark = g_bigstack_base;
   PglErr reterr = kPglRetSuccess;
   {
@@ -3684,14 +3730,16 @@ PglErr MindFilter(const uint32_t* sample_missing_cts, const uint32_t* sample_het
       if (sample_hethap_cts) {
         cur_missing_geno_ct += sample_hethap_cts[sample_uidx];
       }
-      const uint32_t is_male = IsSet(sex_male, sample_uidx);
-      uint32_t cur_max_ct = max_missing_cts[is_male];
+      // With --y-nosex-missing-stats, sex-0 samples also have chrY missing
+      // counts.
+      const uint32_t uses_y = IsSet(sex_male, sample_uidx) || (y_nosex_missing_stats && (!IsSet(sex_nm, sample_uidx)));
+      uint32_t cur_max_ct = max_missing_cts[uses_y];
       if (sample_oblig_nony_cts) {
         // --oblig-missing: same adjustment as --geno, on the other axis.  chrY
         // variants only count against males, matching the denominator above.
         uint32_t cur_oblig_ct = sample_oblig_nony_cts[sample_uidx];
         uint32_t cur_denom = variant_ct - variant_ct_y;
-        if (is_male) {
+        if (uses_y) {
           cur_oblig_ct += sample_oblig_y_cts[sample_uidx];
           cur_denom = variant_ct;
         }
@@ -3753,7 +3801,7 @@ PglErr SelectSidRepresentatives(const uintptr_t* sex_nm, const uintptr_t* sex_ma
       goto SelectSidRepresentatives_ret_1;
     }
     char* idbuf;
-    if (unlikely(bigstack_alloc_c(siip->max_sample_id_blen + 1, &idbuf))) {
+    if (unlikely(bigstack_alloc_c(max_3id_blen, &idbuf))) {
       goto SelectSidRepresentatives_ret_NOMEM;
     }
     uintptr_t* all_parents = nullptr;
@@ -4082,7 +4130,7 @@ PglErr LoadObligMissing(const ObligMissingInfo* omip, const uintptr_t* sample_in
     if (missing_block_ct) {
       logerrprintfww("Warning: %" PRIuPTR " entr%s in %s had block IDs missing from %s.\n", missing_block_ct, (missing_block_ct == 1)? "y" : "ies", omip->variant_fname, omip->sample_fname);
     }
-    const uintptr_t entry_ct = entries_end - entries;
+    uintptr_t entry_ct = entries_end - entries;
     if (!entry_ct) {
       logerrprintfww("Warning: --oblig-missing ignored, since %s has no entries which match both the dataset and %s.\n", omip->variant_fname, omip->sample_fname);
       free_cond(omdp->sample_block_idxs);
@@ -4090,6 +4138,17 @@ PglErr LoadObligMissing(const ObligMissingInfo* omip, const uintptr_t* sample_in
       goto LoadObligMissing_ret_1;
     }
     STD_SORT(entry_ct, u64cmp, entries);
+    {
+      // Remove duplicate variant-block pairs; they would otherwise be counted
+      // twice.
+      uintptr_t write_idx = 1;
+      for (uintptr_t read_idx = 1; read_idx != entry_ct; ++read_idx) {
+        if (entries[read_idx] != entries[write_idx - 1]) {
+          entries[write_idx++] = entries[read_idx];
+        }
+      }
+      entry_ct = write_idx;
+    }
     uint64_t* final_entries;
     if (unlikely(pgl_malloc(entry_ct * sizeof(int64_t), &final_entries))) {
       goto LoadObligMissing_ret_NOMEM;
@@ -4292,12 +4351,13 @@ BoolErr ObligMissingSampleCts(const ObligMissingData* omdp, const uintptr_t* var
   return 0;
 }
 
-void EnforceGenoThresh(const ChrInfo* cip, const uint32_t* variant_missing_cts, const uint32_t* variant_hethap_cts, const uint32_t* variant_oblig_cts, uint32_t sample_ct, uint32_t male_ct, uint32_t first_hap_uidx, double geno_thresh, uintptr_t* variant_include, uint32_t* variant_ct_ptr) {
+void EnforceGenoThresh(const ChrInfo* cip, const uint32_t* variant_missing_cts, const uint32_t* variant_hethap_cts, const uint32_t* variant_oblig_cts, uint32_t sample_ct, uint32_t y_sample_ct, uint32_t first_hap_uidx, double geno_thresh, uintptr_t* variant_include, uint32_t* variant_ct_ptr) {
   const uint32_t prefilter_variant_ct = *variant_ct_ptr;
   geno_thresh *= 1 + kSmallEpsilon;
   const uint32_t missing_max_ct_nony = S_CAST(int32_t, geno_thresh * u31tod(sample_ct));
-  const uint32_t missing_max_ct_y = S_CAST(int32_t, geno_thresh * u31tod(male_ct));
+  const uint32_t missing_max_ct_y = S_CAST(int32_t, geno_thresh * u31tod(y_sample_ct));
   uint32_t cur_missing_max_ct = missing_max_ct_nony;
+  uint32_t in_y = 0;
   uint32_t removed_ct = 0;
   uint32_t y_thresh = UINT32_MAX;
   uint32_t y_end = UINT32_MAX;
@@ -4315,9 +4375,11 @@ void EnforceGenoThresh(const ChrInfo* cip, const uint32_t* variant_missing_cts, 
       if (variant_uidx < y_end) {
         y_thresh = y_end;
         cur_missing_max_ct = missing_max_ct_y;
+        in_y = 1;
       } else {
         y_thresh = UINT32_MAX;
         cur_missing_max_ct = missing_max_ct_nony;
+        in_y = 0;
       }
     }
     uint32_t cur_missing_ct = variant_missing_cts[variant_uidx];
@@ -4330,7 +4392,7 @@ void EnforceGenoThresh(const ChrInfo* cip, const uint32_t* variant_missing_cts, 
       // the denominator.  A block member which is actually genotyped can push
       // the difference below zero, so it is clamped rather than wrapped.
       const uint32_t cur_oblig_ct = variant_oblig_cts[variant_uidx];
-      const uint32_t cur_denom = (cur_missing_max_ct == missing_max_ct_y)? male_ct : sample_ct;
+      const uint32_t cur_denom = in_y? y_sample_ct : sample_ct;
       if (cur_oblig_ct >= cur_denom) {
         continue;
       }

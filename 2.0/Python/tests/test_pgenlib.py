@@ -460,6 +460,58 @@ def phased_multiallelic_case(tmp_path, case_idx, nsample_min, nsample_limit, nva
             check_phased_multiallelic_read_concordance(r, nsample, nvariant, test_acodes, test_phasepresent_bools, test_allele_idx_offsets, sample_subset)
 
 
+CORRUPT_LD_PGEN_B64 = (
+    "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"
+    "EgQFAQEIDw0YFgIDHPCo3zlLJQ=="
+)
+
+
+def test_read_after_error_on_corrupt_pgen(tmp_path):
+    # A failed read must not leave a stale LD base for later reads to trust.
+    path = tmp_path / "corrupt.pgen"
+    path.write_bytes(base64.b64decode(CORRUPT_LD_PGEN_B64))
+    offsets = np.arange(31, dtype=np.uintp) * 4
+    try:
+        r = pgenlib.PgenReader(bytes(path), allele_idx_offsets=offsets)
+    except RuntimeError:
+        pytest.skip("this platform rejects the corrupt file when opening it")
+    buf = np.empty([r.get_raw_sample_ct()], np.int8)
+    for variant_idx in range(30):
+        for allele_idx in (1, 2):
+            try:
+                r.read(variant_idx, buf, allele_idx)
+            except RuntimeError:
+                pass
+    r.close()
+
+
 def test_phased_multiallelic(tmp_path):
     ncase = 500
     for case_idx in range(0, ncase):
@@ -646,6 +698,33 @@ def test_phased_dosages_hds(tmp_path):
     check_phased_dosage_fixture(tmp_path, "ds", DS_PGEN_B64, DS_WANT)
 
 
+def test_argument_checks(tmp_path):
+    path = bytes(tmp_path / "b.pgen")
+    geno = np.array([0, 1, 2, 0], np.int8)
+    with pgenlib.PgenWriter(path, 4, variant_ct=1, nonref_flags=False) as w:
+        w.append_biallelic(geno)
+        with pytest.raises(RuntimeError):
+            w.append_biallelic(geno)
+    r = pgenlib.PgenReader(path)
+    got = np.empty([4], np.int8)
+    got_dosages = np.empty([4], np.float64)
+    with pytest.raises(RuntimeError):
+        r.read(0, got, allele_idx=7)
+    with pytest.raises(RuntimeError):
+        r.read_dosages(0, got_dosages, allele_idx=256)
+    readonly = np.empty([4], np.int8)
+    readonly.flags.writeable = False
+    with pytest.raises(RuntimeError):
+        r.read(0, readonly)
+    r.read(0, got)
+    assert got.tolist() == geno.tolist()
+    r.close()
+    with pytest.raises(RuntimeError):
+        r.read(0, got)
+    with pytest.raises(RuntimeError):
+        r.change_sample_subset()
+
+
 def test_phased_dosages_errors(tmp_path):
     test_pgen_path = tmp_path / "hds.pgen"
     test_pgen_path.write_bytes(base64.b64decode(HDS_PGEN_B64))
@@ -663,3 +742,173 @@ def test_phased_dosages_errors(tmp_path):
             r.read_phased_dosages_range(0, 5, np.empty([5, 9], np.float32))
         with pytest.raises(RuntimeError):
             r.read_phased_dosages_list(np.asarray([0, 5], np.uint32), np.empty([2, 10], np.float32))
+
+
+@pytest.mark.parametrize("allele_ct", [3, 4, 20])
+def test_count_multiallelic_random(tmp_path, allele_ct):
+    # count(..., allele_idx) on multiallelic variants, against counts computed
+    # directly from the allele codes, with and without a sample subset.  This
+    # exercises both the sparse and dense ALT1+/ALTx-ALTy patch encodings.
+    # Fixed in #666: skipping a sparse REF/ALTx patch list also skipped
+    # genotype bytes that aren't there; with 3 alleles, het-counting
+    # subtracted matching homozygotes twice; and with more than 16 alleles,
+    # byte-wide patch values were matched as if they were nybble pairs.
+    random.seed(allele_ct)
+    nsample = 300
+    nvariant = 40
+    codes = np.zeros([nvariant, 2 * nsample], np.int32)
+    for vidx in range(nvariant):
+        # Vary the fraction of non-REF/ALT1 calls across variants; the
+        # smallest fractions produce sparsely-stored (difflist) patches.
+        rare_frac = (0.0, 0.002, 0.005, 0.02, 0.125, 0.25, 0.5, 0.75)[vidx % 8]
+        for sidx in range(nsample):
+            for h in range(2):
+                r = random.random()
+                if r < 0.02:
+                    a = -9
+                elif r < rare_frac:
+                    a = random.randrange(2, allele_ct)
+                else:
+                    a = random.randrange(2)
+                codes[vidx, 2 * sidx + h] = a
+            if (codes[vidx, 2 * sidx] == -9) != (codes[vidx, 2 * sidx + 1] == -9):
+                codes[vidx, 2 * sidx: 2 * sidx + 2] = -9
+    path = bytes(tmp_path / "m.pgen")
+    with pgenlib.PgenWriter(path, nsample, variant_ct=nvariant, nonref_flags=False, allele_ct_limit=allele_ct) as w:
+        for vidx in range(nvariant):
+            w.append_alleles(codes[vidx], allele_ct=allele_ct)
+    offsets = np.arange(nvariant + 1, dtype=np.uintp) * allele_ct
+    subset = np.array(sorted(random.sample(range(nsample), nsample // 3)), dtype=np.uint32)
+    for sample_subset in (None, subset):
+        kwargs = {} if sample_subset is None else {"sample_subset": sample_subset}
+        cols = np.arange(nsample) if sample_subset is None else subset.astype(np.int64)
+        with pgenlib.PgenReader(path, allele_idx_offsets=offsets, **kwargs) as r:
+            got = np.empty([4], np.uint32)
+            for vidx in range(nvariant):
+                pairs = codes[vidx].reshape(nsample, 2)[cols]
+                missing = pairs[:, 0] == -9
+                for allele_idx in range(allele_ct):
+                    copies = (pairs == allele_idx).sum(axis=1)
+                    want = [int(((copies == k) & ~missing).sum()) for k in range(3)] + [int(missing.sum())]
+                    r.count(vidx, got, allele_idx)
+                    assert got.tolist() == want, (vidx, allele_idx, got.tolist(), want)
+
+
+@pytest.mark.parametrize("allele_ct", [3, 4, 20])
+def test_count_multiallelic_sparse_patch(tmp_path, allele_ct):
+    # Only three REF/ALTx hets, so they're stored as a sparse list.  Skipping
+    # that list used to also skip genotype bytes that aren't present, after
+    # which count() errored out or read the wrong values.
+    random.seed(allele_ct)
+    nsample = 300
+    codes = np.zeros(2 * nsample, np.int32)
+    for sidx in range(nsample):
+        codes[2 * sidx + 1] = 1 if random.random() < 0.4 else 0
+    for sidx, allele in ((10, 2), (70, allele_ct - 1), (150, 2)):
+        codes[2 * sidx: 2 * sidx + 2] = (0, allele)
+    for sidx in (200, 201, 202):
+        codes[2 * sidx: 2 * sidx + 2] = (1, 2)
+    path = bytes(tmp_path / "m.pgen")
+    with pgenlib.PgenWriter(path, nsample, variant_ct=1, nonref_flags=False, allele_ct_limit=allele_ct) as w:
+        w.append_alleles(codes, allele_ct=allele_ct)
+    pairs = codes.reshape(nsample, 2)
+    with pgenlib.PgenReader(path, allele_idx_offsets=np.array([0, allele_ct], dtype=np.uintp)) as r:
+        got = np.empty([4], np.uint32)
+        for allele_idx in range(allele_ct):
+            copies = (pairs == allele_idx).sum(axis=1)
+            want = [int((copies == k).sum()) for k in range(3)] + [0]
+            r.count(0, got, allele_idx)
+            assert got.tolist() == want, (allele_idx, got.tolist(), want)
+
+
+@pytest.mark.parametrize("hardcall_phase_present", [False, True])
+def test_multiallelic_without_allele_idx_offsets(tmp_path, hardcall_phase_present):
+    # Without allele_idx_offsets, all variants are treated as biallelic, with
+    # ALT2+ collapsed into ALT1 (same as pgenlibr), unless the file also
+    # contains phase/dosage data.  The allele-code readers used to error out
+    # on multiallelic variants in this case.
+    random.seed(7)
+    nsample = 300
+    allele_cts = [2, 3, 4, 3]
+    codes = []
+    for allele_ct in allele_cts:
+        c = np.zeros(2 * nsample, np.int32)
+        for i in range(2 * nsample):
+            if random.random() < 0.3:
+                c[i] = random.randrange(1, allele_ct)
+        for sidx in random.sample(range(nsample), 4):
+            c[2 * sidx: 2 * sidx + 2] = -9
+        # Unphased hets are read back with the lower code first.
+        pairs = c.reshape(nsample, 2)
+        pairs.sort(axis=1)
+        codes.append(c)
+    # one multiallelic variant with only a few ALT2+ calls, stored sparsely
+    sparse = np.zeros(2 * nsample, np.int32)
+    sparse[[3, 101, 401]] = [1, 2, 2]
+    codes.append(sparse)
+    allele_cts.append(3)
+    nvariant = len(codes)
+    allele_idx_offsets = np.zeros(nvariant + 1, np.uintp)
+    allele_idx_offsets[1:] = np.cumsum(allele_cts)
+    path = bytes(tmp_path / ("m" + str(int(hardcall_phase_present)) + ".pgen"))
+    with pgenlib.PgenWriter(path, nsample, variant_ct=nvariant, nonref_flags=False, allele_ct_limit=4, hardcall_phase_present=hardcall_phase_present) as w:
+        for allele_ct, c in zip(allele_cts, codes):
+            w.append_alleles(c, all_phased=hardcall_phase_present, allele_ct=allele_ct)
+    with open(path, "rb") as f:
+        header_ctrl = f.read(12)[11]
+    assert ((header_ctrl & 15) < 4) == (not hardcall_phase_present)
+    if hardcall_phase_present:
+        with pytest.raises(RuntimeError, match="phase/dosage info simultaneously present"):
+            pgenlib.PgenReader(path)
+        return
+    collapsed_codes = [np.where(c > 1, 1, c) for c in codes]
+    def collapsed_geno(c):
+        pairs = c.reshape(nsample, 2)
+        g = (pairs > 0).sum(axis=1).astype(np.int32)
+        g[(pairs < 0).any(axis=1)] = -9
+        return g
+    with pgenlib.PgenReader(path) as r:
+        geno = np.empty(nsample, np.int32)
+        acodes = np.empty(2 * nsample, np.int32)
+        phasepresent = np.empty(nsample, np.bool_)
+        counts = np.empty(4, np.uint32)
+        for vidx in range(nvariant):
+            r.read(vidx, geno)
+            assert np.array_equal(geno, collapsed_geno(codes[vidx])), vidx
+            r.read_alleles(vidx, acodes)
+            assert np.array_equal(acodes, collapsed_codes[vidx]), vidx
+            r.read_alleles_and_phasepresent(vidx, acodes, phasepresent)
+            assert np.array_equal(acodes, collapsed_codes[vidx]), vidx
+            r.count(vidx, counts)
+            g = collapsed_geno(codes[vidx])
+            assert counts.tolist() == [int((g == k).sum()) for k in range(3)] + [int((g < 0).sum())], vidx
+            with pytest.raises(RuntimeError):
+                r.count(vidx, counts, 2)
+        want = np.array(collapsed_codes)
+        for hap_maj in (0, 1):
+            out = np.empty((2 * nsample, nvariant) if hap_maj else (nvariant, 2 * nsample), np.int32)
+            r.read_alleles_range(0, nvariant, out, hap_maj=hap_maj)
+            assert np.array_equal(out.T if hap_maj else out, want), hap_maj
+            idxs = np.array([4, 1, 2], np.uint32)
+            out = np.empty((2 * nsample, 3) if hap_maj else (3, 2 * nsample), np.int32)
+            r.read_alleles_list(idxs, out, hap_maj=hap_maj)
+            assert np.array_equal(out.T if hap_maj else out, want[idxs]), hap_maj
+        out = np.empty((nvariant, 2 * nsample), np.int32)
+        pp_out = np.empty((nvariant, nsample), np.bool_)
+        r.read_alleles_and_phasepresent_range(0, nvariant, out, pp_out)
+        assert np.array_equal(out, want)
+        r.read_alleles_and_phasepresent_list(np.array([3, 0], np.uint32), out[:2], pp_out[:2])
+        assert np.array_equal(out[:2], want[[3, 0]])
+        # sample subset
+        subset = np.array(sorted(random.sample(range(nsample), 120)), np.uint32)
+        r.change_sample_subset(subset)
+        sub_acodes = np.empty(2 * len(subset), np.int32)
+        for vidx in range(nvariant):
+            r.read_alleles(vidx, sub_acodes)
+            assert np.array_equal(sub_acodes, collapsed_codes[vidx].reshape(nsample, 2)[subset].ravel()), vidx
+    # With allele_idx_offsets, the real codes are returned.
+    with pgenlib.PgenReader(path, allele_idx_offsets=allele_idx_offsets) as r:
+        acodes = np.empty(2 * nsample, np.int32)
+        for vidx in range(nvariant):
+            r.read_alleles(vidx, acodes)
+            assert np.array_equal(acodes, codes[vidx]), vidx

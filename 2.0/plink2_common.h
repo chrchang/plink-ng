@@ -108,6 +108,30 @@ HEADER_INLINE uint32_t DphaseHalfdist(uint32_t dphase_side) {
   return abs_i32(S_CAST(int32_t, dphase_side) - kDosageMid);
 }
 
+// --dosage-erase-threshold test for a biallelic phased dosage.  side1 and
+// side2 are the haplotype ALT dosages on the 0..32768 scale (dosage_int +/-
+// dphase_delta), i.e. x_j * 16384 where x_j is twice haplotype j's dosage.
+// The dosage is erasable iff
+//   |x_1 - r_1| + |x_2 - r_2| <= 2t
+// for some integers r_1, r_2 of equal parity (both haplotypes rounded to a
+// single allele, or both to half-REF/half-ALT, which yields an unphased het),
+// where t is the threshold and dosage_erase_halfdist = kDosage4th - t * 16384.
+// With equal sides, this is the unphased rule; it also reduces to the
+// unphased rule for an implicit dosage-phase (0|d or d|1).  When it holds,
+// the diploid dosage is within t of an integer, and the hardcall is phased
+// iff |dphase_delta| > kDosage4th.
+HEADER_INLINE uint32_t BiallelicDphaseErasable(uint32_t side1, uint32_t side2, uint32_t dosage_erase_halfdist) {
+  const uint32_t dist1 = kDosage4th - BiallelicDosageHalfdist(side1);
+  const uint32_t dist2 = kDosage4th - BiallelicDosageHalfdist(side2);
+  uint32_t dist = dist1 + dist2;
+  if (((side1 + kDosage4th) ^ (side2 + kDosage4th)) & kDosageMid) {
+    // nearest roundings have opposite parity; move the side farther from its
+    // nearest integer to its other neighbor
+    dist = kDosageMid - abs_i32(S_CAST(int32_t, dist1) - S_CAST(int32_t, dist2));
+  }
+  return (dist + 2 * dosage_erase_halfdist <= kDosageMid);
+}
+
 // this is a bit arbitrary
 CONSTI32(kMaxPhenoCt, 524287);
 #define MAX_PHENO_CT_STR "524287"
@@ -446,6 +470,60 @@ HEADER_INLINE BoolErr bigstack_end_alloc_dphase(uintptr_t ct, SDosage** dphase_a
 
 BoolErr BigstackAllocPgv(uint32_t sample_ct, uint32_t multiallelic_needed, PgenGlobalFlags gflags, PgenVariant* pgvp);
 
+// Allocates the PgenVariant rare-alt dosage buffers needed by PgrGetMD() and
+// PgrGetMDp(), along with the md_u/md_d per-sample workspaces used by
+// MdCursorNext().  (Pointers are set to nullptr when md_allele_ct == 0.)
+BoolErr BigstackAllocMultidosage(uint32_t sample_ct, uint32_t md_allele_ct, uint32_t load_dphase, PgenVariant* pgvp, uint32_t** md_u_ptr, int32_t** md_d_ptr);
+
+// Largest allele count among multiallelic records with dosages in
+// variant_include (0 if there are none).  vrtypes == nullptr for fixed-width
+// storage, where every record has dosages if any does.
+uint32_t MultiallelicDosageMaxAlleleCt(const uintptr_t* variant_include, const uintptr_t* allele_idx_offsets, const unsigned char* vrtypes, uint32_t variant_ct);
+
+// Sample-by-sample traversal of a multiallelic record with dosages (VCF/BCF
+// export, --glm).
+typedef struct MdCursorStruct {
+  const AlleleCode* patch_01_iter;
+  const AlleleCode* patch_10_iter;
+  const uint16_t* dosage_iter;
+  const int16_t* dphase_iter;
+  const unsigned char* md_cts_iter;
+  const AlleleCode* md_codes_iter;
+  const uint16_t* md_vals_iter;
+  const unsigned char* mdp_cts_iter;
+  const AlleleCode* mdp_codes_iter;
+  const int16_t* mdp_delta_iter;
+} MdCursor;
+
+typedef struct MdSampleStruct {
+  // hardcall alleles, ac0 <= ac1; both zero when is_missing is set
+  uint32_t ac0;
+  uint32_t ac1;
+  uint32_t is_missing;
+  uint32_t is_het;
+  // hardcall phase (heterozygous calls only).  When hc_phaseinfo is set, ac1
+  // is on the left haplotype.
+  uint32_t hc_phased;
+  uint32_t hc_phaseinfo;
+  // u[]/d[] were filled, from either a dosage or the hardcall
+  uint32_t has_vals;
+  uint32_t has_dosage;
+  // d[] holds per-allele haplotype differences (explicit dosage-phase, or a
+  // phased heterozygous hardcall without a dosage)
+  uint32_t hap_split;
+} MdSample;
+
+void MdCursorInit(const PgenVariant* pgvp, MdCursor* cp);
+
+// Must be called on every sample in order.  u[i] and d[i] (i in
+// [0, allele_ct - 2]) are ALT(i+1)'s dosage and dosage-phase value (16384 =
+// one copy).  When hc_vals is set, a nonmissing hardcall without a dosage
+// fills them too.  Returns 1 on an out-of-range dosage or dosage-phase value.
+// phasepresent_ct, dphase_ct, and multidphase_sample_ct must be valid (zero
+// after PgrGetMD()).
+BoolErr MdCursorNext(const PgenVariant* pgvp, uint32_t sample_idx, uint32_t allele_ct, uint32_t hc_vals, MdCursor* cp, MdSample* sp, uint32_t* u, int32_t* d);
+
+
 // remainder must be in [1, 16383].
 char* PrintDosageDecimal(uint32_t remainder, char* start);
 
@@ -738,6 +816,23 @@ char* AppendSpacedXid(const char* sample_ids, const char* sids, uint32_t write_f
 
 
 extern const unsigned char g_char_to_sex[256];
+
+// --debug smaj-pass-samples= (testing only): when nonzero, the sample-major
+// exports (which transpose the genotype matrix) process at most about this
+// many samples per pass and per write batch, as if memory were short.
+extern uint32_t g_debug_smaj_pass_sample_ct;
+
+// Applies --debug smaj-pass-samples= to a per-pass or per-batch sample count,
+// rounding the cap up to granularity (a power of 2).
+HEADER_INLINE uint32_t DebugCapSmajSampleCt(uint32_t sample_ct, uint32_t granularity) {
+  if (g_debug_smaj_pass_sample_ct) {
+    const uint32_t cap = RoundUpPow2(g_debug_smaj_pass_sample_ct, granularity);
+    if (sample_ct > cap) {
+      return cap;
+    }
+  }
+  return sample_ct;
+}
 
 HEADER_INLINE uint32_t CharToSex(char cc) {
   return g_char_to_sex[S_CAST(unsigned char, cc)];
@@ -1608,6 +1703,8 @@ PglErr AllocAndFillVariantLastAlidxs(const uintptr_t* allele_idx_offsets, uint32
 // wrapper that initializes them to variant_uidx's chromosome bounds.)
 void GetBpWindow(const uintptr_t* variant_include, const uint32_t* variant_bps, uint32_t variant_uidx, uint32_t bp_radius, uint32_t* start_vidxp, uint32_t* end_vidxp);
 
+// Returns the subset of {hardcall phase, dosage, dosage phase} in
+// input_gflags actually present in the variant_include variants.
 PgenGlobalFlags GflagsVfilter(const uintptr_t* variant_include, const unsigned char* vrtypes, uint32_t raw_variant_ct, PgenGlobalFlags input_gflags);
 
 HEADER_INLINE const char* const* GetVariantAlleles(const uintptr_t* allele_idx_offsets, const char* const* allele_storage, uint32_t variant_uidx, uint32_t* allele_ctp) {
@@ -1654,6 +1751,45 @@ HEADER_INLINE void UpdateEighash(const char* newstr, uint32_t slen, uint32_t* ha
 PglErr LoadTokensNondup2(const char* fname, const uintptr_t* variant_include, const char* const* variant_ids, const uint32_t* variant_id_htable, const uint32_t* htable_dup_base, const char* flagname_p, uint32_t raw_variant_ct, uint32_t max_variant_id_slen, uintptr_t variant_id_htable_size, uint32_t max_thread_ct, uintptr_t* loaded_variant_set);
 
 PglErr LoadTokensNondupReindex(const char* fname, const uintptr_t* variant_include, const uint32_t* variant_include_cumulative_popcounts, const uint32_t* old_variant_uidx_to_new, const char* const* variant_ids, const char* flagname_p, uint32_t variant_ct, uint32_t max_variant_id_slen, uint32_t max_thread_ct, uintptr_t* loaded_variant_set);
+
+// One sample's per-allele values: codes[] are allele indexes (0 = REF, 1 =
+// ALT1, then the rare alts with nonzero dosage), u[] the dosages (16384 = one
+// copy), and d[] the dosage-phase deltas (zero without an explicit phased
+// dosage).
+typedef struct SampleAlleleValsStruct {
+  uint32_t codes[257];
+  int32_t u[257];
+  int32_t d[257];
+  uint32_t ct;
+} SampleAlleleVals;
+
+int32_t AlleleValLookup(const SampleAlleleVals* savp, const int32_t* vals, uint32_t allele_idx);
+
+// sum_i |u_i - 16384 * h_i| for the genotype (a1, a2).
+uint32_t HardcallL1Dist(const SampleAlleleVals* savp, uint32_t a1, uint32_t a2);
+
+// Rounds every allele's dosage.  Returns sum_i |u_i - 16384 * r_i| (twice the
+// --hard-call-threshold distance), and sets *a1_ptr/*a2_ptr to the rounded
+// genotype (a1 <= a2), or kMissingAlleleCode if the rounded counts don't sum
+// to 2.
+uint32_t RoundAlleleVals(const SampleAlleleVals* savp, uint32_t* a1_ptr, uint32_t* a2_ptr);
+
+// Euclidean-nearest genotype, ties broken in favor of lower-index alleles.
+void NearestHardcall(const SampleAlleleVals* savp, uint32_t* a1_ptr, uint32_t* a2_ptr);
+
+// For a new heterozygous hardcall a1 < a2 with an explicit dosage-phase:
+// returns nonzero iff the call is phased (the alleles' haplotype differences
+// differ by more than one copy), and sets *phaseinfo_bit_ptr to 1 iff a2 is on
+// the first haplotype.
+uint32_t MultiallelicHetPhased(const SampleAlleleVals* savp, uint32_t a1, uint32_t a2, uint32_t* phaseinfo_bit_ptr);
+
+// --dosage-erase-threshold test for a multiallelic dosage; erase_thresh is in
+// dosage units (16384 = one copy).  Without dosage-phase, the hardcall
+// distance must be <= erase_thresh; with it, the L1 distance from the doubled
+// haplotype dosages to the nearest valid phased or unphased hardcall must be
+// <= 4 * erase_thresh (see the definition in plink2_help.cc).  With two
+// alleles, this matches BiallelicDphaseErasable().
+uint32_t MultiallelicDosageErasable(const SampleAlleleVals* savp, uint32_t has_dphase, uint32_t erase_thresh);
 
 #ifdef __cplusplus
 }  // namespace plink2

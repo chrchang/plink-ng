@@ -107,6 +107,17 @@ BoolErr BigstackAllocPgv(uint32_t sample_ct, uint32_t multiallelic_needed, PgenG
     return 1;
   }
   const uint32_t sample_ctl = BitCtToWordCt(sample_ct);
+  // Rare-alt dosage buffers aren't allocated yet.  PgrGetMD()/PgrGetMDp()
+  // return kPglRetNotYetSupported on multiallelic dosage records when these
+  // are null.
+  pgvp->multidosage_present = nullptr;
+  pgvp->multidosage_cts = nullptr;
+  pgvp->multidosage_codes = nullptr;
+  pgvp->multidosage_vals = nullptr;
+  pgvp->multidphase_present = nullptr;
+  pgvp->multidphase_cts = nullptr;
+  pgvp->multidphase_codes = nullptr;
+  pgvp->multidphase_delta = nullptr;
   if (multiallelic_needed) {
     if (unlikely(bigstack_allocv_w(sample_ctl, &(pgvp->patch_01_set)) ||
                  bigstack_allocv_ac(sample_ct, &(pgvp->patch_01_vals)) ||
@@ -159,6 +170,175 @@ BoolErr BigstackAllocPgv(uint32_t sample_ct, uint32_t multiallelic_needed, PgenG
     // todo: multiallelic-dosage buffers
   }
   return BigstackBaseSetChecked(g_bigstack_base);
+}
+
+BoolErr BigstackAllocMultidosage(uint32_t sample_ct, uint32_t md_allele_ct, uint32_t load_dphase, PgenVariant* pgvp, uint32_t** md_u_ptr, int32_t** md_d_ptr) {
+  pgvp->multidosage_present = nullptr;
+  pgvp->multidosage_cts = nullptr;
+  pgvp->multidosage_codes = nullptr;
+  pgvp->multidosage_vals = nullptr;
+  pgvp->multidphase_present = nullptr;
+  pgvp->multidphase_cts = nullptr;
+  pgvp->multidphase_codes = nullptr;
+  pgvp->multidphase_delta = nullptr;
+  pgvp->multidosage_sample_ct = 0;
+  pgvp->multidphase_sample_ct = 0;
+  *md_u_ptr = nullptr;
+  *md_d_ptr = nullptr;
+  if (!md_allele_ct) {
+    return 0;
+  }
+  const uint32_t sample_ctl = BitCtToWordCt(sample_ct);
+  const uintptr_t entry_ct = S_CAST(uintptr_t, sample_ct) * MINV(md_allele_ct - 2, 255);
+  if (unlikely(bigstack_alloc_w(sample_ctl, &(pgvp->multidosage_present)) ||
+               bigstack_alloc_uc(sample_ct, &(pgvp->multidosage_cts)) ||
+               bigstack_alloc_ac(entry_ct, &(pgvp->multidosage_codes)) ||
+               bigstack_alloc_u16(entry_ct, &(pgvp->multidosage_vals)) ||
+               bigstack_alloc_u32(md_allele_ct - 1, md_u_ptr) ||
+               bigstack_alloc_i32(md_allele_ct - 1, md_d_ptr))) {
+    return 1;
+  }
+  if (load_dphase) {
+    if (unlikely(bigstack_alloc_w(sample_ctl, &(pgvp->multidphase_present)) ||
+                 bigstack_alloc_uc(sample_ct, &(pgvp->multidphase_cts)) ||
+                 bigstack_alloc_ac(entry_ct, &(pgvp->multidphase_codes)) ||
+                 bigstack_alloc_i16(entry_ct, &(pgvp->multidphase_delta)))) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+uint32_t MultiallelicDosageMaxAlleleCt(const uintptr_t* variant_include, const uintptr_t* allele_idx_offsets, const unsigned char* vrtypes, uint32_t variant_ct) {
+  if (!allele_idx_offsets) {
+    return 0;
+  }
+  uint32_t max_allele_ct = 0;
+  uintptr_t variant_uidx_base = 0;
+  uintptr_t cur_bits = variant_include[0];
+  for (uint32_t variant_idx = 0; variant_idx != variant_ct; ++variant_idx) {
+    const uint32_t variant_uidx = BitIter1(variant_include, &variant_uidx_base, &cur_bits);
+    const uint32_t allele_ct = allele_idx_offsets[variant_uidx + 1] - allele_idx_offsets[variant_uidx];
+    if ((allele_ct > max_allele_ct) && (allele_ct > 2) && ((!vrtypes) || (vrtypes[variant_uidx] & 0x60))) {
+      max_allele_ct = allele_ct;
+    }
+  }
+  return max_allele_ct;
+}
+
+void MdCursorInit(const PgenVariant* pgvp, MdCursor* cp) {
+  cp->patch_01_iter = pgvp->patch_01_vals;
+  cp->patch_10_iter = pgvp->patch_10_vals;
+  cp->dosage_iter = pgvp->dosage_main;
+  cp->dphase_iter = pgvp->dphase_delta;
+  cp->md_cts_iter = pgvp->multidosage_cts;
+  cp->md_codes_iter = pgvp->multidosage_codes;
+  cp->md_vals_iter = pgvp->multidosage_vals;
+  cp->mdp_cts_iter = pgvp->multidphase_cts;
+  cp->mdp_codes_iter = pgvp->multidphase_codes;
+  cp->mdp_delta_iter = pgvp->multidphase_delta;
+}
+
+BoolErr MdCursorNext(const PgenVariant* pgvp, uint32_t sample_idx, uint32_t allele_ct, uint32_t hc_vals, MdCursor* cp, MdSample* sp, uint32_t* u, int32_t* d) {
+  const uint32_t geno = GetNyparrEntry(pgvp->genovec, sample_idx);
+  uint32_t ac0 = 0;
+  uint32_t ac1 = 0;
+  if (geno == 1) {
+    ac1 = 1;
+    if (pgvp->patch_01_ct && IsSet(pgvp->patch_01_set, sample_idx)) {
+      ac1 = *(cp->patch_01_iter)++;
+    }
+  } else if (geno == 2) {
+    ac0 = 1;
+    ac1 = 1;
+    if (pgvp->patch_10_ct && IsSet(pgvp->patch_10_set, sample_idx)) {
+      ac0 = cp->patch_10_iter[0];
+      ac1 = cp->patch_10_iter[1];
+      cp->patch_10_iter = &(cp->patch_10_iter[2]);
+    }
+  }
+  sp->ac0 = ac0;
+  sp->ac1 = ac1;
+  sp->is_missing = (geno == 3);
+  const uint32_t is_het = (ac0 != ac1);
+  sp->is_het = is_het;
+  sp->hc_phased = is_het && pgvp->phasepresent_ct && IsSet(pgvp->phasepresent, sample_idx);
+  sp->hc_phaseinfo = sp->hc_phased && IsSet(pgvp->phaseinfo, sample_idx);
+  sp->has_vals = 0;
+  sp->hap_split = 0;
+  const uint32_t alt_ct = allele_ct - 1;
+  const uint32_t has_dosage = pgvp->dosage_ct && IsSet(pgvp->dosage_present, sample_idx);
+  sp->has_dosage = has_dosage;
+  if (has_dosage) {
+    const uint32_t has_dphase = pgvp->dphase_ct && IsSet(pgvp->dphase_present, sample_idx);
+    ZeroU32Arr(alt_ct, u);
+    memset(d, 0, alt_ct * sizeof(int32_t));
+    uint32_t alt1_dosage = *(cp->dosage_iter)++;
+    if (alt1_dosage > kDosageMax) {
+      return 1;
+    }
+    if (pgvp->multidosage_sample_ct && IsSet(pgvp->multidosage_present, sample_idx)) {
+      const uint32_t entry_ct = *(cp->md_cts_iter)++;
+      for (uint32_t uii = 0; uii != entry_ct; ++uii) {
+        const uint32_t code = *(cp->md_codes_iter)++;
+        const uint32_t val = *(cp->md_vals_iter)++;
+        if ((code < 2) || (code >= allele_ct) || (val > alt1_dosage)) {
+          return 1;
+        }
+        u[code - 1] = val;
+        alt1_dosage -= val;
+      }
+    }
+    u[0] = alt1_dosage;
+    if (has_dphase) {
+      int32_t alt1_dphase = *(cp->dphase_iter)++;
+      if (pgvp->multidphase_sample_ct && IsSet(pgvp->multidphase_present, sample_idx)) {
+        const uint32_t entry_ct = *(cp->mdp_cts_iter)++;
+        for (uint32_t uii = 0; uii != entry_ct; ++uii) {
+          const uint32_t code = *(cp->mdp_codes_iter)++;
+          const int32_t val = *(cp->mdp_delta_iter)++;
+          if ((code < 2) || (code >= allele_ct)) {
+            return 1;
+          }
+          d[code - 1] = val;
+          alt1_dphase -= val;
+        }
+      }
+      d[0] = alt1_dphase;
+      // both haplotype dosages must be in [0, 1]
+      for (uint32_t uii = 0; uii != alt_ct; ++uii) {
+        const int32_t cur_u = u[uii];
+        const int32_t cur_d = d[uii];
+        if ((cur_d > cur_u) || (-cur_d > cur_u) || (cur_u + cur_d > S_CAST(int32_t, kDosageMax)) || (cur_u - cur_d > S_CAST(int32_t, kDosageMax))) {
+          return 1;
+        }
+      }
+      sp->hap_split = 1;
+    }
+    sp->has_vals = 1;
+  } else if (hc_vals && (geno != 3)) {
+    ZeroU32Arr(alt_ct, u);
+    memset(d, 0, alt_ct * sizeof(int32_t));
+    if (ac0) {
+      u[ac0 - 1] += kDosageMid;
+    }
+    if (ac1) {
+      u[ac1 - 1] += kDosageMid;
+    }
+    if (sp->hc_phased) {
+      const uint32_t ac_left = sp->hc_phaseinfo? ac1 : ac0;
+      const uint32_t ac_right = ac0 + ac1 - ac_left;
+      if (ac_left) {
+        d[ac_left - 1] = kDosageMid;
+      }
+      if (ac_right) {
+        d[ac_right - 1] = -kDosageMid;
+      }
+      sp->hap_split = 1;
+    }
+    sp->has_vals = 1;
+  }
+  return 0;
 }
 
 static_assert(kDosageMid == 16384, "PrintDosageDecimal() needs to be updated.");
@@ -530,7 +710,7 @@ void SetHetMissingCleardosage(uintptr_t word_ct, uintptr_t* __restrict genovec, 
       if (GetNyparrEntry(genovec, sample_uidx) == 1) {
         ClearBit(sample_uidx, dosagepresent);
         uint32_t dosage_write_idx = dosage_read_idx++;
-        for (; dosage_read_idx == orig_write_dosage_ct; ++dosage_read_idx) {
+        for (; dosage_read_idx != orig_write_dosage_ct; ++dosage_read_idx) {
           const uintptr_t sample_uidx2 = BitIter1(dosagepresent, &sample_uidx_base, &cur_bits);
           if (GetNyparrEntry(genovec, sample_uidx2) == 1) {
             ClearBit(sample_uidx2, dosagepresent);
@@ -718,7 +898,7 @@ void SetMissingRefDosage(const uintptr_t* __restrict dosagepresent, uintptr_t sa
 #ifdef USE_AVX2
     dosage_missing &= ~UnpackHalfwordToWord(dosage_hw);
 #else
-    if (!dosage_hw) {
+    if (dosage_hw) {
       dosage_missing &= ~UnpackHalfwordToWord(dosage_hw);
     }
 #endif
@@ -1406,7 +1586,13 @@ PglErr LoadXidHeaderPair(const char* flag_name, uint32_t sid_over_fid, uintptr_t
     char* linebuf_iter = &(line_iter[4]);
     if (line_iter[1] == 'I') {
       xid_mode = kfXidModeFlagNeverFid;
+      if (line_iter[2] == 'I') {
+        // #IID1
+        ++linebuf_iter;
+      }
     } else {
+      // #FID1
+      ++linebuf_iter;
       linebuf_iter = FirstNonTspace(linebuf_iter);
       if (tokequal_k(linebuf_iter, "ID1")) {
         linebuf_iter = &(linebuf_iter[3]);
@@ -1518,7 +1704,7 @@ void MarkParents(const ParentalIdInfo* parental_id_infop, const char* sorted_xid
           if ((!memequal(idbuf, cur_xid, xid_slen)) || (cur_xid[xid_slen] > ' ')) {
             break;
           }
-          SetBit(xid_map[uii], dst);
+          SetBit(fam_xid_map[uii], dst);
         }
       }
     }
@@ -1711,7 +1897,6 @@ PglErr CheckXidUniqueness(const uintptr_t* sample_include, const SampleIdInfo* s
 PglErr LoadSampleIds(const char* fnames, const uintptr_t* sample_include, const SampleIdInfo* siip, const char* flag_name, uint32_t raw_sample_ct, uint32_t sample_ct, LoadSampleIdsFlags flags, uintptr_t** loaded_bitarrp, uint32_t* duplicate_ctp) {
   unsigned char* bigstack_mark = g_bigstack_base;
   PglErr reterr = kPglRetSuccess;
-  const char* fname_iter = fnames;
   const char* fname_txs = nullptr;
   TextStream txs;
   PreinitTextStream(&txs);
@@ -1878,7 +2063,7 @@ PglErr LoadSampleIds(const char* fnames, const uintptr_t* sample_include, const 
     TextStreamErrPrint(fname_txs, &txs);
     break;
   LoadSampleIds_ret_MISSING_TOKENS:
-    logerrprintf("Error: --%s: Line %" PRIuPTR " of %s has fewer tokens than expected.\n", flag_name, line_idx, fname_iter);
+    logerrprintf("Error: --%s: Line %" PRIuPTR " of %s has fewer tokens than expected.\n", flag_name, line_idx, fname_txs);
     reterr = kPglRetMalformedInput;
     break;
   }
@@ -1911,6 +2096,8 @@ char* AppendSpacedXid(const char* sample_ids, const char* sids, uint32_t write_f
 
 // accept 'M'/'F'/'m'/'f' since that's more readable without being any less
 // efficient
+uint32_t g_debug_smaj_pass_sample_ct = 0;
+
 const unsigned char g_char_to_sex[256] =
   {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -2182,7 +2369,7 @@ char* ChrNameStdEx(const ChrInfo* cip, uint32_t chr_idx, ChrOutput output_encodi
       // force two chars
       if (chr_idx <= cip->autosome_ct) {
         buf = memcpya_k(buf, &(kDigitPair[chr_idx]), 2);
-      } else if (chr_idx == cip->xymt_codes[kChrOffsetY]) {
+      } else if (chr_idx == cip->xymt_codes[kChrOffsetXY]) {
         buf = strcpya_k(buf, "XY");
       } else {
         *buf++ = '0';
@@ -2494,18 +2681,18 @@ uint32_t GetChrCode(const char* chr_name, const ChrInfo* cip, uint32_t name_slen
   if (!cip->name_ct) {
     return UINT32_MAX;
   }
-  // note that IdHtableFind returns UINT32_MAX if name not found
+  // note that IdHtableFindNoOverread returns UINT32_MAX if name not found
   // can't overread, nonstd_names not in main workspace
-  return IdHtableFind(chr_name, cip->nonstd_names, cip->nonstd_id_htable, name_slen, kChrHtableSize);
+  return IdHtableFindNoOverread(chr_name, cip->nonstd_names, cip->nonstd_id_htable, name_slen, kChrHtableSize);
 }
 
 uint32_t GetChrCodeCounted(const ChrInfo* cip, uint32_t name_slen, char* chr_name) {
   // When the chromosome name isn't null-terminated.
   // Yeah, probably want to revise this so that chr_name doesn't need to be
   // mutable here.  However, that currently requires new substitutes for both
-  // GetChrCodeRaw AND IdHtableFind (IdHtableFindNnt doesn't work due to
-  // overread); when either of those are needed for some other reason, that's a
-  // good time to revise this function.
+  // GetChrCodeRaw AND IdHtableFindNoOverread (IdHtableFindNnt doesn't work
+  // due to overread); when either of those are needed for some other reason,
+  // that's a good time to revise this function.
   char* s_end = &(chr_name[name_slen]);
   const char tmpc = *s_end;
   *s_end = '\0';
@@ -2884,7 +3071,7 @@ uint32_t InterleavedSubsetAllMissing(const uintptr_t* genovec, const uintptr_t* 
     const uintptr_t set_first = set_first_lo * 3;
     const uintptr_t set_second = set_second_hi | (set_second_hi >> 1);
     result_word |= set_first & (set_first ^ (*genovec_iter++));
-    result_word |= set_second & (set_first ^ (*genovec_iter++));
+    result_word |= set_second & (set_second ^ (*genovec_iter++));
   }
   if (sample_ctv2 & 1) {
     const uintptr_t set_word = *interleaved_set_iter;
@@ -3028,7 +3215,7 @@ void InterleavedSetMissingCleardosage(const uintptr_t* __restrict orig_set, cons
       if (orig_set[sample_widx] & lowbit) {
         dosagepresent[sample_widx] ^= lowbit;
         uint32_t dosage_write_idx = dosage_read_idx++;
-        for (; dosage_read_idx == orig_write_dosage_ct; ++dosage_read_idx) {
+        for (; dosage_read_idx != orig_write_dosage_ct; ++dosage_read_idx) {
           const uintptr_t lowbit2 = BitIter1y(dosagepresent, &sample_widx, &cur_bits);
           if (orig_set[sample_widx] & lowbit2) {
             dosagepresent[sample_widx] ^= lowbit2;
@@ -3152,7 +3339,7 @@ void EraseMaleDphases(const uintptr_t* __restrict sex_male, uint32_t* __restrict
     if (sex_male[sample_widx] & lowbit) {
       dphasepresent[sample_widx] ^= lowbit;
       uint32_t dphase_write_idx = dphase_read_idx++;
-      for (; dphase_read_idx == orig_write_dphase_ct; ++dphase_read_idx) {
+      for (; dphase_read_idx != orig_write_dphase_ct; ++dphase_read_idx) {
         const uintptr_t lowbit2 = BitIter1y(dphasepresent, &sample_widx, &cur_bits);
         if (sex_male[sample_widx] & lowbit2) {
           dphasepresent[sample_widx] ^= lowbit2;
@@ -3239,7 +3426,7 @@ void MaskGenoarrHetsMultiallelicUnsafe(const uintptr_t* __restrict genoarr, cons
       const AlleleCode code1 = *patch_10_vals_iter++;
       const AlleleCode code2 = *patch_10_vals_iter++;
       if (code1 != code2) {
-        cur_hets |= ctzu32(patch_10_hw);
+        cur_hets |= patch_10_hw & (-patch_10_hw);
       }
       patch_10_hw &= patch_10_hw - 1;
     }
@@ -4481,6 +4668,17 @@ void PgenErrPrintEx(const char* file_descrip, uint32_t prepend_lf, PglErr reterr
     } else {
       logerrprintfww("Error: .pvar entry for (0-based) variant #%u has too few alleles to be consistent with corresponding record in %s .\n", variant_uidx, file_descrip);
     }
+  } else if (reterr == kPglRetNotYetSupported) {
+    // Previously silent.  (Multiallelic dosages are the main source of this
+    // for now.)
+    if (prepend_lf) {
+      logputs("\n");
+    }
+    if (variant_uidx == UINT32_MAX) {
+      logerrprintfww("Error: %s contains data (e.g. multiallelic dosages) that this command doesn't support yet.\n", file_descrip);
+    } else {
+      logerrprintfww("Error: (0-based) variant #%u in %s contains data (e.g. multiallelic dosages) that this command doesn't support yet.\n", variant_uidx, file_descrip);
+    }
   }
 }
 
@@ -4741,7 +4939,7 @@ BoolErr HkvlineNumTypeK(const char* dict_iter, const char** numstr_ptr, uint32_t
       }
       need_typestr = 0;
     }
-    ++dict_iter;
+    dict_iter = &(val_end[1]);
   }
 }
 
@@ -4975,74 +5173,31 @@ void GetBpWindow(const uintptr_t* variant_include, const uint32_t* variant_bps, 
 }
 
 PgenGlobalFlags GflagsVfilter(const uintptr_t* variant_include, const unsigned char* vrtypes, uint32_t raw_variant_ct, PgenGlobalFlags input_gflags) {
-  PgenGlobalFlags read_gflags = kfPgenGlobal0;
   if (!vrtypes) {
     return input_gflags;
   }
-  const uintptr_t* vrtypes_alias = R_CAST(const uintptr_t*, vrtypes);
-  const uint32_t raw_variant_ctl = BitCtToWordCt(raw_variant_ct);
-  uint32_t mask_multiply = ((input_gflags & kfPgenGlobalHardcallPhasePresent)? 0x10 : 0) + ((input_gflags & kfPgenGlobalDosagePresent)? 0x60 : 0) + ((input_gflags & kfPgenGlobalDosagePhasePresent)? 0x80 : 0);
-  uintptr_t vrtypes_or = 0;
-  // todo: try changing loop to be vec-based, use movemask to extract
-  // information from vrtypes in 64-bit cases
-  for (uint32_t widx = 0; widx != raw_variant_ctl; ++widx) {
-    uintptr_t cur_variant_include_word = variant_include[widx];
-    if (cur_variant_include_word) {
-      // bugfix (20 Aug 2018): this needs to advance on every variant_include
-      // word, not just the nonzero ones
-      const uintptr_t* cur_vrtypes = &(vrtypes_alias[8 * widx]);
-#ifdef __LP64__
-      for (uint32_t vi_byte_idx = 0; vi_byte_idx != 8; ++vi_byte_idx) {
-#  ifdef USE_AVX2
-        // this doesn't seem to be much faster than non-AVX2 code on my Mac...
-        // inverse-movemask shouldn't be better than regular movemask here
-        const uintptr_t cur_mask = _pdep_u64(cur_variant_include_word, kMask0101);
-#  else
-        // this operation maps binary hgfedcba to h0000000g0000000f...
-        //                                        ^       ^       ^
-        //                                        |       |       |
-        //                                       56      48      40
-        // 1. (cur_variant_include_word & 0xfe) gives us hgfedcb0;
-        //    necessary to avoid carryover.
-        // 2. multiply by the number with bits 7, 14, 21, ..., 49 set, to
-        //    get hgfedcbhgfedcbhgf...
-        //        ^       ^       ^
-        //        |       |       |
-        //       56      48      40
-        // 3. mask out all but bits 8, 16, 24, ..., 56
-        // todo: test if this actually beats the per-character loop...
-        const uintptr_t cur_mask = (((cur_variant_include_word & 0xfe) * 0x2040810204080LLU) & kMask0101) | (cur_variant_include_word & 1);
-#  endif
-        vrtypes_or |= cur_vrtypes[vi_byte_idx] & (cur_mask * mask_multiply);
-        cur_variant_include_word >>= 8;
-      }
-#else
-      for (uint32_t vi_hexa_idx = 0; vi_hexa_idx != 8; ++vi_hexa_idx) {
-        // dcba -> d0000000c0000000b0000000a
-        const uintptr_t cur_mask = ((cur_variant_include_word & 0xf) * 0x204081) & kMask0101;
-        vrtypes_or |= cur_vrtypes[vi_hexa_idx] & (cur_mask * mask_multiply);
-        cur_variant_include_word >>= 4;
-      }
-#endif
-      if (vrtypes_or) {
-        // bugfix (8 Oct 2017): forgot to multiply by kMask0101
-        if (vrtypes_or & (0x10 * kMask0101)) {
-          read_gflags |= kfPgenGlobalHardcallPhasePresent;
-          mask_multiply -= 0x10;
-        }
-        if (vrtypes_or & (0x60 * kMask0101)) {
-          read_gflags |= kfPgenGlobalDosagePresent;
-          mask_multiply -= 0x60;
-        }
-        if (vrtypes_or & (0x80 * kMask0101)) {
-          read_gflags |= kfPgenGlobalDosagePhasePresent;
-          mask_multiply -= 0x80;
-        }
-        if (!mask_multiply) {
-          return read_gflags;
-        }
-      }
-    }
+  // One group per flag: 0x10 = hardcall phase, 0x60 = dosage, 0x80 = dosage
+  // phase.
+  uint64_t vrtype_groups = 0;
+  if (input_gflags & kfPgenGlobalHardcallPhasePresent) {
+    vrtype_groups = 0x10;
+  }
+  if (input_gflags & kfPgenGlobalDosagePresent) {
+    vrtype_groups = (vrtype_groups << 8) | 0x60;
+  }
+  if (input_gflags & kfPgenGlobalDosagePhasePresent) {
+    vrtype_groups = (vrtype_groups << 8) | 0x80;
+  }
+  const uint32_t found_bits = ScanVrtypeGroups(variant_include, vrtypes, 0, raw_variant_ct, vrtype_groups);
+  PgenGlobalFlags read_gflags = kfPgenGlobal0;
+  if (found_bits & 0x10) {
+    read_gflags |= kfPgenGlobalHardcallPhasePresent;
+  }
+  if (found_bits & 0x60) {
+    read_gflags |= kfPgenGlobalDosagePresent;
+  }
+  if (found_bits & 0x80) {
+    read_gflags |= kfPgenGlobalDosagePhasePresent;
   }
   return read_gflags;
 }
@@ -5600,6 +5755,183 @@ PglErr LoadTokensNondupReindex(const char* fname, const uintptr_t* variant_inclu
   CleanupTokenStream2(fname, &tks, &reterr);
   BigstackReset(bigstack_mark);
   return reterr;
+}
+
+int32_t AlleleValLookup(const SampleAlleleVals* savp, const int32_t* vals, uint32_t allele_idx) {
+  for (uint32_t uii = 0; uii != savp->ct; ++uii) {
+    if (savp->codes[uii] == allele_idx) {
+      return vals[uii];
+    }
+  }
+  return 0;
+}
+
+// sum_i |u_i - 16384 * h_i| for the genotype (a1, a2).
+uint32_t HardcallL1Dist(const SampleAlleleVals* savp, uint32_t a1, uint32_t a2) {
+  uint32_t tot = 0;
+  uint32_t a1_seen = 0;
+  uint32_t a2_seen = 0;
+  for (uint32_t uii = 0; uii != savp->ct; ++uii) {
+    const uint32_t code = savp->codes[uii];
+    const int32_t h = 16384 * ((code == a1) + (code == a2));
+    a1_seen |= (code == a1);
+    a2_seen |= (code == a2);
+    tot += abs_i32(savp->u[uii] - h);
+  }
+  tot += 16384 * ((!a1_seen) + (!a2_seen));
+  return tot;
+}
+
+// Rounds every allele's dosage.  Returns sum_i |u_i - 16384 * r_i| (twice the
+// --hard-call-threshold distance), and sets *a1_ptr/*a2_ptr to the rounded
+// genotype, or kMissingAlleleCode if the rounded counts don't sum to 2.
+uint32_t RoundAlleleVals(const SampleAlleleVals* savp, uint32_t* a1_ptr, uint32_t* a2_ptr) {
+  uint32_t tot = 0;
+  uint32_t copy_ct = 0;
+  uint32_t a1 = kMissingAlleleCode;
+  uint32_t a2 = kMissingAlleleCode;
+  for (uint32_t uii = 0; uii != savp->ct; ++uii) {
+    const int32_t u = savp->u[uii];
+    const uint32_t r = (u + 8192) / 16384;
+    tot += abs_i32(u - S_CAST(int32_t, 16384 * r));
+    for (uint32_t ujj = 0; ujj != r; ++ujj) {
+      if (copy_ct == 0) {
+        a1 = savp->codes[uii];
+      } else if (copy_ct == 1) {
+        a2 = savp->codes[uii];
+      }
+      ++copy_ct;
+    }
+  }
+  if (copy_ct != 2) {
+    a1 = kMissingAlleleCode;
+    a2 = kMissingAlleleCode;
+  } else if (a1 > a2) {
+    const uint32_t tmp = a1;
+    a1 = a2;
+    a2 = tmp;
+  }
+  *a1_ptr = a1;
+  *a2_ptr = a2;
+  return tot;
+}
+
+// Euclidean-nearest genotype, ties broken in favor of lower-index alleles
+// (lexicographically smallest (a1, a2) with a1 <= a2).  Only alleles with
+// nonzero dosage can be optimal.
+void NearestHardcall(const SampleAlleleVals* savp, uint32_t* a1_ptr, uint32_t* a2_ptr) {
+  // Up to a constant, 16384 * squared distance is
+  //   hom a: 4 * 16384 - 4 * u_a
+  //   het a/b: 2 * 16384 - 2 * (u_a + u_b)
+  int32_t u1 = -1;
+  int32_t u2 = -1;
+  for (uint32_t uii = 0; uii != savp->ct; ++uii) {
+    const int32_t u = savp->u[uii];
+    if (u > u1) {
+      u2 = u1;
+      u1 = u;
+    } else if (u > u2) {
+      u2 = u;
+    }
+  }
+  const int64_t hom_score = 4 * 16384 - 4 * S_CAST(int64_t, u1);
+  const int64_t het_score = (u2 >= 0)? (2 * 16384 - 2 * (S_CAST(int64_t, u1) + u2)) : INT64_MAX;
+  // lowest-index alleles with dosage u1, and with dosage u2
+  uint32_t t1_min = UINT32_MAX;
+  uint32_t t1_second = UINT32_MAX;
+  uint32_t t2_min = UINT32_MAX;
+  for (uint32_t uii = 0; uii != savp->ct; ++uii) {
+    const uint32_t code = savp->codes[uii];
+    if (savp->u[uii] == u1) {
+      if (code < t1_min) {
+        t1_second = t1_min;
+        t1_min = code;
+      } else if (code < t1_second) {
+        t1_second = code;
+      }
+    } else if ((savp->u[uii] == u2) && (code < t2_min)) {
+      t2_min = code;
+    }
+  }
+  uint32_t best_a1 = UINT32_MAX;
+  uint32_t best_a2 = UINT32_MAX;
+  if (hom_score <= het_score) {
+    best_a1 = t1_min;
+    best_a2 = t1_min;
+  }
+  if (het_score <= hom_score) {
+    uint32_t c1;
+    uint32_t c2;
+    if (u1 == u2) {
+      c1 = t1_min;
+      c2 = t1_second;
+    } else {
+      c1 = MINV(t1_min, t2_min);
+      c2 = MAXV(t1_min, t2_min);
+    }
+    if ((c1 < best_a1) || ((c1 == best_a1) && (c2 < best_a2))) {
+      best_a1 = c1;
+      best_a2 = c2;
+    }
+  }
+  *a1_ptr = best_a1;
+  *a2_ptr = best_a2;
+}
+
+uint32_t MultiallelicHetPhased(const SampleAlleleVals* savp, uint32_t a1, uint32_t a2, uint32_t* phaseinfo_bit_ptr) {
+  const int32_t delta_diff = AlleleValLookup(savp, savp->d, a2) - AlleleValLookup(savp, savp->d, a1);
+  *phaseinfo_bit_ptr = (delta_diff > 0);
+  return (abs_i32(delta_diff) > 16384);
+}
+
+uint32_t MultiallelicDosageErasable(const SampleAlleleVals* savp, uint32_t has_dphase, uint32_t erase_thresh) {
+  if (!has_dphase) {
+    uint32_t dummy1;
+    uint32_t dummy2;
+    return (RoundAlleleVals(savp, &dummy1, &dummy2) <= 2 * erase_thresh);
+  }
+  // x_ji = twice haplotype j's allele-i dosage, on the 16384 scale (so 32768
+  // = one copy on a haplotype).  The targets are integer vectors r_1, r_2
+  // with sum_i r_ji = 2 and r_1 + r_2 even in every component: both
+  // haplotypes single alleles (r_j = 2e_{a_j}), or both half a, half b
+  // (r_1 = r_2 = e_a + e_b; an unphased a/b het).  Erasable iff
+  //   min sum_{j,i} |x_ji - 16384 * r_ji| <= 4 * erase_thresh.
+  // Alleles absent from savp have x = 0; a half target on one of them costs
+  // at least 32768 > 4 * erase_thresh, so they can be skipped.
+  // Each target's cost is sum_{j,i} |x_ji| plus per-allele adjustments.
+  int32_t base = 0;
+  int32_t whole1_best = INT32_MAX;
+  int32_t whole2_best = INT32_MAX;
+  int32_t half_best = INT32_MAX;
+  int32_t half_second = INT32_MAX;
+  for (uint32_t uii = 0; uii != savp->ct; ++uii) {
+    const int32_t x1 = savp->u[uii] + savp->d[uii];
+    const int32_t x2 = savp->u[uii] - savp->d[uii];
+    const int32_t abs1 = abs_i32(x1);
+    const int32_t abs2 = abs_i32(x2);
+    base += abs1 + abs2;
+    const int32_t whole1 = S_CAST(int32_t, abs_i32(x1 - 32768)) - abs1;
+    const int32_t whole2 = S_CAST(int32_t, abs_i32(x2 - 32768)) - abs2;
+    if (whole1 < whole1_best) {
+      whole1_best = whole1;
+    }
+    if (whole2 < whole2_best) {
+      whole2_best = whole2;
+    }
+    const int32_t half = S_CAST(int32_t, abs_i32(x1 - 16384)) - abs1 + S_CAST(int32_t, abs_i32(x2 - 16384)) - abs2;
+    if (half < half_best) {
+      half_second = half_best;
+      half_best = half;
+    } else if (half < half_second) {
+      half_second = half;
+    }
+  }
+  int32_t best_adj = whole1_best + whole2_best;
+  // REF and ALT1 are always present, so half_second is set
+  if (half_best + half_second < best_adj) {
+    best_adj = half_best + half_second;
+  }
+  return (base + best_adj <= S_CAST(int32_t, 4 * erase_thresh));
 }
 
 #ifdef __cplusplus

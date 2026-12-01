@@ -64,7 +64,7 @@
 namespace plink2 {
 #endif
 
-static PREFER_CONSTEXPR char ver_str[] = "PLINK v2.0.0-b.1.4-dev"
+static PREFER_CONSTEXPR char ver_str[] = "PLINK v2.0.0-b.2-dev"
 #ifdef NOLAPACK
   "NL"
 #elif defined(LAPACK_ILP64)
@@ -92,7 +92,7 @@ static PREFER_CONSTEXPR char ver_str[] = "PLINK v2.0.0-b.1.4-dev"
 #elif defined(USE_AOCL)
   " AMD"
 #endif
-  " (3 Nov 2026)";
+  " (1 Dec 2026)";
 static PREFER_CONSTEXPR char ver_str2[] =
   // include leading space if day < 10, so character length stays the same
   " "
@@ -120,7 +120,7 @@ static PREFER_CONSTEXPR char ver_str2[] =
 #  endif
 #endif
 
-  " cog-genomics.org/plink/2.0/\n"
+  "   cog-genomics.org/plink/2.0/\n"
   "(C) 2005-2026 S Purcell, C Chang, B Demaille      GNU General Public License v3\n";
 #ifdef HAS_CONSTEXPR
 static_assert(CompileTimeSlen(ver_str) + CompileTimeSlen(ver_str2) == 160, "ver_str/ver_str2 must be updated");
@@ -422,7 +422,7 @@ void PgenInfoPrint(const char* pgenname, const PgenFileInfo* pgfip, PgenExtensio
   assert(header_exts && (header_exts->type_idx == 1));
   if (header_exts->size != ~0LLU) {
     char* write_iter = strcpya_k(g_logbuf, "  Writer: ");
-    write_iter = memcpya(write_iter, header_exts->contents, header_exts->size);
+    write_iter = memcpya(write_iter, header_exts->contents, MINV(header_exts->size, 1024));
     strcpy_k(write_iter, "\n");
     WordWrapB(0);
     logputsb();
@@ -486,10 +486,22 @@ PglErr PgenInfoStandalone(const char* pgenname, const char* pginame) {
       }
     }
     uint32_t max_allele_ct = 2;
-    if (pgfi.gflags & kfPgenGlobalMultiallelicHardcallFound) {
-      max_allele_ct = UINT32_MAX;
-    } else if (pgfi.gflags & kfPgenGlobalDosagePresent) {
-      max_allele_ct = UINT32_MAXM1;
+    if ((header_ctrl >> 4) & 3) {
+      // allele counts stored in header
+      max_allele_ct = pgfi.max_allele_ct;
+    } else {
+      uint32_t multiallelic_hc_found = (pgfi.gflags / kfPgenGlobalMultiallelicHardcallFound) & 1;
+      if ((!multiallelic_hc_found) && (!pgfi.const_vrec_width) && ((header_ctrl & 15) < 4)) {
+        // PgfiInitPhase2() only checks for multiallelic hardcalls when
+        // variant record types are stored with 8 bits, but bit 3 can also be
+        // set in the 4-bit case.
+        multiallelic_hc_found = (ScanVrtypeGroups(nullptr, pgfi.vrtypes, 0, raw_variant_ct, 8) != 0);
+      }
+      if (multiallelic_hc_found) {
+        max_allele_ct = UINT32_MAX;
+      } else if (pgfi.gflags & kfPgenGlobalDosagePresent) {
+        max_allele_ct = UINT32_MAXM1;
+      }
     }
     PgenInfoPrint(pgenname, &pgfi, header_exts, header_ctrl, max_allele_ct);
   }
@@ -1533,13 +1545,13 @@ PglErr Plink2Core(const Plink2Cmdline* pcp, MakePlink2Flags make_plink2_flags, c
         }
         pgfi.shared_ff = shared_ff_copy;
         if (pcp->command_flags1 & kfCommand1Validate) {
-          uintptr_t* genovec_buf;
-          if (unlikely(bigstack_alloc_w(NypCtToWordCt(raw_sample_ct), &genovec_buf))) {
+          uintptr_t* validate_workspace;
+          if (unlikely(bigstack_alloc_w(PgrValidateWorkspaceWordCt(raw_sample_ct, pgfi.max_allele_ct), &validate_workspace))) {
             goto Plink2Core_ret_NOMEM;
           }
           logprintfww5("Validating %s... ", pgenname);
           fflush(stdout);
-          reterr = PgrValidate(&simple_pgr, genovec_buf, g_logbuf);
+          reterr = PgrValidate(&simple_pgr, pgenname, pcp->pginame, validate_workspace, g_logbuf);
           if (unlikely(reterr)) {
             logputs("\n");
             WordWrapB(0);
@@ -1556,7 +1568,7 @@ PglErr Plink2Core(const Plink2Cmdline* pcp, MakePlink2Flags make_plink2_flags, c
           if (pcp->command_flags1 == kfCommand1Validate) {
             goto Plink2Core_ret_1;
           }
-          BigstackReset(genovec_buf);
+          BigstackReset(validate_workspace);
         }
       }
       // any functions using blockload must perform its own PgrInit(), etc.
@@ -2070,7 +2082,7 @@ PglErr Plink2Core(const Plink2Cmdline* pcp, MakePlink2Flags make_plink2_flags, c
               goto Plink2Core_ret_NOMEM;
             }
           }
-          reterr = MindFilter((pcp->misc_flags & kfMiscMindDosage)? sample_missing_dosage_cts : sample_missing_hc_cts, (pcp->misc_flags & kfMiscMindHhMissing)? sample_hethap_cts : nullptr, sample_oblig_nony_cts, sample_oblig_y_cts, &pii.sii, raw_sample_ct, variant_ct, variant_ct_y, pcp->mind_thresh, sample_include, sex_male, &sample_ct, outname, outname_end);
+          reterr = MindFilter((pcp->misc_flags & kfMiscMindDosage)? sample_missing_dosage_cts : sample_missing_hc_cts, (pcp->misc_flags & kfMiscMindHhMissing)? sample_hethap_cts : nullptr, sample_oblig_nony_cts, sample_oblig_y_cts, &pii.sii, raw_sample_ct, variant_ct, variant_ct_y, pcp->mind_thresh, sample_include, sex_nm, sex_male, (pcp->misc_flags / kfMiscYNosexMissingStats) & 1, &sample_ct, outname, outname_end);
           BigstackReset(mind_bigstack_mark);
           if (unlikely(reterr)) {
             goto Plink2Core_ret_1;
@@ -2722,7 +2734,7 @@ PglErr Plink2Core(const Plink2Cmdline* pcp, MakePlink2Flags make_plink2_flags, c
               goto Plink2Core_ret_NOMEM;
             }
           }
-          EnforceGenoThresh(cip, (pcp->misc_flags & kfMiscGenoDosage)? variant_missing_dosage_cts : variant_missing_hc_cts, geno_hh_missing? variant_hethap_cts : nullptr, variant_oblig_cts, sample_ct, male_ct, geno_hh_missing? first_hap_uidx : 0x7fffffff, pcp->geno_thresh, variant_include, &variant_ct);
+          EnforceGenoThresh(cip, (pcp->misc_flags & kfMiscGenoDosage)? variant_missing_dosage_cts : variant_missing_hc_cts, geno_hh_missing? variant_hethap_cts : nullptr, variant_oblig_cts, sample_ct, male_ct + ((pcp->misc_flags / kfMiscYNosexMissingStats) & 1) * nosex_ct, geno_hh_missing? first_hap_uidx : 0x7fffffff, pcp->geno_thresh, variant_include, &variant_ct);
           BigstackReset(geno_bigstack_mark);
         }
 
@@ -3059,7 +3071,7 @@ PglErr Plink2Core(const Plink2Cmdline* pcp, MakePlink2Flags make_plink2_flags, c
         }
       }
       if ((pcp->command_flags1 & kfCommand1MakeRel) || keep_grm) {
-        reterr = CalcGrm(sample_include, &pii.sii, grm_variant_include, cip, allele_idx_offsets, allele_freqs, raw_sample_ct, sample_ct, raw_variant_ct, grm_variant_ct, max_allele_ct, pcp->grm_flags, pcp->grm_sparse_cutoff, pcp->parallel_idx, pcp->parallel_tot, pcp->max_thread_ct, &simple_pgr, outname, outname_end, keep_grm? (&grm) : nullptr);
+        reterr = CalcGrm(sample_include, &pii.sii, grm_variant_include, cip, allele_idx_offsets, allele_freqs, raw_sample_ct, sample_ct, raw_variant_ct, grm_variant_ct, max_allele_ct, pcp->grm_flags, pcp->grm_sparse_cutoff, pcp->parallel_idx, pcp->parallel_tot, pcp->max_thread_ct, pgr_alloc_cacheline_ct, &pgfi, &simple_pgr, outname, outname_end, keep_grm? (&grm) : nullptr);
         if (unlikely(reterr)) {
           goto Plink2Core_ret_1;
         }
@@ -3148,7 +3160,7 @@ PglErr Plink2Core(const Plink2Cmdline* pcp, MakePlink2Flags make_plink2_flags, c
 #ifndef NOLAPACK
       if (pcp->command_flags1 & kfCommand1Pca) {
         // if the GRM is on the stack, this always frees it
-        reterr = CalcPca(sample_include, &pii.sii, grm_variant_include, cip, variant_bps, variant_ids, allele_idx_offsets, allele_storage, maj_alleles, allele_freqs, &(pcp->neighbour_info), raw_sample_ct, sample_ct, raw_variant_ct, grm_variant_ct, max_allele_ct, max_allele_slen, pcp->pca_ct, pcp->pca_flags, pcp->max_thread_ct, &simple_pgr, sfmtp, grm, outname, outname_end);
+        reterr = CalcPca(sample_include, &pii.sii, grm_variant_include, cip, variant_bps, variant_ids, allele_idx_offsets, allele_storage, maj_alleles, allele_freqs, &(pcp->neighbour_info), raw_sample_ct, sample_ct, raw_variant_ct, grm_variant_ct, max_allele_ct, max_allele_slen, pcp->pca_ct, pcp->pca_flags, pcp->max_thread_ct, pgr_alloc_cacheline_ct, &pgfi, &simple_pgr, sfmtp, grm, outname, outname_end);
         if (unlikely(reterr)) {
           goto Plink2Core_ret_1;
         }
@@ -3393,7 +3405,7 @@ PglErr Plink2Core(const Plink2Cmdline* pcp, MakePlink2Flags make_plink2_flags, c
 
         if (pcp->command_flags1 & kfCommand1MakePlink2) {
           if (pcp->sort_vars_mode > kSortNone) {
-            reterr = MakePlink2Vsort(sample_include, &pii, founder_info, sex_nm, sex_male, pheno_cols, pheno_names, new_sample_idx_to_old, variant_include, variant_bps, variant_ids, allele_idx_offsets, allele_storage, allele_presents, allele_permute, pvar_qual_present, pvar_quals, pvar_filter_present, pvar_filter_npass, pvar_filter_storage, info_reload_slen? pvarname : nullptr, variant_cms, pcp->output_missing_pheno, pcp->legacy_output_missing_pheno, contig_lens, pcp->rename_chrs_fname, pcp->update_chr_flag, (make_plink2_flags & kfMakePgenWriterVer)? ver_str : nullptr, pcp->zero_cluster_fname, pcp->zero_cluster_phenoname, &(pcp->flip_info), xheader_blen, info_flags, raw_sample_ct, sample_ct, male_ct, nosex_ct, pheno_ct, max_pheno_name_blen, raw_variant_ct, variant_ct, max_allele_ct, max_variant_id_slen, max_allele_slen, max_filter_slen, info_reload_slen, pcp->output_missing_geno_char, pcp->max_thread_ct, pcp->hard_call_thresh, pcp->dosage_erase_thresh, pcp->misc_flags, make_plink2_flags, (pcp->sort_vars_mode == kSortNatural), pcp->pvar_psam_flags, (pcp->mendel_info.flags / kfMendelDuos) & 1, cip, xheader, chr_idxs, &simple_pgr, outname, outname_end);
+            reterr = MakePlink2Vsort(sample_include, &pii, founder_info, sex_nm, sex_male, pheno_cols, pheno_names, new_sample_idx_to_old, variant_include, variant_bps, variant_ids, allele_idx_offsets, allele_storage, allele_presents, allele_permute, pvar_qual_present, pvar_quals, pvar_filter_present, pvar_filter_npass, pvar_filter_storage, info_reload_slen? pvarname : nullptr, variant_cms, pcp->output_missing_pheno, pcp->legacy_output_missing_pheno, contig_lens, pcp->rename_chrs_fname, pcp->update_chr_flag, (make_plink2_flags & kfMakePgenWriterVer)? ver_str : nullptr, pcp->zero_cluster_fname, pcp->zero_cluster_phenoname, &(pcp->flip_info), xheader_blen, info_flags, raw_sample_ct, sample_ct, male_ct, nosex_ct, pheno_ct, max_pheno_name_blen, raw_variant_ct, variant_ct, max_allele_ct, max_variant_id_slen, max_allele_slen, max_filter_slen, info_reload_slen, pcp->output_missing_geno_char, pcp->max_thread_ct, pcp->hard_call_thresh, pcp->dosage_erase_thresh, pcp->misc_flags, make_plink2_flags, (pcp->sort_vars_mode == kSortNatural), pcp->pvar_psam_flags, (pcp->mendel_info.flags / kfMendelDuos) & 1, cip, xheader, chr_idxs, &pgfi, &simple_pgr, outname, outname_end);
           } else {
             if (vpos_sortstatus & (kfUnsortedVarBp | kfUnsortedVarSplitChr)) {
               if (unlikely(make_plink2_flags & kfMakePlink2MJoin)) {
@@ -3851,7 +3863,11 @@ PglErr Alloc2col(const char* const* sources, const char* flagname_p, uint32_t pa
         logerrprintf("Error: Invalid --%s variant ID column number.\n", flagname_p);
         return kPglRetInvalidCmdline;
       }
-      if (param_ct == 4) {
+      if (param_ct > 3) {
+        if (unlikely(param_ct > 4)) {
+          logerrprintf("Error: Invalid --%s argument sequence.\n", flagname_p);
+          return kPglRetInvalidCmdline;
+        }
         char cc = sources[3][0];
         if ((cc < '0') || (cc > '9')) {
           cc = ExtractCharParam(sources[3]);
@@ -3945,6 +3961,7 @@ PglErr ParseEpiBoostModifiers(const char* const* sources, const char* flagname_p
   return kPglRetSuccess;
 }
 
+// Note that empty entries are skipped, due to plink 1.9 --attrib design.
 PglErr AllocAndFlattenCommaDelimEx(const char* const* sources, const char* flagname_p, uint32_t param_ct, uint32_t check_file_existence, char** flattened_buf_ptr) {
   uint32_t tot_blen = 1;
   for (uint32_t param_idx = 0; param_idx != param_ct; ++param_idx) {
@@ -3960,7 +3977,9 @@ PglErr AllocAndFlattenCommaDelimEx(const char* const* sources, const char* flagn
       tot_blen += 1 + S_CAST(uintptr_t, cur_token_end - cur_param_iter);
       cur_param_iter = &(cur_token_end[1]);
     }
-    tot_blen += 1 + strlen(cur_param_iter);
+    if (*cur_param_iter) {
+      tot_blen += 1 + strlen(cur_param_iter);
+    }
   }
   char* write_iter;
   // See the comment in AllocAndFlattenEx(): kBytesPerVec-1 bytes of slack, so
@@ -3991,7 +4010,9 @@ PglErr AllocAndFlattenCommaDelimEx(const char* const* sources, const char* flagn
       write_iter = write_iter_next;
       cur_param_iter = &(cur_token_end[1]);
     }
-    write_iter = strcpyax(write_iter, cur_param_iter, '\0');
+    if (*cur_param_iter) {
+      write_iter = strcpyax(write_iter, cur_param_iter, '\0');
+    }
   }
   memset(write_iter, 0, alloc_blen - (tot_blen - 1));
   return kPglRetSuccess;
@@ -4655,7 +4676,7 @@ int main(int argc, char** argv) {
             snprintf(flagname_write_iter, kMaxFlagBlen, "keep-males");
           } else if (strequal_k(flagname_p, "filter-females", flag_slen)) {
             fputs("Note: --filter-females flag deprecated.  Use --keep-females or --remove-males\ninstead.\n", stdout);
-            snprintf(flagname_write_iter, kMaxFlagBlen, "remove-males");
+            snprintf(flagname_write_iter, kMaxFlagBlen, "keep-females");
           } else if (strequal_k(flagname_p, "filter-founders", flag_slen)) {
             snprintf(flagname_write_iter, kMaxFlagBlen, "keep-founders");
           } else if (strequal_k(flagname_p, "filter-nonfounders", flag_slen)) {
@@ -4773,9 +4794,9 @@ int main(int argc, char** argv) {
             // just let it fail
             snprintf(flagname_write_iter, kMaxFlagBlen, "export");
           } else if (strequal_k(flagname_p, "remove-founders", flag_slen)) {
-            snprintf(flagname_write_iter, kMaxFlagBlen, "keep-founders");
-          } else if (strequal_k(flagname_p, "remove-nonfounders", flag_slen)) {
             snprintf(flagname_write_iter, kMaxFlagBlen, "keep-nonfounders");
+          } else if (strequal_k(flagname_p, "remove-nonfounders", flag_slen)) {
+            snprintf(flagname_write_iter, kMaxFlagBlen, "keep-founders");
           } else if (strequal_k(flagname_p, "remove-clusters", flag_slen)) {
             fputs("Note: --remove-clusters flag deprecated.  Use --remove-cats instead.\n", stdout);
             snprintf(flagname_write_iter, kMaxFlagBlen, "remove-cats");
@@ -4938,7 +4959,7 @@ int main(int argc, char** argv) {
     pc.keep_col_match_num = 0;
     pc.filter_min_allele_ct = 0;
     pc.filter_max_allele_ct = UINT32_MAX;
-    pc.bed_border_bp = 0;
+    pc.bed_border_bp = UINT32_MAX;  // set to 0 after parsing if not specified
     pc.input_missing_geno_char = '0';
     pc.output_missing_geno_char = '.';
     pc.legacy_output_missing_geno_char = '0';
@@ -4946,6 +4967,7 @@ int main(int argc, char** argv) {
     int32_t vcf_min_gq = -1;
     int32_t vcf_min_dp = -1;
     int32_t vcf_max_dp = 0x7fffffff;
+    uint32_t vcf_depth_flags = 0;  // 1 = dp, 2 = ad-sum
     uintptr_t malloc_size_mib = 0;
     LoadParams load_params = kfLoadParams0;
     Xload xload = kfXload0;
@@ -4976,6 +4998,7 @@ int main(int argc, char** argv) {
 #endif
     uint32_t randmem = 0;
     uint32_t pmerge_required = 0;
+    uint32_t ld_score_cm_radius_explicit = 0;
     // --merge-{qual,filter,info,cm}-mode also apply to variant-join.
     uint32_t merge_col_mode_required = 0;
     uint32_t allow_misleading_out_arg = 0;
@@ -5438,6 +5461,7 @@ int main(int argc, char** argv) {
           goto main_param_zero;
         } else if (strequal_k_unsafe(flagname_p2, "c-founders")) {
           pc.misc_flags |= kfMiscAcFounders;
+          goto main_param_zero;
         } else if (strequal_k_unsafe(flagname_p2, "llele1234")) {
           if (unlikely(EnforceParamCtRange(argvk[arg_idx], param_ct, 0, 1))) {
             goto main_ret_INVALID_CMDLINE_2A;
@@ -5731,6 +5755,7 @@ int main(int argc, char** argv) {
           }
           if (!(oxford_import_flags & kfOxfordImportRefAll)) {
             logerrputs("Error: No --bgen REF/ALT mode specified ('ref-first', 'ref-last', or\n'ref-unknown'); this is now required.\n");
+            goto main_ret_INVALID_CMDLINE_A;
           }
           const char* cur_fname = argvk[arg_idx + 1];
           const uint32_t slen = strlen(cur_fname);
@@ -5765,7 +5790,7 @@ int main(int argc, char** argv) {
             pc.bed_border_bp = S_CAST(int32_t, dxx * (1 + kSmallEpsilon));
           }
         } else if (strequal_k_unsafe(flagname_p2, "ed-border-kb")) {
-          if (unlikely(pc.bed_border_bp)) {
+          if (unlikely(pc.bed_border_bp != UINT32_MAX)) {
             logerrputs("Error: --bed-border-kb cannot be used with --bed-border-bp.\n");
             goto main_ret_INVALID_CMDLINE;
           }
@@ -6352,6 +6377,7 @@ int main(int argc, char** argv) {
                 logerrputs("Error: --clump-bins values >= 1 do not make sense.\n");
                 goto main_ret_INVALID_CMDLINE_A;
               }
+              prev_ln = cur_ln;
               *ln_bin_boundaries_iter++ = cur_ln * (1.0 + kSmallEpsilon);
               if (*arg_iter == '\0') {
                 break;
@@ -6586,6 +6612,78 @@ int main(int argc, char** argv) {
                 snprintf(g_logbuf, kLogbufSize, "Error: Invalid --debug lgen-block-size= argument '%s'.\n", size_str);
                 goto main_ret_INVALID_CMDLINE_WWA;
               }
+            } else if (StrStartsWithUnsafe(cur_modif, "eig-load-variants=")) {
+              if (unlikely(g_debug_eig_load_variant_ct)) {
+                logerrputs("Error: Multiple --debug eig-load-variants= modifiers.\n");
+                goto main_ret_INVALID_CMDLINE;
+              }
+              const char* size_str = &(cur_modif[strlen("eig-load-variants=")]);
+              if (unlikely(ScanPosintDefcapx(size_str, &g_debug_eig_load_variant_ct))) {
+                snprintf(g_logbuf, kLogbufSize, "Error: Invalid --debug eig-load-variants= argument '%s'.\n", size_str);
+                goto main_ret_INVALID_CMDLINE_WWA;
+              }
+            } else if (StrStartsWithUnsafe(cur_modif, "make-pgen-alloc-fails=")) {
+              if (unlikely(g_debug_make_pgen_alloc_fail_ct)) {
+                logerrputs("Error: Multiple --debug make-pgen-alloc-fails= modifiers.\n");
+                goto main_ret_INVALID_CMDLINE;
+              }
+              const char* size_str = &(cur_modif[strlen("make-pgen-alloc-fails=")]);
+              if (unlikely(ScanPosintDefcapx(size_str, &g_debug_make_pgen_alloc_fail_ct))) {
+                snprintf(g_logbuf, kLogbufSize, "Error: Invalid --debug make-pgen-alloc-fails= argument '%s'.\n", size_str);
+                goto main_ret_INVALID_CMDLINE_WWA;
+              }
+            } else if (StrStartsWithUnsafe(cur_modif, "vcor-window=")) {
+              if (unlikely(g_debug_vcor_window_size)) {
+                logerrputs("Error: Multiple --debug vcor-window= modifiers.\n");
+                goto main_ret_INVALID_CMDLINE;
+              }
+              const char* size_str = &(cur_modif[strlen("vcor-window=")]);
+              if (unlikely(ScanPosintDefcapx(size_str, &g_debug_vcor_window_size))) {
+                snprintf(g_logbuf, kLogbufSize, "Error: Invalid --debug vcor-window= argument '%s'.\n", size_str);
+                goto main_ret_INVALID_CMDLINE_WWA;
+              }
+            } else if (StrStartsWithUnsafe(cur_modif, "king-cells=")) {
+              if (unlikely(g_debug_king_cell_ct)) {
+                logerrputs("Error: Multiple --debug king-cells= modifiers.\n");
+                goto main_ret_INVALID_CMDLINE;
+              }
+              const char* size_str = &(cur_modif[strlen("king-cells=")]);
+              uint32_t cell_ct;
+              if (unlikely(ScanPosintDefcapx(size_str, &cell_ct))) {
+                snprintf(g_logbuf, kLogbufSize, "Error: Invalid --debug king-cells= argument '%s'.\n", size_str);
+                goto main_ret_INVALID_CMDLINE_WWA;
+              }
+              g_debug_king_cell_ct = cell_ct;
+            } else if (StrStartsWithUnsafe(cur_modif, "king-pairs=")) {
+              if (unlikely(g_debug_king_pair_ct)) {
+                logerrputs("Error: Multiple --debug king-pairs= modifiers.\n");
+                goto main_ret_INVALID_CMDLINE;
+              }
+              const char* size_str = &(cur_modif[strlen("king-pairs=")]);
+              if (unlikely(ScanPosintDefcapx(size_str, &g_debug_king_pair_ct))) {
+                snprintf(g_logbuf, kLogbufSize, "Error: Invalid --debug king-pairs= argument '%s'.\n", size_str);
+                goto main_ret_INVALID_CMDLINE_WWA;
+              }
+            } else if (StrStartsWithUnsafe(cur_modif, "smaj-pass-samples=")) {
+              if (unlikely(g_debug_smaj_pass_sample_ct)) {
+                logerrputs("Error: Multiple --debug smaj-pass-samples= modifiers.\n");
+                goto main_ret_INVALID_CMDLINE;
+              }
+              const char* size_str = &(cur_modif[strlen("smaj-pass-samples=")]);
+              if (unlikely(ScanPosintDefcapx(size_str, &g_debug_smaj_pass_sample_ct))) {
+                snprintf(g_logbuf, kLogbufSize, "Error: Invalid --debug smaj-pass-samples= argument '%s'.\n", size_str);
+                goto main_ret_INVALID_CMDLINE_WWA;
+              }
+            } else if (StrStartsWithUnsafe(cur_modif, "sort-vars-info-batch=")) {
+              if (unlikely(g_debug_sort_vars_info_batch_size)) {
+                logerrputs("Error: Multiple --debug sort-vars-info-batch= modifiers.\n");
+                goto main_ret_INVALID_CMDLINE;
+              }
+              const char* size_str = &(cur_modif[strlen("sort-vars-info-batch=")]);
+              if (unlikely(ScanPosintDefcapx(size_str, &g_debug_sort_vars_info_batch_size))) {
+                snprintf(g_logbuf, kLogbufSize, "Error: Invalid --debug sort-vars-info-batch= argument '%s'.\n", size_str);
+                goto main_ret_INVALID_CMDLINE_WWA;
+              }
             } else if (likely(StrStartsWithUnsafe(cur_modif, "pmerge-pass-size="))) {
               if (unlikely(pmerge_info.max_pass_fileset_ct)) {
                 logerrputs("Error: Multiple --debug pmerge-pass-size= modifiers.\n");
@@ -6643,6 +6741,7 @@ int main(int argc, char** argv) {
           }
           if (!(oxford_import_flags & kfOxfordImportRefAll)) {
             logerrputs("Error: No --data REF/ALT mode specified ('ref-first', 'ref-last', or\n'ref-unknown'); this is now required.\n");
+            goto main_ret_INVALID_CMDLINE_A;
           }
           const char* fname_prefix = argvk[arg_idx + 1];
           const uint32_t slen = strlen(fname_prefix);
@@ -6857,7 +6956,7 @@ int main(int argc, char** argv) {
             goto main_ret_INVALID_CMDLINE_2A;
           }
           double dxx;
-          if (unlikely((!ScanadvLn(argvk[arg_idx + 1], &dxx)) || (dxx > 0.0))) {
+          if (unlikely((!ScantokLn(argvk[arg_idx + 1], &dxx)) || (dxx > 0.0))) {
             snprintf(g_logbuf, kLogbufSize, "Error: Invalid --%s argument '%s'.\n", flagname_p, argvk[arg_idx + 1]);
             goto main_ret_INVALID_CMDLINE_WWA;
           }
@@ -7462,7 +7561,7 @@ int main(int argc, char** argv) {
           }
           memcpy(psamname, fname, slen + 1);
           xload |= kfXloadEigInd;
-        } else if (strequal_k_unsafe(flagname_p2, "igind")) {
+        } else if (strequal_k_unsafe(flagname_p2, "igsnp")) {
           if (unlikely(load_params || (xload & (~(kfXloadEigGeno | kfXloadEigInd | kfXloadEigSnp))))) {
             goto main_ret_INVALID_CMDLINE_INPUT_CONFLICT;
           }
@@ -7536,6 +7635,7 @@ int main(int argc, char** argv) {
               pc.freq_rpt_flags |= kfAlleleFreqCounts;
             } else if (strequal_k(cur_modif, "case-control", cur_modif_slen)) {
               logerrputs("Error: --freq 'case-control' modifier has been retired.  Use\n--keep-if/--remove-if in conjunction with Unix text-processing utilities\ninstead.\n");
+              goto main_ret_INVALID_CMDLINE_A;
             } else if (StrStartsWith(cur_modif, "cols=", cur_modif_slen)) {
               if (unlikely(pc.freq_rpt_flags & kfAlleleFreqColAll)) {
                 logerrputs("Error: Multiple --freq cols= modifiers.\n");
@@ -7882,7 +7982,7 @@ int main(int argc, char** argv) {
             goto main_ret_INVALID_CMDLINE_2A;
           }
           double dxx;
-          if (unlikely((!ScanadvDouble(argvk[arg_idx + 1], &dxx)) || (dxx < 0.0))) {
+          if (unlikely((!ScantokDouble(argvk[arg_idx + 1], &dxx)) || (dxx < 0.0))) {
             logerrprintfww("Error: Invalid --%s argument '%s'.\n", flagname_p, argvk[arg_idx + 1]);
             goto main_ret_INVALID_CMDLINE_A;
           }
@@ -7896,7 +7996,7 @@ int main(int argc, char** argv) {
             goto main_ret_INVALID_CMDLINE_2A;
           }
           double dxx;
-          if (unlikely((!ScanadvDouble(argvk[arg_idx + 1], &dxx)) || (dxx < 0.0) || (dxx > 1.0))) {
+          if (unlikely((!ScantokDouble(argvk[arg_idx + 1], &dxx)) || (dxx < 0.0) || (dxx > 1.0))) {
             logerrprintfww("Error: Invalid --%s argument '%s'.\n", flagname_p, argvk[arg_idx + 1]);
             goto main_ret_INVALID_CMDLINE_A;
           }
@@ -7906,7 +8006,7 @@ int main(int argc, char** argv) {
             goto main_ret_INVALID_CMDLINE_2A;
           }
           double dxx;
-          if (unlikely((!ScanadvDouble(argvk[arg_idx + 1], &dxx)) || (dxx < 0.0) || (dxx > 1.0))) {
+          if (unlikely((!ScantokDouble(argvk[arg_idx + 1], &dxx)) || (dxx < 0.0) || (dxx > 1.0))) {
             logerrprintfww("Error: Invalid --%s argument '%s'.\n", flagname_p, argvk[arg_idx + 1]);
             goto main_ret_INVALID_CMDLINE_A;
           }
@@ -7916,7 +8016,7 @@ int main(int argc, char** argv) {
             goto main_ret_INVALID_CMDLINE_2A;
           }
           double dxx;
-          if (unlikely((!ScanadvDouble(argvk[arg_idx + 1], &dxx)) || (dxx < 0.5) || (dxx > 1.0))) {
+          if (unlikely((!ScantokDouble(argvk[arg_idx + 1], &dxx)) || (dxx < 0.5) || (dxx > 1.0))) {
             logerrprintfww("Error: Invalid --%s argument '%s' (must be in [0.5, 1]).\n", flagname_p, argvk[arg_idx + 1]);
             goto main_ret_INVALID_CMDLINE_A;
           }
@@ -9191,7 +9291,7 @@ int main(int argc, char** argv) {
                 keys_flattened[uii] = '\0';
               }
             }
-            for (const char* key_iter = keys_flattened; *key_iter; ) {
+            for (const char* key_iter = keys_flattened; key_iter <= &(keys_flattened[keys_slen]); ) {
               const uint32_t key_slen = strlen(key_iter);
               if (unlikely(!key_slen)) {
                 free(keys_flattened);
@@ -9290,6 +9390,10 @@ int main(int argc, char** argv) {
               pc.ld_info.prune_window_size = 2147483647;
             } else {
               pc.ld_info.prune_window_size = S_CAST(int32_t, first_paramd);
+              if (unlikely(!pc.ld_info.prune_window_size)) {
+                snprintf(g_logbuf, kLogbufSize, "Error: Invalid --%s window size '%s'.\n", flagname_p, cur_modif);
+                goto main_ret_INVALID_CMDLINE_WWA;
+              }
             }
           }
           if (unlikely(next_param_idx + 2 == param_ct)) {
@@ -10078,7 +10182,7 @@ int main(int argc, char** argv) {
           // An explicit window replaces the cM default rather than adding to
           // it; otherwise a user asking for a variant-count window would
           // silently keep getting the 1 cM restriction too.
-          if (pc.ld_score_info.cm_radius == 1.0) {
+          if (!ld_score_cm_radius_explicit) {
             pc.ld_score_info.cm_radius = -1.0;
           }
         } else if (strequal_k_unsafe(flagname_p2, "d-score-window-kb")) {
@@ -10091,7 +10195,7 @@ int main(int argc, char** argv) {
             goto main_ret_INVALID_CMDLINE_WWA;
           }
           pc.ld_score_info.bp_radius = S_CAST(int32_t, dxx * 1000 * (1 + kSmallEpsilon));
-          if (pc.ld_score_info.cm_radius == 1.0) {
+          if (!ld_score_cm_radius_explicit) {
             pc.ld_score_info.cm_radius = -1.0;
           }
         } else if (strequal_k_unsafe(flagname_p2, "d-score-window-cm")) {
@@ -10104,6 +10208,9 @@ int main(int argc, char** argv) {
             goto main_ret_INVALID_CMDLINE_WWA;
           }
           pc.ld_score_info.cm_radius = dxx * (1 + kSmallEpsilon);
+          // Flags are processed in alphabetical order, so this precedes
+          // --ld-score-window-kb (but not --ld-score-window).
+          ld_score_cm_radius_explicit = 1;
         } else if (strequal_k_unsafe(flagname_p2, "d-window-cm")) {
           if (unlikely(EnforceParamCtRange(argvk[arg_idx], param_ct, 1, 1))) {
             goto main_ret_INVALID_CMDLINE_2A;
@@ -10987,7 +11094,7 @@ int main(int argc, char** argv) {
             goto main_ret_INVALID_CMDLINE_A;
           }
           double dxx;
-          if (unlikely((!ScanadvDouble(argvk[arg_idx + 1], &dxx)) || (dxx < 0))) {
+          if (unlikely((!ScantokDouble(argvk[arg_idx + 1], &dxx)) || (dxx < 0))) {
             snprintf(g_logbuf, kLogbufSize, "Error: Invalid --make-set-border argument '%s'.\n", argvk[arg_idx + 1]);
             goto main_ret_INVALID_CMDLINE_WWA;
           }
@@ -11375,6 +11482,8 @@ int main(int argc, char** argv) {
             }
           } else {
             pc.mach_r2_min = 0.1;
+            // bugfix: mach_r2_max != 0.0 is what marks the filter as active
+            pc.mach_r2_max = 2.0;
           }
           pc.filter_flags |= kfFilterPvarReq;
           pc.dependency_flags |= kfFilterAllReq | kfFilterNoSplitChr;
@@ -12868,6 +12977,10 @@ int main(int argc, char** argv) {
           }
           const char* dir_str = argvk[arg_idx + 1];
           const uint32_t dir_slen = strlen(dir_str);
+          if (unlikely(!dir_slen)) {
+            logerrputs("Error: --pmerge-list-dir argument cannot be empty.\n");
+            goto main_ret_INVALID_CMDLINE_A;
+          }
           uint32_t append_path_sep = 0;
 #ifdef _WIN32
           const char path_sep = '\\';
@@ -12946,6 +13059,10 @@ int main(int argc, char** argv) {
                 goto main_ret_1;
               }
             } else if (likely(param_idx == 2)) {
+              if (unlikely(param_ct < 3)) {
+                logerrputs("Error: Invalid --pgen-diff argument sequence.\n");
+                goto main_ret_INVALID_CMDLINE_A;
+              }
               first_optional_param_idx = 4;
               param_idx = 3;
             } else {
@@ -13125,11 +13242,11 @@ int main(int argc, char** argv) {
                 goto main_ret_1;
               }
             } else if (likely(StrStartsWith0(cur_modif, "pcols=", cur_modif_slen))) {
-              if (unlikely(explicit_scols)) {
+              if (unlikely(explicit_pcols)) {
                 logerrputs("Error: Multiple --pheno-svd pcols= modifiers.\n");
                 goto main_ret_INVALID_CMDLINE;
               }
-              explicit_scols = 1;
+              explicit_pcols = 1;
               reterr = ParseColDescriptor(&(cur_modif[strlen("pcols=")]), "id\0sv\0", "pheno-svd pcols", kfPhenoSvdPcolId, kfPhenoSvdPcolDefault, 0, &pc.pheno_svd_info.flags);
               if (unlikely(reterr)) {
                 goto main_ret_1;
@@ -14997,6 +15114,7 @@ int main(int argc, char** argv) {
         } else if (strequal_k_unsafe(flagname_p2, "pdate-name")) {
           if (unlikely(pc.recover_var_ids_fname)) {
             logerrputs("Error: --update-name cannot be used with --recover-var-ids.\n");
+            goto main_ret_INVALID_CMDLINE_A;
           }
           if (unlikely(pc.update_chr_flag)) {
             logerrputs("Error: --update-chr cannot be used with --recover-var-ids or --update-name.\n");
@@ -15146,7 +15264,7 @@ int main(int argc, char** argv) {
         } else if (unlikely(strequal_k_unsafe(flagname_p2, "cf-min-gp"))) {
           logerrputs("Error: --vcf-min-gp is no longer supported.  Use --import-dosage-certainty\ninstead.\n");
           goto main_ret_INVALID_CMDLINE_A;
-        } else if (strequal_k_unsafe(flagname_p2, "cf-min-gq") || strequal_k_unsafe(flagname_p2, "cf-min-dp")) {
+        } else if (strequal_k_unsafe(flagname_p2, "cf-min-gq") || strequal_k_unsafe(flagname_p2, "cf-min-dp") || strequal_k_unsafe(flagname_p2, "cf-min-ad-sum")) {
           if (unlikely(!(xload & (kfXloadVcf | kfXloadBcf)))) {
             logerrprintf("Error: --%s must be used with --vcf/--bcf.\n", flagname_p);
             goto main_ret_INVALID_CMDLINE;
@@ -15163,15 +15281,25 @@ int main(int argc, char** argv) {
           if (flagname_p2[7] == 'g') {
             vcf_min_gq = uii;
           } else {
+            vcf_depth_flags |= (flagname_p2[7] == 'a')? 2 : 1;
+            if (unlikely(vcf_depth_flags == 3)) {
+              logerrputs("Error: --vcf-{min,max}-ad-sum cannot be used with --vcf-{min,max}-dp.\n");
+              goto main_ret_INVALID_CMDLINE;
+            }
             vcf_min_dp = uii;
             if (vcf_max_dp < vcf_min_dp) {
-              logerrputs("Error: --vcf-min-dp value cannot be larger than --vcf-max-dp value.\n");
+              logerrprintf("Error: --%s value cannot be larger than --vcf-max-%s value.\n", flagname_p, &(flagname_p[8]));
               goto main_ret_INVALID_CMDLINE;
             }
           }
-        } else if (strequal_k_unsafe(flagname_p2, "cf-max-dp")) {
+        } else if (strequal_k_unsafe(flagname_p2, "cf-max-dp") || strequal_k_unsafe(flagname_p2, "cf-max-ad-sum")) {
           if (unlikely(!(xload & (kfXloadVcf | kfXloadBcf)))) {
-            logerrputs("Error: --vcf-max-dp must be used with --vcf/--bcf.\n");
+            logerrprintf("Error: --%s must be used with --vcf/--bcf.\n", flagname_p);
+            goto main_ret_INVALID_CMDLINE;
+          }
+          vcf_depth_flags |= (flagname_p2[7] == 'a')? 2 : 1;
+          if (unlikely(vcf_depth_flags == 3)) {
+            logerrputs("Error: --vcf-{min,max}-ad-sum cannot be used with --vcf-{min,max}-dp.\n");
             goto main_ret_INVALID_CMDLINE;
           }
           if (unlikely(EnforceParamCtRange(argvk[arg_idx], param_ct, 1, 1))) {
@@ -15180,7 +15308,7 @@ int main(int argc, char** argv) {
           const char* cur_modif = argvk[arg_idx + 1];
           uint32_t uii;
           if (unlikely(ScanUintDefcapx(cur_modif, &uii))) {
-            snprintf(g_logbuf, kLogbufSize, "Error: Invalid --vcf-max-dp argument '%s'.\n", cur_modif);
+            snprintf(g_logbuf, kLogbufSize, "Error: Invalid --%s argument '%s'.\n", flagname_p, cur_modif);
             goto main_ret_INVALID_CMDLINE_WWA;
           }
           vcf_max_dp = uii;
@@ -15732,6 +15860,10 @@ int main(int argc, char** argv) {
       logerrputs("Error: When the 'multiallelics=', 'trim-alts', and/or 'erase-...' modifier is\npresent, --make-bed/--make-[b]pgen cannot be combined with other commands.\n(Other filters are fine.)\n");
       goto main_ret_INVALID_CMDLINE;
     }
+    if (unlikely((make_plink2_flags & kfMakePlink2TrimAlts) && (pc.sort_vars_mode > kSortNone))) {
+      logerrputs("Error: 'trim-alts' cannot be used with --sort-vars yet.  Sort in a separate run\nfirst.\n");
+      goto main_ret_INVALID_CMDLINE;
+    }
     if (make_plink2_flags & kfMakePlink2MMask) {
       if (unlikely(make_plink2_flags & kfMakePlink2TrimAlts)) {
         logerrputs("Error: --make-bed/--make-[b]pgen 'multiallelics=' cannot be used with\n'trim-alts'.\n");
@@ -15750,8 +15882,8 @@ int main(int argc, char** argv) {
           logerrputs("Error: Variant-join (multiallelics=+...) cannot be used with --sort-vars yet.\nSort in a separate run first.\n");
           goto main_ret_INVALID_CMDLINE;
         }
-        if (unlikely((make_plink2_flags & (kfMakePlink2SetInvalidHaploidMissing | kfMakePlink2SetMixedMtMissing | kfMakePlink2SetMeMissing | kfMakePlink2FillMissingWithRef | kfMakePgenFillMissingFromDosage)) || pc.flip_info.subset_fname || pc.zero_cluster_fname)) {
-          logerrputs("Error: Variant-join (multiallelics=+...) cannot be used with\n--set-invalid-haploid-missing, --set-mixed-mt-missing, --set-me-missing,\n--fill-missing-with-ref, --flip-subset, --zero-cluster, or\n'fill-missing-from-dosage' yet.  Run them separately.\n");
+        if (unlikely((make_plink2_flags & (kfMakePlink2SetInvalidHaploidMissing | kfMakePlink2SetMixedMtMissing | kfMakePlink2SetMeMissing | kfMakePlink2FillMissingWithRef)) || pc.flip_info.subset_fname || pc.zero_cluster_fname)) {
+          logerrputs("Error: Variant-join (multiallelics=+...) cannot be used with\n--set-invalid-haploid-missing, --set-mixed-mt-missing, --set-me-missing,\n--fill-missing-with-ref, --flip-subset, or --zero-cluster yet.  Run them\nseparately.\n");
           goto main_ret_INVALID_CMDLINE;
         }
       }
@@ -15799,9 +15931,11 @@ int main(int argc, char** argv) {
     }
     if (pc.keep_cat_phenoname && (!pc.keep_cat_names_flattened) && (!pc.keep_cats_fname)) {
       logerrputs("Error: --keep-cat-pheno must be used with --keep-cats and/or --keep-cat-names.\n");
+      goto main_ret_INVALID_CMDLINE_A;
     }
     if (pc.remove_cat_phenoname && (!pc.remove_cat_names_flattened) && (!pc.remove_cats_fname)) {
       logerrputs("Error: --remove-cat-pheno must be used with --remove-cats and/or\n--remove-cat-names.\n");
+      goto main_ret_INVALID_CMDLINE_A;
     }
     if (aperm_present && (pc.command_flags1 & kfCommand1Glm) && (!(pc.glm_info.perm_flags & kfGlmPermAdaptive))) {
       // If --aperm is present, at least one association analysis command which
@@ -15879,6 +16013,12 @@ int main(int argc, char** argv) {
     if (unlikely((pc.ld_info.flipscan_flags & kfFlipScanDprime) && pc.ld_info.flipscan_ref_freq_fname)) {
       // --flip-scan-ref-freq has no LD scan for D' to replace.
       logerrputs("Error: --flip-scan 'dprime' cannot be used with --flip-scan-ref-freq.\n");
+      goto main_ret_INVALID_CMDLINE_A;
+    }
+    if (pc.bed_border_bp == UINT32_MAX) {
+      pc.bed_border_bp = 0;
+    } else if (unlikely(!(pc.filter_flags & (kfFilterExtractBed0 | kfFilterExtractBed1 | kfFilterExtractIntersectBed0 | kfFilterExtractIntersectBed1 | kfFilterExcludeBed0 | kfFilterExcludeBed1)))) {
+      logerrputs("Error: --bed-border-bp/--bed-border-kb must be used with a BED-file\n--extract/--extract-intersect/--exclude.\n");
       goto main_ret_INVALID_CMDLINE_A;
     }
     if (unlikely(pc.rename_chrs_fname && (pc.sort_vars_mode <= kSortNone))) {
@@ -15963,6 +16103,8 @@ int main(int argc, char** argv) {
         logerrputs("Error: --merge-mode must be used with --pmerge[-list].\n");
       } else if (pmerge_info.merge_parents_mode != kMergePhenoModeNmMatch) {
         logerrputs("Error: --merge-parents-mode must be used with --pmerge[-list].\n");
+      } else if (pmerge_info.merge_sex_mode != kMergePhenoModeNmMatch) {
+        logerrputs("Error: --merge-sex-mode must be used with --pmerge[-list].\n");
       } else if (pmerge_info.merge_pheno_mode != kMergePhenoModeNmMatch) {
         logerrputs("Error: --merge-pheno-mode must be used with --pmerge[-list].\n");
       } else if (pmerge_info.merge_pheno_sort != kSortNone) {
@@ -16148,7 +16290,7 @@ int main(int argc, char** argv) {
         logerrputs("Error: Basic file conversions do not support regular filter or transform\noperations.  Rerun your command with --make-bed/--make-[b]pgen.\n");
         goto main_ret_INVALID_CMDLINE;
       }
-      if ((xload && pc.command_flags1 && (import_flags & kfImportKeepAutoconv)) || ((pc.command_flags1 & kfCommand1Pmerge) & (pc.command_flags1 & (~kfCommand1Pmerge)))) {
+      if ((xload && pc.command_flags1 && (import_flags & kfImportKeepAutoconv)) || ((pc.command_flags1 & kfCommand1Pmerge) && (pc.command_flags1 & (~kfCommand1Pmerge)))) {
         // pfile-affecting input/output settings must be consistent since we
         // need to reload what we write.
         if (unlikely(pc.misc_flags & kfMiscAffection01)) {
@@ -16201,9 +16343,9 @@ int main(int argc, char** argv) {
             g_zst_level = 1;
           }
           if (is_vcf) {
-            reterr = VcfToPgen(pgenname, (load_params & kfLoadParamsPsam)? psamname : nullptr, const_fid, vcf_dosage_import_field, missing_varid, pc.misc_flags, import_flags, load_filter_log_import_flags, no_samples_ok, is_update_or_impute_sex, !!pc.splitpar_bound2, pc.sort_vars_mode > kSortNone, pc.hard_call_thresh, pc.dosage_erase_thresh, import_dosage_certainty, id_delim, idspace_to, vcf_min_gq, vcf_min_dp, vcf_max_dp, vcf_half_call, pc.fam_cols, import_max_allele_ct, import_overlong_varids_mode, pc.max_thread_ct, outname, convname_end, &chr_info, &pgen_generated, &psam_generated);
+            reterr = VcfToPgen(pgenname, (load_params & kfLoadParamsPsam)? psamname : nullptr, const_fid, vcf_dosage_import_field, missing_varid, pc.misc_flags, import_flags, load_filter_log_import_flags, no_samples_ok, is_update_or_impute_sex, !!pc.splitpar_bound2, pc.sort_vars_mode > kSortNone, pc.hard_call_thresh, pc.dosage_erase_thresh, import_dosage_certainty, id_delim, idspace_to, vcf_min_gq, vcf_min_dp, vcf_max_dp, vcf_depth_flags >> 1, vcf_half_call, pc.fam_cols, import_max_allele_ct, import_overlong_varids_mode, pc.max_thread_ct, outname, convname_end, &chr_info, &pgen_generated, &psam_generated);
           } else {
-            reterr = BcfToPgen(pgenname, (load_params & kfLoadParamsPsam)? psamname : nullptr, const_fid, vcf_dosage_import_field, missing_varid, pc.misc_flags, import_flags, load_filter_log_import_flags, no_samples_ok, is_update_or_impute_sex, !!pc.splitpar_bound2, pc.sort_vars_mode > kSortNone, pc.hard_call_thresh, pc.dosage_erase_thresh, import_dosage_certainty, id_delim, idspace_to, vcf_min_gq, vcf_min_dp, vcf_max_dp, vcf_half_call, pc.fam_cols, import_max_allele_ct, import_overlong_varids_mode, pc.max_thread_ct, outname, convname_end, &chr_info, &pgen_generated, &psam_generated);
+            reterr = BcfToPgen(pgenname, (load_params & kfLoadParamsPsam)? psamname : nullptr, const_fid, vcf_dosage_import_field, missing_varid, pc.misc_flags, import_flags, load_filter_log_import_flags, no_samples_ok, is_update_or_impute_sex, !!pc.splitpar_bound2, pc.sort_vars_mode > kSortNone, pc.hard_call_thresh, pc.dosage_erase_thresh, import_dosage_certainty, id_delim, idspace_to, vcf_min_gq, vcf_min_dp, vcf_max_dp, vcf_depth_flags >> 1, vcf_half_call, pc.fam_cols, import_max_allele_ct, import_overlong_varids_mode, pc.max_thread_ct, outname, convname_end, &chr_info, &pgen_generated, &psam_generated);
           }
           g_zst_level = zst_level;
         } else {

@@ -88,7 +88,7 @@
 // 10000 * major + 100 * minor + patch
 // Exception to CONSTI32, since we want the preprocessor to have access to this
 // value.  Named with all caps as a consequence.
-#define PGENLIB_INTERNAL_VERNUM 2201
+#define PGENLIB_INTERNAL_VERNUM 2204
 
 #ifdef __cplusplus
 namespace plink2 {
@@ -280,6 +280,17 @@ void CopyGenomatchSubset(const uintptr_t* __restrict raw_bitarr, const uintptr_t
 
 void ExpandBytearrFromGenoarr(const void* __restrict compact_bitarr, const uintptr_t* __restrict genoarr, uintptr_t match_word, uint32_t genoword_ct, uint32_t expand_size, uint32_t read_start_bit, uintptr_t* __restrict target);
 
+// Nyparray analogue of ExpandBytearr(): the compact_nyparr entries are
+// deposited, in order, at the positions of expand_mask's set bits.
+// ExpandNyparr() zeroes the other positions of target, while
+// ExpandNyparrClobber() leaves them unchanged.  target_word_ct is the number
+// of target words (i.e. NypCtToWordCt(<expand_mask bit count>)), and the
+// number of compact_nyparr entries read is the popcount of expand_mask over
+// that range; compact_nyparr entries past that may be garbage.
+void ExpandNyparr(const uintptr_t* __restrict compact_nyparr, const uintptr_t* __restrict expand_mask, uint32_t target_word_ct, uintptr_t* __restrict target);
+
+void ExpandNyparrClobber(const uintptr_t* __restrict compact_nyparr, const uintptr_t* __restrict expand_mask, uint32_t target_word_ct, uintptr_t* __restrict target);
+
 
 // These functions are "unsafe" since they assume trailing bits of last
 // genovec/genoarr word are zeroed out.
@@ -430,6 +441,116 @@ HEADER_INLINE unsigned char* Vint64Append(uint64_t ullii, unsigned char* buf) {
   *buf++ = ullii;
   return buf;
 }
+
+// ***** 64-bit deltalists *****
+// Multiallelic dosage tracks #5 and #9 (see the record-type notes below) list
+// <sample, rare ALT> pairs as 64-bit indexes
+//   k = (sample_uidx << b) | r,
+// where r = (allele index - 2) and b = RareAltIdxBitCt(allele_ct).  The
+// encoding has the same shape as a 32-bit deltalist, except that group-start
+// indexes are Deltalist64IdxByteCt() bytes wide, and group byte sizes are
+// stored as plain uint16s (since a 64-bit delta can take up to 9 bytes, the
+// one-byte "size minus 63" field doesn't always suffice).
+
+// ceil(log2(allele_ct - 2)).  allele_ct must be >= 3.
+HEADER_INLINE uint32_t RareAltIdxBitCt(uint32_t allele_ct) {
+  return (allele_ct <= 3)? 0 : (bsru32(allele_ct - 3) + 1);
+}
+
+// idx_end = raw_sample_ct << RareAltIdxBitCt(allele_ct).  Same convention as
+// BytesToRepresentNzU32(raw_sample_ct) for 32-bit difflists.
+HEADER_INLINE uint32_t Deltalist64IdxByteCt(uint64_t idx_end) {
+  return 1 + (bsru64(idx_end) / CHAR_BIT);
+}
+
+// Upper bound on the number of bytes Deltalist64Append() writes.
+HEADER_INLINE uint64_t Deltalist64MaxByteCt(uint32_t len, uint32_t idx_byte_ct) {
+  if (!len) {
+    return 1;
+  }
+  const uint64_t group_ct = DivUp(len, kPglDifflistGroupSize);
+  return 5 + group_ct * idx_byte_ct + 2 * (group_ct - 1) + 9 * S_CAST(uint64_t, len - group_ct);
+}
+
+// VintBytect() for uint64_t values, which may not fit in a uintptr_t.
+HEADER_INLINE uint32_t Vint64Bytect(uint64_t ullii) {
+  if (ullii < 128) {
+    return 1;
+  }
+  return 1 + (bsru64(ullii) / 7);
+}
+
+// Incremental 64-bit deltalist encoder, for callers that generate indexes on
+// the fly: Deltalist64WriterInit() writes the length and reserves the group
+// fields; then Deltalist64WriterPush() must be called exactly len times with
+// strictly increasing indexes, after which write_iter points to the end of
+// the encoded list.
+typedef struct Deltalist64WriterStruct {
+  unsigned char* group_starts_iter;
+  unsigned char* group_byte_cts_iter;
+  unsigned char* write_iter;
+  unsigned char* group_vints_start;
+  uint64_t prev_idx;
+  uint32_t idx_byte_ct;
+  uint32_t list_idx;
+} Deltalist64Writer;
+
+HEADER_INLINE void Deltalist64WriterInit(uint32_t len, uint32_t idx_byte_ct, unsigned char* dst, Deltalist64Writer* dwp) {
+  dst = Vint32Append(len, dst);
+  const uint32_t group_ct = DivUp(len, kPglDifflistGroupSize);
+  dwp->group_starts_iter = dst;
+  dwp->group_byte_cts_iter = &(dst[group_ct * idx_byte_ct]);
+  dwp->write_iter = group_ct? &(dwp->group_byte_cts_iter[2 * (group_ct - 1)]) : dst;
+  dwp->group_vints_start = dwp->write_iter;
+  dwp->prev_idx = 0;
+  dwp->idx_byte_ct = idx_byte_ct;
+  dwp->list_idx = 0;
+}
+
+HEADER_INLINE void Deltalist64WriterPush(uint64_t cur_idx, Deltalist64Writer* dwp) {
+  if (!(dwp->list_idx % kPglDifflistGroupSize)) {
+    SubU64StoreMov(cur_idx, dwp->idx_byte_ct, &(dwp->group_starts_iter));
+    if (dwp->list_idx) {
+      // < 65536, since a group has at most 63 deltas of at most 9 bytes
+      SubU32StoreMov(dwp->write_iter - dwp->group_vints_start, 2, &(dwp->group_byte_cts_iter));
+    }
+    dwp->group_vints_start = dwp->write_iter;
+  } else {
+    dwp->write_iter = Vint64Append(cur_idx - dwp->prev_idx, dwp->write_iter);
+  }
+  dwp->prev_idx = cur_idx;
+  dwp->list_idx += 1;
+}
+
+// idxs must be strictly increasing; len must be < 2^31.  Returns a pointer to
+// the end of the written bytes.
+unsigned char* Deltalist64Append(const uint64_t* __restrict idxs, uint32_t len, uint32_t idx_byte_ct, unsigned char* __restrict dst);
+
+// Bounded varint read; values that don't fit in 63 bits are errors.
+HEADER_INLINE BoolErr GetVint63Ck(const unsigned char* buf_end, const unsigned char** buf_iterp, uint64_t* val_ptr) {
+  uint64_t val = 0;
+  for (uint32_t shift = 0; ; shift += 7) {
+    if (unlikely(*buf_iterp == buf_end)) {
+      return 1;
+    }
+    const uint64_t cur_byte = *((*buf_iterp)++);
+    val |= (cur_byte & 127) << shift;
+    if (cur_byte <= 127) {
+      *val_ptr = val;
+      return 0;
+    }
+    if (unlikely(shift == 56)) {
+      return 1;
+    }
+  }
+}
+
+// Parses a 64-bit deltalist, with full validation: every index must be <
+// idx_end, indexes must be strictly increasing, group sizes must match, and
+// nothing may extend past fread_end.  Also errors out if the length exceeds
+// max_len.  idxs may be nullptr, in which case the list is only validated and
+// counted.
+BoolErr ParseDeltalist64(const unsigned char* fread_end, uint64_t idx_end, uint32_t max_len, const unsigned char** fread_pp, uint64_t* __restrict idxs, uint32_t* __restrict len_ptr);
 
 HEADER_INLINE uint64_t GetVint64Unsafe(const unsigned char** buf_iterp) {
   uint64_t vint64 = *(*buf_iterp)++;
@@ -713,7 +834,13 @@ FLAGSET_DEF_START()
   kfPgenGlobalHardcallPhasePresent = (1 << 3),
   kfPgenGlobalDosagePresent = (1 << 4),
   kfPgenGlobalDosagePhasePresent = (1 << 5),
-  kfPgenGlobalAllNonref = (1 << 6)
+  kfPgenGlobalAllNonref = (1 << 6),
+
+  // Writer-side opt-in: nonempty rare-alt dosage tracks (#5-6, #9-10) may be
+  // written.  This can greatly increase the write buffer size (it must hold
+  // sample_ct * min(allele_ct - 2, 255) entries per track), so it isn't
+  // implied by kfPgenGlobalDosagePresent plus a multiallelic allele count.
+  kfPgenGlobalMultiallelicDosagePresent = (1 << 7)
 FLAGSET_DEF_END(PgenGlobalFlags);
 
 // difflist/LD compression must not involve more than
@@ -735,6 +862,22 @@ void PgrDifflistToGenovecUnsafe(const uintptr_t* __restrict raregeno, const uint
 // multiallelic codes and/or phased dosage to use this struct.  (Biallelic
 // phased hardcalls and unphased dosages are simple enough for this to be
 // overkill, though.)
+//
+// Rare-alt (alt2, alt3, ...) dosages, for multiallelic variants:
+// - multidosage_present: samples with at least one nonzero rare-alt dosage;
+//   multidosage_sample_ct is its popcount.  Must be a subset of the samples
+//   with a (non-missing) dosage.
+// - multidosage_cts[i]: number of nonzero rare-alt dosages for the ith
+//   sample in multidosage_present, in [1, 255].
+// - multidosage_codes, multidosage_vals: concatenated over those samples, in
+//   sample order.  Within a sample, codes are allele indexes in
+//   [2, allele_ct - 1] in increasing order, and vals are in [1, 32768], in
+//   dosage_main's units, summing to at most the sample's dosage_main value
+//   (alt1 dosage is the remainder).
+// - multidphase_*: analogous, for nonzero rare-alt dosage-phase deltas
+//   (multidphase_delta has dphase_delta's units).  The <sample, code> pairs
+//   must be a subset of the multidosage ones, restricted to samples in
+//   dphase_present.
 typedef struct PgenVariantStruct {
   uintptr_t* genovec;
   uintptr_t* patch_01_set;
@@ -851,7 +994,7 @@ uint32_t CountNybble(const void* nybblearr, uintptr_t nybble_word, uintptr_t nyb
 //              usual, 3 = vrtype 16 with 1 phaseinfo byte, 4 = vrtype 0x45
 //              with 2 bytes, 5 = vrtype 0x40 with 3 total bytes, 12 = vrtype
 //              0xc5 with 4 total bytes, 13 = vrtype 0xc0 with 5 total bytes,
-//              15 = vrtype 0xe0 with 6 total bytes
+//              15 = vrtype 0xe0 with 7 total bytes
 //          15: reserved for single-sample multiallelic + phased dosage.
 //       bits 4-5: allele count storage (00 = unstored, 01-11 = bytes per ct)
 //       bits 6-7: nonref flags info (00 = unstored, 01 = all ref/alt, 10 =
@@ -934,6 +1077,10 @@ uint32_t CountNybble(const void* nybblearr, uintptr_t nybble_word, uintptr_t nyb
 //         alpha-2-final and later binaries interpret this encoding correctly.
 //         If your workflow makes heavy use of single-sample .pgen files, you
 //         can add -DFUTURE_ENCODER during compilation to unlock this feature.
+//         Update (4 Nov 2026): the ifdef-guard was removed in b.1.0-b.1.3, but
+//         then I realized that I hadn't updated the .pgen specification to
+//         include this definition.  So b.1.4 goes back to not using this
+//         feature; I will hold off until at least 2028.
 //
 // bit 3: multiallelic hardcalls present with alt2/alt3/... present?  If yes,
 //        auxiliary data track #1 disambiguates the 0b01 (ref/altx) and 0b10
@@ -1022,22 +1169,41 @@ uint32_t CountNybble(const void* nybblearr, uintptr_t nybble_word, uintptr_t nyb
 //        unconditional-dosage case) value expressing the sum of all alt allele
 //        dosages.  (Yes, making this the ref allele dosage would have been a
 //        bit cleaner, but it's too late now.)
-//        If the variant is multiallelic, nonzero alt2/alt3/... dosages are
-//        likely to be sparse.  So,
-//        - track #5 contains a delta-encoded list describing which
-//          <sample_uidx x rarealt dosage> entries are nonzero, where rarealt
-//          index is in the lowest bits and sample_uidx can be computed via
-//          right-shift (to avoid integer-division headaches, especially
-//          important since indexes in this list can be larger than 2^32).
-//          We use sample_uidx here to make subsetting less painful.
+//        If the variant is multiallelic (allele_ct > 2), nonzero alt2/alt3/...
+//        ("rare alt") dosages are likely to be sparse.  So tracks #5 and #6
+//        are ALWAYS present after track #4 for a multiallelic variant with
+//        dosage data (an empty track #5 is a single zero byte), and never
+//        present for a biallelic variant:
+//        - track #5 is a 64-bit deltalist (see Deltalist64Append()) of the
+//          <sample_uidx, rare alt> pairs with nonzero dosage, encoded as
+//            k = (sample_uidx << b) | r,
+//          where r = (allele index - 2) and b = ceil(log2(allele_ct - 2))
+//          (RareAltIdxBitCt()); r values in [allele_ct - 2, 2^b) are invalid.
+//          The rare alt index is in the lowest bits so that sample_uidx can
+//          be computed via right-shift (to avoid integer-division headaches,
+//          especially important since these indexes can be larger than
+//          2^32), and sample_uidx is used to make subsetting less painful.
 //          Since each nonzero dosage value requires 16 bits, and
 //          delta-encoding of a dense list adds less than 9 bits per entry,
 //          there isn't much point in supporting a dense bitarray mode here.
-//          To keep memory requirements sane for biobank-scale datasets when
-//          the number of alt alleles is very large, each sample is prohibited
-//          from having more than 255 nonzero allele dosages (this makes no
-//          difference when sizeof(AlleleCode) == 1, but it may matter later).
-//        - track #6 contains the rarealt nonzero dosage values.
+//          Pairs may only reference samples with a non-missing track #4
+//          value.  To keep memory requirements sane for biobank-scale
+//          datasets when the number of alt alleles is very large, each sample
+//          is prohibited from having more than 255 nonzero rare alt dosages
+//          (this makes no difference when sizeof(AlleleCode) == 1, but it may
+//          matter later).
+//        - track #6 contains the rare alt dosage values, as uint16s in
+//          [1, 32768] (same units as track #4; zeros are omitted).  For each
+//          sample, the sum of its rare alt dosages must not exceed its track
+//          #4 value; alt1 dosage = (track #4 value) - (that sum), and ref
+//          dosage = 32768 - (track #4 value).
+//        Hardcall consistency (see the spec) generalizes to all alleles:
+//          sum_i |16384 * h_i - u_i| <= 16384,
+//        where i ranges over ref and all alts, h_i is the number of copies of
+//        allele i in the hardcall, and u_i is allele i's dosage as above.
+//        (In the biallelic case, this reduces to |16384c - v| <= 8192.)
+//        Fixed-width storage modes 0x03/0x04 have no tracks #5/#6; all rare
+//        alt dosages are zero there.
 //        Note that this and the other dosage modes are in ADDITION to
 //        hardcalls.  This increases filesize by up to 12.5%, but makes the
 //        reader substantially simpler; --hard-call-threshold logic is nicely
@@ -1075,8 +1241,20 @@ uint32_t CountNybble(const void* nybblearr, uintptr_t nybble_word, uintptr_t nyb
 //        triallelic variants as well, but it breaks down with 4 alleles, so we
 //        prohibit hardcall-phase + dosage + no-dosage-phase with more than 2
 //        alleles.
-//        In the multiallelic case, tracks #9 and #10 are analogous to #5 and
-//        #6.
+//        In the multiallelic case, tracks #9 and #10 are ALWAYS present after
+//        track #8 when bit 7 is set:
+//        - track #9 is a 64-bit deltalist, encoded as for track #5, of the
+//          <sample_uidx, rare alt> pairs with a nonzero dosage-phase delta.
+//          It must be a subset of the track #5 pairs, restricted to samples
+//          with an explicit, non-missing track #8 value.
+//        - track #10 contains int16 deltas <(hap1 rare alt prob) - (hap2
+//          rare alt prob)>, nonzero, in track #8's units.  Pairs in track #5
+//          but not track #9 have delta 0.  Each haplotype's share of each
+//          rare alt must be nonnegative (|delta_r| <= v_r), and so must each
+//          haplotype's share of alt1:
+//            sum_r (v_r + delta_r) <= v + delta and
+//            sum_r (v_r - delta_r) <= v - delta,
+//          where v and delta are the track #4 and track #8 values.
 //
 // Representation of variable ploidy (MT) was considered, but rejected since
 // dosages should be at least as appropriate for MT.
@@ -1095,6 +1273,21 @@ CONSTI32(kPglMaxVariantCt, 0x7ffffffd);
 CONSTI32(kPglMaxSampleCt, 0x7ffffffe);
 
 uint64_t PglHeaderBaseEndOffset(uint32_t variant_ct, uintptr_t vrec_len_byte_ct, uint32_t phase_or_dosage_present, uint32_t explicit_nonref_flags);
+
+// vrtype_groups packs up to 8 disjoint nonzero vrtype bitmasks, one per byte
+// (zero bytes are ignored).  Returns the bitwise-OR of
+// (vrtypes[variant_uidx] & <union of groups>) across all variant_uidx in
+// [variant_uidx_start, variant_uidx_end) which are in variant_include (or
+// all of them, if variant_include is nullptr), except that once any bit in a
+// group is found, the rest of that group is no longer searched for, and the
+// scan stops early when every group has been found.  So, for each group, the
+// return value is nonzero in that group iff at least one included variant has
+// a vrtype bit in the group.
+// vrtypes[] must be readable from RoundDownPow2(variant_uidx_start,
+// kBitsPerWord) up to RoundUpPow2(variant_uidx_end, kBitsPerWord) (true of
+// PgenFileInfo.vrtypes); bytes outside the range may be arbitrary, and so may
+// variant_include bits.
+uint32_t ScanVrtypeGroups(const uintptr_t* variant_include, const unsigned char* vrtypes, uint32_t variant_uidx_start, uint32_t variant_uidx_end, uint64_t vrtype_groups);
 
 // Current pgen-extension API assumes .pgen extension bodies fit comfortably in
 // memory.

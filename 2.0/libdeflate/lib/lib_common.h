@@ -39,6 +39,23 @@
 
 #include "../common_defs.h"
 
+/*
+ * Some compilers (e.g. MSVC) don't support C11 atomics.  Fall back to
+ * 'volatile' and plain assignments/reads.
+ */
+#ifdef __STDC_NO_ATOMICS__
+#  define LIBDEFLATE_ATOMIC(type)		volatile type
+#  define LIBDEFLATE_ATOMIC_LOAD_RELAXED(ptr)	(*(ptr))
+#  define LIBDEFLATE_ATOMIC_STORE_RELAXED(ptr, val) ((void)(*(ptr) = (val)))
+#else
+#  include <stdatomic.h>
+#  define LIBDEFLATE_ATOMIC(type)		_Atomic(type)
+#  define LIBDEFLATE_ATOMIC_LOAD_RELAXED(ptr)	\
+	atomic_load_explicit((ptr), memory_order_relaxed)
+#  define LIBDEFLATE_ATOMIC_STORE_RELAXED(ptr, val) \
+	atomic_store_explicit((ptr), (val), memory_order_relaxed)
+#endif
+
 typedef void *(*malloc_func_t)(size_t);
 typedef void (*free_func_t)(void *);
 
@@ -77,10 +94,27 @@ int memcmp(const void *s1, const void *s2, size_t n);
 #undef LIBDEFLATE_ENABLE_ASSERTIONS
 #else
 #  include <string.h>
-// Assertion support has been removed to simplify CRAN submission.
+   /*
+    * To prevent false positive static analyzer warnings, ensure that assertions
+    * are visible to the static analyzer.
+    */
+#  ifdef __clang_analyzer__
+#    define LIBDEFLATE_ENABLE_ASSERTIONS
+#  endif
 #endif
 
+/*
+ * Runtime assertion support.  Don't enable this in production builds; it may
+ * hurt performance significantly.
+ */
+#ifdef LIBDEFLATE_ENABLE_ASSERTIONS
+NORETURN void
+libdeflate_assertion_failed(const char *expr, const char *file, int line);
+#define ASSERT(expr) { if (unlikely(!(expr))) \
+	libdeflate_assertion_failed(#expr, __FILE__, __LINE__); }
+#else
 #define ASSERT(expr) (void)(expr)
+#endif
 
 #define CONCAT_IMPL(a, b)	a##b
 #define CONCAT(a, b)		CONCAT_IMPL(a, b)

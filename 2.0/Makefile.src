@@ -47,6 +47,9 @@ ZCSRC = zstd/lib/common/debug.c \
 
 ZSSRC = zstd/lib/decompress/huf_decompress_amd64.S
 
+RYU_CSRC = ryu/d2s.c \
+           ryu/d2fixed.c
+
 # pgenlib_read.cc and plink2_text.cc call OpenMaybeS3(), so anything built
 # from PGENLIB_CCSRC or TEXTLIB_CCSRC needs these too -- not just plink2.
 # Without S3STREAM_ENABLE they compile to stubs and pull in no dependencies.
@@ -123,28 +126,33 @@ CCSRC = $(PLINK2LIB_CCSRC) \
         plink2_merge.cc \
         plink2_misc.cc \
         plink2_perm.cc \
+        plink2_pgen_emit.cc \
         plink2_psam.cc \
         plink2_pvar.cc \
         plink2_random.cc \
         plink2_set.cc
 
 ZLIB_VER = 1.3.2
+ZLIB_VER_WIN = 1.3.2
 
 OBJ_NO_ZSTD = $(CSRC:.c=.o) $(CCSRC:.cc=.o)
 OBJ = $(CSRC:.c=.o) $(ZCSRC:.c=.o) $(ZSSRC:.S=.o) $(CCSRC:.cc=.o)
 PGENLIB_OBJ = $(PGENLIB_CCSRC:.cc=.o)
 PLINK2LIB_OBJ = $(CSRC:.c=.o) $(ZCSRC:.c=.o) $(ZSSRC:.S=.o) $(PLINK2LIB_CCSRC:.cc=.o)
+RYU_OBJ = $(RYU_CSRC:.c=.o)
 TEXTLIB_OBJ = $(CSRC:.c=.o) $(ZCSRC:.c=.o) $(ZSSRC:.S=.o) $(TEXTLIB_CCSRC:.cc=.o)
 TSTATSLIB_OBJ = $(CSRC:.c=.o) $(ZCSRC:.c=.o) $(ZSSRC:.S=.o) $(TSTATSLIB_CCSRC:.cc=.o)
 OBJL = $(notdir $(OBJ))
 PGENLIB_OBJL = $(notdir $(PGENLIB_OBJ))
 PLINK2LIB_OBJL = $(notdir $(PLINK2LIB_OBJ))
+RYU_OBJL = $(notdir $(RYU_OBJ))
 TEXTLIB_OBJL = $(notdir $(TEXTLIB_OBJ))
 TSTATSLIB_OBJL = $(notdir $(TSTATSLIB_OBJ))
 
 CSRC2 = $(foreach fname,$(CSRC),../$(fname))
 ZCSRC2 = $(foreach fname,$(ZCSRC),../$(fname))
 ZSSRC2 = $(foreach fname,$(ZSSRC),../$(fname))
+RYU_CSRC2 = $(foreach fname,$(RYU_CSRC),../$(fname))
 CCSRC2 = $(foreach fname,$(CCSRC),../$(fname))
 PGENLIB_CCSRC2 = $(foreach fname,$(PGENLIB_CCSRC),../$(fname))
 PLINK2LIB_CCSRC2 = $(foreach fname,$(PLINK2LIB_CCSRC),../$(fname))
@@ -155,6 +163,7 @@ OBJ2 = $(CSRC2:.c=.o) $(ZCSRC2:.c=.o) $(ZSSRC2:.S=.o) $(CCSRC2:.cc=.o)
 CSRC3 = $(foreach fname,$(CSRC),../../$(fname))
 ZCSRC3 = $(foreach fname,$(ZCSRC),../../$(fname))
 ZSSRC3 = $(foreach fname,$(ZSSRC),../../$(fname))
+RYU_CCSRC3 = $(foreach fname,$(RYU_CSRC),../../$(fname))
 CCSRC3 = $(foreach fname,$(CCSRC),../../$(fname))
 PLINK2LIB_CCSRC3 = $(foreach fname,$(PLINK2LIB_CCSRC),../../$(fname))
 TEXTLIB_CCSRC3 = $(foreach fname,$(TEXTLIB_CCSRC),../../$(fname))
@@ -162,8 +171,8 @@ TSTATSLIB_CCSRC3 = $(foreach fname,$(TSTATSLIB_CCSRC),../../$(fname))
 OBJ3 = $(CSRC3:.c=.o) $(ZCSRC3:.c=.o) $(ZSSRC3:.S=.o) $(CCSRC3:.cc=.o)
 
 CINCLUDE = -Ilibdeflate
-CINCLUDE2 = -I../libdeflate
-CINCLUDE3 = -I../../libdeflate
+CINCLUDE2 = -I../libdeflate -I..
+CINCLUDE3 = -I../../libdeflate -I../..
 CXXINCLUDE = -Ilibdeflate "-I../zlib-"$(ZLIB_VER)
 CXXINCLUDE2 = -I../libdeflate "-I../../zlib-"$(ZLIB_VER)
 CXXINCLUDE3 = -I../../libdeflate "-I../../../zlib-"$(ZLIB_VER)
@@ -184,6 +193,7 @@ CLEAN = *.o \
         zstd/lib/common/*.o \
         zstd/lib/compress/*.o \
         zstd/lib/decompress/*.o \
+        ryu/*.o \
         pgenlibr/src/*.a \
         pgenlibr/src/*.o \
         pgenlibr/src/Makevars \

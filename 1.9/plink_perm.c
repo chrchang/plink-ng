@@ -678,7 +678,7 @@ void transpose_perm1s(uintptr_t* perm_vecs, uint32_t perm_vec_ct, uint32_t pheno
 	  memcpy(perm_vecst, wbuf, 16);
 	  perm_vecst = &(perm_vecst[4]);
 	transpose_perm1s_loop_start:
-	  fill_uint_zero(2, wbuf);
+	  fill_uint_zero(4, wbuf);
 	  wshift = 0;
 	}
 	wbptr = wbuf;
@@ -705,6 +705,54 @@ void transpose_perm1s(uintptr_t* perm_vecs, uint32_t perm_vec_ct, uint32_t pheno
   }
 }
 
+
+void sexchr_perm_warning(const char* flag_name, const Chrom_info* chrom_info_ptr, const uintptr_t* marker_exclude, uint32_t check_x, uint32_t check_y, uintptr_t unfiltered_sample_ct, const uintptr_t* pheno_nm, const uintptr_t* sex_male, const uint32_t* cluster_map, const uint32_t* cluster_starts, uint32_t cluster_ct) {
+  const int32_t x_code = chrom_info_ptr->xymt_codes[X_OFFSET];
+  const int32_t y_code = chrom_info_ptr->xymt_codes[Y_OFFSET];
+  uint32_t xy_ct = 0;
+  if (check_x && (x_code >= 0)) {
+    xy_ct += count_chrom_markers(chrom_info_ptr, marker_exclude, x_code);
+  }
+  if (check_y && (y_code >= 0)) {
+    xy_ct += count_chrom_markers(chrom_info_ptr, marker_exclude, y_code);
+  }
+  if (!xy_ct) {
+    return;
+  }
+  const uintptr_t unfiltered_sample_ctl = BITCT_TO_WORDCT(unfiltered_sample_ct);
+  const uintptr_t pheno_nm_ct = popcount_longs(pheno_nm, unfiltered_sample_ctl);
+  const uintptr_t male_ct = popcount_longs_intersect(sex_male, pheno_nm, unfiltered_sample_ctl);
+  if ((!male_ct) || (male_ct == pheno_nm_ct)) {
+    return;
+  }
+  if (cluster_starts) {
+    // Only samples in the same cluster swap labels, so we're fine if no
+    // cluster mixes the sexes.
+    uint32_t cluster_idx = 0;
+    for (; cluster_idx < cluster_ct; cluster_idx++) {
+      const uint32_t cluster_end = cluster_starts[cluster_idx + 1];
+      uint32_t seen_male = 0;
+      uint32_t seen_nonmale = 0;
+      for (uint32_t map_idx = cluster_starts[cluster_idx]; map_idx < cluster_end; map_idx++) {
+        const uint32_t sample_uidx = cluster_map[map_idx];
+        if (is_set(pheno_nm, sample_uidx)) {
+          if (is_set(sex_male, sample_uidx)) {
+            seen_male = 1;
+          } else {
+            seen_nonmale = 1;
+          }
+        }
+      }
+      if (seen_male && seen_nonmale) {
+        break;
+      }
+    }
+    if (cluster_idx == cluster_ct) {
+      return;
+    }
+  }
+  LOGERRPRINTFWW("Warning: %s permutation test includes chrX/chrY variants, but permutations are not stratified by sex. If the phenotype is associated with sex, chrX/chrY empirical p-values can be anti-conservative; consider --within with clusters that separate males and females.\n", flag_name);
+}
 
 int32_t make_perm_pheno(pthread_t* threads, char* outname, char* outname_end, uintptr_t unfiltered_sample_ct, uintptr_t* sample_exclude, uintptr_t sample_ct, char* sample_ids, uintptr_t max_sample_id_len, uint32_t cluster_ct, uint32_t* cluster_map, uint32_t* cluster_starts, uint32_t pheno_nm_ct, uintptr_t* pheno_nm, uintptr_t* pheno_c, double* pheno_d, char* output_missing_pheno, uint32_t permphe_ct) {
   unsigned char* bigstack_mark = g_bigstack_base;

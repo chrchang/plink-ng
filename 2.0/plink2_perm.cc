@@ -112,35 +112,110 @@ BoolErr PermuteWithinInit(const uintptr_t* sample_include, const PhenoCol* permu
 
   cat_cumulative_sizes[0] = 0;
 
+  // cat_offsets[k] is now the end of category k.
   cat_offset = 0;
-  uint32_t read_idx = 1;
-  for (; read_idx <= cat_ct; ++read_idx) {
+  uint32_t read_idx = 0;
+  for (; read_idx != cat_ct; ++read_idx) {
     if (cat_offsets[read_idx] == cat_offset) {
       break;
     }
     cat_offset = cat_offsets[read_idx];
   }
-  if (read_idx <= cat_ct) {
-    uint32_t write_case_ct = cat_case_cts? cat_case_cts[read_idx] : 0;
-    uint32_t write_idx = read_idx - 1;
-    while (++read_idx <= cat_ct) {
+  if (read_idx != cat_ct) {
+    uint32_t write_idx = read_idx;
+    while (++read_idx != cat_ct) {
       if (cat_offsets[read_idx] == cat_offset) {
         continue;
       }
       if (cat_case_cts) {
-        cat_case_cts[write_idx] = write_case_ct;
-        write_case_ct = cat_case_cts[read_idx];
+        cat_case_cts[write_idx] = cat_case_cts[read_idx];
       }
-      cat_offsets[write_idx++] = cat_offset;
       cat_offset = cat_offsets[read_idx];
+      cat_offsets[write_idx++] = cat_offset;
     }
-    if (cat_case_cts) {
-      cat_case_cts[write_idx] = write_case_ct;
-    }
-    cat_offsets[write_idx] = cat_offset;
     cat_ct = write_idx;
   }
   *cat_ct_ptr = cat_ct;
+  return 0;
+}
+
+uint32_t PermMixesSexesOnXy(const ChrInfo* cip, const uintptr_t* variant_include, const uintptr_t* sex_male, const uint32_t* perm_idx_to_orig_uidx, const uint32_t* cat_cumulative_sizes, uint32_t cat_ct) {
+  if ((!XymtIsNonempty(variant_include, cip, kChrOffsetX)) && (!XymtIsNonempty(variant_include, cip, kChrOffsetY))) {
+    return 0;
+  }
+  uint32_t cat_start = 0;
+  for (uint32_t cat_idx = 0; cat_idx != cat_ct; ++cat_idx) {
+    const uint32_t cat_end = cat_cumulative_sizes[cat_idx + 1];
+    uint32_t male_ct = 0;
+    for (uint32_t perm_idx = cat_start; perm_idx != cat_end; ++perm_idx) {
+      male_ct += IsSet(sex_male, perm_idx_to_orig_uidx[perm_idx]);
+    }
+    if (male_ct && (male_ct != cat_end - cat_start)) {
+      return 1;
+    }
+    cat_start = cat_end;
+  }
+  return 0;
+}
+
+BoolErr PermuteWithinSplitBySex(const uintptr_t* sex_male, const uintptr_t* orig_pheno_cc, uint32_t* perm_idx_to_orig_uidx, uint32_t* cat_ct_ptr, uint32_t** cat_cumulative_sizes_ptr, uint32_t** cat_case_cts_ptr) {
+  const uint32_t old_cat_ct = *cat_ct_ptr;
+  const uint32_t* old_cat_cumulative_sizes = *cat_cumulative_sizes_ptr;
+  uint32_t* new_cat_cumulative_sizes;
+  if (unlikely(bigstack_alloc_u32(2 * old_cat_ct + 1, &new_cat_cumulative_sizes))) {
+    return 1;
+  }
+  uint32_t* new_cat_case_cts = nullptr;
+  if (orig_pheno_cc) {
+    if (unlikely(bigstack_alloc_u32(2 * old_cat_ct, &new_cat_case_cts))) {
+      return 1;
+    }
+  }
+  uint32_t* nonmale_buf;
+  if (unlikely(bigstack_alloc_u32(old_cat_cumulative_sizes[old_cat_ct], &nonmale_buf))) {
+    return 1;
+  }
+  new_cat_cumulative_sizes[0] = 0;
+  uint32_t new_cat_ct = 0;
+  uint32_t cat_start = 0;
+  for (uint32_t old_cat_idx = 0; old_cat_idx != old_cat_ct; ++old_cat_idx) {
+    const uint32_t cat_end = old_cat_cumulative_sizes[old_cat_idx + 1];
+    // Stable partition, males first.
+    uint32_t write_idx = cat_start;
+    uint32_t nonmale_ct = 0;
+    for (uint32_t read_idx = cat_start; read_idx != cat_end; ++read_idx) {
+      const uint32_t sample_uidx = perm_idx_to_orig_uidx[read_idx];
+      if (IsSet(sex_male, sample_uidx)) {
+        perm_idx_to_orig_uidx[write_idx++] = sample_uidx;
+      } else {
+        nonmale_buf[nonmale_ct++] = sample_uidx;
+      }
+    }
+    memcpy(&(perm_idx_to_orig_uidx[write_idx]), nonmale_buf, nonmale_ct * sizeof(int32_t));
+    const uint32_t part_ends[2] = {write_idx, cat_end};
+    uint32_t part_start = cat_start;
+    for (uint32_t part_idx = 0; part_idx != 2; ++part_idx) {
+      const uint32_t part_end = part_ends[part_idx];
+      if (part_end == part_start) {
+        continue;
+      }
+      if (new_cat_case_cts) {
+        uint32_t case_ct = 0;
+        for (uint32_t perm_idx = part_start; perm_idx != part_end; ++perm_idx) {
+          case_ct += IsSet(orig_pheno_cc, perm_idx_to_orig_uidx[perm_idx]);
+        }
+        new_cat_case_cts[new_cat_ct] = case_ct;
+      }
+      new_cat_cumulative_sizes[++new_cat_ct] = part_end;
+      part_start = part_end;
+    }
+    cat_start = cat_end;
+  }
+  *cat_ct_ptr = new_cat_ct;
+  *cat_cumulative_sizes_ptr = new_cat_cumulative_sizes;
+  if (new_cat_case_cts) {
+    *cat_case_cts_ptr = new_cat_case_cts;
+  }
   return 0;
 }
 
@@ -151,11 +226,12 @@ void PermuteWithinB(const uint32_t* perm_idx_to_orig_uidx, const uint32_t* cat_c
   uint32_t cur_cat_offset = 0;
   for (uint32_t cat_idx = 0; cat_idx != cat_ct; ++cat_idx) {
     uint32_t remaining_case_ct = cat_case_cts[cat_idx];
+    const uint32_t next_cat_offset = cat_cumulative_sizes[cat_idx + 1];
     if (!remaining_case_ct) {
+      cur_cat_offset = next_cat_offset;
       continue;
     }
     const uint32_t* cat_sample_idx_to_uidx = &(perm_idx_to_orig_uidx[cur_cat_offset]);
-    const uint32_t next_cat_offset = cat_cumulative_sizes[cat_idx + 1];
     const uint32_t cur_cat_size = next_cat_offset - cur_cat_offset;
     for (uint32_t cat_sample_idx = 0; cat_sample_idx != cur_cat_size; ++cat_sample_idx) {
       const uint32_t rand_val = RandU32(cur_cat_size - cat_sample_idx, sfmtp);
@@ -448,9 +524,12 @@ BoolErr WritePermReportBody(const uintptr_t* orig_variant_include, const ChrInfo
           cswritep = strcpya_k(cswritep, "NA\tNA");
         } else {
           const double orig_permstat = orig_permstats[valid_allele_idx];
-          const uint32_t emp2_lower_bound = LowerBoundNonemptyD(mperm_best_stats, perms_total, orig_permstat);
+          // [emp2_lower_bound, emp2_upper_bound) is the range of
+          // mperm_best_stats tied with orig_permstat.
+          const double tol = PermstatTieTol(orig_permstat);
+          const uint32_t emp2_lower_bound = LowerBoundNonemptyD(mperm_best_stats, perms_total, orig_permstat - tol);
           uint32_t emp2_upper_bound = emp2_lower_bound;
-          while ((emp2_upper_bound != perms_total) && (mperm_best_stats[emp2_upper_bound] == orig_permstat)) {
+          while ((emp2_upper_bound != perms_total) && (mperm_best_stats[emp2_upper_bound] <= orig_permstat + tol)) {
             ++emp2_upper_bound;
           }
           uint32_t emp2_ct_x2 = emp2_lower_bound + emp2_upper_bound;

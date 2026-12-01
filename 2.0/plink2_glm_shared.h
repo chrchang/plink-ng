@@ -175,6 +175,12 @@ typedef struct GlmCtxStruct {
   uint32_t sample_ct_x;
   uint32_t sample_ct_y;
   uint32_t max_extra_allele_ct;
+  // Multiallelic records with dosages: largest allele count among them (0 if
+  // none), and where each thread's PgrGetMD() rare-alt buffers live in its
+  // workspace_bufs[] entry (see GlmMultidosageWorkspaceSize()).
+  uint32_t md_allele_ct;
+  uint32_t md_ws_sample_ct;
+  uintptr_t md_ws_offset;
   uint32_t covar_ct;
   uint32_t local_covar_ct;
   uint32_t covar_ct_x;
@@ -192,6 +198,13 @@ typedef struct GlmCtxStruct {
   RegressionNmPrecomp* nm_precomp;
   RegressionNmPrecomp* nm_precomp_x;
   RegressionNmPrecomp* nm_precomp_y;
+
+  // Per-reported-test multipliers translating BETA/SE back to original
+  // covariate units after automatic covariate rescaling; nullptr if no
+  // rescaling occurred.  See AllocAndInitReportedTestNames().
+  const double* test_beta_mults;
+  const double* test_beta_mults_x;
+  const double* test_beta_mults_y;
 
   uint32_t cur_block_variant_ct;
 
@@ -293,11 +306,73 @@ GlmErr CheckMaxCorrAndVif(const double* predictor_dotprods, uint32_t first_predi
 
 GlmErr CheckMaxCorrAndVifNm(const double* predictor_dotprods, const double* corr_inv, uint32_t predictor_ct, uint32_t geno_pred_ct, double sample_ct_recip, double sample_ct_m1_recip, double max_corr, double vif_thresh, double* __restrict semicomputed_corr_matrix, double* __restrict semicomputed_inv_corr_sqrts, double* __restrict corr_row_buf, double* __restrict inverse_corr_diag, double* __restrict ainv_b_buf);
 
-PglErr GlmFillAndTestCovars(const uintptr_t* sample_include, const uintptr_t* covar_include, const PhenoCol* covar_cols, const char* covar_names, uintptr_t sample_ct, uintptr_t covar_ct, uint32_t local_covar_ct, uint32_t covar_max_nonnull_cat_ct, uintptr_t extra_cat_ct, uintptr_t max_covar_name_blen, double max_corr, double vif_thresh, double* covar_dotprod, double* corr_buf, double* inverse_corr_buf, double* covars_cmaj, const char** cur_covar_names, GlmErr* glm_err_ptr);
+// Describes groups of mutually exclusive indicator columns, so that
+// regression code can exploit their structure.  A "family" is either a
+// categorical covariate's expanded (dummy) columns, or a run of consecutive
+// two-valued quantitative covariates where no sample has the larger ("on")
+// value in more than one of them (e.g. from --split-cat-pheno).  Family f occupies dummy_cts[f] consecutive
+// columns of covars_cmaj,
+// starting at nonlocal-covariate column first_covar_idxs[f].  For each sample,
+// levels[f * sample_ct + sample_idx] is 0 if none of the family's indicators
+// is on for the sample (e.g. it's in the omitted category), or d + 1 if
+// indicator d is.  Dummy column
+// values (after rescaling) are val0s[] for samples outside the dummy's
+// category and val1s[] for samples inside it, indexed by overall dummy
+// position (family-major).
+typedef struct CatCovarLayoutStruct {
+  uint32_t family_ct;
+  uint32_t sample_ct;
+  uint32_t dummy_ct;
+  uint32_t max_dummy_ct;  // largest dummy_cts[] value
+  uint32_t* first_covar_idxs;
+  uint32_t* dummy_cts;
+  uint32_t* levels;
+  double* val0s;
+  double* val1s;
+} CatCovarLayout;
+
+// The fixed covariates are rescaled in place (centered and
+// variance-standardized if center_ok is set, otherwise just divided by their
+// root mean square), and *covar_beta_mults_ptr is set to a bigstack_end
+// array with one coefficient multiplier per fixed covariate.  (In the rare
+// scale-only case where rescaling would make things worse, the covariates are
+// left alone and *covar_beta_mults_ptr is set to nullptr.)
+// If cat_layout is non-null, it's filled (family_ct is set to zero if there
+// are no categorical covariates); arrays are allocated from bigstack_end.
+PglErr GlmFillAndTestCovars(const uintptr_t* sample_include, const uintptr_t* covar_include, const PhenoCol* covar_cols, const char* covar_names, uintptr_t sample_ct, uintptr_t covar_ct, uint32_t local_covar_ct, uint32_t covar_max_nonnull_cat_ct, uintptr_t extra_cat_ct, uintptr_t max_covar_name_blen, double max_corr, double vif_thresh, uint32_t center_ok, double* covar_dotprod, double* corr_buf, double* inverse_corr_buf, double* covars_cmaj, double** covar_beta_mults_ptr, CatCovarLayout* cat_layout, const char** cur_covar_names, GlmErr* glm_err_ptr);
 
 BoolErr InitNmPrecomp(const double* covars_cmaj, const double* covar_dotprod, const double* corr_buf, const double* corr_inv_tri, uint32_t sample_ct, uint32_t is_qt, uintptr_t new_covar_ct, uintptr_t xtx_state, RegressionNmPrecomp* nm_precomp);
 
 uint32_t DosageIsConstant(uint64_t dosage_sum, uint64_t dosage_ssq, uint32_t nm_sample_ct);
+
+// Per-thread workspace bytes for PgrGetMD()'s rare-alt dosage buffers and
+// GlmFillMultiallelicDosageCols{D,F}()'s scratch (0 when md_allele_ct == 0).
+uintptr_t GlmMultidosageWorkspaceSize(uint32_t sample_ct, uint32_t md_allele_ct);
+
+// Adds the rare-alt dosage workspace to *workspace_alloc_ptr, and records its
+// position in common.
+void GlmReserveMultidosageWorkspace(uint32_t sample_ct, GlmCtx* common, uintptr_t* workspace_alloc_ptr);
+
+// In a thread: points pgvp's multidosage_* fields into the thread's
+// workspace (or sets them to nullptr if there are no multiallelic dosage
+// records), and sets *md_u_ptr/*md_d_ptr/*md_hc_cts_ptr to the scratch arrays
+// used by GlmFillMultiallelicDosageCols{D,F}().
+void GlmInitThreadMultidosage(const GlmCtx* common, unsigned char* workspace_buf, PgenVariant* pgvp, uint32_t** md_u_ptr, int32_t** md_d_ptr, uint32_t** md_hc_cts_ptr);
+
+// Fills the predictor columns of a multiallelic variant with dosages
+// (pgvp->dosage_ct > 0, from PgrGetMD()).  cols[allele_idx] (nullptr to
+// skip) receives allele dosages on a 0..2 scale for the samples in sample_nm,
+// in order, using dosages where present and hardcalls elsewhere; each column
+// is first zeroed up to col_stride.  dosage_sums/dosage_ssqs get per-allele
+// sums (16384 = 1 copy) over those samples, and (if const_alleles is
+// non-null) const_alleles bits are set for alleles with constant columns.
+// If hc_cts is non-null (requires pheno_cc), hc_cts[6 * allele_idx..] gets
+// {case 0, 1, 2 copies, control 0, 1, 2 copies} hardcall counts over samples
+// with nonmissing hardcalls.  u_buf and d_buf need allele_ct - 1 entries.
+// Returns 1 on an out-of-range dosage.
+BoolErr GlmFillMultiallelicDosageColsD(const PgenVariant* pgvp, const uintptr_t* sample_nm, const uintptr_t* pheno_cc, uint32_t cur_sample_ct, uint32_t nm_sample_ct, uint32_t allele_ct, uint32_t col_stride, double* const* cols, uint64_t* dosage_sums, uint64_t* dosage_ssqs, uintptr_t* const_alleles, uint32_t* hc_cts, uint32_t* u_buf, int32_t* d_buf);
+
+BoolErr GlmFillMultiallelicDosageColsF(const PgenVariant* pgvp, const uintptr_t* sample_nm, const uintptr_t* pheno_cc, uint32_t cur_sample_ct, uint32_t nm_sample_ct, uint32_t allele_ct, uint32_t col_stride, float* const* cols, uint64_t* dosage_sums, uint64_t* dosage_ssqs, uintptr_t* const_alleles, uint32_t* hc_cts, uint32_t* u_buf, int32_t* d_buf);
 
 uint32_t GetBiallelicReportedTestCt(const uintptr_t* parameter_subset, GlmFlags glm_flags, uint32_t covar_ct, uint32_t tests_flag);
 

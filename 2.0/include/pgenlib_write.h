@@ -189,6 +189,17 @@ PglErr PwcInitPhase1(const char* __restrict fname, uintptr_t* explicit_nonref_fl
 // For footer extensions, type_idx must be correct when this function is
 // called, but size and contents don't need to be filled until final flush.
 // Extension linked-lists must be ordered with lower type_idx first.
+//
+// Upper bound on the size of a multiallelic record's rare-alt dosage tracks
+// (#5-6, plus #9-10 if dphase_gflag is set).  When nonempty_ok is false, only
+// empty lists can be written.
+uint64_t MultidosageTracksMaxByteCt(uint32_t sample_ct, uint32_t allele_ct, uint32_t dphase_gflag, uint32_t nonempty_ok);
+
+// To write nonempty rare-alt dosages (multiallelic dosage tracks #5-6/#9-10)
+// with SpgwAppendMultiallelicGenovecDphase16(), include
+// kfPgenGlobalMultiallelicDosagePresent in phase_dosage_gflags; this sizes
+// the write buffer for the worst case, which can be large when
+// allele_ct_upper_bound is.  (MpgwInitPhase1() honors the flag too.)
 PglErr SpgwInitPhase1Ex(const char* __restrict fname, const uintptr_t* __restrict allele_idx_offsets, uintptr_t* __restrict explicit_nonref_flags, PgenExtensionLl* header_exts, PgenExtensionLl* footer_exts, uint32_t variant_ct_limit, uint32_t sample_ct, uint32_t allele_ct_upper_bound, PgenWriteMode write_mode, PgenGlobalFlags phase_dosage_gflags, uint32_t nonref_flags_storage, STPgenWriter* spgwp, uintptr_t* alloc_cacheline_ct_ptr, uint32_t* max_vrec_len_ptr);
 
 HEADER_INLINE PglErr SpgwInitPhase1(const char* __restrict fname, const uintptr_t* __restrict allele_idx_offsets, uintptr_t* __restrict explicit_nonref_flags, uint32_t variant_ct_limit, uint32_t sample_ct, uint32_t allele_ct_upper_bound, PgenWriteMode write_mode, PgenGlobalFlags phase_dosage_gflags, uint32_t nonref_flags_storage, STPgenWriter* spgwp, uintptr_t* alloc_cacheline_ct_ptr, uint32_t* max_vrec_len_ptr) {
@@ -346,6 +357,107 @@ HEADER_INLINE PglErr SpgwAppendBiallelicGenovecDphase16(const uintptr_t* __restr
   }
   PgenWriterCommon* pwcp = &GET_PRIVATE(*spgwp, pwc);
   if (unlikely(PwcAppendBiallelicGenovecDphase16(genovec, phasepresent, phaseinfo, dosage_present, dphase_present, dosage_main, dphase_delta, dosage_ct, dphase_ct, pwcp))) {
+    return kPglRetVarRecordTooLarge;
+  }
+  return kPglRetSuccess;
+}
+
+// Writes a multiallelic variant (allele_ct > 2) with any combination of
+// multiallelic hardcalls, hardcall phase, dosages, rare-alt dosages,
+// dosage-phase, and rare-alt dosage-phase; see PgenVariant (pgenlib_misc.h)
+// for the representation.  Fields used:
+//   genovec, patch_{01,10}_{set,vals,ct}: as for PwcAppendMultiallelicSparse()
+//   phasepresent_ct: zero => no hardcall phase.  Otherwise phasepresent and
+//     phaseinfo are as for PwcAppendMultiallelicGenovecHphase(), and
+//     phasepresent may be nullptr iff all heterozygous calls are phased.
+//   dosage_{present,main,ct}, dphase_{present,delta,ct}: as for
+//     PwcAppendBiallelicGenovecDphase16() (dosage_present trailing bits MUST
+//     be zeroed out).  When dosage_ct is nonzero, the rare-alt dosage
+//     tracks are always written, even if empty.
+//   multidosage_*, multidphase_*: rare-alt dosages and dosage-phase deltas.
+//     Nonempty ones require kfPgenGlobalMultiallelicDosagePresent to have
+//     been passed to the init function.
+// The file must have been initialized with nonzero phase_dosage_gflags.
+// Returns:
+// - kPglRetVarRecordTooLarge if the record would be too large;
+// - kPglRetImproperFunctionCall if rare-alt dosages are nonempty and
+//   kfPgenGlobalMultiallelicDosagePresent wasn't passed to the init function;
+// - kPglRetMalformedInput if multidosage or multidphase codes are out of range
+//   or not increasing within a sample, or if a sample has a dosage and a
+//   phased heterozygous hardcall but no explicit dosage-phase value (implicit
+//   dosage-phase isn't defined for multiallelic variants).
+// The caller is responsible for the other value constraints described in
+// pgenlib_misc.h.
+PglErr PwcAppendMultiallelicGenovecDphase16(const PgenVariant* pgvp, uint32_t allele_ct, PgenWriterCommon* pwcp);
+
+HEADER_INLINE PglErr SpgwAppendMultiallelicGenovecDphase16(const PgenVariant* pgvp, uint32_t allele_ct, STPgenWriter* spgwp) {
+  if (unlikely(SpgwFlush(spgwp))) {
+    return kPglRetWriteFail;
+  }
+  PgenWriterCommon* pwcp = &GET_PRIVATE(*spgwp, pwc);
+  return PwcAppendMultiallelicGenovecDphase16(pgvp, allele_ct, pwcp);
+}
+
+// Split encoding, for writers that prepare records on several threads but
+// must write them in order on one: the tracks after the main genotype track
+// (hardcall phase, dosage, dosage phase, rare-alt dosage) don't depend on
+// writer state, so they can be encoded into a caller buffer ahead of time by
+// a PwcEncode...Aux() function; the matching ...WithAux() append function
+// then encodes the main track (which depends on the LD-compression state)
+// and appends those bytes.  The resulting record is identical to what the
+// corresponding one-step append function writes.
+//
+// PwcInitAuxEncoder() initializes a PgenWriterCommon usable only by the
+// PwcEncode...Aux() functions.  phase_dosage_gflags must match the real
+// writer's.  genovec_invert_buf must have room for sample_ct bits (rounded up
+// to a vector), and genovec_hets_buf for sample_ct nyps (rounded up to a
+// vector).
+//
+// Each PwcEncode...Aux() function writes at most max_vrec_len bytes (see
+// SpgwInitPhase1()) to dst, and returns the byte count and the vrtype bits to
+// add.  Errors are those of the corresponding one-step function, except that
+// kPglRetVarRecordTooLarge can only be detected for the main + aux total by
+// the ...WithAux() function.  (A caller that needs the one-step function's
+// error precedence should fall back to it when aux encoding fails.)
+void PwcInitAuxEncoder(uint32_t sample_ct, PgenGlobalFlags phase_dosage_gflags, uintptr_t* genovec_invert_buf, uintptr_t* genovec_hets_buf, PgenWriterCommon* auxp);
+
+// Matches PwcAppendBiallelicGenovecHphase().
+PglErr PwcEncodeBiallelicHphaseAux(const uintptr_t* __restrict genovec, const uintptr_t* __restrict phasepresent, const uintptr_t* __restrict phaseinfo, PgenWriterCommon* auxp, unsigned char* dst, uint32_t* aux_byte_ct_ptr, unsigned char* aux_vrtype_ptr);
+
+// Matches PwcAppendBiallelicGenovecDosage16().
+PglErr PwcEncodeBiallelicDosage16Aux(const uintptr_t* __restrict dosage_present, const uint16_t* dosage_main, uint32_t dosage_ct, PgenWriterCommon* auxp, unsigned char* dst, uint32_t* aux_byte_ct_ptr, unsigned char* aux_vrtype_ptr);
+
+// Matches PwcAppendBiallelicGenovecDphase16().
+PglErr PwcEncodeBiallelicDphase16Aux(const uintptr_t* __restrict genovec, const uintptr_t* __restrict phasepresent, const uintptr_t* __restrict phaseinfo, const uintptr_t* __restrict dosage_present, const uintptr_t* __restrict dphase_present, const uint16_t* dosage_main, const int16_t* dphase_delta, uint32_t dosage_ct, uint32_t dphase_ct, PgenWriterCommon* auxp, unsigned char* dst, uint32_t* aux_byte_ct_ptr, unsigned char* aux_vrtype_ptr);
+
+// Matches PwcAppendMultiallelicGenovecHphase().
+PglErr PwcEncodeMultiallelicHphaseAux(const uintptr_t* __restrict genovec, const uintptr_t* __restrict patch_10_set, const AlleleCode* __restrict patch_10_vals, uint32_t patch_10_ct, const uintptr_t* __restrict phasepresent, const uintptr_t* __restrict phaseinfo, PgenWriterCommon* auxp, unsigned char* dst, uint32_t* aux_byte_ct_ptr, unsigned char* aux_vrtype_ptr);
+
+// Matches PwcAppendMultiallelicGenovecDphase16().
+PglErr PwcEncodeMultiallelicDphase16Aux(const PgenVariant* pgvp, uint32_t allele_ct, PgenWriterCommon* auxp, unsigned char* dst, uint32_t* aux_byte_ct_ptr, unsigned char* aux_vrtype_ptr);
+
+BoolErr PwcAppendBiallelicGenovecWithAux(const uintptr_t* __restrict genovec, const unsigned char* aux, uint32_t aux_byte_ct, uint32_t aux_vrtype, PgenWriterCommon* pwcp);
+
+HEADER_INLINE PglErr SpgwAppendBiallelicGenovecWithAux(const uintptr_t* __restrict genovec, const unsigned char* aux, uint32_t aux_byte_ct, uint32_t aux_vrtype, STPgenWriter* spgwp) {
+  if (unlikely(SpgwFlush(spgwp))) {
+    return kPglRetWriteFail;
+  }
+  PgenWriterCommon* pwcp = &GET_PRIVATE(*spgwp, pwc);
+  if (unlikely(PwcAppendBiallelicGenovecWithAux(genovec, aux, aux_byte_ct, aux_vrtype, pwcp))) {
+    return kPglRetVarRecordTooLarge;
+  }
+  return kPglRetSuccess;
+}
+
+// The file must have been initialized with nonzero phase_dosage_gflags.
+BoolErr PwcAppendMultiallelicWithAux(const uintptr_t* __restrict genovec, const uintptr_t* __restrict patch_01_set, const AlleleCode* __restrict patch_01_vals, const uintptr_t* __restrict patch_10_set, const AlleleCode* __restrict patch_10_vals, uint32_t allele_ct, uint32_t patch_01_ct, uint32_t patch_10_ct, const unsigned char* aux, uint32_t aux_byte_ct, uint32_t aux_vrtype, PgenWriterCommon* pwcp);
+
+HEADER_INLINE PglErr SpgwAppendMultiallelicWithAux(const uintptr_t* __restrict genovec, const uintptr_t* __restrict patch_01_set, const AlleleCode* __restrict patch_01_vals, const uintptr_t* __restrict patch_10_set, const AlleleCode* __restrict patch_10_vals, uint32_t allele_ct, uint32_t patch_01_ct, uint32_t patch_10_ct, const unsigned char* aux, uint32_t aux_byte_ct, uint32_t aux_vrtype, STPgenWriter* spgwp) {
+  if (unlikely(SpgwFlush(spgwp))) {
+    return kPglRetWriteFail;
+  }
+  PgenWriterCommon* pwcp = &GET_PRIVATE(*spgwp, pwc);
+  if (unlikely(PwcAppendMultiallelicWithAux(genovec, patch_01_set, patch_01_vals, patch_10_set, patch_10_vals, allele_ct, patch_01_ct, patch_10_ct, aux, aux_byte_ct, aux_vrtype, pwcp))) {
     return kPglRetVarRecordTooLarge;
   }
   return kPglRetSuccess;

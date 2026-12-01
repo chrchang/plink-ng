@@ -97,9 +97,9 @@
 
 static const char ver_str[] =
 #ifdef STABLE_BUILD
-  "PLINK v1.9.1-pre"
+  "PLINK v1.9.2-pre"
 #else
-  "PLINK v1.9.1-dev"
+  "PLINK v1.9.2-dev"
 #endif
 #ifdef NOLAPACK
   "NL"
@@ -109,12 +109,12 @@ static const char ver_str[] =
 #else
   " 32-bit"
 #endif
-  " (3 Nov 2026)";
+  " (1 Dec 2026)";
 static const char ver_str2[] =
   // include leading space if day < 10, so character length stays the same
   " "
 #ifdef STABLE_BUILD
-  "      " // adjust based on length of version number
+  "          " // adjust based on length of version number
 #else
   "      "
 #endif
@@ -362,6 +362,36 @@ static inline int32_t relationship_or_ibc_req(uint64_t calculation_type) {
   return (relationship_req(calculation_type) || (calculation_type & CALC_IBC));
 }
 
+// PLINK 1.07's gene-dropping permutation test picked each transmitted allele
+// by allele code rather than by haplotype, reused those choices for every
+// variant (so even unlinked variants were perfectly coupled), could generate
+// children from their parents' stale genotypes in multigenerational
+// pedigrees, and treated chrX/chrY/MT as autosomal.  1.9 used to accept the
+// flag and silently run an ordinary label-swapping permutation test instead,
+// which is invalid for related samples.
+//
+// With that said, Google search on gene-dropping points to PLINK 1.x as I
+// write this.  So I think it is still best to provide a serviceable
+// implementation in a future 1.9 build.  Opus 5.5 notes for when that happens:
+//
+//   The niche gene-dropping still fills is a stratification-robust empirical
+//   p-value for an arbitrary population-based statistic, with founders held
+//   fixed.
+//
+//   If it were implemented properly, it would:
+//   - randomise transmitted vs untransmitted alleles per meiosis, using the
+//     child's genotype to determine the transmitted allele (and a coin flip
+//     only where all three are heterozygous);
+//   - draw independent indicators per chromosome, ideally with recombination
+//     along a cM map;
+//   - process the pedigree in topological order;
+//   - handle haploid chromosomes correctly.
+//
+// (It will be worth getting a second opinion on the cM map bit, that's the
+// main difference from PLINK 1.x's other permutations.)
+
+static const char g_genedrop_errstr[] = "Error: Gene-dropping permutation ('genedrop', --genedrop) is not yet supported.\n(PLINK 1.07's implementation was invalid.)  For family-based association\ntesting, consider --tdt, --dfam, or --qfam with permutation, or a mixed-model\nassociation tool.\n";
+
 int32_t plink(char* outname, char* outname_end, char* bedname, char* bimname, char* famname, char* cm_map_fname, char* cm_map_chrname, char* phenoname, char* extractname, char* excludename, char* keepname, char* removename, char* keepfamname, char* removefamname, char* filtername, char* freqname, char* distance_wts_fname, char* read_dists_fname, char* read_dists_id_fname, char* evecname, char* mergename1, char* mergename2, char* mergename3, char* missing_mid_template, char* missing_marker_id_match, char* makepheno_str, char* phenoname_str, Two_col_params* a1alleles, Two_col_params* a2alleles, char* recode_allele_name, char* covar_fname, char* update_alleles_fname, char* read_genome_fname, Two_col_params* qual_filter, Two_col_params* update_chr, Two_col_params* update_cm, Two_col_params* update_map, Two_col_params* update_name, char* update_ids_fname, char* update_parents_fname, char* update_sex_fname, char* loop_assoc_fname, char* flip_fname, char* flip_subset_fname, char* sample_sort_fname, char* filtervals_flattened, char* condition_mname, char* condition_fname, char* filter_attrib_fname, char* filter_attrib_liststr, char* filter_attrib_sample_fname, char* filter_attrib_sample_liststr, char* rplugin_fname, char* rplugin_host_or_socket, int32_t rplugin_port, double qual_min_thresh, double qual_max_thresh, double thin_keep_prob, double thin_keep_sample_prob, uint32_t new_id_max_allele_len, uint32_t thin_keep_ct, uint32_t thin_keep_sample_ct, uint32_t min_bp_space, uint32_t mfilter_col, uint32_t fam_cols, int32_t missing_pheno, char* output_missing_pheno, uint32_t mpheno_col, uint32_t pheno_modifier, Chrom_info* chrom_info_ptr, Oblig_missing_info* om_ip, Family_info* fam_ip, double check_sex_fthresh, double check_sex_mthresh, uint32_t check_sex_f_yobs, uint32_t check_sex_m_yobs, double distance_exp, double min_maf, double max_maf, double geno_thresh, double mind_thresh, double hwe_thresh, double tail_bottom, double tail_top, uint64_t misc_flags, uint64_t filter_flags, uint64_t calculation_type, uint32_t dist_calc_type, uintptr_t groupdist_iters, uint32_t groupdist_d, uintptr_t regress_iters, uint32_t regress_d, uint32_t parallel_idx, uint32_t parallel_tot, uint32_t splitx_bound1, uint32_t splitx_bound2, uint32_t ppc_gap, uint32_t sex_missing_pheno, uint32_t update_sex_col, uint32_t hwe_modifier, uint32_t min_ac, uint32_t max_ac, uint32_t genome_modifier, double genome_min_pi_hat, double genome_max_pi_hat, Homozyg_info* homozyg_ptr, Cluster_info* cluster_ptr, uint32_t neighbor_n1, uint32_t neighbor_n2, Set_info* sip, Ld_info* ldip, Epi_info* epi_ip, Clump_info* clump_ip, Rel_info* relip, Score_info* sc_ip, uint32_t recode_modifier, uint32_t allelexxxx, uint32_t merge_type, uint32_t sample_sort, int32_t marker_pos_start, int32_t marker_pos_end, int32_t snp_window_size, char* markername_from, char* markername_to, char* markername_snp, Range_list* snps_range_list_ptr, uint32_t write_var_range_ct, uint32_t covar_modifier, Range_list* covar_range_list_ptr, uint32_t write_covar_modifier, uint32_t write_covar_dummy_max_categories, uint32_t dupvar_modifier, uint32_t mwithin_col, uint32_t model_modifier, uint32_t model_cell_ct, uint32_t model_mperm_val, uint32_t glm_modifier, double glm_vif_thresh, uint32_t glm_xchr_model, uint32_t glm_mperm_val, Range_list* parameters_range_list_ptr, Range_list* tests_range_list_ptr, double ci_size, double pfilter, double output_min_p, uint32_t mtest_adjust, double adjust_lambda, uint32_t gxe_mcovar, Aperm_info* apip, uint32_t mperm_save, uintptr_t ibs_test_perms, uint32_t perm_batch_size, double lasso_h2, uint32_t lasso_lambda_iters, double lasso_minlambda, Range_list* lasso_select_covars_range_list_ptr, uint32_t testmiss_modifier, uint32_t testmiss_mperm_val, uint32_t permphe_ct, int32_t known_procs, Ll_str** file_delete_list_ptr) {
   FILE* bedfile = nullptr;
   FILE* phenofile = nullptr;
@@ -369,6 +399,9 @@ int32_t plink(char* outname, char* outname_end, char* bedname, char* bimname, ch
   uintptr_t* marker_exclude = nullptr;
   uintptr_t marker_exclude_ct = 0;
   uintptr_t marker_ct = 0;
+  // bit 0: --assoc/--model, bit 1: --linear/--logistic, bit 2: --mh/--bd,
+  // bit 3: --test-missing
+  uint32_t sexchr_perm_warned = 0;
   uintptr_t max_marker_id_blen = 0;
   // set_allele_freqs = .bed set bit frequency in middle of loading process, A2
   //   allele frequency later.
@@ -1854,7 +1887,7 @@ int32_t plink(char* outname, char* outname_end, char* bedname, char* bimname, ch
     if (bigstack_alloc_d((sample_ct * (sample_ct - 1)) / 2, &g_dists)) {
       goto plink_ret_NOMEM;
     }
-    retval = read_dists(read_dists_fname, read_dists_id_fname, unfiltered_sample_ct, sample_exclude, sample_ct, sample_ids, max_sample_id_len, 0, nullptr, nullptr, 0, 0, g_dists, 0, nullptr, nullptr);
+    retval = read_dists(read_dists_fname, read_dists_id_fname, unfiltered_sample_ct, sample_exclude, sample_ct, sample_ids, max_sample_id_len, 0, nullptr, nullptr, 0, 0, 0.0, g_dists, 0, nullptr, nullptr);
     if (retval) {
       goto plink_ret_1;
     }
@@ -1997,6 +2030,10 @@ int32_t plink(char* outname, char* outname_end, char* bedname, char* bimname, ch
 	if (uii == cluster_ct) {
 	  break;
 	}
+	if (strlen(&(cluster_ids[uii * max_cluster_id_len])) > (uintptr_t)(&(outname[FNAMESIZE - 32]) - &(outname_end[1]))) {
+	  logerrprint("Error: --loop-assoc cluster name too long for output filename.\n");
+	  goto plink_ret_INVALID_FORMAT;
+	}
 	outname_end2 = strcpya(&(outname_end[1]), &(cluster_ids[uii * max_cluster_id_len]));
 	fill_ulong_zero(unfiltered_sample_ctl, pheno_c);
 	ukk = cluster_starts[uii + 1];
@@ -2071,6 +2108,11 @@ int32_t plink(char* outname, char* outname_end, char* bedname, char* bimname, ch
       }
     plink_skip_all_pheno:
       if (calculation_type & CALC_MODEL) {
+        if ((model_modifier & (MODEL_PERM | MODEL_MPERM)) && (!(sexchr_perm_warned & 1))) {
+          // --model's non-allelic tests skip chrY.
+          sexchr_perm_warning((model_modifier & MODEL_ASSOC)? "--assoc" : "--model", chrom_info_ptr, marker_exclude, 1, pheno_d || (model_modifier & MODEL_ASSOC), unfiltered_sample_ct, pheno_nm, sex_male, cluster_map, loop_assoc_fname? nullptr : cluster_starts, cluster_ct);
+          sexchr_perm_warned |= 1;
+        }
 	if (pheno_d) {
 	  if (model_modifier & MODEL_ASSOC) {
 	    retval = qassoc(threads, bedfile, bed_offset, outname, outname_end2, model_modifier, model_mperm_val, pfilter, output_min_p, mtest_adjust, adjust_lambda, unfiltered_marker_ct, marker_exclude, marker_ct, marker_ids, max_marker_id_blen, plink_maxsnp, marker_pos, marker_allele_ptrs, marker_reverse, chrom_info_ptr, unfiltered_sample_ct, cluster_ct, cluster_map, cluster_starts, apip, mperm_save, pheno_nm_ct, pheno_nm, pheno_d, founder_info, sex_male, hh_exists, ldip->modifier & LD_IGNORE_X, perm_batch_size, sip);
@@ -2084,6 +2126,10 @@ int32_t plink(char* outname, char* outname_end, char* bedname, char* bimname, ch
       }
       if (calculation_type & CALC_GLM) {
 	if (!(glm_modifier & GLM_NO_SNP)) {
+          if ((glm_modifier & (GLM_PERM | GLM_MPERM)) && glm_xchr_model && (!(sexchr_perm_warned & 2))) {
+            sexchr_perm_warning(pheno_d? "--linear" : "--logistic", chrom_info_ptr, marker_exclude, 1, 1, unfiltered_sample_ct, pheno_nm, sex_male, cluster_map, cluster_starts, cluster_ct);
+            sexchr_perm_warned |= 2;
+          }
 	  if (pheno_d) {
 #ifndef NOLAPACK
 	    retval = glm_linear_assoc(threads, bedfile, bed_offset, outname, outname_end2, glm_modifier, glm_vif_thresh, glm_xchr_model, glm_mperm_val, parameters_range_list_ptr, tests_range_list_ptr, ci_size, ci_zt, pfilter, output_min_p, mtest_adjust, adjust_lambda, unfiltered_marker_ct, marker_exclude, marker_ct, marker_ids, max_marker_id_blen, plink_maxsnp, marker_pos, marker_allele_ptrs, max_marker_allele_blen, marker_reverse, condition_mname, condition_fname, chrom_info_ptr, unfiltered_sample_ct, sample_ct, sample_exclude, cluster_ct, cluster_map, cluster_starts, apip, mperm_save, pheno_nm_ct, pheno_nm, pheno_d, covar_ct, covar_names, max_covar_name_len, covar_nm, covar_d, founder_info, sex_nm, sex_male, ldip->modifier & LD_IGNORE_X, hh_exists, perm_batch_size, sip);
@@ -2124,21 +2170,29 @@ int32_t plink(char* outname, char* outname_end, char* bedname, char* bimname, ch
       }
       if ((calculation_type & CALC_CMH) && pheno_c) {
 	if (!(cluster_ptr->modifier & CLUSTER_CMH2)) {
+          if ((cluster_ptr->modifier & (CLUSTER_CMH_PERM | CLUSTER_CMH_PERM_BD | CLUSTER_CMH_MPERM)) && (!(sexchr_perm_warned & 4))) {
+            sexchr_perm_warning((cluster_ptr->modifier & CLUSTER_CMH_BD)? "--bd" : "--mh", chrom_info_ptr, marker_exclude, 1, 1, unfiltered_sample_ct, pheno_nm, sex_male, cluster_map, cluster_starts, cluster_ct);
+            sexchr_perm_warned |= 4;
+          }
           retval = cmh_assoc(threads, bedfile, bed_offset, outname, outname_end2, cluster_ptr->cmh_mperm_val, cluster_ptr->modifier, ci_size, pfilter, output_min_p, mtest_adjust, adjust_lambda, unfiltered_marker_ct, marker_exclude, marker_ct, marker_ids, max_marker_id_blen, plink_maxsnp, marker_pos, marker_allele_ptrs, marker_reverse, chrom_info_ptr, set_allele_freqs, unfiltered_sample_ct, cluster_ct, cluster_map, cluster_starts, apip, mperm_save, pheno_nm_ct, pheno_nm, pheno_c, sex_male, hh_exists, sip);
 	} else {
-          retval = cmh2_assoc(bedfile, bed_offset, outname, outname_end, output_min_p, unfiltered_marker_ct, marker_exclude, marker_ct, marker_ids, max_marker_id_blen, marker_reverse, chrom_info_ptr, unfiltered_sample_ct, cluster_ct, cluster_map, cluster_starts, pheno_nm_ct, pheno_nm, pheno_c, sex_male, hh_exists);
+          retval = cmh2_assoc(bedfile, bed_offset, outname, outname_end2, output_min_p, unfiltered_marker_ct, marker_exclude, marker_ct, marker_ids, max_marker_id_blen, marker_reverse, chrom_info_ptr, unfiltered_sample_ct, cluster_ct, cluster_map, cluster_starts, pheno_nm_ct, pheno_nm, pheno_c, sex_male, hh_exists);
 	}
         if (retval) {
           goto plink_ret_1;
 	}
       }
       if ((calculation_type & CALC_HOMOG) && pheno_c) {
-	retval = homog_assoc(bedfile, bed_offset, outname, outname_end, output_min_p, unfiltered_marker_ct, marker_exclude, marker_ct, marker_ids, max_marker_id_blen, plink_maxsnp, marker_allele_ptrs, max_marker_allele_blen, marker_reverse, chrom_info_ptr, set_allele_freqs, unfiltered_sample_ct, cluster_ct, cluster_map, cluster_starts, cluster_ids, max_cluster_id_len, pheno_nm_ct, pheno_nm, pheno_c, sex_male, hh_exists);
+	retval = homog_assoc(bedfile, bed_offset, outname, outname_end2, output_min_p, unfiltered_marker_ct, marker_exclude, marker_ct, marker_ids, max_marker_id_blen, plink_maxsnp, marker_allele_ptrs, max_marker_allele_blen, marker_reverse, chrom_info_ptr, set_allele_freqs, unfiltered_sample_ct, cluster_ct, cluster_map, cluster_starts, cluster_ids, max_cluster_id_len, pheno_nm_ct, pheno_nm, pheno_c, sex_male, hh_exists);
         if (retval) {
           goto plink_ret_1;
 	}
       }
       if ((calculation_type & CALC_TESTMISS) && pheno_c) {
+        if ((testmiss_modifier & (TESTMISS_PERM | TESTMISS_MPERM)) && (!(sexchr_perm_warned & 8))) {
+          sexchr_perm_warning("--test-missing", chrom_info_ptr, marker_exclude, 1, 1, unfiltered_sample_ct, pheno_nm, sex_male, cluster_map, loop_assoc_fname? nullptr : cluster_starts, cluster_ct);
+          sexchr_perm_warned |= 8;
+        }
         retval = testmiss(threads, bedfile, bed_offset, outname, outname_end2, testmiss_mperm_val, testmiss_modifier, pfilter, output_min_p, mtest_adjust, adjust_lambda, unfiltered_marker_ct, marker_exclude, marker_ct, marker_ids, max_marker_id_blen, plink_maxsnp, chrom_info_ptr, unfiltered_sample_ct, cluster_ct, cluster_map, loop_assoc_fname? nullptr : cluster_starts, apip, mperm_save, pheno_nm_ct, pheno_nm, pheno_c, sex_male, hh_exists);
         if (retval) {
 	  goto plink_ret_1;
@@ -2345,6 +2399,7 @@ int32_t parse_chrom_ranges(uint32_t param_ct, char range_delim, char** argv, uin
   uint32_t re_len;
   int32_t chrom_code_start;
   int32_t chrom_code_end;
+  char delim_char;
   if (param_ct) {
     cur_arg_ptr = argv[1];
     while (1) {
@@ -2357,6 +2412,9 @@ int32_t parse_chrom_ranges(uint32_t param_ct, char range_delim, char** argv, uin
       }
       chrom_code_start = get_chrom_code_counted(chrom_info_ptr, rs_len, range_start);
       if (chrom_code_start < 0) {
+	// restore the delimiter after push_ll_str(), since cur_arg_ptr may
+	// point to it
+	delim_char = range_start[rs_len];
 	range_start[rs_len] = '\0';
 	if (!allow_extra_chroms) {
 	  snprintf(g_logbuf, LOGBUFLEN, "Error: Invalid --%s chromosome code '%s'.\n", cur_flag_str, range_start);
@@ -2367,6 +2425,7 @@ int32_t parse_chrom_ranges(uint32_t param_ct, char range_delim, char** argv, uin
         if (push_ll_str(range_start, &(chrom_info_ptr->incl_excl_name_stack))) {
 	  goto parse_chrom_ranges_ret_NOMEM;
 	}
+	range_start[rs_len] = delim_char;
       } else if (range_end) {
         chrom_code_end = get_chrom_code_counted(chrom_info_ptr, re_len, range_end);
 	if (chrom_code_end < 0) {
@@ -2516,7 +2575,7 @@ int32_t parse_name_ranges(uint32_t param_ct, char range_delim, char** argv, Rang
       memcpyx(cur_name_str, range_end, re_len, 0);
       dup_check = range_list_ptr->names;
       while (dup_check < cur_name_str) {
-	if (!memcmp(dup_check, cur_name_str, rs_len + 1)) {
+	if (!memcmp(dup_check, cur_name_str, re_len + 1)) {
 	  LOGERRPRINTFWW("Error: Duplicate %s parameter '%s'.\n", argv[0], cur_name_str);
 	  return RET_INVALID_CMDLINE;
 	}
@@ -3515,7 +3574,7 @@ int32_t main(int32_t argc, char** argv) {
       }
       rewind(scriptfile);
       ujj = (uint32_t)((uint64_t)llxx);
-      script_buf = (char*)malloc(ujj);
+      script_buf = (char*)malloc(ujj + 1);
       if (!script_buf) {
 	goto main_ret_NOMEM_NOLOG;
       }
@@ -3523,6 +3582,7 @@ int32_t main(int32_t argc, char** argv) {
       if (ukk < ujj) {
 	goto main_ret_READ_FAIL_NOLOG;
       }
+      script_buf[ujj] = '\0';
       fclose_null(&scriptfile);
       num_params = 0;
       in_param = 0;
@@ -4322,6 +4382,9 @@ int32_t main(int32_t argc, char** argv) {
 	fill_bits(1, chrom_info.autosome_ct, chrom_info.chrom_mask);
 	set_bit(chrom_info.xymt_codes[XY_OFFSET], chrom_info.chrom_mask);
 	chrom_info.is_include_stack = 1;
+	// bugfix (11 Nov 2026): without this, the default chromosome mask
+	// replaced this one, so --autosome-xy had no effect.
+	chrom_flag_present = 1;
 	goto main_param_zero;
       } else if (!memcmp(argptr2, "llow-extra-chr", 15)) {
 	if (load_rare == LOAD_RARE_23) {
@@ -4422,11 +4485,8 @@ int32_t main(int32_t argc, char** argv) {
 	    }
 	    model_modifier |= MODEL_PERM;
 	  } else if (!strcmp(argv[cur_arg + uii], "genedrop")) {
-	    if (model_modifier & MODEL_QMASK) {
-	      logerrprint("Error: --assoc 'qt-means'/'lin' does not make sense with 'genedrop'.\n");
-	      goto main_ret_INVALID_CMDLINE_A;
-	    }
-	    model_modifier |= MODEL_GENEDROP;
+	    logerrprint(g_genedrop_errstr);
+	    goto main_ret_INVALID_CMDLINE;
 	  } else if (!strcmp(argv[cur_arg + uii], "perm-count")) {
 	    model_modifier |= MODEL_PERM_COUNT;
 	  } else if ((strlen(argv[cur_arg + uii]) > 6) && (!memcmp(argv[cur_arg + uii], "mperm=", 6))) {
@@ -5403,7 +5463,11 @@ int32_t main(int32_t argc, char** argv) {
 	if (enforce_param_ct_range(param_ct, argv[cur_arg], 1, 1)) {
 	  goto main_ret_INVALID_CMDLINE_2A;
 	}
-	strcpya(pedname, argv[cur_arg + 1]);
+	if (strlen(argv[cur_arg + 1]) > (FNAMESIZE - 1)) {
+	  logerrprint("Error: --cnv-list parameter too long.\n");
+	  goto main_ret_OPEN_FAIL;
+	}
+	strcpy(pedname, argv[cur_arg + 1]);
 	load_rare = LOAD_RARE_CNV;
       } else if (!memcmp(argptr2, "nv-make-map", 12)) {
 	UNSTABLE("cnv-make-map");
@@ -5678,7 +5742,7 @@ int32_t main(int32_t argc, char** argv) {
             snprintf(g_logbuf, LOGBUFLEN, "Error: Invalid --cnv-write parameter '%s'.\n", argv[cur_arg + 1]);
 	    goto main_ret_INVALID_CMDLINE_WWA;
 	  }
-	  if (!(cnv_freq_val & CNV_FREQ_METHOD2)) {
+	  if (!(cnv_freq_type & CNV_FREQ_METHOD2)) {
 	    logerrprint("Error: --cnv-write 'freq' modifier must be used with --cnv-freq-method2.\n");
 	    goto main_ret_INVALID_CMDLINE_A;
 	  }
@@ -5690,7 +5754,7 @@ int32_t main(int32_t argc, char** argv) {
 	if (!(load_rare & LOAD_RARE_CNV)) {
 	  logerrprint("Error: --cnv-write freq cannot be used without a .cnv fileset.\n");
 	  goto main_ret_INVALID_CMDLINE;
-	} else if (!(cnv_freq_val & CNV_FREQ_METHOD2)) {
+	} else if (!(cnv_freq_type & CNV_FREQ_METHOD2)) {
 	  logerrprint("Error: --cnv-write 'freq' modifier must be used with --cnv-freq-method2.\n");
 	  goto main_ret_INVALID_CMDLINE_A;
 	} else if (!(cnv_calc_type & CNV_WRITE)) {
@@ -7132,14 +7196,8 @@ int32_t main(int32_t argc, char** argv) {
 	}
 	calculation_type |= CALC_GXE;
       } else if (!memcmp(argptr2, "enedrop", 8)) {
-	if (model_modifier & MODEL_QMASK) {
-	  logerrprint("Error: --assoc 'qt-means'/'lin' does not make sense with --genedrop.\n");
-	  goto main_ret_INVALID_CMDLINE_A;
-	}
-	logprint("Note: --genedrop flag deprecated.  Use e.g. \"--model genedrop\".\n");
-	model_modifier |= MODEL_GENEDROP;
-	glm_modifier |= GLM_GENEDROP;
-	goto main_param_zero;
+	logerrprint(g_genedrop_errstr);
+	goto main_ret_INVALID_CMDLINE;
       } else if (!memcmp(argptr2, "c", 2)) {
         if (!mtest_adjust) {
 	  logerrprint("Error: --gc must be used with --adjust.\n");
@@ -8097,7 +8155,8 @@ int32_t main(int32_t argc, char** argv) {
 	      }
 	      glm_modifier |= GLM_MPERM;
 	    } else if (!strcmp(argv[cur_arg + uii], "genedrop")) {
-	      glm_modifier |= GLM_GENEDROP;
+	      logerrprint(g_genedrop_errstr);
+	      goto main_ret_INVALID_CMDLINE;
 	    } else if (!strcmp(argv[cur_arg + uii], "perm-count")) {
 	      glm_modifier |= GLM_PERM_COUNT;
 	    } else if (!strcmp(argv[cur_arg + uii], "genotypic")) {
@@ -8481,7 +8540,10 @@ int32_t main(int32_t argc, char** argv) {
 	  snprintf(g_logbuf, LOGBUFLEN, "Error: Invalid --memory parameter '%s'.\n", argv[cur_arg + 1]);
 	  goto main_ret_INVALID_CMDLINE_WWA;
 	}
-	if (malloc_size_mb < BIGSTACK_MIN_MB) {
+	// --debug lifts the minimum, so that tests can exercise low-memory code
+	// paths with small inputs.  (Flags are processed in sorted order, so
+	// g_debug_on has already been set.)
+	if ((malloc_size_mb < BIGSTACK_MIN_MB) && (!g_debug_on)) {
 	  snprintf(g_logbuf, LOGBUFLEN, "Error: Invalid --memory parameter '%s' (minimum %u).\n", argv[cur_arg + 1], BIGSTACK_MIN_MB);
 	  goto main_ret_INVALID_CMDLINE_WWA;
 	}
@@ -8883,7 +8945,8 @@ int32_t main(int32_t argc, char** argv) {
 	    }
 	    model_modifier |= MODEL_PERM;
 	  } else if (!strcmp(argv[cur_arg + uii], "genedrop")) {
-	    model_modifier |= MODEL_GENEDROP;
+	    logerrprint(g_genedrop_errstr);
+	    goto main_ret_INVALID_CMDLINE;
 	  } else if (!strcmp(argv[cur_arg + uii], "perm-count")) {
 	    model_modifier |= MODEL_PERM_COUNT;
 	  } else if (!strcmp(argv[cur_arg + uii], "dom")) {
@@ -9078,7 +9141,7 @@ int32_t main(int32_t argc, char** argv) {
 	  snprintf(g_logbuf, LOGBUFLEN, "Error: Invalid --mc parameter '%s'.\n", argv[cur_arg + 1]);
 	  goto main_ret_INVALID_CMDLINE_WWA;
 	}
-      } else if (!memcmp(argptr2, "cc", 2)) {
+      } else if (!memcmp(argptr2, "cc", 3)) {
 	if (!(calculation_type & CALC_CLUSTER)) {
 	  logerrprint("Error: --mcc must be used with --cluster.\n");
 	  goto main_ret_INVALID_CMDLINE_A;
@@ -9625,6 +9688,7 @@ int32_t main(int32_t argc, char** argv) {
       } else if (!memcmp(argptr2, "eta-analysis-report-dups", 25)) {
 	if (!metaanal_fnames) {
 	  logerrprint("Error: --meta-analysis-report-dups must be used with --meta-analysis.\n");
+	  goto main_ret_INVALID_CMDLINE;
 	}
 	metaanal_flags |= METAANAL_REPORT_DUPS;
 	goto main_param_zero;
@@ -10339,6 +10403,9 @@ int32_t main(int32_t argc, char** argv) {
 	    goto main_ret_1;
 	  }
           retval = alloc_fname(&score_info.data_fname, argv[cur_arg + 2], argptr, 0);
+	  if (retval) {
+	    goto main_ret_1;
+	  }
 	  ujj = 0; // number of numeric parameters
 	  for (uii = 3; uii <= param_ct; uii++) {
 	    if (!strcmp(argv[cur_arg + uii], "header")) {
@@ -10648,6 +10715,9 @@ int32_t main(int32_t argc, char** argv) {
 	      if (recode_type_set(&recode_modifier, RECODE_HV_1CHR)) {
 	        goto main_ret_INVALID_CMDLINE_A;
 	      }
+	    } else {
+	      snprintf(g_logbuf, LOGBUFLEN, "Error: Invalid --recode parameter '%s'.%s\n", argv[cur_arg + uii], ((uii == param_ct) && (!outname_end))? " (Did you forget '--out'?)" : "");
+	      goto main_ret_INVALID_CMDLINE_WWA;
 	    }
 	  } else if (!strcmp(argv[cur_arg + uii], "tab")) {
 	    if (recode_modifier & (RECODE_TAB | RECODE_DELIMX)) {
@@ -11405,7 +11475,7 @@ int32_t main(int32_t argc, char** argv) {
 	  goto main_ret_INVALID_CMDLINE_WWA;
 	}
 	set_info.set_p = dxx;
-      } else if (!memcmp(argptr2, "et-r2", 5)) {
+      } else if (!memcmp(argptr2, "et-r2", 6)) {
 	if (!set_info.fname) {
 	  logerrprint("Error: --set-r2 must be used with --set/--make-set.\n");
 	  goto main_ret_INVALID_CMDLINE_A;
@@ -11441,7 +11511,7 @@ int32_t main(int32_t argc, char** argv) {
       } else if (!memcmp(argptr2, "et-r2-phase", 11)) {
         logerrprint("Error: --set-r2-phase is provisionally retired.  Contact the developers if you\nneed this function.\n");
 	goto main_ret_INVALID_CMDLINE;
-      } else if (!memcmp(argptr2, "et-max", 5)) {
+      } else if (!memcmp(argptr2, "et-max", 7)) {
 	if (!set_info.fname) {
 	  logerrprint("Error: --set-max must be used with --set/--make-set.\n");
 	  goto main_ret_INVALID_CMDLINE_A;
@@ -12120,7 +12190,7 @@ int32_t main(int32_t argc, char** argv) {
               goto main_ret_INVALID_CMDLINE_A;
 	    }
 	    family_info.tdt_modifier |= TDT_POOPERM_PAT;
-	  } else if (!strcmp(argv[cur_arg + uii], "parentdt2")) {
+	  } else if (!strcmp(argv[cur_arg + uii], "mat")) {
 	    if (family_info.tdt_modifier & TDT_POOPERM_PAT) {
 	      logerrprint("Error: --tdt 'pat' and 'mat' modifiers cannot be used together.\n");
               goto main_ret_INVALID_CMDLINE_A;
@@ -12187,7 +12257,7 @@ int32_t main(int32_t argc, char** argv) {
 	  goto main_ret_INVALID_CMDLINE_WWA;
 	}
 	ld_info.show_tags_r2 = dxx;
-      } else if (!memcmp(argptr2, "ag-mode2", 8)) {
+      } else if (!memcmp(argptr2, "ag-mode2", 9)) {
         if (!(calculation_type & CALC_SHOW_TAGS)) {
 	  logerrprint("Error: --tag-mode2 must be used with --show-tags.\n");
 	  goto main_ret_INVALID_CMDLINE_A;
@@ -12462,7 +12532,7 @@ int32_t main(int32_t argc, char** argv) {
 
     case 'v':
       if (!memcmp(argptr2, "if", 3)) {
-	if (((!(calculation_type & CALC_GLM)) || (glm_modifier & GLM_LOGISTIC)) && (!((calculation_type & CALC_EPI) || (!(epi_info.modifier & EPI_REG))))) {
+	if (((!(calculation_type & CALC_GLM)) || (glm_modifier & GLM_LOGISTIC)) && (!((calculation_type & CALC_EPI) && (epi_info.modifier & EPI_REG)))) {
 	  logerrprint("Error: --vif must be used with --linear/--epistasis.\n");
 	  goto main_ret_INVALID_CMDLINE_A;
 	}
@@ -12745,7 +12815,7 @@ int32_t main(int32_t argc, char** argv) {
         calculation_type |= CALC_WRITE_SET;
 	set_info.modifier |= SET_WRITE_LIST;
         goto main_param_zero;
-      } else if (!memcmp(argptr2, "rite-set-r2", 11)) {
+      } else if (!memcmp(argptr2, "rite-set-r2", 12)) {
         if (!set_info.fname) {
 	  logerrprint("Error: --write-set-r2 must be used with --set/--make-set.\n");
 	  goto main_ret_INVALID_CMDLINE_A;
@@ -12888,6 +12958,14 @@ int32_t main(int32_t argc, char** argv) {
     logerrprint("Error: --indiv-sort only affects --make-bed and --merge/--bmerge/--merge-list.\n");
     goto main_ret_INVALID_CMDLINE_A;
   }
+  // --flip-scan and --show-tags only implement --ld-xchr modes 1 and 2, and
+  // used to silently treat mode 3 as mode 1.  (--r/--r2 rejects mode 3 while
+  // parsing its own flag, but these two flags sort on both sides of
+  // --ld-xchr.)
+  if ((ld_info.modifier & LD_WEIGHTED_X) && (calculation_type & (CALC_FLIPSCAN | CALC_SHOW_TAGS))) {
+    snprintf(g_logbuf, LOGBUFLEN, "Error: %s + --ld-xchr 3 is not currently supported.\n", (calculation_type & CALC_FLIPSCAN)? "--flip-scan" : "--show-tags");
+    goto main_ret_INVALID_CMDLINE_WWA;
+  }
   if ((cnv_intersect_filter_type & CNV_COUNT) && (!(cnv_calc_type & (CNV_SAMPLE_PERM | CNV_ENRICHMENT_TEST)))) {
     logerrprint("Error: --cnv-count must be used with --cnv-indiv-perm or --cnv-enrichment-test.\n");
     goto main_ret_INVALID_CMDLINE;
@@ -12900,7 +12978,8 @@ int32_t main(int32_t argc, char** argv) {
       logerrprint("Error: --all-pheno must be used with --pheno.\n");
       goto main_ret_INVALID_CMDLINE_A;
     }
-  } else if (read_dists_fname && (!(calculation_type & (CALC_CLUSTER | CALC_IBS_TEST | CALC_GROUPDIST | CALC_NEIGHBOR | CALC_REGRESS_DISTANCE)))) {
+  }
+  if (read_dists_fname && (!(calculation_type & (CALC_CLUSTER | CALC_IBS_TEST | CALC_GROUPDIST | CALC_NEIGHBOR | CALC_REGRESS_DISTANCE)))) {
     logerrprint("Error: --read-dists cannot be used without --cluster, --ibs-test/--groupdist,\n--neighbour, or --regress-distance.\n");
     goto main_ret_INVALID_CMDLINE_A;
   }
@@ -13003,10 +13082,10 @@ int32_t main(int32_t argc, char** argv) {
       if ((recode_modifier & RECODE_23) && (misc_flags & MISC_ALLOW_EXTRA_CHROMS) && (!chrom_info.zero_extra_chroms)) {
 	logerrprint("Error: --allow-extra-chr requires the '0' modifier when used with --recode 23.\n");
 	goto main_ret_INVALID_CMDLINE;
-      } else if ((recode_modifier & RECODE_BEAGLE) && chrom_info.zero_extra_chroms) {
-        logerrprint("Error: --allow-extra-chr cannot have the '0' modifier when used with\n--recode beagle.\n");
-	goto main_ret_INVALID_CMDLINE;
       }
+    } else if ((recode_modifier & RECODE_BEAGLE) && chrom_info.zero_extra_chroms) {
+      logerrprint("Error: --allow-extra-chr cannot have the '0' modifier when used with\n--recode beagle.\n");
+      goto main_ret_INVALID_CMDLINE;
     } else if ((recode_modifier & RECODE_BIMBAM) && (misc_flags & MISC_ALLOW_EXTRA_CHROMS) && (!chrom_info.zero_extra_chroms)) {
       logerrprint("Error: --allow-extra-chr requires the '0' modifier when used with\n--recode bimbam.\n");
       goto main_ret_INVALID_CMDLINE;
@@ -13320,9 +13399,6 @@ int32_t main(int32_t argc, char** argv) {
     if (model_cell_ct == -1) {
       model_cell_ct = (model_modifier & MODEL_FISHER)? 0 : 5;
     }
-    if ((model_modifier & (MODEL_PERM | MODEL_MPERM | MODEL_GENEDROP)) == MODEL_GENEDROP) {
-      model_modifier |= MODEL_PERM;
-    }
   }
   if (aperm_present && (calculation_type & (CALC_MODEL | CALC_GLM | CALC_TESTMISS | CALC_TDT | CALC_DFAM | CALC_QFAM | CALC_CMH)) &&
       (!(model_modifier & MODEL_PERM)) &&
@@ -13471,7 +13547,7 @@ int32_t main(int32_t argc, char** argv) {
   }
   if (!malloc_size_mb) {
     malloc_size_mb = default_alloc_mb;
-  } else if (malloc_size_mb < BIGSTACK_MIN_MB) {
+  } else if ((malloc_size_mb < BIGSTACK_MIN_MB) && (!g_debug_on)) {
     malloc_size_mb = BIGSTACK_MIN_MB;
   }
 #ifndef __LP64__
@@ -13514,6 +13590,9 @@ int32_t main(int32_t argc, char** argv) {
   }
   if (annot_info.fname) {
     retval = annotate(&annot_info, (misc_flags / MISC_ALLOW_EXTRA_CHROMS) & 1, outname, outname_end, pfilter, &chrom_info);
+    if (retval) {
+      goto main_ret_1;
+    }
   }
   if (gene_report_fname) {
     retval = gene_report(gene_report_fname, gene_report_glist, gene_report_subset, gene_report_border, (misc_flags / MISC_ALLOW_EXTRA_CHROMS) & 1, (misc_flags & MISC_EXTRACT_RANGE)? nullptr : extractname, gene_report_snp_field, outname, outname_end, pfilter, &chrom_info);

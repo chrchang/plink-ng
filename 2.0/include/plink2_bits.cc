@@ -20,6 +20,46 @@
 namespace plink2 {
 #endif
 
+#ifndef USE_AVX2
+const unsigned char kPdepNybbleTable[256] = {
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
+  0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2,
+  0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3,
+  0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4,
+  0, 1, 4, 5, 0, 1, 4, 5, 0, 1, 4, 5, 0, 1, 4, 5,
+  0, 2, 4, 6, 0, 2, 4, 6, 0, 2, 4, 6, 0, 2, 4, 6,
+  0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7,
+  0, 8, 0, 8, 0, 8, 0, 8, 0, 8, 0, 8, 0, 8, 0, 8,
+  0, 1, 8, 9, 0, 1, 8, 9, 0, 1, 8, 9, 0, 1, 8, 9,
+  0, 2, 8, 10, 0, 2, 8, 10, 0, 2, 8, 10, 0, 2, 8, 10,
+  0, 1, 2, 3, 8, 9, 10, 11, 0, 1, 2, 3, 8, 9, 10, 11,
+  0, 4, 8, 12, 0, 4, 8, 12, 0, 4, 8, 12, 0, 4, 8, 12,
+  0, 1, 4, 5, 8, 9, 12, 13, 0, 1, 4, 5, 8, 9, 12, 13,
+  0, 2, 4, 6, 8, 10, 12, 14, 0, 2, 4, 6, 8, 10, 12, 14,
+  0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
+};
+
+const unsigned char kPextNybbleTable[256] = {
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
+  0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1,
+  0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3,
+  0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1,
+  0, 1, 0, 1, 2, 3, 2, 3, 0, 1, 0, 1, 2, 3, 2, 3,
+  0, 0, 1, 1, 2, 2, 3, 3, 0, 0, 1, 1, 2, 2, 3, 3,
+  0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7,
+  0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1,
+  0, 1, 0, 1, 0, 1, 0, 1, 2, 3, 2, 3, 2, 3, 2, 3,
+  0, 0, 1, 1, 0, 0, 1, 1, 2, 2, 3, 3, 2, 2, 3, 3,
+  0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 6, 7, 4, 5, 6, 7,
+  0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3,
+  0, 1, 0, 1, 2, 3, 2, 3, 4, 5, 4, 5, 6, 7, 6, 7,
+  0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7,
+  0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
+};
+#endif
+
 #if defined(USE_SSE2) && !defined(USE_AVX2)
 void Pack32bTo16bMask(const void* words_vec, uintptr_t ct_32b, void* dest) {
   // This is also competitive in the AVX2 case, but never quite beats the
@@ -832,43 +872,6 @@ uintptr_t PopcountWordsIntersect3(const uintptr_t* __restrict bitvec1_iter, cons
 }
 */
 
-void ExpandBytearr(const void* __restrict compact_bitarr, const uintptr_t* __restrict expand_mask, uint32_t word_ct, uint32_t expand_size, uint32_t read_start_bit, uintptr_t* __restrict target) {
-  const uint32_t expand_sizex_m1 = expand_size + read_start_bit - 1;
-  const uint32_t leading_byte_ct = 1 + (expand_sizex_m1 % kBitsPerWord) / CHAR_BIT;
-  uintptr_t compact_word = SubwordLoad(compact_bitarr, leading_byte_ct) >> read_start_bit;
-  const unsigned char* compact_bitarr_biter = &(S_CAST(const unsigned char*, compact_bitarr)[leading_byte_ct]);
-  uint32_t compact_idx_lowbits = read_start_bit + CHAR_BIT * (sizeof(intptr_t) - leading_byte_ct);
-  for (uint32_t widx = 0; widx != word_ct; ++widx) {
-    const uintptr_t mask_word = expand_mask[widx];
-    uintptr_t write_word = 0;
-    if (mask_word) {
-      const uint32_t mask_set_ct = PopcountWord(mask_word);
-      uint32_t next_compact_idx_lowbits = compact_idx_lowbits + mask_set_ct;
-      if (next_compact_idx_lowbits <= kBitsPerWord) {
-        write_word = _pdep_u64(compact_word, mask_word);
-        if (mask_set_ct != kBitsPerWord) {
-          compact_word = compact_word >> mask_set_ct;
-        } else {
-          // avoid nasal demons
-          compact_word = 0;
-        }
-      } else {
-        uintptr_t next_compact_word;
-        CopyFromUnalignedIncrW(&next_compact_word, &compact_bitarr_biter);
-        next_compact_idx_lowbits -= kBitsPerWord;
-        compact_word |= next_compact_word << (kBitsPerWord - compact_idx_lowbits);
-        write_word = _pdep_u64(compact_word, mask_word);
-        if (next_compact_idx_lowbits != kBitsPerWord) {
-          compact_word = next_compact_word >> next_compact_idx_lowbits;
-        } else {
-          compact_word = 0;
-        }
-      }
-      compact_idx_lowbits = next_compact_idx_lowbits;
-    }
-    target[widx] = write_word;
-  }
-}
 
 void ExpandThenSubsetBytearr(const void* __restrict compact_bitarr, const uintptr_t* __restrict expand_mask, const uintptr_t* __restrict subset_mask, uint32_t expand_size, uint32_t subset_size, uint32_t read_start_bit, uintptr_t* __restrict target) {
   const uint32_t expand_sizex_m1 = expand_size + read_start_bit - 1;
@@ -952,72 +955,6 @@ void ExpandThenSubsetBytearr(const void* __restrict compact_bitarr, const uintpt
   }
   if (write_idx_lowbits) {
     *target_iter = cur_output_word;
-  }
-}
-
-void ExpandBytearrNested(const void* __restrict compact_bitarr, const uintptr_t* __restrict mid_bitarr, const uintptr_t* __restrict top_expand_mask, uint32_t word_ct, uint32_t mid_popcount, uint32_t mid_start_bit, uintptr_t* __restrict mid_target, uintptr_t* __restrict compact_target) {
-  assert(mid_popcount);
-  const uint32_t leading_byte_ct = 1 + ((mid_popcount - 1) % kBitsPerWord) / CHAR_BIT;
-  uintptr_t compact_read_word = SubwordLoad(compact_bitarr, leading_byte_ct);
-  uint32_t compact_idx_lowbits = CHAR_BIT * (sizeof(intptr_t) - leading_byte_ct);
-  const unsigned char* compact_bitarr_biter = &(S_CAST(const unsigned char*, compact_bitarr)[leading_byte_ct]);
-  const uintptr_t* mid_bitarr_iter = mid_bitarr;
-  uint32_t mid_idx_lowbits = mid_start_bit;
-  uintptr_t mid_read_word = (*mid_bitarr_iter) >> mid_start_bit;
-  for (uint32_t widx = 0; widx != word_ct; ++widx) {
-    const uintptr_t top_word = top_expand_mask[widx];
-    uintptr_t mid_write_word = 0;
-    uintptr_t compact_write_word = 0;
-    if (top_word) {
-      const uint32_t top_set_ct = PopcountWord(top_word);
-      uint32_t next_mid_idx_lowbits = mid_idx_lowbits + top_set_ct;
-      if (next_mid_idx_lowbits <= kBitsPerWord) {
-        mid_write_word = _pdep_u64(mid_read_word, top_word);
-        if (top_set_ct != kBitsPerWord) {
-          mid_read_word = mid_read_word >> top_set_ct;
-        } else {
-          // avoid nasal demons
-          mid_read_word = 0;
-        }
-      } else {
-        uintptr_t next_mid_read_word = *(++mid_bitarr_iter);
-        next_mid_idx_lowbits -= kBitsPerWord;
-        mid_read_word |= next_mid_read_word << (kBitsPerWord - mid_idx_lowbits);
-        mid_write_word = _pdep_u64(mid_read_word, top_word);
-        if (next_mid_idx_lowbits != kBitsPerWord) {
-          mid_read_word = next_mid_read_word >> next_mid_idx_lowbits;
-        } else {
-          mid_read_word = 0;
-        }
-      }
-      mid_idx_lowbits = next_mid_idx_lowbits;
-      if (mid_write_word) {
-        const uint32_t mid_set_ct = PopcountWord(mid_write_word);
-        uint32_t next_compact_idx_lowbits = compact_idx_lowbits + mid_set_ct;
-        if (next_compact_idx_lowbits <= kBitsPerWord) {
-          compact_write_word = _pdep_u64(compact_read_word, mid_write_word);
-          if (mid_set_ct != kBitsPerWord) {
-            compact_read_word = compact_read_word >> mid_set_ct;
-          } else {
-            compact_read_word = 0;
-          }
-        } else {
-          uintptr_t next_compact_word;
-          CopyFromUnalignedIncrW(&next_compact_word, &compact_bitarr_biter);
-          next_compact_idx_lowbits -= kBitsPerWord;
-          compact_read_word |= next_compact_word << (kBitsPerWord - compact_idx_lowbits);
-          compact_write_word = _pdep_u64(compact_read_word, mid_write_word);
-          if (next_compact_idx_lowbits != kBitsPerWord) {
-            compact_read_word = next_compact_word >> next_compact_idx_lowbits;
-          } else {
-            compact_read_word = 0;
-          }
-        }
-        compact_idx_lowbits = next_compact_idx_lowbits;
-      }
-    }
-    mid_target[widx] = mid_write_word;
-    compact_target[widx] = compact_write_word;
   }
 }
 
@@ -1160,6 +1097,12 @@ void CopyBitarrSubset(const uintptr_t* __restrict raw_bitarr, const uintptr_t* _
     uintptr_t cur_masked_input_word = raw_bitarr[read_widx] & cur_mask_word;
     const uint32_t cur_mask_popcount = PopcountWord(cur_mask_word);
     uintptr_t subsetted_input_word = 0;
+    // The run-copying loop below is fastest when few input bits are set;
+    // otherwise PextWord() is better.
+    if (PopcountWord(cur_masked_input_word) > 8) {
+      subsetted_input_word = PextWord(cur_masked_input_word, cur_mask_word);
+      cur_masked_input_word = 0;
+    }
     while (cur_masked_input_word) {
       const uintptr_t mask_word_high = (cur_mask_word | (cur_masked_input_word ^ (cur_masked_input_word - 1))) + 1;
       if (!mask_word_high) {
@@ -1209,6 +1152,12 @@ void CopyBitarrSubsetToUnaligned(const uintptr_t* __restrict raw_bitarr, const u
     uintptr_t cur_masked_input_word = raw_bitarr[read_widx] & cur_mask_word;
     const uint32_t cur_mask_popcount = PopcountWord(cur_mask_word);
     uintptr_t subsetted_input_word = 0;
+    // The run-copying loop below is fastest when few input bits are set;
+    // otherwise PextWord() is better.
+    if (PopcountWord(cur_masked_input_word) > 8) {
+      subsetted_input_word = PextWord(cur_masked_input_word, cur_mask_word);
+      cur_masked_input_word = 0;
+    }
     while (cur_masked_input_word) {
       const uintptr_t mask_word_high = (cur_mask_word | (cur_masked_input_word ^ (cur_masked_input_word - 1))) + 1;
       if (!mask_word_high) {
@@ -1501,38 +1450,6 @@ uintptr_t PopcountWordsIntersect3(const uintptr_t* __restrict bitvec1_iter, cons
 }
 */
 
-void ExpandBytearr(const void* __restrict compact_bitarr, const uintptr_t* __restrict expand_mask, uint32_t word_ct, uint32_t expand_size, uint32_t read_start_bit, uintptr_t* __restrict target) {
-  ZeroWArr(word_ct, target);
-  const unsigned char* compact_bitarrb = S_CAST(const unsigned char*, compact_bitarr);
-  const uint32_t expand_sizex_m1 = expand_size + read_start_bit - 1;
-  const uint32_t compact_widx_last = expand_sizex_m1 / kBitsPerWord;
-  uint32_t compact_idx_lowbits = read_start_bit;
-  uint32_t loop_len = kBitsPerWord;
-  uintptr_t write_widx = 0;
-  uintptr_t expand_mask_bits = expand_mask[0];
-  for (uint32_t compact_widx = 0; ; ++compact_widx) {
-    uintptr_t compact_word;
-    if (compact_widx >= compact_widx_last) {
-      if (compact_widx > compact_widx_last) {
-        return;
-      }
-      loop_len = 1 + (expand_sizex_m1 % kBitsPerWord);
-      // avoid possible segfault
-      compact_word = SubwordLoad(&(compact_bitarrb[compact_widx * kBytesPerWord]), DivUp(loop_len, CHAR_BIT));
-    } else {
-      CopyFromUnalignedOffsetW(&compact_word, compact_bitarrb, compact_widx);
-    }
-    for (; compact_idx_lowbits != loop_len; ++compact_idx_lowbits) {
-      const uintptr_t lowbit = BitIter1y(expand_mask, &write_widx, &expand_mask_bits);
-      // bugfix: can't just use (compact_word & 1) and compact_word >>= 1,
-      // since we may skip the first bit on the first loop iteration
-      if ((compact_word >> compact_idx_lowbits) & 1) {
-        target[write_widx] |= lowbit;
-      }
-    }
-    compact_idx_lowbits = 0;
-  }
-}
 
 void ExpandThenSubsetBytearr(const void* __restrict compact_bitarr, const uintptr_t* __restrict expand_mask, const uintptr_t* __restrict subset_mask, uint32_t expand_size, uint32_t subset_size, uint32_t read_start_bit, uintptr_t* __restrict target) {
   const uint32_t expand_sizex_m1 = expand_size + read_start_bit - 1;
@@ -1599,44 +1516,6 @@ void ExpandThenSubsetBytearr(const void* __restrict compact_bitarr, const uintpt
   }
   if (write_idx_lowbits) {
     *target_iter = compact_write_word;
-  }
-}
-
-// compact_bitarr := phaseinfo
-// mid_bitarr := phasepresent, [1 + het_ct]
-// top_expand_mask := all_hets, [raw_sample_ct]
-void ExpandBytearrNested(const void* __restrict compact_bitarr, const uintptr_t* __restrict mid_bitarr, const uintptr_t* __restrict top_expand_mask, uint32_t word_ct, uint32_t mid_popcount, uint32_t mid_start_bit, uintptr_t* __restrict mid_target, uintptr_t* __restrict compact_target) {
-  ZeroWArr(word_ct, mid_target);
-  ZeroWArr(word_ct, compact_target);
-  const unsigned char* compact_bitarrb = S_CAST(const unsigned char*, compact_bitarr);
-  const uint32_t mid_popcount_m1 = mid_popcount - 1;
-  const uint32_t compact_widx_last = mid_popcount_m1 / kBitsPerWord;
-  uint32_t mid_idx = mid_start_bit;
-  // can allow compact_idx_lowbits to be initialized to nonzero
-  uint32_t loop_len = kBitsPerWord;
-  uintptr_t write_widx = 0;
-  uintptr_t top_expand_mask_bits = top_expand_mask[0];
-  for (uint32_t compact_widx = 0; ; ++compact_widx) {
-    uintptr_t compact_word;
-    if (compact_widx >= compact_widx_last) {
-      if (compact_widx > compact_widx_last) {
-        return;
-      }
-      loop_len = 1 + (mid_popcount_m1 % kBitsPerWord);
-      // avoid possible segfault
-      compact_word = SubwordLoad(&(compact_bitarrb[compact_widx * kBytesPerWord]), DivUp(loop_len, CHAR_BIT));
-    } else {
-      CopyFromUnalignedOffsetW(&compact_word, compact_bitarrb, compact_widx);
-    }
-    for (uint32_t compact_idx_lowbits = 0; compact_idx_lowbits != loop_len; ++mid_idx) {
-      const uintptr_t lowbit = BitIter1y(top_expand_mask, &write_widx, &top_expand_mask_bits);
-      if (IsSet(mid_bitarr, mid_idx)) {
-        mid_target[write_widx] |= lowbit;
-        compact_target[write_widx] |= lowbit * (compact_word & 1);
-        compact_word >>= 1;
-        ++compact_idx_lowbits;
-      }
-    }
   }
 }
 
@@ -1744,6 +1623,114 @@ void ExpandThenSubsetBytearrNested(const void* __restrict compact_bitarr, const 
   }
 }
 #endif
+
+// No separate non-AVX2 implementations: PdepWord() handles that.
+void ExpandBytearr(const void* __restrict compact_bitarr, const uintptr_t* __restrict expand_mask, uint32_t word_ct, uint32_t expand_size, uint32_t read_start_bit, uintptr_t* __restrict target) {
+  const uint32_t expand_sizex_m1 = expand_size + read_start_bit - 1;
+  const uint32_t leading_byte_ct = 1 + (expand_sizex_m1 % kBitsPerWord) / CHAR_BIT;
+  uintptr_t compact_word = SubwordLoad(compact_bitarr, leading_byte_ct) >> read_start_bit;
+  const unsigned char* compact_bitarr_biter = &(S_CAST(const unsigned char*, compact_bitarr)[leading_byte_ct]);
+  uint32_t compact_idx_lowbits = read_start_bit + CHAR_BIT * (sizeof(intptr_t) - leading_byte_ct);
+  for (uint32_t widx = 0; widx != word_ct; ++widx) {
+    const uintptr_t mask_word = expand_mask[widx];
+    uintptr_t write_word = 0;
+    if (mask_word) {
+      const uint32_t mask_set_ct = PopcountWord(mask_word);
+      uint32_t next_compact_idx_lowbits = compact_idx_lowbits + mask_set_ct;
+      if (next_compact_idx_lowbits <= kBitsPerWord) {
+        write_word = PdepWord(compact_word, mask_word);
+        if (mask_set_ct != kBitsPerWord) {
+          compact_word = compact_word >> mask_set_ct;
+        } else {
+          // avoid nasal demons
+          compact_word = 0;
+        }
+      } else {
+        uintptr_t next_compact_word;
+        CopyFromUnalignedIncrW(&next_compact_word, &compact_bitarr_biter);
+        next_compact_idx_lowbits -= kBitsPerWord;
+        compact_word |= next_compact_word << (kBitsPerWord - compact_idx_lowbits);
+        write_word = PdepWord(compact_word, mask_word);
+        if (next_compact_idx_lowbits != kBitsPerWord) {
+          compact_word = next_compact_word >> next_compact_idx_lowbits;
+        } else {
+          compact_word = 0;
+        }
+      }
+      compact_idx_lowbits = next_compact_idx_lowbits;
+    }
+    target[widx] = write_word;
+  }
+}
+
+// compact_bitarr := phaseinfo
+// mid_bitarr := phasepresent, [1 + het_ct]
+// top_expand_mask := all_hets, [raw_sample_ct]
+void ExpandBytearrNested(const void* __restrict compact_bitarr, const uintptr_t* __restrict mid_bitarr, const uintptr_t* __restrict top_expand_mask, uint32_t word_ct, uint32_t mid_popcount, uint32_t mid_start_bit, uintptr_t* __restrict mid_target, uintptr_t* __restrict compact_target) {
+  assert(mid_popcount);
+  const uint32_t leading_byte_ct = 1 + ((mid_popcount - 1) % kBitsPerWord) / CHAR_BIT;
+  uintptr_t compact_read_word = SubwordLoad(compact_bitarr, leading_byte_ct);
+  uint32_t compact_idx_lowbits = CHAR_BIT * (sizeof(intptr_t) - leading_byte_ct);
+  const unsigned char* compact_bitarr_biter = &(S_CAST(const unsigned char*, compact_bitarr)[leading_byte_ct]);
+  const uintptr_t* mid_bitarr_iter = mid_bitarr;
+  uint32_t mid_idx_lowbits = mid_start_bit;
+  uintptr_t mid_read_word = (*mid_bitarr_iter) >> mid_start_bit;
+  for (uint32_t widx = 0; widx != word_ct; ++widx) {
+    const uintptr_t top_word = top_expand_mask[widx];
+    uintptr_t mid_write_word = 0;
+    uintptr_t compact_write_word = 0;
+    if (top_word) {
+      const uint32_t top_set_ct = PopcountWord(top_word);
+      uint32_t next_mid_idx_lowbits = mid_idx_lowbits + top_set_ct;
+      if (next_mid_idx_lowbits <= kBitsPerWord) {
+        mid_write_word = PdepWord(mid_read_word, top_word);
+        if (top_set_ct != kBitsPerWord) {
+          mid_read_word = mid_read_word >> top_set_ct;
+        } else {
+          // avoid nasal demons
+          mid_read_word = 0;
+        }
+      } else {
+        uintptr_t next_mid_read_word = *(++mid_bitarr_iter);
+        next_mid_idx_lowbits -= kBitsPerWord;
+        mid_read_word |= next_mid_read_word << (kBitsPerWord - mid_idx_lowbits);
+        mid_write_word = PdepWord(mid_read_word, top_word);
+        if (next_mid_idx_lowbits != kBitsPerWord) {
+          mid_read_word = next_mid_read_word >> next_mid_idx_lowbits;
+        } else {
+          mid_read_word = 0;
+        }
+      }
+      mid_idx_lowbits = next_mid_idx_lowbits;
+      if (mid_write_word) {
+        const uint32_t mid_set_ct = PopcountWord(mid_write_word);
+        uint32_t next_compact_idx_lowbits = compact_idx_lowbits + mid_set_ct;
+        if (next_compact_idx_lowbits <= kBitsPerWord) {
+          compact_write_word = PdepWord(compact_read_word, mid_write_word);
+          if (mid_set_ct != kBitsPerWord) {
+            compact_read_word = compact_read_word >> mid_set_ct;
+          } else {
+            compact_read_word = 0;
+          }
+        } else {
+          uintptr_t next_compact_word;
+          CopyFromUnalignedIncrW(&next_compact_word, &compact_bitarr_biter);
+          next_compact_idx_lowbits -= kBitsPerWord;
+          compact_read_word |= next_compact_word << (kBitsPerWord - compact_idx_lowbits);
+          compact_write_word = PdepWord(compact_read_word, mid_write_word);
+          if (next_compact_idx_lowbits != kBitsPerWord) {
+            compact_read_word = next_compact_word >> next_compact_idx_lowbits;
+          } else {
+            compact_read_word = 0;
+          }
+        }
+        compact_idx_lowbits = next_compact_idx_lowbits;
+      }
+    }
+    mid_target[widx] = mid_write_word;
+    compact_target[widx] = compact_write_word;
+  }
+}
 uintptr_t PopcountBytes(const void* bitarr, uintptr_t byte_ct) {
   const unsigned char* bitarr_uc = S_CAST(const unsigned char*, bitarr);
   const uintptr_t* bitvec;
@@ -2915,7 +2902,7 @@ uintptr_t CountByte(const void* bytearr, unsigned char ucc, uintptr_t byte_ct) {
     acc = acc + vecw_sad(VecUcToW(inner_acc), m0);
     byte_ct -= 255 * kBytesPerVec;
   }
-  const unsigned char* bytearr_uc_final = &(bytearr_uc_iter[byte_ct - kBytesPerVec]);
+  const unsigned char* bytearr_uc_final = &(bytearr_uc_iter[S_CAST(intptr_t, byte_ct) - kBytesPerVec]);
   VecUc inner_acc = vecuc_setzero();
   while (bytearr_uc_iter < bytearr_uc_final) {
     const VecUc cur_vvec = vecuc_loadu(bytearr_uc_iter);
@@ -2963,7 +2950,7 @@ uintptr_t CountU16(const void* u16arr, uint16_t usii, uintptr_t u16_ct) {
     acc = acc + vecw_sad(VecU16ToW(inner_acc), m0);
     u16_ct -= 255 * (kBytesPerVec / 2);
   }
-  const unsigned char* u16arr_final = &(u16arr_biter[u16_ct * sizeof(int16_t) - kBytesPerVec]);
+  const unsigned char* u16arr_final = &(u16arr_biter[S_CAST(intptr_t, u16_ct * sizeof(int16_t)) - kBytesPerVec]);
   VecU16 inner_acc = vecu16_setzero();
   while (u16arr_biter < u16arr_final) {
     const VecU16 cur_vvec = vecu16_loadu(u16arr_biter);

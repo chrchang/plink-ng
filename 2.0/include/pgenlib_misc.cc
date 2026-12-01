@@ -358,6 +358,119 @@ void ExpandBytearrFromGenoarr(const void* __restrict compact_bitarr, const uintp
 }
 #endif
 
+// Deposits the low 2 * PopcountWord(mask_hw) bits of src at the nyp
+// positions of mask_hw's set bits.  Higher src bits are ignored.
+static inline uintptr_t DepositNyps(uintptr_t src, uintptr_t mask_hw) {
+#ifdef USE_AVX2
+  return _pdep_u64(src, UnpackHalfwordToWord(mask_hw) * 3);
+#else
+  // Iterate over whichever of the set or unset mask bits is rarer.  (This
+  // beats PdepWord()'s table path on 2-bit entries.)
+  if (PopcountWord(mask_hw) <= kBitsPerWordD4) {
+    uintptr_t result = 0;
+    do {
+      result |= (src & 3) << (2 * ctzw(mask_hw));
+      src >>= 2;
+      mask_hw &= mask_hw - 1;
+    } while (mask_hw);
+    return result;
+  }
+  // Insert a 2-bit gap at each unset position, in increasing order.  The
+  // ignored high bits of src are shifted out of the word by the time we're
+  // done.
+  uintptr_t gaps = (~mask_hw) & ((k1LU << kBitsPerWordD2) - 1);
+  while (gaps) {
+    const uintptr_t low_mask = (k1LU << (2 * ctzw(gaps))) - 1;
+    src = ((src & (~low_mask)) << 2) | (src & low_mask);
+    gaps &= gaps - 1;
+  }
+  return src;
+#endif
+}
+
+// Sequential reader for ExpandNyparr[Clobber]().  buf holds the next
+// avail_ct (< kBitsPerWordD2) unconsumed entries in its low bits, and the
+// rest of the stream starts at *read_iter.
+typedef struct NypReaderStruct {
+  const uintptr_t* read_iter;
+  uintptr_t buf;
+  uint32_t avail_ct;
+} NypReader;
+
+// Returns the next nyp_ct (1..kBitsPerWordD2) entries in the low bits; higher
+// bits are garbage.  Never reads a word that doesn't contain a requested
+// entry.
+static inline uintptr_t NypReaderNext(uint32_t nyp_ct, NypReader* nrp) {
+  const uint32_t avail_ct = nrp->avail_ct;
+  const uintptr_t buf = nrp->buf;
+  if (nyp_ct < avail_ct) {
+    nrp->buf = buf >> (2 * nyp_ct);
+    nrp->avail_ct = avail_ct - nyp_ct;
+    return buf;
+  }
+  if (nyp_ct == avail_ct) {
+    // buf must be all-zero when avail_ct == 0, since the refill below ORs it
+    // in.
+    nrp->buf = 0;
+    nrp->avail_ct = 0;
+    return buf;
+  }
+  // avail_ct < kBitsPerWordD2, so these shifts are less than kBitsPerWord.
+  const uintptr_t next_word = *(nrp->read_iter)++;
+  const uint32_t new_avail_ct = kBitsPerWordD2 + avail_ct - nyp_ct;
+  nrp->buf = new_avail_ct? (next_word >> (kBitsPerWord - 2 * new_avail_ct)) : 0;
+  nrp->avail_ct = new_avail_ct;
+  return buf | (next_word << (2 * avail_ct));
+}
+
+void ExpandNyparr(const uintptr_t* __restrict compact_nyparr, const uintptr_t* __restrict expand_mask, uint32_t target_word_ct, uintptr_t* __restrict target) {
+  const Halfword* expand_mask_alias = DowncastKWToHW(expand_mask);
+  NypReader nr;
+  nr.read_iter = compact_nyparr;
+  nr.buf = 0;
+  nr.avail_ct = 0;
+  for (uint32_t widx = 0; widx != target_word_ct; ++widx) {
+    const uintptr_t mask_hw = expand_mask_alias[widx];
+    uintptr_t write_word = 0;
+    if (mask_hw) {
+      const uintptr_t src = NypReaderNext(PopcountWord(mask_hw), &nr);
+      write_word = DepositNyps(src, mask_hw);
+    }
+    target[widx] = write_word;
+  }
+}
+
+void ExpandNyparrClobber(const uintptr_t* __restrict compact_nyparr, const uintptr_t* __restrict expand_mask, uint32_t target_word_ct, uintptr_t* __restrict target) {
+  const Halfword* expand_mask_alias = DowncastKWToHW(expand_mask);
+  NypReader nr;
+  nr.read_iter = compact_nyparr;
+  nr.buf = 0;
+  nr.avail_ct = 0;
+  for (uint32_t widx = 0; widx != target_word_ct; ++widx) {
+    uintptr_t mask_hw = expand_mask_alias[widx];
+    if (!mask_hw) {
+      continue;
+    }
+    const uint32_t mask_ct = PopcountWord(mask_hw);
+    uintptr_t src = NypReaderNext(mask_ct, &nr);
+#ifndef USE_AVX2
+    if (mask_ct <= 4) {
+      // Common when many filesets with interleaved samples are merged.
+      uintptr_t write_word = target[widx];
+      do {
+        const uint32_t shift = 2 * ctzw(mask_hw);
+        write_word = (write_word & (~((3 * k1LU) << shift))) | ((src & 3) << shift);
+        src >>= 2;
+        mask_hw &= mask_hw - 1;
+      } while (mask_hw);
+      target[widx] = write_word;
+      continue;
+    }
+#endif
+    target[widx] = (target[widx] & (~(UnpackHalfwordToWord(mask_hw) * 3))) | DepositNyps(src, mask_hw);
+  }
+}
+
 // Harley-Seal algorithm only works for bitarrays, not nyparrays, so don't
 // add an AVX2 specialization here.
 // ...unless something like the interleaved_vec strategy is used?  hmm.  should
@@ -3677,6 +3790,145 @@ uint64_t PglHeaderBaseEndOffset(uint32_t variant_ct, uintptr_t vrec_len_byte_ct,
   return offset;
 }
 
+uint32_t ScanVrtypeGroups(const uintptr_t* variant_include, const unsigned char* vrtypes, uint32_t variant_uidx_start, uint32_t variant_uidx_end, uint64_t vrtype_groups) {
+  // Active vrtype bits.  A group's bits are removed together, as soon as any
+  // of them is found.
+  uint32_t active_mask = 0;
+  for (uint64_t groups_remaining = vrtype_groups; groups_remaining; groups_remaining >>= 8) {
+    active_mask |= groups_remaining & 0xff;
+  }
+  uint32_t found_bits = 0;
+  if ((!active_mask) || (variant_uidx_start >= variant_uidx_end)) {
+    return 0;
+  }
+#ifdef USE_SSE2
+  // Per vector of vrtypes: (vrtypes & active_mask) is nonzero in exactly the
+  // bytes where an active bit is set, and an unsigned saturating add of 0x7f
+  // moves that to the top bit of each byte, so movemask produces a
+  // one-bit-per-variant mask which can be compared directly against
+  // variant_include.  This is cheaper than expanding variant_include to a
+  // byte mask, and doesn't require USE_SSE42/USE_AVX2.
+  // We only branch once per variant_include word, since a per-vector branch
+  // is poorly predicted when variant_include is sparse.
+  const uint32_t widx_start = variant_uidx_start / kBitsPerWord;
+  const uint32_t widx_end = DivUp(variant_uidx_end, kBitsPerWord);
+  const uintptr_t first_word_mask = (~k0LU) << (variant_uidx_start % kBitsPerWord);
+  // vrtypes[] bytes outside [variant_uidx_start, variant_uidx_end) are not
+  // guaranteed to be zero, and variant_include bits past variant_uidx_end
+  // may be set.
+  const uint32_t trailing_variant_ct = variant_uidx_end % kBitsPerWord;
+  const uintptr_t last_word_mask = trailing_variant_ct? ((k1LU << trailing_variant_ct) - 1) : (~k0LU);
+  const VecUc m7f = vecuc_set1(0x7f);
+  VecUc active_vmask = vecuc_set1(active_mask);
+  for (uint32_t widx = widx_start; widx != widx_end; ++widx) {
+    // TODO: It should be possible to accelerate this further (in typical
+    // cases) by making the inner loop run over more vectors at a time, and
+    // using e.g. an initial goto to avoid needing to check widx == widx_start
+    // on every iteration (unless modern compilers automatically take care of
+    // that now?).
+    uintptr_t include_word = variant_include? variant_include[widx] : (~k0LU);
+    if (widx == widx_start) {
+      include_word &= first_word_mask;
+    }
+    if (widx + 1 == widx_end) {
+      include_word &= last_word_mask;
+    }
+    if (!include_word) {
+      continue;
+    }
+    const unsigned char* cur_vrtypes = &(vrtypes[widx * kBitsPerWord]);
+#ifdef SIMDE_ARM_NEON_A32V8_NATIVE
+    {
+      // Movemask emulation is relatively expensive on ARM, so first check
+      // (ignoring variant_include) whether any vrtype in this word has an
+      // active bit; this is usually false.  The _vec0255_is_nonzero() ARM
+      // implementation only needs a single narrowing shift.
+      // This is ~2x as fast on M1 when no active bits are present, and ~13%
+      // slower in the worst case (active bits in every word, but only in
+      // excluded variants).
+      VecUc any_vv = vecuc_loadu(cur_vrtypes) & active_vmask;
+      for (uint32_t vec_idx = 1; vec_idx != kBitsPerWord / kBytesPerVec; ++vec_idx) {
+        any_vv |= vecuc_loadu(&(cur_vrtypes[vec_idx * kBytesPerVec])) & active_vmask;
+      }
+      if (!_vec0255_is_nonzero(any_vv != vecuc_setzero())) {
+        continue;
+      }
+    }
+#endif
+    uintptr_t hit_word = 0;
+    for (uint32_t vec_idx = 0; vec_idx != kBitsPerWord / kBytesPerVec; ++vec_idx) {
+      const VecUc vv = vecuc_loadu(&(cur_vrtypes[vec_idx * kBytesPerVec]));
+      const uintptr_t cur_hits = vecuc_movemask(vecuc_adds(vv & active_vmask, m7f));
+      hit_word |= cur_hits << (vec_idx * kBytesPerVec);
+    }
+    hit_word &= include_word;
+    if (hit_word) {
+      // Rare path: each pass removes at least one group, so this runs at most
+      // 8 times.
+      uint32_t cur_found = 0;
+      do {
+        cur_found |= cur_vrtypes[ctzw(hit_word)];
+        hit_word &= hit_word - 1;
+      } while (hit_word);
+      cur_found &= active_mask;
+      found_bits |= cur_found;
+      for (uint64_t groups_remaining = vrtype_groups; groups_remaining; groups_remaining >>= 8) {
+        const uint32_t cur_group = groups_remaining & 0xff;
+        if (cur_group & cur_found) {
+          active_mask &= ~cur_group;
+        }
+      }
+      if (!active_mask) {
+        return found_bits;
+      }
+      active_vmask = vecuc_set1(active_mask);
+    }
+  }
+#else
+  // 32-bit: each vrtypes word covers 4 variants, i.e. one nybble of
+  // variant_include.
+  const uint32_t qidx_start = variant_uidx_start / 4;
+  const uint32_t qidx_end = DivUp(variant_uidx_end, 4);
+  const uintptr_t first_nybble_mask = (15U << (variant_uidx_start % 4)) & 15;
+  const uint32_t trailing_variant_ct = variant_uidx_end % 4;
+  const uintptr_t last_nybble_mask = trailing_variant_ct? ((1U << trailing_variant_ct) - 1) : 15;
+  for (uint32_t qidx = qidx_start; qidx != qidx_end; ++qidx) {
+    // 8 nybbles per 32-bit variant_include word
+    uintptr_t include_nybble = variant_include? ((variant_include[qidx / 8] >> (4 * (qidx % 8))) & 15) : 15;
+    if (qidx == qidx_start) {
+      include_nybble &= first_nybble_mask;
+    }
+    if (qidx + 1 == qidx_end) {
+      include_nybble &= last_nybble_mask;
+    }
+    if (!include_nybble) {
+      continue;
+    }
+    // dcba -> d0000000c0000000b0000000a
+    const uintptr_t include_bytes = ((include_nybble * 0x204081) & kMask0101) * 0xff;
+    uintptr_t cur_word;
+    memcpy(&cur_word, &(vrtypes[qidx * 4]), 4);
+    uintptr_t hits = cur_word & include_bytes & (active_mask * kMask0101);
+    if (hits) {
+      hits |= hits >> 16;
+      hits |= hits >> 8;
+      const uint32_t cur_found = hits & 0xff;
+      found_bits |= cur_found;
+      for (uint64_t groups_remaining = vrtype_groups; groups_remaining; groups_remaining >>= 8) {
+        const uint32_t cur_group = groups_remaining & 0xff;
+        if (cur_group & cur_found) {
+          active_mask &= ~cur_group;
+        }
+      }
+      if (!active_mask) {
+        return found_bits;
+      }
+    }
+  }
+#endif
+  return found_bits;
+}
+
 BoolErr PglDosagesAreInvalid(const uintptr_t* __restrict dosage_present, const uint16_t* __restrict dosage_main, uint32_t dosage_ct, const uintptr_t* __restrict dphase_present, const int16_t* __restrict dphase_delta, uint32_t dphase_ct) {
   uint32_t max_dosage = 0;
   for (uint32_t dosage_idx = 0; dosage_idx != dosage_ct; ++dosage_idx) {
@@ -3704,17 +3956,83 @@ BoolErr PglDosagesAreInvalid(const uintptr_t* __restrict dosage_present, const u
     while (dosage_word) {
       const uintptr_t lowbit = dosage_word & (-dosage_word);
       if (dphase_word & lowbit) {
-        // same test as ValidateDosage16()
+        // same test as ValidateDosage16().  -32768 must be special-cased:
+        // with cur_dosage 0 or 32768, both dpieces wrap around to values
+        // <= 32768.
         const int16_t cur_delta = dphase_delta[dphase_idx++];
         const uint16_t cur_dosage = dosage_main[dosage_idx];
         const uint16_t dpiece0_x2 = cur_dosage + cur_delta;
         const uint16_t dpiece1_x2 = cur_dosage - cur_delta;
-        if ((dpiece0_x2 > 32768) || (dpiece1_x2 > 32768)) {
+        if ((cur_delta == -32768) || (dpiece0_x2 > 32768) || (dpiece1_x2 > 32768)) {
           return 1;
         }
       }
       ++dosage_idx;
       dosage_word ^= lowbit;
+    }
+  }
+  return 0;
+}
+
+unsigned char* Deltalist64Append(const uint64_t* __restrict idxs, uint32_t len, uint32_t idx_byte_ct, unsigned char* __restrict dst) {
+  assert(len < 0x80000000U);
+  Deltalist64Writer dw;
+  Deltalist64WriterInit(len, idx_byte_ct, dst, &dw);
+  for (uint32_t list_idx = 0; list_idx != len; ++list_idx) {
+    assert((!list_idx) || (idxs[list_idx] > idxs[list_idx - 1]));
+    Deltalist64WriterPush(idxs[list_idx], &dw);
+  }
+  return dw.write_iter;
+}
+
+BoolErr ParseDeltalist64(const unsigned char* fread_end, uint64_t idx_end, uint32_t max_len, const unsigned char** fread_pp, uint64_t* __restrict idxs, uint32_t* __restrict len_ptr) {
+  uint64_t len64;
+  if (unlikely(GetVint63Ck(fread_end, fread_pp, &len64) || (len64 > max_len))) {
+    return 1;
+  }
+  const uint32_t len = len64;
+  *len_ptr = len;
+  if (!len) {
+    return 0;
+  }
+  const uint32_t idx_byte_ct = Deltalist64IdxByteCt(idx_end);
+  const uint32_t group_ct = DivUp(len, kPglDifflistGroupSize);
+  const unsigned char* group_starts_iter = *fread_pp;
+  const unsigned char* group_byte_cts_iter = &(group_starts_iter[group_ct * idx_byte_ct]);
+  if (unlikely(PtrAddCk(fread_end, group_ct * idx_byte_ct + 2 * (group_ct - 1), fread_pp))) {
+    return 1;
+  }
+  const unsigned char* group_vints_start = *fread_pp;
+  uint64_t cur_idx = 0;
+  for (uint32_t list_idx = 0; list_idx != len; ++list_idx) {
+    if (!(list_idx % kPglDifflistGroupSize)) {
+      const uint64_t group_start = SubU64Load(group_starts_iter, idx_byte_ct);
+      group_starts_iter = &(group_starts_iter[idx_byte_ct]);
+      if (list_idx) {
+        if (unlikely(group_start <= cur_idx)) {
+          return 1;
+        }
+        uint16_t group_byte_ct;
+        CopyFromUnalignedU16(&group_byte_ct, group_byte_cts_iter);
+        group_byte_cts_iter = &(group_byte_cts_iter[2]);
+        if (unlikely(S_CAST(uintptr_t, (*fread_pp) - group_vints_start) != group_byte_ct)) {
+          return 1;
+        }
+        group_vints_start = *fread_pp;
+      }
+      cur_idx = group_start;
+    } else {
+      uint64_t delta;
+      if (unlikely(GetVint63Ck(fread_end, fread_pp, &delta) || (!delta) || (delta >= idx_end - cur_idx))) {
+        return 1;
+      }
+      cur_idx += delta;
+    }
+    if (unlikely(cur_idx >= idx_end)) {
+      return 1;
+    }
+    if (idxs) {
+      idxs[list_idx] = cur_idx;
     }
   }
   return 0;

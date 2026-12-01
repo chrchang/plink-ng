@@ -213,6 +213,9 @@ void TriangleFill2(uint32_t ct, uint32_t piece_ct, uint32_t parallel_idx, uint32
 }
 
 // Returns 0 if cells_avail is insufficient.
+uintptr_t g_debug_king_cell_ct = 0;
+uint32_t g_debug_king_pair_ct = 0;
+
 uint32_t CountTrianglePasses(uintptr_t start_idx, uintptr_t end_idx, uintptr_t is_no_diag, uintptr_t cells_avail) {
   start_idx -= is_no_diag;
   end_idx -= is_no_diag;
@@ -1111,9 +1114,6 @@ THREAD_FUNC_DECL CalcKingSparseThread(void* raw_arg) {
             const uintptr_t tri_coord = tri_base + sample_idx_lo;
             uint32_t* king_counts_ptr = &(king_counts[tri_coord * homhom_needed_p4]);
             __atomic_fetch_sub(&(king_counts_ptr[kKingOffsetIbs0]), 1, __ATOMIC_RELAXED);
-            if (homhom_needed) {
-              __atomic_fetch_add(&(king_counts_ptr[kKingOffsetHomhom]), 1, __ATOMIC_RELAXED);
-            }
           }
         }
         for (uint32_t uii = 0; uii != missing_ct; ++uii) {
@@ -1152,9 +1152,6 @@ THREAD_FUNC_DECL CalcKingSparseThread(void* raw_arg) {
             const uintptr_t tri_coord = tri_base + sample_idx_lo;
             uint32_t* king_counts_ptr = &(king_counts[tri_coord * homhom_needed_p4]);
             __atomic_fetch_sub(&(king_counts_ptr[kKingOffsetIbs0]), 1, __ATOMIC_RELAXED);
-            if (homhom_needed) {
-              __atomic_fetch_add(&(king_counts_ptr[kKingOffsetHomhom]), 1, __ATOMIC_RELAXED);
-            }
           }
         }
       } else {
@@ -2177,7 +2174,11 @@ PglErr CalcKing(const PedigreeIdInfo* piip, const uintptr_t* founder_info, const
       }
     }
     uint64_t king_table_filter_ct = 0;
-    const uintptr_t cells_avail = bigstack_left() / (sizeof(int32_t) * homhom_needed_p4);
+    uintptr_t cells_avail = bigstack_left() / (sizeof(int32_t) * homhom_needed_p4);
+    if (g_debug_king_cell_ct && (cells_avail > g_debug_king_cell_ct)) {
+      // (a pass must have room for at least one row)
+      cells_avail = MAXV(g_debug_king_cell_ct, grand_row_end_idx);
+    }
     const uint32_t pass_ct = CountTrianglePasses(grand_row_start_idx, grand_row_end_idx, 1, cells_avail);
     if (unlikely(!pass_ct)) {
       goto CalcKing_ret_NOMEM;
@@ -3527,7 +3528,7 @@ void GetRelCheckOrKTRequirePairs(const char* nsorted_xidbox, const uint32_t* xid
               if (!require_xor) {
                 pair_idx = ((orig_sample_ct64 * (orig_sample_ct - 1)) - (optional_ct * (optional_ct - 1))) / 2;
               } else {
-                pair_idx = orig_sample_ct64 * optional_ct;
+                pair_idx = S_CAST(uint64_t, orig_sample_ct - optional_ct) * optional_ct;
               }
             } else {
               pair_idx = CountRcCheckPairsSampleRequire(nsorted_xidbox, xid_map, sample_require, rel_or_concordance_check, max_xid_blen, orig_sample_ct, require_xor, idbuf);
@@ -3840,6 +3841,9 @@ PglErr CalcKingTableSubset(const uintptr_t* orig_sample_include, const PedigreeI
       // 32-bit ctx.thread_start[] for now
       pair_buf_capacity = 0xffffffffU;
     }
+    if (g_debug_king_pair_ct && (pair_buf_capacity > g_debug_king_pair_ct)) {
+      pair_buf_capacity = g_debug_king_pair_ct;
+    }
     ctx.loaded_sample_idx_pairs = S_CAST(uint32_t*, bigstack_alloc_raw_rd(pair_buf_capacity * 2 * sizeof(int32_t)));
     ctx.king_counts = R_CAST(uint32_t*, g_bigstack_base);
     SetThreadFuncAndData(CalcKingTableSubsetThread, &ctx, &tg);
@@ -3931,7 +3935,6 @@ PglErr CalcKingTableSubset(const uintptr_t* orig_sample_include, const PedigreeI
           ctx.loaded_sample_idx_pairs[ulii] = RawToSubsettedPos(cur_sample_include, sample_include_cumulative_popcounts, ctx.loaded_sample_idx_pairs[ulii]);
         }
       }
-      ZeroU32Arr(cur_pair_ct * homhom_needed_p4, ctx.king_counts);
       CollapsedSampleFmtidInit(cur_sample_include, (&(piip->sii)), cur_sample_ct, king_col_fid, king_col_sid, max_sample_fmtid_blen, collapsed_sample_fmtids);
       if (king_pedigree_needed) {
         reterr = KingPedigreeFill(cur_sample_include, founder_info, piip, raw_sample_ct, cur_sample_ct, &king_pedigree);
@@ -3939,6 +3942,9 @@ PglErr CalcKingTableSubset(const uintptr_t* orig_sample_include, const PedigreeI
           goto CalcKingTableSubset_ret_1;
         }
       }
+      // king_counts is not a real allocation, so this must come after
+      // KingPedigreeFill() has used (and released) its end-of-bigstack scratch.
+      ZeroU32Arr(cur_pair_ct * homhom_needed_p4, ctx.king_counts);
       for (uint32_t tidx = 0; tidx <= calc_thread_ct; ++tidx) {
         ctx.thread_start[tidx] = (tidx * S_CAST(uint64_t, cur_pair_ct)) / calc_thread_ct;
       }
@@ -4150,12 +4156,12 @@ PglErr CalcKingTableSubset(const uintptr_t* orig_sample_include, const PedigreeI
       putc_unlocked('\r', stdout);
       const uint64_t pair_complete_ct = pair_idx - pair_idx_global_start;
       logprintf("Subsetted --make-king-table: %" PRIu64 " pair%s complete.\n", pair_complete_ct, (pair_complete_ct == 1)? "" : "s");
-      if (TextEof(&txs) || (pair_idx == pair_idx_global_stop)) {
+      if ((subset_fname && TextEof(&txs)) || (pair_idx == pair_idx_global_stop)) {
         break;
       }
       pair_idx_cur_start = pair_idx;
       if (!subset_fname) {
-        GetRelCheckOrKTRequirePairs(sorted_xidbox, xid_map, sample_require, max_xid_blen, orig_sample_ct, rel_or_concordance_check, require_xor, 0, pair_idx_global_start, MINV(pair_idx_global_stop, pair_idx_global_start + pair_buf_capacity), &fpi, &pair_idx, ctx.loaded_sample_idx_pairs, idbuf);
+        GetRelCheckOrKTRequirePairs(sorted_xidbox, xid_map, sample_require, max_xid_blen, orig_sample_ct, rel_or_concordance_check, require_xor, 0, pair_idx_cur_start, MINV(pair_idx_global_stop, pair_idx_cur_start + pair_buf_capacity), &fpi, &pair_idx, ctx.loaded_sample_idx_pairs, idbuf);
       } else {
         fputs("Scanning --king-table-subset file...", stdout);
         fflush(stdout);
@@ -4359,6 +4365,7 @@ BoolErr CheckMultiallelicDegenVariance(const PgenVariant* pgvp, const double* cu
   return !AllBytesAreX(pgvp->patch_10_vals, mono_allele_idx, 2 * nm_sample_ct);
 }
 
+// pgvp's rare-alt dosage buffers must be allocated.
 PglErr LoadMultiallelicCenteredVarmaj(const uintptr_t* sample_include, PgrSampleSubsetIndex pssi, const double* cur_allele_freqs, uint32_t variance_standardize, uint32_t is_haploid, uint32_t sample_ct, uint32_t variant_uidx, uint32_t cur_allele_ct, uint32_t allele_idx_start, uint32_t allele_idx_end, PgenReader* simple_pgrp, uint32_t* missing_presentp, double* normed_dosages, PgenVariant* pgvp, double* allele_1copy_buf) {
   // This handles cur_allele_ct == 2 correctly.  But we typically don't use it
   // in that case since it does ~2x as much work as necessary: the two
@@ -4569,19 +4576,166 @@ PglErr LoadMultiallelicCenteredVarmaj(const uintptr_t* sample_include, PgrSample
     }
     return kPglRetSuccess;
   }
-  fputs("true multiallelic dosages not yet supported by LoadMultiallelicCenteredVarmaj()\n", stderr);
-  exit(S_CAST(int32_t, kPglRetNotYetSupported));
+  // Dosages present.  Each allele's row holds its centered and scaled dosage
+  // (hardcall where there's no dosage, 0 where both are missing).
+  // Every value is computed as (0-copy value) + (dosage) * scale, with
+  // hardcalls as dosages 0, 16384, and 32768, so the hardcall-only samples
+  // can be filled from lookup tables first; then the samples with dosages are
+  // overwritten.
+  double* normed_dosages0 = normed_dosages - (allele_idx_start * S_CAST(uintptr_t, sample_ct));
+  const double scale = inv_stdev * kRecipDosageMid;
+  // [3 * allele_idx + c] = value for c copies
+  double copy_vals[3 * kPglMaxAlleleCt];
+  for (uint32_t allele_idx = allele_idx_start; allele_idx != allele_idx_end; ++allele_idx) {
+    const double cur_allele_freq = (allele_idx != cur_allele_ct_m1)? cur_allele_freqs[allele_idx] : last_allele_freq;
+    const double zero_copy_val = -2 * cur_allele_freq * inv_stdev;
+    copy_vals[3 * allele_idx] = zero_copy_val + u31tod(0) * scale;
+    copy_vals[3 * allele_idx + 1] = zero_copy_val + u31tod(kDosageMid) * scale;
+    copy_vals[3 * allele_idx + 2] = zero_copy_val + u31tod(kDosageMax) * scale;
+  }
+  {
+    double lookup_vals[32] ALIGNV16;
+    for (uint32_t allele_idx = allele_idx_start; allele_idx != allele_idx_end; ++allele_idx) {
+      const double* cur_copy_vals = &(copy_vals[3 * allele_idx]);
+      if (!allele_idx) {
+        // genovec entry of 0 corresponds to 2 copies of REF allele, etc.
+        lookup_vals[0] = cur_copy_vals[2];
+        lookup_vals[2] = cur_copy_vals[1];
+        lookup_vals[4] = cur_copy_vals[0];
+      } else if (allele_idx == 1) {
+        lookup_vals[0] = cur_copy_vals[0];
+        lookup_vals[2] = cur_copy_vals[1];
+        lookup_vals[4] = cur_copy_vals[2];
+      } else {
+        lookup_vals[0] = cur_copy_vals[0];
+        lookup_vals[2] = cur_copy_vals[0];
+        lookup_vals[4] = cur_copy_vals[0];
+      }
+      lookup_vals[6] = 0.0;
+      InitLookup16x8bx2(lookup_vals);
+      GenoarrLookup16x8bx2(genovec_buf, lookup_vals, sample_ct, &(normed_dosages0[allele_idx * S_CAST(uintptr_t, sample_ct)]));
+    }
+  }
+  // Rare-alt hardcalls.  (Overwritten below for samples with dosages.)
+  const uint32_t patch_01_ct = pgvp->patch_01_ct;
+  if (patch_01_ct) {
+    const uintptr_t* patch_01_set = pgvp->patch_01_set;
+    const AlleleCode* patch_01_vals = pgvp->patch_01_vals;
+    uintptr_t sample_idx_base = 0;
+    uintptr_t cur_bits = patch_01_set[0];
+    for (uint32_t uii = 0; uii != patch_01_ct; ++uii) {
+      const uintptr_t sample_idx = BitIter1(patch_01_set, &sample_idx_base, &cur_bits);
+      if ((allele_idx_start <= 1) && (allele_idx_end > 1)) {
+        normed_dosages0[sample_ct + sample_idx] = copy_vals[3];
+      }
+      const uintptr_t ac = patch_01_vals[uii];
+      if ((ac >= allele_idx_start) && (ac < allele_idx_end)) {
+        normed_dosages0[ac * sample_ct + sample_idx] = copy_vals[3 * ac + 1];
+      }
+    }
+  }
+  const uint32_t patch_10_ct = pgvp->patch_10_ct;
+  if (patch_10_ct) {
+    const uintptr_t* patch_10_set = pgvp->patch_10_set;
+    const AlleleCode* patch_10_vals = pgvp->patch_10_vals;
+    uintptr_t sample_idx_base = 0;
+    uintptr_t cur_bits = patch_10_set[0];
+    for (uint32_t uii = 0; uii != patch_10_ct; ++uii) {
+      const uintptr_t sample_idx = BitIter1(patch_10_set, &sample_idx_base, &cur_bits);
+      const uintptr_t ac0 = patch_10_vals[2 * uii];
+      const uintptr_t ac1 = patch_10_vals[2 * uii + 1];
+      // ALT1 row: 0 copies unless ac0 == 1 (one copy)
+      if ((allele_idx_start <= 1) && (allele_idx_end > 1)) {
+        normed_dosages0[sample_ct + sample_idx] = copy_vals[3 + (ac0 == 1)];
+      }
+      if (ac0 == ac1) {
+        if ((ac0 >= allele_idx_start) && (ac0 < allele_idx_end)) {
+          normed_dosages0[ac0 * sample_ct + sample_idx] = copy_vals[3 * ac0 + 2];
+        }
+      } else {
+        if ((ac0 >= 2) && (ac0 >= allele_idx_start) && (ac0 < allele_idx_end)) {
+          normed_dosages0[ac0 * sample_ct + sample_idx] = copy_vals[3 * ac0 + 1];
+        }
+        if ((ac1 >= allele_idx_start) && (ac1 < allele_idx_end)) {
+          normed_dosages0[ac1 * sample_ct + sample_idx] = copy_vals[3 * ac1 + 1];
+        }
+      }
+    }
+  }
+  // Samples with dosages.
+  const uintptr_t* dosage_present = pgvp->dosage_present;
+  const uint16_t* dosage_main_iter = pgvp->dosage_main;
+  const uint32_t dosage_ct = pgvp->dosage_ct;
+  const uintptr_t* md_present = pgvp->multidosage_present;
+  const uint32_t md_sample_ct = pgvp->multidosage_sample_ct;
+  const unsigned char* md_cts_iter = pgvp->multidosage_cts;
+  const AlleleCode* md_codes_iter = pgvp->multidosage_codes;
+  const uint16_t* md_vals_iter = pgvp->multidosage_vals;
+  // first rare allele index in range
+  const uint32_t rare_start = MAXV(allele_idx_start, 2);
+  uintptr_t sample_idx_base = 0;
+  uintptr_t cur_bits = dosage_present[0];
+  for (uint32_t dosage_idx = 0; dosage_idx != dosage_ct; ++dosage_idx) {
+    const uintptr_t sample_idx = BitIter1(dosage_present, &sample_idx_base, &cur_bits);
+    const uint32_t alt_sum = *dosage_main_iter++;
+    if (unlikely(alt_sum > kDosageMax)) {
+      return kPglRetMalformedInput;
+    }
+    double* dst = &(normed_dosages0[sample_idx]);
+    // Rare-alt rows only hold something other than their 0-copy value when
+    // the hardcall is missing (0) or involves a rare alt.
+    if ((GetNyparrEntry(genovec_buf, sample_idx) == 3) || (patch_01_ct && IsSet(pgvp->patch_01_set, sample_idx)) || (patch_10_ct && IsSet(pgvp->patch_10_set, sample_idx))) {
+      for (uint32_t allele_idx = rare_start; allele_idx < allele_idx_end; ++allele_idx) {
+        dst[allele_idx * S_CAST(uintptr_t, sample_ct)] = copy_vals[3 * allele_idx];
+      }
+    }
+    uint32_t alt1_dosage = alt_sum;
+    if (md_sample_ct && IsSet(md_present, sample_idx)) {
+      const uint32_t entry_ct = *md_cts_iter++;
+      for (uint32_t uii = 0; uii != entry_ct; ++uii) {
+        const uint32_t code = *md_codes_iter++;
+        const uint32_t val = *md_vals_iter++;
+        if (unlikely((code < 2) || (code >= cur_allele_ct) || (val > alt1_dosage))) {
+          return kPglRetMalformedInput;
+        }
+        alt1_dosage -= val;
+        if ((code >= allele_idx_start) && (code < allele_idx_end)) {
+          dst[code * S_CAST(uintptr_t, sample_ct)] = copy_vals[3 * code] + u31tod(val) * scale;
+        }
+      }
+    }
+    if (!allele_idx_start) {
+      dst[0] = copy_vals[0] + u31tod(kDosageMax - alt_sum) * scale;
+    }
+    if ((allele_idx_start <= 1) && (allele_idx_end > 1)) {
+      dst[sample_ct] = copy_vals[3] + u31tod(alt1_dosage) * scale;
+    }
+  }
   return kPglRetSuccess;
 }
 
-// This function handles error-message-logging.
-PglErr LoadCenteredVarmajBlock(const uintptr_t* sample_include, PgrSampleSubsetIndex pssi, const uintptr_t* variant_include, const uintptr_t* allele_idx_offsets, const double* allele_freqs, uint32_t variance_standardize, uint32_t is_haploid, uint32_t sample_ct, uint32_t variant_ct, PgenReader* simple_pgrp, double* normed_vmaj_iter, uintptr_t* variant_include_has_missing, uint32_t* cur_batch_sizep, uint32_t* variant_idxp, uintptr_t* variant_uidxp, uintptr_t* allele_idx_basep, uint32_t* cur_allele_ctp, uint32_t* incomplete_allele_idxp, PgenVariant* pgvp, double* allele_1copy_buf) {
+// Position of a variant-major centered-dosage loader: the next row to load is
+// allele incomplete_allele_idx of the variant at variant_uidx if
+// incomplete_allele_idx is nonzero, and the first row of the next included
+// variant at or after variant_uidx otherwise.  variant_idx counts completed
+// variants.
+typedef struct VarmajLoadStateStruct {
+  uintptr_t variant_uidx;
+  uintptr_t allele_idx_base;
+  uint32_t variant_idx;
+  uint32_t cur_allele_ct;
+  uint32_t incomplete_allele_idx;
+} VarmajLoadState;
+
+// Loads up to *cur_batch_sizep rows (reduced at the end of the variant set),
+// advancing *statep.  Doesn't log; on error, *err_variant_uidxp is set.
+PglErr LoadCenteredVarmajRows(const uintptr_t* sample_include, PgrSampleSubsetIndex pssi, const uintptr_t* variant_include, const uintptr_t* allele_idx_offsets, const double* allele_freqs, uint32_t variance_standardize, uint32_t is_haploid, uint32_t sample_ct, uint32_t variant_ct, PgenReader* pgrp, double* normed_vmaj_iter, uintptr_t* variant_include_has_missing, uint32_t* cur_batch_sizep, VarmajLoadState* statep, PgenVariant* pgvp, double* allele_1copy_buf, uintptr_t* err_variant_uidxp) {
   const uint32_t std_batch_size = *cur_batch_sizep;
-  uint32_t variant_idx = *variant_idxp;
-  uintptr_t variant_uidx = *variant_uidxp;
-  uintptr_t allele_idx_base = *allele_idx_basep;
-  uint32_t cur_allele_ct = *cur_allele_ctp;
-  uint32_t incomplete_allele_idx = *incomplete_allele_idxp;
+  uint32_t variant_idx = statep->variant_idx;
+  uintptr_t variant_uidx = statep->variant_uidx;
+  uintptr_t allele_idx_base = statep->allele_idx_base;
+  uint32_t cur_allele_ct = statep->cur_allele_ct;
+  uint32_t incomplete_allele_idx = statep->incomplete_allele_idx;
   uintptr_t variant_uidx_base;
   uintptr_t cur_bits;
   BitIter1Start(variant_include, variant_uidx + (incomplete_allele_idx != 0), &variant_uidx_base, &cur_bits);
@@ -4603,22 +4757,17 @@ PglErr LoadCenteredVarmajBlock(const uintptr_t* sample_include, PgrSampleSubsetI
     if (cur_allele_ct == 2) {
       allele_idx_stop = 1;
       allele_idx_end = 1;
-      reterr = LoadBiallelicCenteredVarmaj(sample_include, pssi, variance_standardize, is_haploid, sample_ct, variant_uidx, allele_freqs[allele_idx_base], simple_pgrp, variant_include_has_missing? (&missing_present) : nullptr, normed_vmaj_iter, pgvp->genovec, pgvp->dosage_present, pgvp->dosage_main);
+      reterr = LoadBiallelicCenteredVarmaj(sample_include, pssi, variance_standardize, is_haploid, sample_ct, variant_uidx, allele_freqs[allele_idx_base], pgrp, variant_include_has_missing? (&missing_present) : nullptr, normed_vmaj_iter, pgvp->genovec, pgvp->dosage_present, pgvp->dosage_main);
     } else {
       allele_idx_end = cur_allele_ct;
       allele_idx_stop = std_batch_size + incomplete_allele_idx - allele_bidx;
       if (allele_idx_stop > allele_idx_end) {
         allele_idx_stop = allele_idx_end;
       }
-      reterr = LoadMultiallelicCenteredVarmaj(sample_include, pssi, &(allele_freqs[allele_idx_base]), variance_standardize, is_haploid, sample_ct, variant_uidx, cur_allele_ct, incomplete_allele_idx, allele_idx_stop, simple_pgrp, variant_include_has_missing? (&missing_present) : nullptr, normed_vmaj_iter, pgvp, allele_1copy_buf);
+      reterr = LoadMultiallelicCenteredVarmaj(sample_include, pssi, &(allele_freqs[allele_idx_base]), variance_standardize, is_haploid, sample_ct, variant_uidx, cur_allele_ct, incomplete_allele_idx, allele_idx_stop, pgrp, variant_include_has_missing? (&missing_present) : nullptr, normed_vmaj_iter, pgvp, allele_1copy_buf);
     }
     if (unlikely(reterr)) {
-      if (reterr == kPglRetDegenerateData) {
-        logputs("\n");
-        logerrputs("Error: Zero-MAF variant is not actually monomorphic.  (This is possible when\ne.g. MAF is estimated from founders, but the minor allele was only observed in\nnonfounders.  In any case, you should be using e.g. --maf to filter out all\nvery-low-MAF variants, since the relationship matrix distance formula does not\nhandle them well.)\n");
-      } else {
-        PgenErrPrintNV(reterr, variant_uidx);
-      }
+      *err_variant_uidxp = variant_uidx;
       return reterr;
     }
     if (missing_present) {
@@ -4637,12 +4786,465 @@ PglErr LoadCenteredVarmajBlock(const uintptr_t* sample_include, PgrSampleSubsetI
       incomplete_allele_idx = allele_idx_stop;
     }
   }
-  *variant_idxp = variant_idx;
-  *variant_uidxp = variant_uidx + (incomplete_allele_idx == 0);
-  *allele_idx_basep = allele_idx_base;
-  *cur_allele_ctp = cur_allele_ct;
-  *incomplete_allele_idxp = incomplete_allele_idx;
+  statep->variant_idx = variant_idx;
+  statep->variant_uidx = variant_uidx + (incomplete_allele_idx == 0);
+  statep->allele_idx_base = allele_idx_base;
+  statep->cur_allele_ct = cur_allele_ct;
+  statep->incomplete_allele_idx = incomplete_allele_idx;
   return kPglRetSuccess;
+}
+
+void PrintCenteredVarmajErr(PglErr reterr, uintptr_t variant_uidx) {
+  if (reterr == kPglRetDegenerateData) {
+    logputs("\n");
+    logerrputs("Error: Zero-MAF variant is not actually monomorphic.  (This is possible when\ne.g. MAF is estimated from founders, but the minor allele was only observed in\nnonfounders.  In any case, you should be using e.g. --maf to filter out all\nvery-low-MAF variants, since the relationship matrix distance formula does not\nhandle them well.)\n");
+  } else {
+    PgenErrPrintNV(reterr, variant_uidx);
+  }
+}
+
+// This function handles error-message-logging.
+PglErr LoadCenteredVarmajBlock(const uintptr_t* sample_include, PgrSampleSubsetIndex pssi, const uintptr_t* variant_include, const uintptr_t* allele_idx_offsets, const double* allele_freqs, uint32_t variance_standardize, uint32_t is_haploid, uint32_t sample_ct, uint32_t variant_ct, PgenReader* simple_pgrp, double* normed_vmaj_iter, uintptr_t* variant_include_has_missing, uint32_t* cur_batch_sizep, uint32_t* variant_idxp, uintptr_t* variant_uidxp, uintptr_t* allele_idx_basep, uint32_t* cur_allele_ctp, uint32_t* incomplete_allele_idxp, PgenVariant* pgvp, double* allele_1copy_buf) {
+  VarmajLoadState state;
+  state.variant_uidx = *variant_uidxp;
+  state.allele_idx_base = *allele_idx_basep;
+  state.variant_idx = *variant_idxp;
+  state.cur_allele_ct = *cur_allele_ctp;
+  state.incomplete_allele_idx = *incomplete_allele_idxp;
+  uintptr_t err_variant_uidx;
+  const PglErr reterr = LoadCenteredVarmajRows(sample_include, pssi, variant_include, allele_idx_offsets, allele_freqs, variance_standardize, is_haploid, sample_ct, variant_ct, simple_pgrp, normed_vmaj_iter, variant_include_has_missing, cur_batch_sizep, &state, pgvp, allele_1copy_buf, &err_variant_uidx);
+  if (unlikely(reterr)) {
+    PrintCenteredVarmajErr(reterr, err_variant_uidx);
+    return reterr;
+  }
+  *variant_idxp = state.variant_idx;
+  *variant_uidxp = state.variant_uidx;
+  *allele_idx_basep = state.allele_idx_base;
+  *cur_allele_ctp = state.cur_allele_ct;
+  *incomplete_allele_idxp = state.incomplete_allele_idx;
+  return kPglRetSuccess;
+}
+
+// Advances *statep by up to row_ct rows, as LoadCenteredVarmajRows() would,
+// without loading anything.  Returns the number of rows advanced (less than
+// row_ct only at the end of the variant set).  If at least one row is
+// advanced, *last_uidxp is set to the last variant touched.
+uint32_t AdvanceVarmajState(const uintptr_t* variant_include, const uintptr_t* allele_idx_offsets, uint32_t variant_ct, uint32_t row_ct, VarmajLoadState* statep, uintptr_t* last_uidxp) {
+  uint32_t variant_idx = statep->variant_idx;
+  uintptr_t variant_uidx = statep->variant_uidx;
+  uintptr_t allele_idx_base = statep->allele_idx_base;
+  uint32_t cur_allele_ct = statep->cur_allele_ct;
+  uint32_t incomplete_allele_idx = statep->incomplete_allele_idx;
+  if (variant_idx == variant_ct) {
+    return 0;
+  }
+  uintptr_t variant_uidx_base;
+  uintptr_t cur_bits;
+  BitIter1Start(variant_include, variant_uidx + (incomplete_allele_idx != 0), &variant_uidx_base, &cur_bits);
+  uint32_t allele_bidx = 0;
+  while (allele_bidx != row_ct) {
+    if (!incomplete_allele_idx) {
+      variant_uidx = BitIter1(variant_include, &variant_uidx_base, &cur_bits);
+      if (!allele_idx_offsets) {
+        allele_idx_base = variant_uidx;
+      } else {
+        allele_idx_base = allele_idx_offsets[variant_uidx];
+        cur_allele_ct = allele_idx_offsets[variant_uidx + 1] - allele_idx_base;
+        allele_idx_base -= variant_uidx;
+      }
+    }
+    *last_uidxp = variant_uidx;
+    uint32_t allele_idx_stop;
+    uint32_t allele_idx_end;
+    if (cur_allele_ct == 2) {
+      allele_idx_stop = 1;
+      allele_idx_end = 1;
+    } else {
+      allele_idx_end = cur_allele_ct;
+      allele_idx_stop = row_ct + incomplete_allele_idx - allele_bidx;
+      if (allele_idx_stop > allele_idx_end) {
+        allele_idx_stop = allele_idx_end;
+      }
+    }
+    allele_bidx += allele_idx_stop - incomplete_allele_idx;
+    if (allele_idx_stop == allele_idx_end) {
+      if (++variant_idx == variant_ct) {
+        incomplete_allele_idx = 0;
+        break;
+      }
+      incomplete_allele_idx = 0;
+    } else {
+      incomplete_allele_idx = allele_idx_stop;
+    }
+  }
+  statep->variant_idx = variant_idx;
+  statep->variant_uidx = variant_uidx + (incomplete_allele_idx == 0);
+  statep->allele_idx_base = allele_idx_base;
+  statep->cur_allele_ct = cur_allele_ct;
+  statep->incomplete_allele_idx = incomplete_allele_idx;
+  return allele_bidx;
+}
+
+// First variant a loader at *statep would touch.  (Requires
+// statep->variant_idx < variant_ct.)
+static inline uintptr_t VarmajStateNextUidx(const uintptr_t* variant_include, const VarmajLoadState* statep) {
+  if (statep->incomplete_allele_idx) {
+    return statep->variant_uidx;
+  }
+  return AdvTo1Bit(variant_include, statep->variant_uidx);
+}
+
+static inline uint32_t VarmajRowCt(const uintptr_t* allele_idx_offsets, uintptr_t variant_uidx) {
+  if (!allele_idx_offsets) {
+    return 1;
+  }
+  const uint32_t allele_ct = allele_idx_offsets[variant_uidx + 1] - allele_idx_offsets[variant_uidx];
+  return (allele_ct == 2)? 1 : allele_ct;
+}
+
+// Upper bound on the PgfiMultiread() buffer size needed for any batch of at
+// most max_row_ct consecutive rows (whatever its alignment): the largest
+// span from a touched variant's LD-base record start through the end of the
+// last touched variant's record.  A batch touching included variants i..j
+// (j > i) loads at least one row of each of i and j, so
+// rows(i+1..j-1) <= max_row_ct - 2.  Uses temporary bigstack space;
+// returns UINT64_MAX on allocation failure.
+uint64_t MaxVarmajBatchByteCt(const uintptr_t* variant_include, const uintptr_t* allele_idx_offsets, const PgenFileInfo* pgfip, uint32_t variant_ct, uint32_t max_row_ct) {
+  unsigned char* bigstack_mark = g_bigstack_base;
+  uint32_t* uidxs;
+  if (unlikely(bigstack_alloc_u32(variant_ct, &uidxs))) {
+    return UINT64_MAX;
+  }
+  uintptr_t variant_uidx_base = 0;
+  uintptr_t cur_bits = variant_include[0];
+  for (uint32_t variant_idx = 0; variant_idx != variant_ct; ++variant_idx) {
+    uidxs[variant_idx] = BitIter1(variant_include, &variant_uidx_base, &cur_bits);
+  }
+  uint64_t max_byte_ct = 0;
+  // mid_row_ct = rows(i+1..j-1) when j > i
+  uint32_t j = 0;
+  uint64_t mid_row_ct = 0;
+  for (uint32_t i = 0; i != variant_ct; ++i) {
+    if (j < i) {
+      j = i;
+      mid_row_ct = 0;
+    } else if (j > i) {
+      // variant i is no longer in the middle
+      mid_row_ct -= VarmajRowCt(allele_idx_offsets, uidxs[i]);
+    }
+    while (j + 1 < variant_ct) {
+      const uint64_t next_mid_row_ct = (j > i)? (mid_row_ct + VarmajRowCt(allele_idx_offsets, uidxs[j])) : 0;
+      if (next_mid_row_ct + 2 > max_row_ct) {
+        break;
+      }
+      mid_row_ct = next_mid_row_ct;
+      ++j;
+    }
+    const uint64_t byte_ct = GetPgfiFpos(pgfip, uidxs[j] + 1) - GetPgfiLdbaseFpos(pgfip, uidxs[i]);
+    if (byte_ct > max_byte_ct) {
+      max_byte_ct = byte_ct;
+    }
+  }
+  BigstackReset(bigstack_mark);
+  return max_byte_ct;
+}
+
+// Parallel variant loading for --pca and GRM construction: the main thread
+// PgfiMultiread()s each batch's raw records while the compute threads work on
+// the previous batch; then decode_thread_ct threads decode the batch's rows
+// (segment tidx is rows [tidx * seg_row_ct, (tidx + 1) * seg_row_ct)) with
+// their own block-mode PgenReaders.  decode_thread_ct == 0 means serial
+// loading by the main thread (when the per-thread readers and raw buffer
+// don't fit).
+typedef struct VarmajDecodeCtxStruct {
+  const uintptr_t* sample_include;
+  const uint32_t* sample_include_cumulative_popcounts;
+  const uintptr_t* variant_include;
+  const uintptr_t* allele_idx_offsets;
+  const double* allele_freqs;
+  uint32_t variance_standardize;
+  uint32_t is_haploid;
+  uint32_t sample_ct;
+  uint32_t variant_ct;
+
+  PgenReader** pgr_ptrs;
+  // Per-thread variant_include_has_missing bitarrays (see
+  // VarmajLoaderMergeMissing()), or nullptr if missingness isn't tracked.
+  uintptr_t** has_missing_bufs;
+  PgenVariant* pgvs;
+  double** allele_1copy_bufs;
+
+  // per batch
+  double* yy_dst;
+  uint32_t seg_row_ct;
+  VarmajLoadState* seg_starts;
+  uint32_t* seg_row_cts;
+
+  PglErr* reterrs;
+  uintptr_t* err_variant_uidxs;
+} VarmajDecodeCtx;
+
+THREAD_FUNC_DECL VarmajDecodeThread(void* raw_arg) {
+  ThreadGroupFuncArg* arg = S_CAST(ThreadGroupFuncArg*, raw_arg);
+  const uintptr_t tidx = arg->tidx;
+  VarmajDecodeCtx* ctx = S_CAST(VarmajDecodeCtx*, arg->sharedp->context);
+  const uint32_t sample_ct = ctx->sample_ct;
+  PgenReader* pgrp = ctx->pgr_ptrs[tidx];
+  PgrSampleSubsetIndex pssi;
+  PgrSetSampleSubsetIndex(ctx->sample_include_cumulative_popcounts, pgrp, &pssi);
+  do {
+    uint32_t row_ct = ctx->seg_row_cts[tidx];
+    if (row_ct) {
+      VarmajLoadState state = ctx->seg_starts[tidx];
+      double* dst = &(ctx->yy_dst[S_CAST(uintptr_t, tidx) * ctx->seg_row_ct * sample_ct]);
+      ctx->reterrs[tidx] = LoadCenteredVarmajRows(ctx->sample_include, pssi, ctx->variant_include, ctx->allele_idx_offsets, ctx->allele_freqs, ctx->variance_standardize, ctx->is_haploid, sample_ct, ctx->variant_ct, pgrp, dst, ctx->has_missing_bufs? ctx->has_missing_bufs[tidx] : nullptr, &row_ct, &state, &(ctx->pgvs[tidx]), ctx->allele_1copy_bufs[tidx], &(ctx->err_variant_uidxs[tidx]));
+    }
+  } while (!THREAD_BLOCK_FINISH(arg));
+  THREAD_RETURN;
+}
+
+typedef struct VarmajLoaderStruct {
+  VarmajDecodeCtx dctx;
+  ThreadGroup dtg;
+  uint32_t decode_thread_ct;
+  PgenFileInfo* pgfip;
+  unsigned char* raw_buf;
+  uint64_t raw_byte_ct;
+
+  // main variant_include_has_missing (serial mode writes it directly)
+  uintptr_t* variant_include_has_missing;
+  uint32_t raw_variant_ctl;
+
+  // serial mode
+  const uintptr_t* sample_include;
+  PgrSampleSubsetIndex pssi;
+  PgenReader* simple_pgrp;
+  PgenVariant* pgvp;
+  double* allele_1copy_buf;
+
+  // next unplanned row
+  VarmajLoadState state;
+  // planned (raw records read) batch, parallel mode
+  uint32_t planned_row_ct;
+} VarmajLoader;
+
+void VarmajLoaderRewind(VarmajLoader* ldp) {
+  ldp->state.variant_uidx = 0;
+  ldp->state.allele_idx_base = 0;
+  ldp->state.variant_idx = 0;
+  ldp->state.cur_allele_ct = 2;
+  ldp->state.incomplete_allele_idx = 0;
+  ldp->planned_row_ct = 0;
+}
+
+static inline uint32_t VarmajLoaderDone(const VarmajLoader* ldp) {
+  return (ldp->state.variant_idx == ldp->dctx.variant_ct);
+}
+
+// Parallel mode: plans the next batch of up to batch_size rows and reads its
+// raw records.  Serial mode: loads it into yy_dst directly.  Either way,
+// *row_ctp is set to the batch's row count.  Errors are logged here.
+PglErr VarmajLoaderAhead(uint32_t batch_size, double* yy_dst, VarmajLoader* ldp, uint32_t* row_ctp) {
+  VarmajDecodeCtx* dctxp = &ldp->dctx;
+  if (!ldp->decode_thread_ct) {
+    uint32_t row_ct = batch_size;
+    uintptr_t err_variant_uidx;
+    const PglErr reterr = LoadCenteredVarmajRows(ldp->sample_include, ldp->pssi, dctxp->variant_include, dctxp->allele_idx_offsets, dctxp->allele_freqs, dctxp->variance_standardize, dctxp->is_haploid, dctxp->sample_ct, dctxp->variant_ct, ldp->simple_pgrp, yy_dst, ldp->variant_include_has_missing, &row_ct, &ldp->state, ldp->pgvp, ldp->allele_1copy_buf, &err_variant_uidx);
+    if (unlikely(reterr)) {
+      PrintCenteredVarmajErr(reterr, err_variant_uidx);
+      return reterr;
+    }
+    *row_ctp = row_ct;
+    return kPglRetSuccess;
+  }
+  const uint32_t decode_thread_ct = ldp->decode_thread_ct;
+  const uint32_t seg_row_ct = DivUp(batch_size, decode_thread_ct);
+  const uintptr_t first_uidx = VarmajStateNextUidx(dctxp->variant_include, &ldp->state);
+  uintptr_t last_uidx = first_uidx;
+  uint32_t row_ct = 0;
+  for (uint32_t tidx = 0; tidx != decode_thread_ct; ++tidx) {
+    dctxp->seg_starts[tidx] = ldp->state;
+    const uint32_t cur_seg_row_ct = AdvanceVarmajState(dctxp->variant_include, dctxp->allele_idx_offsets, dctxp->variant_ct, MINV(seg_row_ct, batch_size - row_ct), &ldp->state, &last_uidx);
+    dctxp->seg_row_cts[tidx] = cur_seg_row_ct;
+    row_ct += cur_seg_row_ct;
+  }
+  dctxp->seg_row_ct = seg_row_ct;
+  PgenFileInfo* pgfip = ldp->pgfip;
+  // MaxVarmajBatchByteCt() should guarantee this.
+  if (unlikely(GetPgfiFpos(pgfip, last_uidx + 1) - GetPgfiLdbaseFpos(pgfip, first_uidx) > ldp->raw_byte_ct)) {
+    logputs("\n");
+    logerrputs("Error: --pca raw-record buffer overflow.  Please report this bug.\n");
+    return kPglRetImproperFunctionCall;
+  }
+  pgfip->block_base = ldp->raw_buf;
+  const uint32_t load_variant_ct = PopcountBitRange(dctxp->variant_include, first_uidx, last_uidx + 1);
+  if (unlikely(PgfiMultiread(dctxp->variant_include, first_uidx, last_uidx + 1, load_variant_ct, pgfip))) {
+    logputs("\n");
+    logerrprintfww(kErrprintfFread, ".pgen file", rstrerror(errno));
+    return kPglRetReadFail;
+  }
+  PgrCopyBaseAndOffset(pgfip, decode_thread_ct, dctxp->pgr_ptrs);
+  ldp->planned_row_ct = row_ct;
+  *row_ctp = row_ct;
+  return kPglRetSuccess;
+}
+
+// Parallel mode: decodes the batch planned by VarmajLoaderAhead() into yy_dst.
+// Serial mode: no-op.  Errors are logged here.
+PglErr VarmajLoaderFinish(double* yy_dst, VarmajLoader* ldp) {
+  if (!ldp->decode_thread_ct) {
+    return kPglRetSuccess;
+  }
+  VarmajDecodeCtx* dctxp = &ldp->dctx;
+  dctxp->yy_dst = yy_dst;
+  const uint32_t decode_thread_ct = ldp->decode_thread_ct;
+  for (uint32_t tidx = 0; tidx != decode_thread_ct; ++tidx) {
+    dctxp->reterrs[tidx] = kPglRetSuccess;
+  }
+  ThreadGroup* dtgp = &ldp->dtg;
+  if (VarmajLoaderDone(ldp)) {
+    DeclareLastThreadBlock(dtgp);
+  }
+  if (unlikely(SpawnThreads(dtgp))) {
+    return kPglRetThreadCreateFail;
+  }
+  JoinThreads(dtgp);
+  if (VarmajLoaderDone(ldp)) {
+    // threads have exited; allow a later pass to respawn them
+    ReinitThreads(dtgp);
+  }
+  for (uint32_t tidx = 0; tidx != decode_thread_ct; ++tidx) {
+    const PglErr reterr = dctxp->reterrs[tidx];
+    if (unlikely(reterr)) {
+      PrintCenteredVarmajErr(reterr, dctxp->err_variant_uidxs[tidx]);
+      return reterr;
+    }
+  }
+  return kPglRetSuccess;
+}
+
+// Loads the first batch of a pass into yy_dst.
+PglErr VarmajLoaderFirst(uint32_t batch_size, double* yy_dst, VarmajLoader* ldp, uint32_t* row_ctp) {
+  VarmajLoaderRewind(ldp);
+  PglErr reterr = VarmajLoaderAhead(batch_size, yy_dst, ldp, row_ctp);
+  if (unlikely(reterr)) {
+    return reterr;
+  }
+  return VarmajLoaderFinish(yy_dst, ldp);
+}
+
+// Sets up parallel loading if it fits in max_bytes (allocating from the
+// bigstack), and serial loading otherwise.
+PglErr VarmajLoaderInit(const uintptr_t* sample_include, const uint32_t* sample_include_cumulative_popcounts, const uintptr_t* variant_include, const uintptr_t* allele_idx_offsets, const double* allele_freqs, uint32_t variance_standardize, uint32_t is_haploid, uint32_t sample_ct, uint32_t raw_variant_ct, uint32_t variant_ct, uint32_t max_allele_ct, uint32_t md_allele_ct, uint32_t max_batch_size, uint32_t max_thread_ct, uintptr_t max_bytes, uintptr_t pgr_alloc_cacheline_ct, PgenFileInfo* pgfip, PgrSampleSubsetIndex pssi, PgenReader* simple_pgrp, PgenVariant* pgvp, double* allele_1copy_buf, uintptr_t* variant_include_has_missing, VarmajLoader* ldp) {
+  VarmajDecodeCtx* dctxp = &ldp->dctx;
+  dctxp->sample_include = sample_include;
+  dctxp->sample_include_cumulative_popcounts = sample_include_cumulative_popcounts;
+  dctxp->variant_include = variant_include;
+  dctxp->allele_idx_offsets = allele_idx_offsets;
+  dctxp->allele_freqs = allele_freqs;
+  dctxp->variance_standardize = variance_standardize;
+  dctxp->is_haploid = is_haploid;
+  dctxp->has_missing_bufs = nullptr;
+  ldp->variant_include_has_missing = variant_include_has_missing;
+  const uint32_t raw_variant_ctl = BitCtToWordCt(raw_variant_ct);
+  ldp->raw_variant_ctl = raw_variant_ctl;
+  dctxp->sample_ct = sample_ct;
+  dctxp->variant_ct = variant_ct;
+  ldp->pgfip = pgfip;
+  ldp->sample_include = sample_include;
+  ldp->pssi = pssi;
+  ldp->simple_pgrp = simple_pgrp;
+  ldp->pgvp = pgvp;
+  ldp->allele_1copy_buf = allele_1copy_buf;
+  ldp->decode_thread_ct = 0;
+  ldp->raw_buf = nullptr;
+  VarmajLoaderRewind(ldp);
+  // A batch should give every decode thread a reasonable share.
+  uint32_t decode_thread_ct = MINV(max_thread_ct, max_batch_size / 8);
+  if ((decode_thread_ct < 2) || (!pgfip)) {
+    return kPglRetSuccess;
+  }
+  unsigned char* bigstack_mark = g_bigstack_base;
+  const uint64_t raw_byte_ct = MaxVarmajBatchByteCt(variant_include, allele_idx_offsets, pgfip, variant_ct, max_batch_size);
+  if (raw_byte_ct >= max_bytes) {
+    return kPglRetSuccess;
+  }
+  const uintptr_t raw_alloc = RoundUpPow2(raw_byte_ct, kCacheline);
+  ldp->raw_byte_ct = raw_byte_ct;
+  if (unlikely(bigstack_alloc_uc(raw_alloc, &ldp->raw_buf))) {
+    return kPglRetSuccess;
+  }
+  const PgenGlobalFlags gflags = PgrGetGflags(simple_pgrp);
+  const uintptr_t pgr_struct_alloc = RoundUpPow2(sizeof(PgenReader), kCacheline);
+  if (unlikely(bigstack_alloc_wp(decode_thread_ct, R_CAST(uintptr_t***, &dctxp->pgr_ptrs)) ||
+               BIGSTACK_ALLOC_X(PgenVariant, decode_thread_ct, &dctxp->pgvs) ||
+               bigstack_alloc_dp(decode_thread_ct, &dctxp->allele_1copy_bufs) ||
+               BIGSTACK_ALLOC_X(VarmajLoadState, decode_thread_ct, &dctxp->seg_starts) ||
+               bigstack_alloc_u32(decode_thread_ct, &dctxp->seg_row_cts) ||
+               BIGSTACK_ALLOC_X(PglErr, decode_thread_ct, &dctxp->reterrs) ||
+               bigstack_alloc_w(decode_thread_ct, &dctxp->err_variant_uidxs) ||
+               (variant_include_has_missing && bigstack_alloc_wp(decode_thread_ct, &dctxp->has_missing_bufs)))) {
+    BigstackReset(bigstack_mark);
+    ldp->raw_buf = nullptr;
+    return kPglRetSuccess;
+  }
+  // Per-thread readers and buffers; stop early if max_bytes is reached.
+  uint32_t tidx = 0;
+  // PgrInit() branches on block_base being non-null.
+  pgfip->block_base = ldp->raw_buf;
+  for (; tidx != decode_thread_ct; ++tidx) {
+    unsigned char* thread_mark = g_bigstack_base;
+    unsigned char* pgr_alloc;
+    uint32_t* md_u;
+    int32_t* md_d;
+    if (unlikely(bigstack_alloc_uc(pgr_struct_alloc, R_CAST(unsigned char**, &dctxp->pgr_ptrs[tidx])) ||
+                 bigstack_alloc_uc(pgr_alloc_cacheline_ct * kCacheline, &pgr_alloc) ||
+                 BigstackAllocPgv(sample_ct, allele_idx_offsets != nullptr, gflags, &dctxp->pgvs[tidx]) ||
+                 BigstackAllocMultidosage(sample_ct, md_allele_ct, 0, &dctxp->pgvs[tidx], &md_u, &md_d) ||
+                 bigstack_alloc_d(max_allele_ct, &dctxp->allele_1copy_bufs[tidx]) ||
+                 (variant_include_has_missing && bigstack_calloc_w(raw_variant_ctl, &dctxp->has_missing_bufs[tidx])) ||
+                 (S_CAST(uintptr_t, g_bigstack_base - bigstack_mark) > max_bytes))) {
+      BigstackReset(thread_mark);
+      break;
+    }
+    PreinitPgr(dctxp->pgr_ptrs[tidx]);
+    PgrInit(nullptr, 0, pgfip, dctxp->pgr_ptrs[tidx], pgr_alloc);
+  }
+  pgfip->block_base = nullptr;
+  if (tidx < 2) {
+    BigstackReset(bigstack_mark);
+    ldp->raw_buf = nullptr;
+    return kPglRetSuccess;
+  }
+  decode_thread_ct = tidx;
+  PreinitThreads(&ldp->dtg);
+  if (unlikely(SetThreadCt(decode_thread_ct, &ldp->dtg))) {
+    return kPglRetNomem;
+  }
+  SetThreadFuncAndData(VarmajDecodeThread, dctxp, &ldp->dtg);
+  ldp->decode_thread_ct = decode_thread_ct;
+  return kPglRetSuccess;
+}
+
+// ORs the per-thread variant_include_has_missing bitarrays into the main one.
+// Call after loading finishes.
+void VarmajLoaderMergeMissing(VarmajLoader* ldp) {
+  if ((!ldp->decode_thread_ct) || (!ldp->variant_include_has_missing)) {
+    return;
+  }
+  for (uint32_t tidx = 0; tidx != ldp->decode_thread_ct; ++tidx) {
+    BitvecOr(ldp->dctx.has_missing_bufs[tidx], ldp->raw_variant_ctl, ldp->variant_include_has_missing);
+  }
+}
+
+void VarmajLoaderCleanup(VarmajLoader* ldp) {
+  if (ldp->decode_thread_ct) {
+    CleanupThreads(&ldp->dtg);
+    ldp->decode_thread_ct = 0;
+  }
+  if (ldp->pgfip) {
+    ldp->pgfip->block_base = nullptr;
+  }
 }
 
 CONSTI32(kGrmVariantBlockSize, 144);
@@ -4653,7 +5255,6 @@ typedef struct CalcGrmPartCtxStruct {
 
   uint32_t cur_batch_size;
   double* normed_dosage_vmaj_bufs[2];
-  double* normed_dosage_smaj_bufs[2];
 
   double* grm;
 } CalcGrmPartCtx;
@@ -4693,10 +5294,11 @@ THREAD_FUNC_DECL CalcGrmPartThread(void* raw_arg) {
   do {
     const uintptr_t cur_batch_size = ctx->cur_batch_size;
     if (cur_batch_size) {
-      double* normed_vmaj = ctx->normed_dosage_vmaj_bufs[parity];
-      double* normed_smaj = ctx->normed_dosage_smaj_bufs[parity];
+      const double* normed_vmaj = ctx->normed_dosage_vmaj_bufs[parity];
       // quasi-bugfix (18 Mar 2022): forgot to skip extra right-side columns
-      RowMajorMatrixMultiplyStridedIncr(&(normed_smaj[row_start_idx * cur_batch_size]), normed_vmaj, row_ct, cur_batch_size, sample_idx_end, sample_ct, cur_batch_size, sample_ct, grm_piece);
+      // grm_piece += normed_vmaj[, rows]^T * normed_vmaj[, :sample_idx_end],
+      // reading the first operand transposed in place.
+      ColMajorMatrixMultiplyTrans2StridedAddassign(normed_vmaj, &(normed_vmaj[row_start_idx]), sample_idx_end, sample_ct, row_ct, sample_ct, cur_batch_size, sample_ct, 1.0, grm_piece);
     }
     parity = 1 - parity;
   } while (!THREAD_BLOCK_FINISH(arg));
@@ -6069,7 +6671,7 @@ static inline uint32_t AccelerateNeedsWorkerThreads() {
 #endif
 }
 
-PglErr CalcGrm(const uintptr_t* orig_sample_include, const SampleIdInfo* siip, const uintptr_t* variant_include, const ChrInfo* cip, const uintptr_t* allele_idx_offsets, const double* allele_freqs, uint32_t raw_sample_ct, uint32_t sample_ct, uint32_t raw_variant_ct, uint32_t variant_ct, uint32_t max_allele_ct, GrmFlags grm_flags, double grm_sparse_cutoff, uint32_t parallel_idx, uint32_t parallel_tot, uint32_t max_thread_ct, PgenReader* simple_pgrp, char* outname, char* outname_end, double** grm_ptr) {
+PglErr CalcGrm(const uintptr_t* orig_sample_include, const SampleIdInfo* siip, const uintptr_t* variant_include, const ChrInfo* cip, const uintptr_t* allele_idx_offsets, const double* allele_freqs, uint32_t raw_sample_ct, uint32_t sample_ct, uint32_t raw_variant_ct, uint32_t variant_ct, uint32_t max_allele_ct, GrmFlags grm_flags, double grm_sparse_cutoff, uint32_t parallel_idx, uint32_t parallel_tot, uint32_t max_thread_ct, uintptr_t pgr_alloc_cacheline_ct, PgenFileInfo* pgfip, PgenReader* simple_pgrp, char* outname, char* outname_end, double** grm_ptr) {
   unsigned char* bigstack_mark = g_bigstack_base;
   unsigned char* bigstack_end_mark = g_bigstack_end;
   FILE* outfile = nullptr;
@@ -6079,6 +6681,9 @@ PglErr CalcGrm(const uintptr_t* orig_sample_include, const SampleIdInfo* siip, c
   PglErr reterr = kPglRetSuccess;
   PreinitCstream(&css);
   PreinitThreads(&tg);
+  VarmajLoader ld;
+  ld.decode_thread_ct = 0;
+  ld.pgfip = nullptr;
   {
     assert(variant_ct);
     uint32_t calc_thread_ct = 1;
@@ -6162,8 +6767,13 @@ PglErr CalcGrm(const uintptr_t* orig_sample_include, const SampleIdInfo* siip, c
     uint32_t* sample_include_cumulative_popcounts;
     PgenVariant pgv;
     double* allele_1copy_buf;
+    // rare-alt dosage buffers, for multiallelic records with dosages
+    const uint32_t md_allele_ct = (PgrGetGflags(simple_pgrp) & kfPgenGlobalDosagePresent)? MultiallelicDosageMaxAlleleCt(variant_include, allele_idx_offsets, PgrGetVrtypes(simple_pgrp), variant_ct) : 0;
+    uint32_t* md_u;
+    int32_t* md_d;
     if (unlikely(bigstack_alloc_u32(raw_sample_ctl, &sample_include_cumulative_popcounts) ||
                  BigstackAllocPgv(row_end_idx, allele_idx_offsets != nullptr, PgrGetGflags(simple_pgrp), &pgv) ||
+                 BigstackAllocMultidosage(row_end_idx, md_allele_ct, 0, &pgv, &md_u, &md_d) ||
                  bigstack_alloc_d(max_allele_ct, &allele_1copy_buf))) {
       goto CalcGrm_ret_NOMEM;
     }
@@ -6184,85 +6794,82 @@ PglErr CalcGrm(const uintptr_t* orig_sample_include, const SampleIdInfo* siip, c
       }
     }
     if (thread_start) {
-      if (unlikely(bigstack_alloc_d(row_end_idx * kGrmVariantBlockSize, &ctx.normed_dosage_smaj_bufs[0]) ||
-                   bigstack_alloc_d(row_end_idx * kGrmVariantBlockSize, &ctx.normed_dosage_smaj_bufs[1]))) {
-        goto CalcGrm_ret_NOMEM;
-      }
       SetThreadFuncAndData(CalcGrmPartThread, &ctx, &tg);
     } else {
-      // defensive
-      ctx.normed_dosage_smaj_bufs[0] = nullptr;
-      ctx.normed_dosage_smaj_bufs[1] = nullptr;
       SetThreadFuncAndData(CalcGrmThread, &ctx, &tg);
     }
     if (BlasIsMultithreaded() && (!accelerate_worker_threads)) {
       BLAS_SET_NUM_THREADS((max_thread_ct > 2)? (max_thread_ct - 1) : max_thread_ct);
     }
-    // Main workflow:
-    // 1. Set n=0, load batch 0
-    //
-    // 2. Spawn threads processing batch n
-    // 3. Increment n by 1
-    // 4. Load batch n unless eof
-    // 5. Join threads
-    // 6. Goto step 2 unless eof
+    // Main workflow (see VarmajLoader):
+    // 1. Load batch 0.
+    // 2. Spawn compute threads processing batch n.  Meanwhile, the main thread
+    //    reads batch n+1's raw records (or, in serial mode, loads batch n+1).
+    // 3. Join compute threads; stop if batch n was the last one.
+    // 4. Decode batch n+1 with the decode threads (parallel mode); goto step 2
+    //    with n incremented.
     const uint32_t variance_standardize = !(grm_flags & kfGrmCov);
     const uint32_t is_haploid = cip->haploid_mask[0] & 1;
-    uint32_t cur_batch_size = kGrmVariantBlockSize;
-    uint32_t variant_idx_start = 0;
-    uint32_t variant_idx = 0;
-    uintptr_t variant_uidx = 0;
-    uintptr_t allele_idx_base = 0;
-    uint32_t cur_allele_ct = 2;
-    uint32_t incomplete_allele_idx = 0;
-    uint32_t parity = 0;
-    uint32_t is_not_first_block = 0;
+    PgrSampleSubsetIndex pssi;
+    PgrSetSampleSubsetIndex(sample_include_cumulative_popcounts, simple_pgrp, &pssi);
+    // Parallel loading gets at most a quarter of the remaining workspace.
+    reterr = VarmajLoaderInit(sample_include, sample_include_cumulative_popcounts, variant_include, allele_idx_offsets, allele_freqs, variance_standardize, is_haploid, row_end_idx, raw_variant_ct, variant_ct, max_allele_ct, md_allele_ct, kGrmVariantBlockSize, max_thread_ct, bigstack_left() / 4, pgr_alloc_cacheline_ct, pgfip, pssi, simple_pgrp, &pgv, allele_1copy_buf, variant_include_has_missing, &ld);
+    if (unlikely(reterr)) {
+      goto CalcGrm_ret_1;
+    }
     uint32_t pct = 0;
     uint32_t next_print_variant_idx = (variant_ct + 99) / 100;
     logputs("Constructing GRM: ");
     fputs("0%", stdout);
     fflush(stdout);
-    PgrSampleSubsetIndex pssi;
-    PgrSetSampleSubsetIndex(sample_include_cumulative_popcounts, simple_pgrp, &pssi);
+    uint32_t cur_batch_size;
+    reterr = VarmajLoaderFirst(kGrmVariantBlockSize, ctx.normed_dosage_vmaj_bufs[0], &ld, &cur_batch_size);
+    if (unlikely(reterr)) {
+      goto CalcGrm_ret_1;
+    }
+    uint32_t parity = 0;
     while (1) {
-      if (!IsLastBlock(&tg)) {
-        double* normed_vmaj = ctx.normed_dosage_vmaj_bufs[parity];
-        reterr = LoadCenteredVarmajBlock(sample_include, pssi, variant_include, allele_idx_offsets, allele_freqs, variance_standardize, is_haploid, row_end_idx, variant_ct, simple_pgrp, normed_vmaj, variant_include_has_missing, &cur_batch_size, &variant_idx, &variant_uidx, &allele_idx_base, &cur_allele_ct, &incomplete_allele_idx, &pgv, allele_1copy_buf);
-        if (unlikely(reterr)) {
-          goto CalcGrm_ret_1;
-        }
-        if (thread_start) {
-          MatrixTransposeCopy(normed_vmaj, cur_batch_size, row_end_idx, ctx.normed_dosage_smaj_bufs[parity]);
-        }
-      }
-      if (is_not_first_block) {
-        JoinThreads(&tg);
-        // CalcGrmPartThread() and CalcGrmThread() never error out
-        if (IsLastBlock(&tg)) {
-          break;
-        }
-        if (variant_idx_start >= next_print_variant_idx) {
-          if (pct > 10) {
-            putc_unlocked('\b', stdout);
-          }
-          pct = (variant_idx_start * 100LLU) / variant_ct;
-          printf("\b\b%u%%", pct++);
-          fflush(stdout);
-          next_print_variant_idx = (pct * S_CAST(uint64_t, variant_ct) + 99) / 100;
-        }
-      }
       ctx.cur_batch_size = cur_batch_size;
-      if (variant_idx == variant_ct) {
+      const uint32_t is_last = VarmajLoaderDone(&ld);
+      if (is_last) {
         DeclareLastThreadBlock(&tg);
-        cur_batch_size = 0;
       }
       if (unlikely(SpawnThreads(&tg))) {
         goto CalcGrm_ret_THREAD_CREATE_FAIL;
       }
-      is_not_first_block = 1;
-      variant_idx_start = variant_idx;
+      // variants completed through this batch (approximately)
+      const uint32_t variant_idx_done = ld.state.variant_idx;
+      uint32_t next_batch_size = 0;
+      if (!is_last) {
+        reterr = VarmajLoaderAhead(kGrmVariantBlockSize, ctx.normed_dosage_vmaj_bufs[1 - parity], &ld, &next_batch_size);
+        if (unlikely(reterr)) {
+          goto CalcGrm_ret_1;
+        }
+      }
+      JoinThreads(&tg);
+      // CalcGrmPartThread() and CalcGrmThread() never error out
+      if (is_last) {
+        break;
+      }
+      if (variant_idx_done >= next_print_variant_idx) {
+        if (pct > 10) {
+          putc_unlocked('\b', stdout);
+        }
+        pct = (variant_idx_done * 100LLU) / variant_ct;
+        printf("\b\b%u%%", pct++);
+        fflush(stdout);
+        next_print_variant_idx = (pct * S_CAST(uint64_t, variant_ct) + 99) / 100;
+      }
+      reterr = VarmajLoaderFinish(ctx.normed_dosage_vmaj_bufs[1 - parity], &ld);
+      if (unlikely(reterr)) {
+        goto CalcGrm_ret_1;
+      }
+      cur_batch_size = next_batch_size;
       parity = 1 - parity;
     }
+    VarmajLoaderMergeMissing(&ld);
+    // CalcMissingMatrix() below reads with simple_pgrp.
+    VarmajLoaderCleanup(&ld);
     BLAS_SET_NUM_THREADS(1);
     if (pct > 10) {
       putc_unlocked('\b', stdout);
@@ -6692,6 +7299,7 @@ PglErr CalcGrm(const uintptr_t* orig_sample_include, const SampleIdInfo* siip, c
   CswriteCloseCond(&css, cswritep);
   fclose_cond(outfile);
   CleanupThreads(&tg);
+  VarmajLoaderCleanup(&ld);
   BLAS_SET_NUM_THREADS(1);
   BigstackDoubleReset(bigstack_mark, bigstack_end_mark);
   return reterr;
@@ -6719,7 +7327,6 @@ typedef struct CalcPcaCtxStruct {
 
   double* g1;
   double* qq;
-  double** y_transpose_bufs;
   double** g2_bb_part_bufs;
 } CalcPcaCtx;
 
@@ -6734,7 +7341,6 @@ THREAD_FUNC_DECL CalcPcaXtxaThread(void* raw_arg) {
   const uint32_t vidx_offset = tidx * kPcaVariantBlockSize;
   const double* g1 = ctx->g1;
   double* qq_iter = ctx->qq;
-  double* y_transpose_buf = ctx->y_transpose_bufs[tidx];
   double* g2_part_buf = ctx->g2_bb_part_bufs[tidx];
   uint32_t parity = 0;
   do {
@@ -6747,8 +7353,8 @@ THREAD_FUNC_DECL CalcPcaXtxaThread(void* raw_arg) {
       const double* yy_buf = &(ctx->yy_bufs[parity][S_CAST(uintptr_t, vidx_offset) * sample_ct]);
       double* cur_qq = &(qq_iter[vidx_offset * qq_col_ct]);
       RowMajorMatrixMultiplyStrided(yy_buf, g1, cur_thread_batch_size, sample_ct, pc_ct_x2, pc_ct_x2, sample_ct, qq_col_ct, cur_qq);
-      MatrixTransposeCopy(yy_buf, cur_thread_batch_size, sample_ct, y_transpose_buf);
-      RowMajorMatrixMultiplyStridedIncr(y_transpose_buf, cur_qq, sample_ct, cur_thread_batch_size, pc_ct_x2, qq_col_ct, cur_thread_batch_size, pc_ct_x2, g2_part_buf);
+      // g2_part += yy^T * cur_qq; dgemm reads yy_buf transposed in place.
+      ColMajorMatrixMultiplyTrans2StridedAddassign(cur_qq, yy_buf, pc_ct_x2, qq_col_ct, sample_ct, sample_ct, cur_thread_batch_size, pc_ct_x2, 1.0, g2_part_buf);
       qq_iter = &(qq_iter[cur_batch_size * qq_col_ct]);
     }
     parity = 1 - parity;
@@ -6795,7 +7401,6 @@ THREAD_FUNC_DECL CalcPcaXtbThread(void* raw_arg) {
   const uintptr_t qq_col_ct = (ctx->pc_ct + 1) * pc_ct_x2;
   const uint32_t vidx_offset = tidx * kPcaVariantBlockSize;
   const double* qq_iter = &(ctx->qq[vidx_offset * qq_col_ct]);
-  double* y_transpose_buf = ctx->y_transpose_bufs[tidx];
   double* bb_part_buf = ctx->g2_bb_part_bufs[tidx];
   uint32_t parity = 0;
   do {
@@ -6806,8 +7411,8 @@ THREAD_FUNC_DECL CalcPcaXtbThread(void* raw_arg) {
         cur_thread_batch_size = kPcaVariantBlockSize;
       }
       const double* yy_buf = &(ctx->yy_bufs[parity][S_CAST(uintptr_t, vidx_offset) * sample_ct]);
-      MatrixTransposeCopy(yy_buf, cur_thread_batch_size, sample_ct, y_transpose_buf);
-      RowMajorMatrixMultiplyIncr(y_transpose_buf, qq_iter, sample_ct, qq_col_ct, cur_thread_batch_size, bb_part_buf);
+      // bb_part += yy^T * qq_iter
+      ColMajorMatrixMultiplyTrans2StridedAddassign(qq_iter, yy_buf, qq_col_ct, qq_col_ct, sample_ct, sample_ct, cur_thread_batch_size, qq_col_ct, 1.0, bb_part_buf);
       qq_iter = &(qq_iter[cur_batch_size * qq_col_ct]);
     }
     parity = 1 - parity;
@@ -7423,6 +8028,14 @@ PglErr CalcNeighbour(const uintptr_t* sample_include, const SampleIdInfo* siip, 
       logerrprintfww("Error: --neighbour's neighbor count (%u) must be smaller than the number of samples remaining after filtering (%u).\n", nn_ct, sample_ct);
       goto CalcNeighbour_ret_INCONSISTENT_INPUT;
     }
+    // Squared distances must stay finite, or some queries cannot fill all of
+    // their neighbor slots.
+    for (uintptr_t ulii = 0; ulii != S_CAST(uintptr_t, sample_ct) * pc_ct; ++ulii) {
+      if (!(fabs(eigvecs_smaj[ulii]) <= 1e150)) {
+        logerrputs("Error: --neighbour: PC values are too large.\n");
+        goto CalcNeighbour_ret_INCONSISTENT_INPUT;
+      }
+    }
     const uint32_t calc_thread_ct = MINV(max_thread_ct, sample_ct);
     double* dist_selves;
     double* dist_nns;
@@ -7720,13 +8333,16 @@ PglErr NeighbourFromEigvecFile(const uintptr_t* sample_include, const SampleIdIn
 }
 
 #ifndef NOLAPACK
-PglErr CalcPca(const uintptr_t* sample_include, const SampleIdInfo* siip, const uintptr_t* variant_include, const ChrInfo* cip, const uint32_t* variant_bps, const char* const* variant_ids, const uintptr_t* allele_idx_offsets, const char* const* allele_storage, const AlleleCode* maj_alleles, const double* allele_freqs, const NeighbourInfo* neighbour_ip, uint32_t raw_sample_ct, uintptr_t pca_sample_ct, uint32_t raw_variant_ct, uint32_t variant_ct, uint32_t max_allele_ct, uint32_t max_allele_slen, uint32_t pc_ct, PcaFlags pca_flags, uint32_t max_thread_ct, PgenReader* simple_pgrp, sfmt_t* sfmtp, double* grm, char* outname, char* outname_end) {
+PglErr CalcPca(const uintptr_t* sample_include, const SampleIdInfo* siip, const uintptr_t* variant_include, const ChrInfo* cip, const uint32_t* variant_bps, const char* const* variant_ids, const uintptr_t* allele_idx_offsets, const char* const* allele_storage, const AlleleCode* maj_alleles, const double* allele_freqs, const NeighbourInfo* neighbour_ip, uint32_t raw_sample_ct, uintptr_t pca_sample_ct, uint32_t raw_variant_ct, uint32_t variant_ct, uint32_t max_allele_ct, uint32_t max_allele_slen, uint32_t pc_ct, PcaFlags pca_flags, uint32_t max_thread_ct, uintptr_t pgr_alloc_cacheline_ct, PgenFileInfo* pgfip, PgenReader* simple_pgrp, sfmt_t* sfmtp, double* grm, char* outname, char* outname_end) {
   unsigned char* bigstack_mark = g_bigstack_base;
   FILE* outfile = nullptr;
   char* cswritep = nullptr;
   CompressStreamState css;
   ThreadGroup tg;
   PreinitThreads(&tg);
+  VarmajLoader ld;
+  ld.decode_thread_ct = 0;
+  ld.pgfip = nullptr;
   PglErr reterr = kPglRetSuccess;
   PreinitCstream(&css);
   {
@@ -7806,8 +8422,13 @@ PglErr CalcPca(const uintptr_t* sample_include, const SampleIdInfo* siip, const 
     double* allele_1copy_buf = nullptr; // spurious g++ 4.8 warning
     double* eigvals;
     CalcPcaCtx ctx;
+    // rare-alt dosage buffers, for multiallelic records with dosages
+    const uint32_t md_allele_ct = (PgrGetGflags(simple_pgrp) & kfPgenGlobalDosagePresent)? MultiallelicDosageMaxAlleleCt(variant_include, allele_idx_offsets, PgrGetVrtypes(simple_pgrp), variant_ct) : 0;
+    uint32_t* md_u;
+    int32_t* md_d;
     if (unlikely(bigstack_alloc_u32(raw_sample_ctl, &pca_sample_include_cumulative_popcounts) ||
                  BigstackAllocPgv(pca_sample_ct, allele_idx_offsets != nullptr, PgrGetGflags(simple_pgrp), &pgv) ||
+                 BigstackAllocMultidosage(pca_sample_ct, md_allele_ct, 0, &pgv, &md_u, &md_d) ||
                  bigstack_alloc_d(max_allele_ct, &allele_1copy_buf) ||
                  bigstack_alloc_d(pc_ct, &eigvals) ||
                  SetThreadCt(calc_thread_ct, &tg))) {
@@ -7820,7 +8441,15 @@ PglErr CalcPca(const uintptr_t* sample_include, const SampleIdInfo* siip, const 
     ctx.pc_ct = pc_ct;
     const uintptr_t pca_row_ct = CountAlleles(variant_include, allele_idx_offsets, raw_variant_ct, variant_ct) - biallelic_variant_ct;
     const uint32_t is_haploid = cip->haploid_mask[0] & 1;
-    uint32_t cur_allele_ct = 2;
+    if (is_approx || wts_requested) {
+      // calc_thread_ct only decreases from here, so this bounds every batch
+      // size used below.  Parallel loading gets at most a quarter of the
+      // remaining workspace.
+      reterr = VarmajLoaderInit(pca_sample_include, pca_sample_include_cumulative_popcounts, variant_include, allele_idx_offsets, allele_freqs, 1, is_haploid, pca_sample_ct, raw_variant_ct, variant_ct, max_allele_ct, md_allele_ct, calc_thread_ct * kPcaVariantBlockSize, max_thread_ct, bigstack_left() / 4, pgr_alloc_cacheline_ct, pgfip, pssi, simple_pgrp, &pgv, allele_1copy_buf, nullptr, &ld);
+      if (unlikely(reterr)) {
+        goto CalcPca_ret_1;
+      }
+    }
     double* qq = nullptr;
     double* eigvecs_smaj;
     char* writebuf;
@@ -7876,7 +8505,6 @@ PglErr CalcPca(const uintptr_t* sample_include, const SampleIdInfo* siip, const 
       double* g1;
       if (unlikely(bigstack_alloc_d(qq_col_ct, &ss) ||
                    bigstack_alloc_d(pca_row_ct * qq_col_ct, &qq) ||
-                   bigstack_alloc_dp(calc_thread_ct, &ctx.y_transpose_bufs) ||
                    bigstack_alloc_dp(calc_thread_ct, &ctx.g2_bb_part_bufs) ||
                    bigstack_alloc_uc(svd_rect_wkspace_size, &svd_rect_wkspace) ||
                    bigstack_alloc_d(gg_size, &g1))) {
@@ -7886,7 +8514,7 @@ PglErr CalcPca(const uintptr_t* sample_include, const SampleIdInfo* siip, const 
       const uintptr_t b_size = pca_sample_ct * qq_col_ct;
       const uintptr_t g2_bb_part_alloc = RoundUpPow2(b_size * sizeof(double), kCacheline);
       // bugfix (16 Jan 2020)
-      const uintptr_t per_thread_alloc = 3 * yy_alloc_incr + g2_bb_part_alloc;
+      const uintptr_t per_thread_alloc = 2 * yy_alloc_incr + g2_bb_part_alloc;
 
       const uintptr_t bigstack_avail = bigstack_left();
       if (per_thread_alloc * calc_thread_ct > bigstack_avail) {
@@ -7899,7 +8527,6 @@ PglErr CalcPca(const uintptr_t* sample_include, const SampleIdInfo* siip, const 
       ctx.yy_bufs[0] = S_CAST(double*, bigstack_alloc_raw(yy_main_alloc));
       ctx.yy_bufs[1] = S_CAST(double*, bigstack_alloc_raw(yy_main_alloc));
       for (uint32_t tidx = 0; tidx != calc_thread_ct; ++tidx) {
-        ctx.y_transpose_bufs[tidx] = S_CAST(double*, bigstack_alloc_raw(yy_alloc_incr));
         ctx.g2_bb_part_bufs[tidx] = S_CAST(double*, bigstack_alloc_raw(g2_bb_part_alloc));
       }
       FillGaussianDArr(gg_size / 2, max_thread_ct, sfmtp, g1);
@@ -7924,44 +8551,46 @@ PglErr CalcPca(const uintptr_t* sample_include, const SampleIdInfo* siip, const 
         ctx.qq = qq_iter;
 
         // Main workflow:
-        // 1. Set n=0, load batch 0
-        //
-        // 2. Spawn threads processing batch n
-        // 3. Increment n by 1
-        // 4. Load batch n unless eof
-        // 5. Join threads
-        // 6. Goto step 2 unless eof
-        //
-        // 7. Assemble next g1 by summing g2_parts
-        uint32_t cur_batch_size = calc_thread_ct * kPcaVariantBlockSize;
-        uint32_t variant_idx = 0;
-        uintptr_t variant_uidx = 0;
-        uintptr_t allele_idx_base = 0;
-        uint32_t incomplete_allele_idx = 0;
+        // 1. Load batch 0.
+        // 2. Spawn compute threads processing batch n.  Meanwhile, the main
+        //    thread reads batch n+1's raw records (or, in serial mode, loads
+        //    batch n+1).
+        // 3. Join compute threads; stop if batch n was the last one.
+        // 4. Decode batch n+1 with the decode threads (parallel mode); goto
+        //    step 2 with n incremented.
+        // 5. Assemble next g1 by summing g2_parts.
+        const uint32_t std_batch_size = calc_thread_ct * kPcaVariantBlockSize;
+        uint32_t cur_batch_size;
+        reterr = VarmajLoaderFirst(std_batch_size, ctx.yy_bufs[0], &ld, &cur_batch_size);
+        if (unlikely(reterr)) {
+          goto CalcPca_ret_1;
+        }
         uint32_t parity = 0;
-        uint32_t is_not_first_block = 0;
         while (1) {
-          if (!IsLastBlock(&tg)) {
-            reterr = LoadCenteredVarmajBlock(pca_sample_include, pssi, variant_include, allele_idx_offsets, allele_freqs, 1, is_haploid, pca_sample_ct, variant_ct, simple_pgrp, ctx.yy_bufs[parity], nullptr, &cur_batch_size, &variant_idx, &variant_uidx, &allele_idx_base, &cur_allele_ct, &incomplete_allele_idx, &pgv, allele_1copy_buf);
-            if (unlikely(reterr)) {
-              goto CalcPca_ret_1;
-            }
-          }
-          if (is_not_first_block) {
-            JoinThreads(&tg);
-            if (IsLastBlock(&tg)) {
-              break;
-            }
-          }
           ctx.cur_batch_size = cur_batch_size;
-          if (variant_idx == variant_ct) {
+          const uint32_t is_last = VarmajLoaderDone(&ld);
+          if (is_last) {
             DeclareLastThreadBlock(&tg);
-            cur_batch_size = 0;
           }
           if (unlikely(SpawnThreads(&tg))) {
             goto CalcPca_ret_THREAD_CREATE_FAIL;
           }
-          is_not_first_block = 1;
+          uint32_t next_batch_size = 0;
+          if (!is_last) {
+            reterr = VarmajLoaderAhead(std_batch_size, ctx.yy_bufs[1 - parity], &ld, &next_batch_size);
+            if (unlikely(reterr)) {
+              goto CalcPca_ret_1;
+            }
+          }
+          JoinThreads(&tg);
+          if (is_last) {
+            break;
+          }
+          reterr = VarmajLoaderFinish(ctx.yy_bufs[1 - parity], &ld);
+          if (unlikely(reterr)) {
+            goto CalcPca_ret_1;
+          }
+          cur_batch_size = next_batch_size;
           parity = 1 - parity;
         }
         if (iter_idx < pc_ct) {
@@ -8003,39 +8632,44 @@ PglErr CalcPca(const uintptr_t* sample_include, const SampleIdInfo* siip, const 
       }
       SetThreadFuncAndData(CalcPcaXtbThread, &ctx, &tg);
       ctx.qq = qq;
-      uint32_t cur_batch_size = calc_thread_ct * kPcaVariantBlockSize;
-      uint32_t variant_idx = 0;
-      uintptr_t variant_uidx = 0;
-      uintptr_t allele_idx_base = 0;
-      uint32_t incomplete_allele_idx = 0;
-      uint32_t parity = 0;
-      uint32_t is_not_first_block = 0;
-      while (1) {
-        if (!IsLastBlock(&tg)) {
-          reterr = LoadCenteredVarmajBlock(pca_sample_include, pssi, variant_include, allele_idx_offsets, allele_freqs, 1, is_haploid, pca_sample_ct, variant_ct, simple_pgrp, ctx.yy_bufs[parity], nullptr, &cur_batch_size, &variant_idx, &variant_uidx, &allele_idx_base, &cur_allele_ct, &incomplete_allele_idx, &pgv, allele_1copy_buf);
-          if (unlikely(reterr)) {
-            // This error *didn't* happen on an earlier pass, so assign blame
-            // to I/O.  (This may be additive with an error message printed by
-            // LoadCenteredVarmajBlock().)
-            goto CalcPca_ret_REWIND_FAIL;
-          }
+      {
+        // See the kjg_fpca_XTXA() loop above.  Load errors here didn't
+        // happen on an earlier pass, so blame is assigned to I/O.  (This may
+        // be additive with the error message printed by the loader.)
+        const uint32_t std_batch_size = calc_thread_ct * kPcaVariantBlockSize;
+        uint32_t cur_batch_size;
+        reterr = VarmajLoaderFirst(std_batch_size, ctx.yy_bufs[0], &ld, &cur_batch_size);
+        if (unlikely(reterr)) {
+          goto CalcPca_ret_REWIND_FAIL;
         }
-        if (is_not_first_block) {
+        uint32_t parity = 0;
+        while (1) {
+          ctx.cur_batch_size = cur_batch_size;
+          const uint32_t is_last = VarmajLoaderDone(&ld);
+          if (is_last) {
+            DeclareLastThreadBlock(&tg);
+          }
+          if (unlikely(SpawnThreads(&tg))) {
+            goto CalcPca_ret_THREAD_CREATE_FAIL;
+          }
+          uint32_t next_batch_size = 0;
+          if (!is_last) {
+            reterr = VarmajLoaderAhead(std_batch_size, ctx.yy_bufs[1 - parity], &ld, &next_batch_size);
+            if (unlikely(reterr)) {
+              goto CalcPca_ret_REWIND_FAIL;
+            }
+          }
           JoinThreads(&tg);
-          if (IsLastBlock(&tg)) {
+          if (is_last) {
             break;
           }
+          reterr = VarmajLoaderFinish(ctx.yy_bufs[1 - parity], &ld);
+          if (unlikely(reterr)) {
+            goto CalcPca_ret_REWIND_FAIL;
+          }
+          cur_batch_size = next_batch_size;
+          parity = 1 - parity;
         }
-        ctx.cur_batch_size = cur_batch_size;
-        if (variant_idx == variant_ct) {
-          DeclareLastThreadBlock(&tg);
-          cur_batch_size = 0;
-        }
-        if (unlikely(SpawnThreads(&tg))) {
-          goto CalcPca_ret_THREAD_CREATE_FAIL;
-        }
-        is_not_first_block = 1;
-        parity = 1 - parity;
       }
       double* bb = ctx.g2_bb_part_bufs[0];
       for (uint32_t tidx = 1; tidx != calc_thread_ct; ++tidx) {
@@ -8296,65 +8930,76 @@ PglErr CalcPca(const uintptr_t* sample_include, const SampleIdInfo* siip, const 
         goto CalcPca_ret_NOMEM;
       }
       SetThreadFuncAndData(CalcPcaVarWtsThread, &vwctx, &tg);
-      uint32_t prev_batch_size = 0;
-      uint32_t cur_batch_size = calc_thread_ct * kPcaVariantBlockSize;
-
-      uint32_t variant_idx_load = 0;
-      uintptr_t variant_uidx_load = 0;
-      uintptr_t allele_idx_base_load = 0;
-      uint32_t cur_allele_ct_load = 2;
-      uint32_t incomplete_allele_idx_load = 0;
-
       uint32_t variant_idx_write = 0;
       uintptr_t variant_uidx_write = 0;
       uintptr_t allele_idx_offset_write = 0;
-      // cur_allele_ct = 2;
+      uint32_t cur_allele_ct = 2;
       uint32_t incomplete_allele_idx_write = 0;
       uint32_t chr_fo_idx = UINT32_MAX;
       uint32_t chr_end = 0;
       uint32_t chr_buf_blen = 0;
 
+      // See the kjg_fpca_XTXA() loop above; in addition, each batch's
+      // results are written while the next batch is being processed.
+      const uint32_t std_batch_size = calc_thread_ct * kPcaVariantBlockSize;
+      uint32_t cur_batch_size;
+      reterr = VarmajLoaderFirst(std_batch_size, vwctx.yy_bufs[0], &ld, &cur_batch_size);
+      if (unlikely(reterr)) {
+        goto CalcPca_ret_1;
+      }
+      uint32_t prev_batch_size = 0;
       uint32_t parity = 0;
-      uint32_t is_not_first_block = 0;
       while (1) {
-        if (!IsLastBlock(&tg)) {
-          reterr = LoadCenteredVarmajBlock(pca_sample_include, pssi, variant_include, allele_idx_offsets, allele_freqs, 1, is_haploid, pca_sample_ct, variant_ct, simple_pgrp, vwctx.yy_bufs[parity], nullptr, &cur_batch_size, &variant_idx_load, &variant_uidx_load, &allele_idx_base_load, &cur_allele_ct_load, &incomplete_allele_idx_load, &pgv, allele_1copy_buf);
+        vwctx.cur_batch_size = cur_batch_size;
+        const uint32_t is_last = VarmajLoaderDone(&ld);
+        if (is_last) {
+          DeclareLastThreadBlock(&tg);
+        }
+        if (unlikely(SpawnThreads(&tg))) {
+          goto CalcPca_ret_THREAD_CREATE_FAIL;
+        }
+        uint32_t next_batch_size = 0;
+        if (!is_last) {
+          reterr = VarmajLoaderAhead(std_batch_size, vwctx.yy_bufs[1 - parity], &ld, &next_batch_size);
           if (unlikely(reterr)) {
             goto CalcPca_ret_1;
           }
         }
-        if (is_not_first_block) {
-          JoinThreads(&tg);
-        }
-        if (!IsLastBlock(&tg)) {
-          vwctx.cur_batch_size = cur_batch_size;
-          if (variant_idx_load == variant_ct) {
-            DeclareLastThreadBlock(&tg);
+        // the final batch is written after the loop
+        for (uint32_t write_final = 0; write_final != 2; ++write_final) {
+          const uint32_t write_batch_size = write_final? cur_batch_size : prev_batch_size;
+          if (write_final) {
+            if (!is_last) {
+              break;
+            }
+            JoinThreads(&tg);
           }
-          if (unlikely(SpawnThreads(&tg))) {
-            goto CalcPca_ret_THREAD_CREATE_FAIL;
+          if (!write_batch_size) {
+            continue;
           }
-        }
-        parity = 1 - parity;
-        if (is_not_first_block) {
-          // write *previous* block results
-          const double* var_wts_iter = &(var_wts[parity * var_wts_part_size]);
           // (todo: update projection here)
+          const double* var_wts_iter = &(var_wts[(write_final? parity : (1 - parity)) * var_wts_part_size]);
           if (allele_wts) {
-            reterr = FlushAlleleWts(variant_include, cip, variant_bps, variant_ids, allele_idx_offsets, allele_storage, nonref_flags, var_wts_iter, eigval_inv_sqrts, prev_batch_size, pc_ct, pca_flags, provref_col, all_nonref, &css, &cswritep, chr_buf, &variant_idx_write, &variant_uidx_write, &allele_idx_offset_write, &cur_allele_ct, &incomplete_allele_idx_write, &chr_fo_idx, &chr_end, &chr_buf_blen);
+            reterr = FlushAlleleWts(variant_include, cip, variant_bps, variant_ids, allele_idx_offsets, allele_storage, nonref_flags, var_wts_iter, eigval_inv_sqrts, write_batch_size, pc_ct, pca_flags, provref_col, all_nonref, &css, &cswritep, chr_buf, &variant_idx_write, &variant_uidx_write, &allele_idx_offset_write, &cur_allele_ct, &incomplete_allele_idx_write, &chr_fo_idx, &chr_end, &chr_buf_blen);
           } else {
-            reterr = FlushBiallelicVarWts(variant_include, cip, variant_bps, variant_ids, allele_idx_offsets, allele_storage, nonref_flags, maj_alleles, var_wts_iter, eigval_inv_sqrts, prev_batch_size, pc_ct, pca_flags, provref_col, all_nonref, &css, &cswritep, chr_buf, &variant_idx_write, &variant_uidx_write, &chr_fo_idx, &chr_end, &chr_buf_blen);
+            reterr = FlushBiallelicVarWts(variant_include, cip, variant_bps, variant_ids, allele_idx_offsets, allele_storage, nonref_flags, maj_alleles, var_wts_iter, eigval_inv_sqrts, write_batch_size, pc_ct, pca_flags, provref_col, all_nonref, &css, &cswritep, chr_buf, &variant_idx_write, &variant_uidx_write, &chr_fo_idx, &chr_end, &chr_buf_blen);
           }
           if (unlikely(reterr)) {
             // only write_fail possible in practice
             goto CalcPca_ret_1;
           }
-          if (variant_idx_write == variant_ct) {
-            break;
-          }
         }
-        is_not_first_block = 1;
+        if (is_last) {
+          break;
+        }
+        JoinThreads(&tg);
+        reterr = VarmajLoaderFinish(vwctx.yy_bufs[1 - parity], &ld);
+        if (unlikely(reterr)) {
+          goto CalcPca_ret_1;
+        }
         prev_batch_size = cur_batch_size;
+        cur_batch_size = next_batch_size;
+        parity = 1 - parity;
       }
       if (unlikely(CswriteCloseNull(&css, cswritep))) {
         goto CalcPca_ret_WRITE_FAIL;
@@ -8453,6 +9098,7 @@ PglErr CalcPca(const uintptr_t* sample_include, const SampleIdInfo* siip, const 
   }
  CalcPca_ret_1:
   CleanupThreads(&tg);
+  VarmajLoaderCleanup(&ld);
   BLAS_SET_NUM_THREADS(1);
   CswriteCloseCond(&css, cswritep);
   fclose_cond(outfile);
@@ -9071,6 +9717,11 @@ PglErr ScoreReport(const uintptr_t* sample_include, const SampleIdInfo* siip, co
             goto ScoreReport_ret_NOMEM;
           }
           memcpy(variant_include_no_x, variant_include, raw_variant_ctl * sizeof(intptr_t));
+          variant_ct -= PopcountBitRange(variant_include, x_start, x_end);
+          if (!variant_ct) {
+            logerrputs("Error: No --score variants remaining after --xchr-model 0.\n");
+            goto ScoreReport_ret_INCONSISTENT_INPUT;
+          }
           ClearBitsNz(x_start, x_end, variant_include_no_x);
           variant_include = variant_include_no_x;
         }
@@ -9654,7 +10305,7 @@ PglErr ScoreReport(const uintptr_t* sample_include, const SampleIdInfo* siip, co
       BitvecAnd(sample_include, raw_sample_ctl, sex_female_tmp);
       sex_nonfemale = sex_female_tmp;
     }
-    ctx.sex_female_collapsed = sex_nonmale_collapsed;
+    ctx.sex_female_collapsed = sex_female_collapsed;
 
     if (!variant_id_htable) {
       reterr = AllocAndPopulateIdHtableMt(variant_include, variant_ids, variant_ct, 0, max_thread_ct, &variant_id_htable, nullptr, &variant_id_htable_size, nullptr);
@@ -10100,7 +10751,7 @@ PglErr ScoreReport(const uintptr_t* sample_include, const SampleIdInfo* siip, co
                 const uintptr_t bit_idx_base = RawToSubsettedPos(variant_include, variant_include_cumulative_popcounts, variant_uidx) * qsr_ct;
                 for (uintptr_t qsr_idx = 0; qsr_idx != qsr_ct; ++qsr_idx) {
                   if (IsSet(qsr_include, qsr_idx + bit_idx_base)) {
-                    VerticalCounterUpdate(missing_bitvec_iter, acc1_vec_ct, &(variant_ct_rems[2 * qsr_idx]), &(missing_haploid_accx[acc4_vec_ct * 11 * qsr_idx]));
+                    VerticalCounterUpdate(missing_bitvec_iter, acc1_vec_ct, &(variant_hap_ct_rems[2 * qsr_idx]), &(missing_haploid_accx[acc4_vec_ct * 11 * qsr_idx]));
                   }
                 }
               }
@@ -10258,7 +10909,7 @@ PglErr ScoreReport(const uintptr_t* sample_include, const SampleIdInfo* siip, co
             if (difflist_common_geno != 3) {
               common_dosage = prefer_fma(kDosageMax * geno_slope, difflist_common_geno, geno_intercept);
             } else if (!no_meanimpute) {
-              common_dosage = kDosageMax * 2LL * cur_allele_freqs[block_vidx] * geno_slope;
+              common_dosage = prefer_fma(kDosageMax * 2LL * cur_allele_freqs[block_vidx], geno_slope, geno_intercept);
             }
             if (!se_mode) {
               for (uint32_t uii = 0; uii != qsr_ct_nz; ++uii) {
@@ -10484,10 +11135,12 @@ PglErr ScoreReport(const uintptr_t* sample_include, const SampleIdInfo* siip, co
       JoinThreads(&tg);
       // Sparse-optimization postprocessing.
       if (common_geno_sum_incrs) {
+        // ddosage_sums is qsr-major.
         uint64_t* ddosage_sums_iter = ctx.ddosage_sums;
-        for (uint32_t sample_idx = 0; sample_idx != sample_ct; ++sample_idx) {
-          for (uint32_t qsr_idx = 0; qsr_idx != qsr_ct_nz; ++qsr_idx) {
-            *ddosage_sums_iter += common_geno_sum_incrs[qsr_idx] * S_CAST(uint64_t, kDosageMax);
+        for (uint32_t qsr_idx = 0; qsr_idx != qsr_ct_nz; ++qsr_idx) {
+          const uint64_t cur_incr = common_geno_sum_incrs[qsr_idx] * S_CAST(uint64_t, kDosageMax);
+          for (uint32_t sample_idx = 0; sample_idx != sample_ct; ++sample_idx) {
+            *ddosage_sums_iter += cur_incr;
             ++ddosage_sums_iter;
           }
         }
@@ -12442,10 +13095,10 @@ PglErr PhenoSvd(const PhenoSvdInfo* psip, const uintptr_t* sample_include, const
       for (uint32_t sample_idx = 0; sample_idx != new_sample_ct; ++sample_idx) {
         const uintptr_t sample_uidx = BitIter1(sample_intersect, &sample_uidx_base, &cur_bits);
         write_iter = AppendXid(sample_ids, sids, col_fid, col_sid, max_sample_id_blen, max_sid_blen, sample_uidx, write_iter);
-        const double* svd_sample_result_row = &(svd_sample_result[sample_idx * svd_dim]);
+        // dgesvd returns U column-major with leading dimension new_sample_ct
         for (uint32_t new_pheno_idx = 0; new_pheno_idx != new_pheno_ct; ++new_pheno_idx) {
           *write_iter++ = '\t';
-          write_iter = dtoa_g(svd_sample_result_row[new_pheno_idx], write_iter);
+          write_iter = dtoa_g(svd_sample_result[sample_idx + S_CAST(uintptr_t, new_pheno_idx) * new_sample_ct], write_iter);
         }
         AppendBinaryEoln(&write_iter);
         if (unlikely(fwrite_ck(textbuf_flush, outfile, &write_iter))) {
@@ -12495,7 +13148,7 @@ PglErr PhenoSvd(const PhenoSvdInfo* psip, const uintptr_t* sample_include, const
       for (uint32_t orig_pheno_idx = 0; orig_pheno_idx != orig_pheno_ct; ++orig_pheno_idx) {
         write_iter = dtoa_g(*matrix_col_iter, write_iter);
         *write_iter++ = '\t';
-        matrix_col_iter = &(matrix_col_iter[svd_dim]);
+        matrix_col_iter = &(matrix_col_iter[new_sample_ct]);
       }
       --write_iter;
       AppendBinaryEoln(&write_iter);
@@ -12512,6 +13165,7 @@ PglErr PhenoSvd(const PhenoSvdInfo* psip, const uintptr_t* sample_include, const
 
     // ensure cleanup works if new phenotype initialization fails in the middle
     for (uint32_t pheno_idx = new_pheno_ct; pheno_idx != orig_pheno_ct; ++pheno_idx) {
+      vecaligned_free_cond(pheno_cols[pheno_idx].nonmiss);
       pheno_cols[pheno_idx].nonmiss = nullptr;
     }
 
@@ -12523,6 +13177,7 @@ PglErr PhenoSvd(const PhenoSvdInfo* psip, const uintptr_t* sample_include, const
       if (unlikely(pgl_malloc(new_pheno_names_size, &new_pheno_names))) {
         goto PhenoSvd_ret_NOMEM;
       }
+      free(orig_pheno_names);
       *pheno_names_ptr = new_pheno_names;
     }
     for (uint32_t pheno_idx = 0; pheno_idx != new_pheno_ct; ) {
@@ -12547,12 +13202,12 @@ PglErr PhenoSvd(const PhenoSvdInfo* psip, const uintptr_t* sample_include, const
       double* qt = R_CAST(double*, new_pheno_data_iter);
       pheno_cols[pheno_idx].data.qt = qt;
 
-      const double* svd_sample_result_col = &(svd_sample_result[pheno_idx]);
+      const double* svd_sample_result_col = &(svd_sample_result[S_CAST(uintptr_t, pheno_idx) * new_sample_ct]);
       uintptr_t sample_uidx_base = 0;
       uintptr_t cur_bits = sample_intersect[0];
       for (uint32_t sample_idx = 0; sample_idx != new_sample_ct; ++sample_idx) {
         const uintptr_t sample_uidx = BitIter1(sample_intersect, &sample_uidx_base, &cur_bits);
-        qt[sample_uidx] = svd_sample_result_col[sample_idx * svd_dim];
+        qt[sample_uidx] = svd_sample_result_col[sample_idx];
       }
     }
     *pheno_ct_ptr = new_pheno_ct;

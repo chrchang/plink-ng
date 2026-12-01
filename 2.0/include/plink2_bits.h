@@ -137,7 +137,7 @@ HEADER_INLINE uint32_t AllBitsAreOne(const uintptr_t* bitarr, uintptr_t bit_ct) 
     }
   }
   const uint32_t trailing_bit_ct = bit_ct % kBitsPerWord;
-  return (!trailing_bit_ct) || ((~(bitarr[fullword_ct])) << (kBitsPerWord - trailing_bit_ct));
+  return (!trailing_bit_ct) || (!((~(bitarr[fullword_ct])) << (kBitsPerWord - trailing_bit_ct)));
 }
 
 uint32_t AllBytesAreX(const unsigned char* bytes, unsigned char match, uintptr_t byte_ct);
@@ -533,11 +533,121 @@ HEADER_INLINE void CopyBitarrSubsetToUnaligned(const uintptr_t* __restrict raw_b
 void CopyBitarrSubsetToUnaligned(const uintptr_t* __restrict raw_bitarr, const uintptr_t* __restrict subset_mask, uint32_t output_bit_idx_end, void* __restrict output_bitarr);
 #endif
 
+// PdepWord(src, mask) deposits the low PopcountWord(mask) bits of src, in
+// order, at mask's set-bit positions (higher src bits are ignored), like
+// BMI2's _pdep_u64().
+#ifdef USE_AVX2
+HEADER_INLINE uintptr_t PdepWord(uintptr_t src, uintptr_t mask) {
+  return _pdep_u64(src, mask);
+}
+#else
+// kPdepNybbleTable[16 * mask + src] = 4-bit pdep(src, mask)
+extern const unsigned char kPdepNybbleTable[256];
+
+HEADER_INLINE uintptr_t PdepWord(uintptr_t src, uintptr_t mask) {
+  const uint32_t mask_ct = PopcountWord(mask);
+  if (mask_ct <= kBitsPerWord / 8) {
+    uintptr_t result = 0;
+    while (mask) {
+      result |= (src & 1) << ctzw(mask);
+      src >>= 1;
+      mask &= mask - 1;
+    }
+    return result;
+  }
+  if (mask_ct >= kBitsPerWord - (kBitsPerWord / 8)) {
+    // Insert a 0 at each unset position, in increasing order; the ignored
+    // high bits of src are shifted out of the word by the time we're done.
+    uintptr_t gaps = ~mask;
+    while (gaps) {
+      const uintptr_t low_mask = (k1LU << ctzw(gaps)) - 1;
+      src = ((src & (~low_mask)) << 1) | (src & low_mask);
+      gaps &= gaps - 1;
+    }
+    return src;
+  }
+  // Nybble-table lookups.  Each byte's starting src offset is an exclusive
+  // prefix sum of the mask's byte popcounts, so the lookups don't form a
+  // serial dependency chain.
+  uintptr_t nybble_cts = mask - ((mask >> 1) & kMask5555);
+  nybble_cts = (nybble_cts & kMask3333) + ((nybble_cts >> 2) & kMask3333);
+  const uintptr_t byte_cts = (nybble_cts + (nybble_cts >> 4)) & kMask0F0F;
+  const uintptr_t byte_offsets = (byte_cts * kMask0101) << 8;
+  uintptr_t result = 0;
+  for (uint32_t byte_idx = 0; byte_idx != kBytesPerWord; ++byte_idx) {
+    const uint32_t shift = 8 * byte_idx;
+    const uintptr_t cur_src = src >> ((byte_offsets >> shift) & 255);
+    const uint32_t lo_mask = (mask >> shift) & 15;
+    const uint32_t hi_mask = (mask >> (shift + 4)) & 15;
+    const uint32_t lo_ct = (nybble_cts >> shift) & 15;
+    const uintptr_t cur_byte = kPdepNybbleTable[16 * lo_mask + (cur_src & 15)] | (S_CAST(uint32_t, kPdepNybbleTable[16 * hi_mask + ((cur_src >> lo_ct) & 15)]) << 4);
+    result |= cur_byte << shift;
+  }
+  return result;
+}
+#endif
+
+// PextWord(src, mask) gathers src's bits at mask's set-bit positions into the
+// low PopcountWord(mask) bits of the result (the rest are zero), like BMI2's
+// _pext_u64().
+#ifdef USE_AVX2
+HEADER_INLINE uintptr_t PextWord(uintptr_t src, uintptr_t mask) {
+  return _pext_u64(src, mask);
+}
+#else
+// kPextNybbleTable[16 * mask + src] = 4-bit pext(src, mask)
+extern const unsigned char kPextNybbleTable[256];
+
+HEADER_INLINE uintptr_t PextWord(uintptr_t src, uintptr_t mask) {
+  const uint32_t mask_ct = PopcountWord(mask);
+  if (mask_ct <= kBitsPerWord / 8) {
+    uintptr_t result = 0;
+    for (uint32_t write_idx = 0; mask; ++write_idx) {
+      result |= ((src >> ctzw(mask)) & 1) << write_idx;
+      mask &= mask - 1;
+    }
+    return result;
+  }
+  if (mask_ct >= kBitsPerWord - (kBitsPerWord / 8)) {
+    if (mask_ct == kBitsPerWord) {
+      return src;
+    }
+    // Delete each unset position, in decreasing order.
+    uintptr_t gaps = ~mask;
+    do {
+      const uint32_t gap_pos = bsrw(gaps);
+      const uintptr_t low_mask = (k1LU << gap_pos) - 1;
+      // gap_pos + 1 can equal kBitsPerWord
+      src = ((src >> gap_pos) >> 1 << gap_pos) | (src & low_mask);
+      gaps &= low_mask;
+    } while (gaps);
+    return src & ((k1LU << mask_ct) - 1);
+  }
+  // Nybble-table lookups, with output offsets from exclusive prefix sums of
+  // the mask's byte popcounts.
+  uintptr_t nybble_cts = mask - ((mask >> 1) & kMask5555);
+  nybble_cts = (nybble_cts & kMask3333) + ((nybble_cts >> 2) & kMask3333);
+  const uintptr_t byte_cts = (nybble_cts + (nybble_cts >> 4)) & kMask0F0F;
+  const uintptr_t byte_offsets = (byte_cts * kMask0101) << 8;
+  uintptr_t result = 0;
+  for (uint32_t byte_idx = 0; byte_idx != kBytesPerWord; ++byte_idx) {
+    const uint32_t shift = 8 * byte_idx;
+    const uint32_t lo_mask = (mask >> shift) & 15;
+    const uint32_t hi_mask = (mask >> (shift + 4)) & 15;
+    const uint32_t lo_ct = (nybble_cts >> shift) & 15;
+    const uintptr_t cur_bits = kPextNybbleTable[16 * lo_mask + ((src >> shift) & 15)] | (S_CAST(uint32_t, kPextNybbleTable[16 * hi_mask + ((src >> (shift + 4)) & 15)]) << lo_ct);
+    result |= cur_bits << ((byte_offsets >> shift) & 255);
+  }
+  return result;
+}
+#endif
+
 // Expands compact_bitarr bits [read_start_bit, read_start_bit + expand_size)
 // to target words [0, word_ct), using expand_mask.
 // * expand_mask[] must contain exactly expand_size set bits over word_ct
 //   words.
 // * expand_size + read_start_bit must be positive.
+// * read_start_bit must be less than 8.
 void ExpandBytearr(const void* __restrict compact_bitarr, const uintptr_t* __restrict expand_mask, uint32_t word_ct, uint32_t expand_size, uint32_t read_start_bit, uintptr_t* __restrict target);
 
 // equivalent to calling ExpandBytearr() followed by CopyBitarrSubset()

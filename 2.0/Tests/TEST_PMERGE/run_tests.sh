@@ -315,4 +315,20 @@ test "$(tr -d '\0' < qm_nmmatch.pvar | wc -c)" -eq "$(wc -c < qm_nmmatch.pvar)"
 grep -v '^##' qm_nmmatch.pvar > qm_nmmatch_body.pvar
 diff -q expected_qfi_nmmatch.pvarbody qm_nmmatch_body.pvar
 
+# 9. Filesets with disjoint sample sets (the general merge path's shortcuts
+#    for this case).  v2-v4 have one record per fileset, so they can take the
+#    gather path: v3's alleles are swapped in pmdisj_b (provisional REF there),
+#    and v4 is absent from pmdisj_a, so a1/a2 are missing.  v1 has two records
+#    in pmdisj_a, which must still be merged with each other as usual.
+for f in a b
+do
+    $1/plink2 $2 $3 --vcf pmdisj_$f.vcf --make-pgen --out tmp_pmdisj_$f
+done
+for m in nm-match nm-first first
+do
+    $1/plink2 $2 $3 --pfile tmp_pmdisj_a --pmerge tmp_pmdisj_b --merge-mode $m --out tmp_pmdisjm_$m
+    $1/plink2 $2 $3 --pfile tmp_pmdisjm_$m --export vcf --out tmp_pmdisjx_$m
+    diff -q pmdisj_expected_$m.vcfbody <(grep -v '^#' tmp_pmdisjx_$m.vcf)
+done
+
 echo "TEST_PMERGE passed."

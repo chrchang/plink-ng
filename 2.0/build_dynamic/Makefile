@@ -69,6 +69,12 @@ ifdef FORCE_32BIT
   CXXFLAGS += -std=c++17
 else
   ifdef NO_AVX2
+    # Omitting -mavx2 is not enough on its own: some toolchains (e.g. GCC on
+    # the ubuntu-26.04 GitHub runner image) target x86-64-v3 by default, which
+    # would still yield an AVX2 binary.  Reset to the x86-64 baseline first.
+    ifneq (,$(findstring x86_64,$(shell $(CC) -dumpmachine)))
+      BASEFLAGS += -march=x86-64
+    endif
     ifndef NO_SSE42
       BASEFLAGS += -msse4.2
       ifdef CPU_CHECK
@@ -157,6 +163,13 @@ ifeq ($(UNAME), Darwin)
   BLASLIBS = -framework Accelerate
   CFLAGS += -I/usr/local/include
   CXXFLAGS += -I/usr/local/include -stdlib=libc++ ${MAC_NEW_LAPACK}
+  # Search the SDK's library directory before /usr/local/lib, so -lz links
+  # Apple's system zlib (about twice as fast at inflate) rather than a stock
+  # zlib that may be installed in /usr/local/lib.
+  MACOS_SDK := $(shell xcrun --show-sdk-path 2>/dev/null)
+  ifneq ($(MACOS_SDK),)
+    LDFLAGS += -L$(MACOS_SDK)/usr/lib
+  endif
   LDFLAGS += -L/usr/local/lib
   LIBTOOL=libtool
   STATIC=-static
@@ -264,6 +277,7 @@ static_plink2lib_test: plink2lib.a ../pgen_compress.cc
 .PHONY: clean
 clean:
 	rm -f *.o
+	rm -f plink2.s
 	rm -f plink2
 	rm -f pgen_compress
 	rm -f pgenlib.a

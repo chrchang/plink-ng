@@ -91,6 +91,13 @@ variant records.  The header either contains enough information to enable
 random access to the variant records, or indicates that an external index file
 contains that information.
 
+There are no gaps: the first variant record starts immediately after the
+header (including any header extensions), and each variant record
+immediately follows the previous one.  The file ends immediately after the
+last variant record, or after the footer when one is present.  Likewise, an
+external index file ends immediately after its header (including any header
+extensions).
+
 A variant record's main data track can be ``LD-compressed'' (LD = linkage
 disequilibrium), referring to the most recent non-LD-compressed variant record
 and only storing genotype-category differences from it.  This is the only type
@@ -139,10 +146,10 @@ currently defined:
 \item \texttt{0x02} is the simplest PLINK 2 fixed-width format.  All variant
   records are of type \texttt{0}.  (Variant record types are discussed in
   section \ref{sec:vr}.)
-\item \texttt{0x03} is the fixed-width unphased-dosage format.  All variant
-  records are of type \texttt{0x40}.
-\item \texttt{0x04} is the fixed-width phased-dosage format.  All variant
-  records are of type \texttt{0xc0}.
+\item \texttt{0x03} is the fixed-width biallelic unphased-dosage format.  All
+  variant records are of type \texttt{0x40}.
+\item \texttt{0x04} is the fixed-width biallelic phased-dosage format.  All
+  variant records are of type \texttt{0xc0}.
 \item \texttt{0x10} is the standard PLINK 2 format, with variable-width variant
   records.
 \item \texttt{0x11} is \texttt{0x10} with ignorable extensions.  It adds a few bytes to the end of the header, possibly a few bytes to the end of the .pgen file, and can in principle introduce references to other files.
@@ -184,7 +191,32 @@ like a PGEN header (except with third byte \texttt{0x30} or \texttt{0x31}).
   \item \texttt{6}: 8 bits per record type, 3 bytes per record length.
   \item \texttt{7}: 8 bits per record type, 4 bytes per record length.
   \end{itemize}
-  Values 8-15 are reserved for future use.
+  Values 8-12 and 14 select ``fused'' encodings, designed for single-sample
+  (or very small) datasets.  Each variant has a single 1-, 2-, or 4-bit
+  header entry which determines both its record type and its record length;
+  there is no separate array of record lengths.  Let $W:=\lceil N/4\rceil $,
+  the byte size of an uncompressed main data track.  In every fused encoding,
+  entry value 0 means record type \texttt{5} with length 0, and entry value 1
+  means record type \texttt{0} with length $W$.  The other entry values are:
+  \begin{itemize}
+  \item \texttt{8}: 1 bit per entry; there are no other values.
+  \item \texttt{9}: 2 bits per entry.  2 and 3: record type \texttt{0x08},
+    with length $W+2$ and $W+3$ respectively.
+  \item \texttt{10}: 2 bits per entry.  2 and 3: record type \texttt{0x10},
+    with length $W+1$ and $W+2$ respectively.
+  \item \texttt{11}: 4 bits per entry.  $v\in [2, 7]$: record type
+    \texttt{0x08}, length $W+v$.  9: record type \texttt{0x10}, length $W+1$.
+    $v\in [10, 15]$: record type \texttt{0x18}, length $W+v-7$.  8 is
+    invalid.
+  \item \texttt{12}: 2 bits per entry, and $N$ must be 1.  2: record type
+    \texttt{0x45}, length 2.  3: record type \texttt{0x40}, length 3.
+  \item \texttt{14}: 4 bits per entry, and $N$ must be 1.  3: record type
+    \texttt{0x10}, length 2.  4: record type \texttt{0x45}, length 2.  5:
+    record type \texttt{0x40}, length 3.  12: record type \texttt{0xc5},
+    length 4.  13: record type \texttt{0xc0}, length 5.  15: record type
+    \texttt{0xe0}, length 7.  2, 6-11, and 14 are invalid.
+  \end{itemize}
+  Values 13 and 15 are reserved for future use.
 
   With storage modes \texttt{0x02..0x04}, these bits are always zeroed out,
   since it is unnecessary to store any additional variant-record type or length
@@ -225,7 +257,9 @@ blocks corresponding to $2^{16}$ variants each.  Each block contains a packed
 array of $2^{16}$ variant record types (except the last block may be shorter),
 followed by a packed array of variant record lengths, possibly followed by an
 array of allele counts, and then possibly followed by a provisional-REF-allele
-flag bitarray.  All of these arrays end at byte boundaries; when there are
+flag bitarray.  (With the fused encodings, the record-type array is replaced
+by the array of fused entries, and the record-length array is omitted.)  All
+of these arrays end at byte boundaries; when there are
 unused bits at the end of any of these arrays, they must be set to zero.  Both
 properties are also true for all packed arrays of 1/2/4-bit elements mentioned
 later in this specification, except when explicitly stated otherwise.
@@ -243,18 +277,21 @@ following is appended after the header body:
 \item A flag base-128 varint (see
   \url{https://protobuf.dev/programming-guides/encoding/#varints}) describing
   which header extensions are present.  As of this writing, the following
-  header extension is defined:
+  header extensions are defined:
   \begin{itemize}
     \item \texttt{0x2}: PGEN writer identifier (UTF-8 string, no terminator)
+    \item \texttt{0x4}: Padding.  Every byte must be zero.  This can be used
+      to align the first variant record, or to reserve space so that the
+      header can later be rewritten in place with fewer bytes.
   \end{itemize}
   The \texttt{0x1} flag can be safely used by developers for their own
-  purposes, as well as \texttt{(1 << 128)..(1 << 255)}.  Implementations can
-  assume flag bits past \texttt{(1 << 255)} are not permitted.
+  purposes, as well as \texttt{(1 << 128)..(1 << 255)}.  Flag bits past
+  \texttt{(1 << 255)} are not permitted.
 \item A flag base-128 varint describing which footer extensions are present.
   As of this writing, no footer extensions are defined.  The \texttt{0x1} flag
   can be safely used by developers for their own purposes, as well as
-  \texttt{(1 << 128)..(1 << 255)}.  Implementations can assume flag bits past
-  \texttt{(1 << 255)} are not permitted.
+  \texttt{(1 << 128)..(1 << 255)}.  Flag bits past \texttt{(1 << 255)} are
+  not permitted.
 \item If at least one footer extension is present, \texttt{uint64} byte offset
   of footer start.
 \item For each present header extension, a base-128 varint indicating its byte
@@ -351,6 +388,12 @@ explicit phased-dosages are present.
 Variant records are currently limited to 4294736160 (slightly under $2^{32}$)
 bytes.
 
+A variant record consists of exactly its main data track followed by the
+auxiliary data tracks its type calls for, with nothing between or after them:
+the record's length (as stored in the header, or implied by a fixed-width
+storage mode) must equal the total size of these tracks.  In particular,
+variant records cannot be padded.
+
 \subsubsection{Difflists}
 
 Before describing the main data track in more detail, it is useful to define
@@ -366,7 +409,9 @@ manner that is compact, and supports fast checking of whether a specific sample
 ID is in the list.
 
 All difflists start with a base-128 varint, indicating how many elements are in
-the list; call this value $L$.  If $L=0$, that's the end of the list.
+the list; call this value $L$.  $L$ cannot be larger than $\lfloor N/8\rfloor
+$ (so when $N<8$, every difflist is empty).  If $L=0$, that's the end of the
+list.
 
 Otherwise, the elements are divided into groups of 64 (the last group may be
 smaller); call the number of groups $G:=\lceil L/64\rceil $.  The remaining
@@ -374,9 +419,10 @@ components of the difflist are, in order:
 
 \begin{enumerate}
 \item Sample IDs \#0, \#64, \#128, \#192, \ldots (i.e. the first ID in each
-  group), stored as \texttt{uint8}s iff $N\leq 2^8$, \texttt{uint16}s iff
-  $2^8<N\leq 2^{16}$, \texttt{uint24}s iff $2^{16}<N\leq 2^{24}$, and
-  \texttt{uint32}s otherwise.
+  group), stored as \texttt{uint8}s iff $N<2^8$, \texttt{uint16}s iff
+  $2^8\leq N<2^{16}$, \texttt{uint24}s iff $2^{16}\leq N<2^{24}$, and
+  \texttt{uint32}s otherwise.  (I.e. the width is the number of bytes needed
+  to represent $N$ itself, so e.g. $N=256$ requires \texttt{uint16}s.)
 \item $G-1$ bytes, where byte $j$ in this component is 63 less than the byte
   size of group \#$j$ in the final component.  (63 is subtracted because the
   minimum possible raw value is 63, and the maximum possible value is larger
@@ -420,6 +466,32 @@ also stored in the difflist, and the sample IDs in the list are 5000, 10000,
   0x27 0x88 0x27 \ldots}, since 5000's varint encoding is \texttt{0x88 0x27}.
 \end{itemize}
 
+\subsubsection{64-bit deltalists}
+
+The multiallelic dosage tracks (\#5 and \#9, described later) list (sample ID,
+rare ALT allele) pairs, which can require more than 32 bits to index.  They use
+a ``64-bit deltalist'', which represents a possibly empty strictly increasing
+sequence of nonnegative integer indexes, all less than a given bound $E$.  Its
+layout parallels that of a difflist without genotype category values:
+
+\begin{enumerate}
+\item A base-128 varint indicating how many indexes are in the list; call this
+  value $L$.  $L$ must be less than $2^{31}$.  If $L=0$, that's the end of the
+  list.
+\item Otherwise, the indexes are divided into groups of 64 (the last group may
+  be smaller); let $G:=\lceil L/64\rceil $.  Next come indexes \#0, \#64,
+  \#128, \ldots (the first index in each group), each stored as an unsigned
+  little-endian integer whose width is the number of bytes needed to represent
+  $E$ itself (so e.g. $E=256$ requires 2-byte integers).
+\item $G-1$ \texttt{uint16}s, where entry $j$ is the byte size of group \#$j$
+  in the final component.  (Unlike the difflist case, this is a plain size;
+  nothing is subtracted.)  The byte size of the last group is not stored.
+\item The final component is a sequence of $L-G$ base-128 varints encoding
+  (\textless index \#$k$\textgreater $\>-$ \textless index
+  \#$(k-1)$\textgreater) for all positive $k<L$ which aren't multiples of 64.
+  Since the indexes are strictly increasing, these values are positive.
+\end{enumerate}
+
 \subsubsection{Main data track}
 
 The main data track distinguishes between homozygous-REF, heterozygous REF-ALT,
@@ -443,7 +515,8 @@ used on the resulting packed array.
   1 and 3; \texttt{9}: 2 and 3); followed by a bitarray describing which
   samples are in the higher-numbered category; followed by a difflist with all
   (sample ID, genotype category value) pairs for the two less common
-  categories.
+  categories.  If this difflist is nonempty, its length must be less than
+  $\lfloor N/16\rfloor $.
 \item \texttt{2}: LD-compressed.  A difflist with all (sample ID, genotype
   category value) pairs for samples in different categories than they were in
   in the previous non-LD-compressed variant.  The first variant of a variant
@@ -458,8 +531,7 @@ used on the resulting packed array.
   spots where the reference genome is ``wrong'' for the population of interest.
 \item \texttt{4}: Difflist with all (sample ID, genotype category value) pairs
   for samples outside category 0.
-\item \texttt{5}: Reserved for future use.  (When all samples appear to be in
-  category 1, that usually implies a systematic variant calling problem.)
+\item \texttt{5}: All genotypes are category 0; main datatrack is empty.
 \item \texttt{6}: Difflist with all (sample ID, genotype category value) pairs
   for samples outside category 2.
 \item \texttt{7}: Difflist with all (sample ID, genotype category value) pairs
@@ -471,8 +543,7 @@ sample's category: an entry for a sample in category 0 (resp. 2, 3) is not
 permitted in a type 4 (resp. 6, 7) record, an entry in a type 1 record must
 name one of the two less common categories, and an entry in an LD-compressed
 record must differ from the sample's category in the previous
-non-LD-compressed variant (before the final inversion, for type 3).  Readers
-may assume this without checking.
+non-LD-compressed variant (before the final inversion, for type 3).
 
 \subsubsection{Multiallelic hard-calls}
 
@@ -487,10 +558,10 @@ The low 4 bits of the first byte of auxiliary data track \#1 indicates how the
 category 1 patch set is formatted.
 
 \begin{itemize}
-\item \texttt{0}: Patch set starts with a bitarray with $J$ bits, where $J\>0$
+\item \texttt{0}: Patch set starts with a bitarray with $J$ bits, where $J>0$
   is the number of samples in genotype category 1, and bit $j\in [0, J)$ is set
   iff the ($j+1$)th smallest sample ID among those in genotype category 1 isn't
-  a REF-ALT1 genotype.  Let $K\>0$ be the number of set bits; then the bitarray
+  a REF-ALT1 genotype.  Let $K>0$ be the number of set bits; then the bitarray
   is followed by a packed array of $K$ fixed-width values, where the width
   depends on the total number of ALT alleles, and each value is 2 less than the
   ALT allele index in the corresponding genotype:
@@ -517,10 +588,10 @@ formatted.  The actual patch set appears after the end of the category 1 patch
 set.
 
 \begin{itemize}
-\item \texttt{0}: Patch set starts with a bitarray with $J$ bits, where $J\>0$
+\item \texttt{0}: Patch set starts with a bitarray with $J$ bits, where $J>0$
   is the number of samples in genotype category 2, and bit $j\in [0, J)$ is set
   iff the ($j+1$)th smallest sample ID among those in genotype category 2 isn't
-  a homozygous-ALT1 genotype.  Let $K\>0$ be the number of set bits.  Then, if
+  a homozygous-ALT1 genotype.  Let $K>0$ be the number of set bits.  Then, if
   there are exactly 2 ALT alleles, this is followed by a bitarray with $K$ bits
   where set bits correspond to homozygous-ALT2 genotypes, and clear bits
   correspond to heterozygous ALT1-ALT2.  Otherwise, the initial bitarray is
@@ -546,6 +617,11 @@ set.
   homozygous-ALT1.
 \end{itemize}
 
+The first byte of auxiliary data track \#1 cannot be \texttt{0xff}: when bit 3
+of the variant record type is set, at least one of the two patch sets must use
+format 0 or 1.  (If no hard-call involves an ALT allele after the first, bit 3
+must be clear instead.)
+
 \subsubsection{Phased heterozygous hard-calls}
 
 When bit 4 of the variant record type is set, phased heterozygous hard-calls
@@ -553,9 +629,11 @@ are present.
 
 In this case, the first \textit{bit} of auxiliary data track \#2 indicates
 whether an explicit ``phasepresent'' bitarray is stored.  Let $H$ be the number
-of heterozygous hard-calls; when this initial bit is set, the next $H$ bits
+of heterozygous hard-calls, which must be positive; when this initial bit is
+set, the next $H$ bits
 (including the high 7 bits of the first byte) are 1-bit values where 0 = no
-hardcall-phase for that heterozygous call, and 1 = the call is phased.  When
+hardcall-phase for that heterozygous call, and 1 = the call is phased; at
+least one of these $H$ bits must be set.  When
 the initial bit is clear, all heterozygous hard-calls are phased.
 
 This is followed by a ``phaseinfo'' bitarray, which begins at the usual byte
@@ -585,14 +663,17 @@ diploid ALT allele dosage of roughly 0.05, or a haploid dosage of roughly
 calls; it is assumed that ploidy is known from other context.)
 
 \textbf{Dosages are not allowed to be inconsistent with the corresponding
-hard-calls.}  More precisely, given a (possibly phased) dosage, the (possibly
-phased) hard-call must be either missing, or have Manhattan distance $\leq 0.5$
-from the dosage (typesetted definition of Manhattan dosage distance TBD).
+hard-calls.}  More precisely, for each sample with a dosage, the hard-call
+must be either missing, or satisfy $|16384c - v|\leq 8192$, where $c$ is its
+main data track genotype category (0, 1, or 2; i.e. its number of ALT alleles)
+and $v$ is the sample's stored total-ALT dosage value in track \#4 below.  (On
+a 0..2 scale, the hard-call must be within 0.5 of the dosage.)  Phase is not
+taken into account.  For variants with more than two alleles, the more general
+rule described under ``Multiallelic dosages'' below applies instead; it
+reduces to this one when there are only two alleles.
 
-Note that some multiallelic dosages don't have any hard-calls within Manhattan
-distance 0.5; and maximum-likelihood variant calling can also be expected to
-produce a few biallelic-variant hard-calls which violate this consistency
-criterion.  If an analyst is unwilling to part with these marginal hard-calls,
+Note that maximum-likelihood variant calling can be expected to produce a few
+hard-calls which violate this consistency criterion.  If an analyst is unwilling to part with these marginal hard-calls,
 they are expected to keep them in a separate PGEN from the corresponding
 dosages.
 
@@ -628,14 +709,54 @@ followed by 239188 more instances of \texttt{0x00 0x30}.
 
 \subsubsection{Multiallelic dosages}
 
-When dosage data is present and the variant has multiple ALT alleles, auxiliary
-data tracks \#5-6 indicate how the total-ALT-allele-dosages stored in track \#4
-are divided between the ALT alleles.
+Let $A$ be the variant's allele count, and call ALT alleles \#2, \#3, \ldots,
+\#$(A-1)$ (i.e. all ALT alleles other than the first) its ``rare ALT
+alleles''.  When dosage data is present (bits 5 and 6 of the variant record
+type are not both zero), the storage mode is variable-width, and $A>2$,
+auxiliary data tracks \#5-6 are always present; they indicate how the
+total-ALT-allele dosages stored in track \#4 are divided between the ALT
+alleles.  They never exist for biallelic variants.
 
-The planned format of these data tracks is described in
-\texttt{pgenlib} comments.  This will not be considered finalized
-until the \texttt{pgenlib} implementation is complete and has undergone some
-testing.
+Let $b:=\lceil \log_2 (A-2)\rceil $ (so $b=0$ when $A=3$, $b=1$ when $A=4$, and
+$b=2$ when $A\in \{5,6\}$).  Each (sample ID $s$, rare ALT allele \#$a$) pair is
+represented by the index $k = s\cdot 2^b + (a-2)$.
+
+\begin{itemize}
+\item Auxiliary data track \#5 is a 64-bit deltalist with bound $E=N\cdot 2^b$,
+  listing the indexes of the pairs whose rare ALT dosage is nonzero.  (When
+  there are none, track \#5 is a single zero byte.)  The low $b$ bits of each
+  index, $a-2$, must be less than $A-2$.  A pair may only reference a sample
+  with a (non-missing) dosage in track \#4, and no sample may appear in more
+  than 255 pairs.
+\item Auxiliary data track \#6 contains the corresponding rare ALT dosages, in
+  the same order, as \texttt{uint16}s in [1, $2^{15}$], with the same units as
+  track \#4.  (Zeros are omitted, since they are implied by the pair not being
+  listed.)
+\end{itemize}
+
+For each sample with a track \#4 dosage $v$, let $u_a$ be its rare ALT allele
+\#$a$ dosage (zero if not listed).  The sum of the $u_a$ values must not exceed
+$v$; the first ALT allele's dosage is then $u_1 = v - \sum_{a\geq 2} u_a$, and
+the REF allele's dosage is $u_0 = 2^{15} - v$.
+
+The dosage/hard-call consistency requirement generalizes to all alleles: for
+each sample with a dosage and a non-missing hard-call,
+\[
+\sum_{i=0}^{A-1} |16384 h_i - u_i| \leq 16384,
+\]
+where $h_i$ is the number of copies of allele $i$ in the hard-call.  (With two
+alleles, $|16384h_0-u_0| = |16384h_1-u_1| = |16384c-v|$, so this reduces to
+$|16384c - v|\leq 8192$.)
+
+For example, suppose $N=1000$ and $A=4$ (so $b=1$ and $E=2000$), sample \#5 has
+an ALT allele \#2 dosage of 0.25 (on a 0..2 scale), sample \#7 has an ALT
+allele \#3 dosage of 0.5, and no other sample has a nonzero rare ALT dosage.
+The two indexes are $5\cdot 2 + 0 = 10$ and $7\cdot 2 + 1 = 15$.  Track \#5
+then consists of \texttt{0x02} ($L=2$), \texttt{0x0a 0x00} (the first index,
+as a 2-byte integer since 2 bytes are needed to represent 2000), and
+\texttt{0x05} (the delta $15-10$); there are no group byte sizes since $G=1$.
+Track \#6 consists of \texttt{0x00 0x10 0x00 0x20}, the \texttt{uint16}
+encodings of $(0.25/2)\cdot 2^{15}=4096$ and $(0.5/2)\cdot 2^{15}=8192$.
 
 \subsubsection{Phased dosages}
 
@@ -655,6 +776,13 @@ hard-call.  Therefore, when no explicit dosage-phase is stored for a biallelic
 variant in this scenario, the dosage is considered implicitly phased in this
 manner.  This can save a significant amount of disk space.
 
+Implicit dosage-phase is not defined for variants with more than two alleles,
+since the phased hard-call no longer determines how each ALT allele's dosage
+is split between the haplotypes.  Instead, when the variant has more than two
+alleles, every sample with both a dosage and a heterozygous hard-call (including
+an ALT$x$/ALT$y$ hard-call) whose phase is stored must also have an explicit
+dosage-phase value in track \#8, described below.
+
 Of course, not all dosage-phase information is of this convenient form.  To
 cover the other bases...
 
@@ -672,16 +800,42 @@ As for auxiliary data track \#7:
   represents a missing dosage.  Track \#7 doesn't exist.
 \item Otherwise, let $D$ be the number of entries in track \#4.  Auxiliary data
   track \#7 is a bitarray with $D$ bits, where a bit is set iff the
-  corresponding dosage has a dosage-phase value stored in track \#8.
+  corresponding dosage has a dosage-phase value stored in track \#8.  At least
+  one bit must be set; if no dosage has an explicit dosage-phase value
+  (including when $D=0$), bit 7 of the variant record type must be clear
+  instead.
 \end{itemize}
 
 \subsubsection{Phased multiallelic dosages}
 
-When phased dosage data is present and the variant has multiple ALT alleles,
-auxiliary data tracks \#9-10 store the additional information needed to resolve
-all per-haplotype allele dosages.  This part of the specification will not be
-filled in until the \texttt{pgenlib} implementation is complete and has
-undergone some testing.
+When bit 7 of the variant record type is set, the storage mode is
+variable-width, and $A>2$, auxiliary data tracks \#9-10 are always present after
+track \#8; they indicate how each rare ALT allele's dosage is divided between
+the two haplotypes.  They never exist for biallelic variants.
+
+\begin{itemize}
+\item Auxiliary data track \#9 is a 64-bit deltalist, with the same index
+  encoding and bound as track \#5, listing the (sample ID, rare ALT allele)
+  pairs with a nonzero dosage-phase value.  It must be a subset of the track
+  \#5 pairs, restricted to samples with an explicit, non-missing track \#8
+  value.  (When there are none, track \#9 is a single zero byte.)
+\item Auxiliary data track \#10 contains the corresponding dosage-phase values,
+  in the same order, as nonzero \texttt{int16}s in the same units as track \#8:
+  $2^{14}$ multiplied by (\textless left-haplotype dosage\textgreater $\>-$
+  \textless right-haplotype dosage\textgreater ) of that rare ALT allele.
+  Pairs which appear in track \#5 but not track \#9 have dosage-phase value 0.
+\end{itemize}
+
+For each sample with an explicit track \#8 value $\delta$, let $v$ be its track
+\#4 value, and for each rare ALT allele \#$a$, let $u_a$ be its dosage (from
+track \#6) and $\delta_a$ be its dosage-phase value (from track \#10, zero if
+not listed).  Each haplotype's share of each rare ALT allele must be
+nonnegative, i.e. $|\delta_a|\leq u_a$, and so must each haplotype's share of
+the first ALT allele:
+\[
+\sum_{a\geq 2} (u_a + \delta_a) \leq v + \delta \quad\textrm{and}\quad
+\sum_{a\geq 2} (u_a - \delta_a) \leq v - \delta .
+\]
 
 \subsection{Footer}
 

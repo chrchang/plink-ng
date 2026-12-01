@@ -908,7 +908,7 @@ int32_t disp_help(uint32_t param_ct, char** argv) {
 "    neighbors, associated Z-scores, and the identities of those neighbors.\n"
 "    Useful for outlier detection.\n\n"
 	       );
-    help_print("assoc\tmodel\tfisher\tperm\tmperm\tperm-count\tcounts\tp2\tset-test\tmodel-dom\tmodel-gen\tmodel-rec\tmodel-trend\tgenedrop\tqt-means\ttrend", &help_ctrl, 1,
+    help_print("assoc\tmodel\tfisher\tperm\tmperm\tperm-count\tcounts\tp2\tset-test\tmodel-dom\tmodel-gen\tmodel-rec\tmodel-trend\tqt-means\ttrend", &help_ctrl, 1,
 "  --assoc ['perm' | 'mperm='<value>] ['perm-count'] [{fisher | fisher-midp}]\n"
 "          ['counts'] ['set-test']\n"
 "  --assoc ['perm' | 'mperm='<value>] ['perm-count'] ['qt-means'] ['lin']\n"
@@ -925,10 +925,6 @@ int32_t disp_help(uint32_t param_ct, char** argv) {
 "    * 'perm' causes an adaptive permutation test to be performed.\n"
 "    * 'mperm='<value> causes a max(T) permutation test with the specified\n"
 "      number of replications to be performed.\n"
-	       /*
-"    * 'genedrop' causes offspring genotypes to be regenerated via gene-dropping\n"
-"      in the permutation test.\n"
-	       */
 "    * 'perm-count' causes the permutation test report to include counts instead\n"
 "      of frequencies.\n"
 "    * 'counts' causes --assoc to report allele counts instead of frequencies.\n"
@@ -1108,29 +1104,43 @@ int32_t disp_help(uint32_t param_ct, char** argv) {
 "      genotypes are treated as missing by this analysis.\n"
 "    * By default, the basic TDT p-value is based on a chi-square test unless\n"
 "      you request the exact binomial test with 'exact' or 'exact-midp'.\n"
-"    * 'perm'/'mperm=' requests a family-based adaptive or max(T) permutation\n"
-"      test.  By default, the permutation test statistic is the basic TDT\n"
-"      p-value; 'parentdt1'/'parentdt2' cause parenTDT or combined test\n"
-"      p-values, respectively, to be considered instead.\n"
+"    * 'mperm='<value> requests a family-based max(T) permutation test: each\n"
+"      replicate swaps all transmitted and untransmitted alleles in a random\n"
+"      subset of nuclear families (and, independently, swaps the phenotypes of\n"
+"      a random subset of discordant parent pairs), so LD is preserved.  By\n"
+"      default, the permutation test statistic is the basic TDT chi-square\n"
+"      statistic (or exact test p-value); 'parentdt1'/'parentdt2' cause\n"
+"      parenTDT or combined test chi-square statistics, respectively, to be\n"
+"      considered instead.  (chrX is excluded from the 'parentdt1'/'parentdt2'\n"
+"      permutation test, since swapping fathers' and mothers' phenotypes isn't\n"
+"      valid there.)  Adaptive permutation is not supported for this analysis;\n"
+"      use an exact test instead.\n"
 "    * 'set-test' tests the significance of variant sets.  This cannot be used\n"
 "      with exact tests for now.\n"
 "    The 'poo' modifier causes a parent-of-origin analysis to be performed\n"
 "    instead, with transmissions from heterozygous fathers and heterozygous\n"
 "    mothers considered separately.\n"
 "    * The parent-of-origin analysis does not currently support exact tests.\n"
-"    * By default, the permutation test statistic is the absolute\n"
+"    * Parent-of-origin permutation tests are under development.  By default,\n"
+"      the permutation test statistic will be the absolute\n"
 "      parent-of-origin test Z score; 'pat'/'mat' cause paternal or maternal TDT\n"
 "      chi-square statistics, respectively, to be considered instead.\n\n"
 	       );
-#ifndef STABLE_BUILD
     help_print("dfam", &help_ctrl, 1,
 "  --dfam ['no-unrelateds'] ['perm' | 'mperm='<value>] ['perm-count']\n"
 "         ['set-test']\n"
 "    Sib-TDT-based association test.  By default, clusters of unrelated\n"
 "    individuals are included in the test; the 'no-unrelateds' modifier removes\n"
-"    this component, leaving the original sib-TDT.\n\n"
+"    this component, leaving the original sib-TDT.\n"
+"    * 'perm' requests an adaptive permutation test, and 'mperm='<value>\n"
+"      requests a max(T) permutation test.  Each replicate swaps all affected\n"
+"      children's transmitted and untransmitted alleles in a random subset of\n"
+"      nuclear families, and shuffles the affected/unaffected labels within\n"
+"      each sibship and cluster of unrelateds.  A family whose parents are\n"
+"      informative at some variants but not others (e.g. due to sporadic\n"
+"      missing parental calls) is permuted differently at the two, so max(T)\n"
+"      results can be slightly conservative in that case.\n\n"
 	       );
-#endif
     help_print("qfam\tqfam-between\tqfam-parents\tqfam-total", &help_ctrl, 1,
 "  --qfam ['perm' | 'mperm='<value>] ['perm-count'] ['emp-se']\n"
 "  --qfam-parents ['perm' | 'mperm='<value>] ['perm-count'] ['emp-se']\n"
@@ -1434,6 +1444,9 @@ int32_t disp_help(uint32_t param_ct, char** argv) {
 "                                   one chromosome, include a '@' in the first\n"
 "                                   parameter where the chrom. number belongs,\n"
 "                                   e.g. 'genetic_map_chr@_combined_b37.txt'.\n"
+"                                   Autosomes without a map file are skipped\n"
+"                                   with a warning, but it's an error if none of\n"
+"                                   the files exist.\n"
 "  --zero-cms         : Zero out centimorgan positions.\n"
 	       );
     help_print("allow-no-samples\tallow-no-vars", &help_ctrl, 0,
@@ -1489,7 +1502,11 @@ int32_t disp_help(uint32_t param_ct, char** argv) {
 "                             file.\n"
 	       );
     help_print("within\tmwithin\tfamily", &help_ctrl, 0,
-"  --within <f> ['keep-NA'] : Specify initial cluster assignments.\n"
+"  --within <f> ['keep-NA'] : Specify initial cluster assignments.  (Permutation\n"
+"                             tests restricted to within-cluster label swaps\n"
+"                             should use clusters that separate males and\n"
+"                             females when chrX/chrY variants are included and\n"
+"                             the phenotype may be associated with sex.)\n"
 "  --mwithin <n>            : Load cluster assignments from column n+2.\n"
 "  --family                 : Create a cluster for each family ID.\n"
 	       );
@@ -1862,6 +1879,7 @@ int32_t disp_help(uint32_t param_ct, char** argv) {
 "                       1 (default) = males coded 0/1, females 0/1/2 (A1 dosage)\n"
 "                       2 = males coded 0/2\n"
 "                       3 = males coded 0/2, but females given double weighting\n"
+"                           (--indep[-pairwise] only)\n"
 	       );
     help_print("blocks\tblocks-max-kb\tblocks-min-maf\tblocks-strong-lowci\tblocks-strong-highci\tblocks-recomb-highci\tblocks-inform-frac\tld-window-kb", &help_ctrl, 0,
 "  --blocks-max-kb <kbs>      : Set --blocks maximum haploblock span (def. 200).\n"
@@ -1885,8 +1903,15 @@ int32_t disp_help(uint32_t param_ct, char** argv) {
 	       );
     help_print("read-dists\tload-dists\tibs-test\tgroupdist\tregress-distance\tcluster\tneighbour\tneighbor", &help_ctrl, 0,
 "  --read-dists <dist file> [id file] : Load a triangular binary distance matrix\n"
-"                                       (allele-count units assumed) instead of\n"
-"                                       recalculating from scratch.\n"
+"                                       (allele-count units assumed, as written\n"
+"                                       by \"--distance triangle bin\") instead\n"
+"                                       of recalculating from scratch.  With\n"
+"                                       missing calls, --cluster, --neighbour\n"
+"                                       and --mds-plot match recalculation when\n"
+"                                       the matrix was written with\n"
+"                                       'flat-missing', and --ibs-test,\n"
+"                                       --groupdist and --regress-distance\n"
+"                                       when it was written without it.\n"
 	       );
     help_print("ppc-gap\tmin\tmax\tgenome\tZ-genome", &help_ctrl, 0,
 "  --ppc-gap <val>    : Minimum number of base pairs, in thousands, between\n"
@@ -2061,8 +2086,9 @@ int32_t disp_help(uint32_t param_ct, char** argv) {
 	       );
     help_print("clump-index-first\tclump-replicate\tclump", &help_ctrl, 0,
 "  --clump-index-first       : Extract --clump index vars. from only first file.\n"
-"  --clump-replicate         : Exclude clumps which contain secondary results\n"
-"                              from only one file.\n"
+"  --clump-replicate         : Exclude clumps which don't contain\n"
+"                              p2-significant results (including the index\n"
+"                              variant's) from at least two files.\n"
 	       );
     help_print("clump-best\tclump", &help_ctrl, 0,
 "  --clump-best              : Report best proxy for each --clump index var.\n"
@@ -2163,7 +2189,9 @@ int32_t disp_help(uint32_t param_ct, char** argv) {
 "  --output-min-p <p> : Specify minimum p-value to write to reports.\n"
 	       );
     help_print("debug", &help_ctrl, 0,
-"  --debug            : Use slower, more crash-resistant logging method.\n"
+"  --debug            : Use slower, more crash-resistant logging method.  This\n"
+"                       also lets --memory go below its usual 64 MB minimum,\n"
+"                       for testing low-memory code paths.\n"
 	       );
 #ifndef STABLE_BUILD
     if (!param_ct) {

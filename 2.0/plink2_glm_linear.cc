@@ -43,7 +43,7 @@ namespace plink2 {
 // Note that the immediate return value only corresponds to out-of-memory.
 // Other errors are indicated by glm_err_ptr on a *false* return
 // value, due to how the caller is expected to handle them.
-BoolErr GlmAllocFillAndTestCovarsQt(const uintptr_t* sample_include, const uintptr_t* covar_include, const PhenoCol* covar_cols, const char* covar_names, uintptr_t sample_ct, uintptr_t covar_ct, uint32_t local_covar_ct, uint32_t covar_max_nonnull_cat_ct, uintptr_t extra_cat_ct, uintptr_t max_covar_name_blen, double max_corr, double vif_thresh, uintptr_t xtx_state, RegressionNmPrecomp** nm_precomp_ptr, double** covars_cmaj_d_ptr, const char*** cur_covar_names_ptr, GlmErr* glm_err_ptr) {
+BoolErr GlmAllocFillAndTestCovarsQt(const uintptr_t* sample_include, const uintptr_t* covar_include, const PhenoCol* covar_cols, const char* covar_names, uintptr_t sample_ct, uintptr_t covar_ct, uint32_t local_covar_ct, uint32_t covar_max_nonnull_cat_ct, uintptr_t extra_cat_ct, uintptr_t max_covar_name_blen, double max_corr, double vif_thresh, uint32_t center_ok, uintptr_t xtx_state, RegressionNmPrecomp** nm_precomp_ptr, double** covars_cmaj_d_ptr, double** covar_beta_mults_ptr, const char*** cur_covar_names_ptr, GlmErr* glm_err_ptr) {
   const uintptr_t new_covar_ct = covar_ct + extra_cat_ct;
   const uintptr_t new_nonlocal_covar_ct = new_covar_ct - local_covar_ct;
   if (unlikely(bigstack_alloc_kcp(new_covar_ct, cur_covar_names_ptr) ||
@@ -85,7 +85,7 @@ BoolErr GlmAllocFillAndTestCovarsQt(const uintptr_t* sample_include, const uintp
                bigstack_alloc_d(new_nonlocal_covar_ct * new_nonlocal_covar_ct, &inverse_corr_buf))) {
     return 1;
   }
-  PglErr reterr = GlmFillAndTestCovars(sample_include, covar_include, covar_cols, covar_names, sample_ct, covar_ct, local_covar_ct, covar_max_nonnull_cat_ct, extra_cat_ct, max_covar_name_blen, max_corr, vif_thresh, covar_dotprod, corr_buf, inverse_corr_buf, *covars_cmaj_d_ptr, *cur_covar_names_ptr, glm_err_ptr);
+  PglErr reterr = GlmFillAndTestCovars(sample_include, covar_include, covar_cols, covar_names, sample_ct, covar_ct, local_covar_ct, covar_max_nonnull_cat_ct, extra_cat_ct, max_covar_name_blen, max_corr, vif_thresh, center_ok, covar_dotprod, corr_buf, inverse_corr_buf, *covars_cmaj_d_ptr, covar_beta_mults_ptr, nullptr, *cur_covar_names_ptr, glm_err_ptr);
   if (unlikely(reterr)) {
     return (reterr == kPglRetNomem);
   }
@@ -99,7 +99,14 @@ BoolErr GlmAllocFillAndTestCovarsQt(const uintptr_t* sample_include, const uintp
   return 0;
 }
 
-void FillPhenoAndXtY(const uintptr_t* sample_include, const double* __restrict pheno_qt, const double* __restrict covars_cmaj_d, uintptr_t sample_ct, uintptr_t domdev_third_p1, uintptr_t covar_ct, double* xt_y_image, double* __restrict pheno_d) {
+// Copies the phenotype values of the included samples to pheno_d[], centered
+// around their mean, and fills xt_y_image[] if it's non-null.  Since every
+// --glm linear model has an intercept, centering changes only the intercept
+// (by exactly the subtracted mean, which is saved to *pheno_mean_ptr if
+// pheno_mean_ptr is non-null).  It's important for numerical stability: the
+// residual sum of squares is computed as y^T y - y^T X beta, which loses
+// ~log2(1 + mean^2 / variance) bits when y is uncentered.
+void FillPhenoAndXtY(const uintptr_t* sample_include, const double* __restrict pheno_qt, const double* __restrict covars_cmaj_d, uintptr_t sample_ct, uintptr_t domdev_third_p1, uintptr_t covar_ct, double* xt_y_image, double* __restrict pheno_d, double* pheno_mean_ptr) {
   double* pheno_d_iter = pheno_d;
   uintptr_t sample_uidx_base = 0;
   uintptr_t cur_bits = sample_include[0];
@@ -109,6 +116,16 @@ void FillPhenoAndXtY(const uintptr_t* sample_include, const double* __restrict p
     const double cur_pheno = pheno_qt[sample_uidx];
     *pheno_d_iter++ = cur_pheno;
     pheno_sum += cur_pheno;
+  }
+  const double pheno_mean = pheno_sum / u31tod(sample_ct);
+  pheno_sum = 0.0;
+  for (uintptr_t sample_idx = 0; sample_idx != sample_ct; ++sample_idx) {
+    const double centered_pheno = pheno_d[sample_idx] - pheno_mean;
+    pheno_d[sample_idx] = centered_pheno;
+    pheno_sum += centered_pheno;
+  }
+  if (pheno_mean_ptr) {
+    *pheno_mean_ptr = pheno_mean;
   }
   if (!xt_y_image) {
     return;
@@ -150,7 +167,7 @@ BoolErr FillResidualizedPhenoAndXtY(const uintptr_t* sample_include, const doubl
     return 1;
   }
   assert(S_CAST(uintptr_t, g_bigstack_base - bigstack_mark) == GetResidualizedPhenoAndXtYWorkspaceSize(sample_ct, covar_ct));
-  FillPhenoAndXtY(sample_include, pheno_qt, covars_cmaj_d, sample_ct, domdev_third_p1, covar_ct, xt_y_tmp, orig_pheno_d);
+  FillPhenoAndXtY(sample_include, pheno_qt, covars_cmaj_d, sample_ct, domdev_third_p1, covar_ct, xt_y_tmp, orig_pheno_d, nullptr);
   for (uint32_t uii = 0; uii != sample_ct; ++uii) {
     predictors_pmaj[uii] = 1.0;
   }
@@ -178,8 +195,8 @@ void ClearNmPrecompCovars(uintptr_t sample_ct, uintptr_t domdev_third_p1, Regres
   ZeroDArr(domdev_third_p1 * domdev_third_p1, nm_precomp->corr_image);
 }
 
-BoolErr GlmAllocFillAndTestPhenoCovarsQt(const uintptr_t* sample_include, const double* pheno_qt, const uintptr_t* covar_include, const PhenoCol* covar_cols, const char* covar_names, uintptr_t sample_ct, uint32_t is_qt_residualize, uintptr_t covar_ct, uint32_t local_covar_ct, uint32_t covar_max_nonnull_cat_ct, uintptr_t extra_cat_ct, uintptr_t max_covar_name_blen, double max_corr, double vif_thresh, uintptr_t xtx_state, double** pheno_d_ptr, RegressionNmPrecomp** nm_precomp_ptr, double** covars_cmaj_d_ptr, const char*** cur_covar_names_ptr, GlmErr* glm_err_ptr) {
-  if (unlikely(GlmAllocFillAndTestCovarsQt(sample_include, covar_include, covar_cols, covar_names, sample_ct, covar_ct, local_covar_ct, covar_max_nonnull_cat_ct, extra_cat_ct, max_covar_name_blen, max_corr, vif_thresh, xtx_state, nm_precomp_ptr, covars_cmaj_d_ptr, cur_covar_names_ptr, glm_err_ptr))) {
+BoolErr GlmAllocFillAndTestPhenoCovarsQt(const uintptr_t* sample_include, const double* pheno_qt, const uintptr_t* covar_include, const PhenoCol* covar_cols, const char* covar_names, uintptr_t sample_ct, uint32_t is_qt_residualize, uintptr_t covar_ct, uint32_t local_covar_ct, uint32_t covar_max_nonnull_cat_ct, uintptr_t extra_cat_ct, uintptr_t max_covar_name_blen, double max_corr, double vif_thresh, uint32_t center_ok, uintptr_t xtx_state, double** pheno_d_ptr, double* pheno_mean_ptr, RegressionNmPrecomp** nm_precomp_ptr, double** covars_cmaj_d_ptr, double** covar_beta_mults_ptr, const char*** cur_covar_names_ptr, GlmErr* glm_err_ptr) {
+  if (unlikely(GlmAllocFillAndTestCovarsQt(sample_include, covar_include, covar_cols, covar_names, sample_ct, covar_ct, local_covar_ct, covar_max_nonnull_cat_ct, extra_cat_ct, max_covar_name_blen, max_corr, vif_thresh, center_ok, xtx_state, nm_precomp_ptr, covars_cmaj_d_ptr, covar_beta_mults_ptr, cur_covar_names_ptr, glm_err_ptr))) {
     return 1;
   }
   if (*glm_err_ptr) {
@@ -198,9 +215,11 @@ BoolErr GlmAllocFillAndTestPhenoCovarsQt(const uintptr_t* sample_include, const 
     (*nm_precomp_ptr)->xt_y_image = xt_y_image;
   }
   if (!is_qt_residualize) {
-    FillPhenoAndXtY(sample_include, pheno_qt, *covars_cmaj_d_ptr, sample_ct, xtx_state, new_covar_ct, xt_y_image, *pheno_d_ptr);
+    FillPhenoAndXtY(sample_include, pheno_qt, *covars_cmaj_d_ptr, sample_ct, xtx_state, new_covar_ct, xt_y_image, *pheno_d_ptr, pheno_mean_ptr);
     return 0;
   }
+  // residualized phenotype has mean zero, and the intercept is not meaningful
+  *pheno_mean_ptr = 0.0;
   if (unlikely(FillResidualizedPhenoAndXtY(sample_include, pheno_qt, *covars_cmaj_d_ptr, sample_ct, xtx_state, new_covar_ct, (*nm_precomp_ptr)->xt_y_image, *pheno_d_ptr))) {
     return 1;
   }
@@ -312,6 +331,10 @@ THREAD_FUNC_DECL GlmLinearThread(void* raw_arg) {
     pgv.dosage_main = common->dosage_mains[tidx];
   }
   unsigned char* workspace_buf = common->workspace_bufs[tidx];
+  uint32_t* md_u;
+  int32_t* md_d;
+  uint32_t* md_hc_cts;
+  GlmInitThreadMultidosage(common, workspace_buf, &pgv, &md_u, &md_d, &md_hc_cts);
   const uintptr_t* variant_include = common->variant_include;
   const uintptr_t* allele_idx_offsets = common->allele_idx_offsets;
   const AlleleCode* omitted_alleles = common->omitted_alleles;
@@ -414,6 +437,7 @@ THREAD_FUNC_DECL GlmLinearThread(void* raw_arg) {
       const uint32_t* cur_sample_include_cumulative_popcounts;
       const double* cur_pheno;
       const RegressionNmPrecomp* nm_precomp;
+      const double* cur_pheno_means;
       const double* cur_covars_cmaj;
       const uintptr_t* cur_parameter_subset;
       const uintptr_t* cur_joint_test_params;
@@ -424,6 +448,7 @@ THREAD_FUNC_DECL GlmLinearThread(void* raw_arg) {
         cur_sample_include = common->sample_include_y;
         cur_sample_include_cumulative_popcounts = common->sample_include_y_cumulative_popcounts;
         cur_pheno = ctx->pheno_y_d;
+        cur_pheno_means = ctx->pheno_y_means;
         nm_precomp = common->nm_precomp_y;
         cur_covars_cmaj = ctx->covars_cmaj_y_d;
         cur_parameter_subset = common->parameter_subset_y;
@@ -435,6 +460,7 @@ THREAD_FUNC_DECL GlmLinearThread(void* raw_arg) {
         cur_sample_include = common->sample_include_x;
         cur_sample_include_cumulative_popcounts = common->sample_include_x_cumulative_popcounts;
         cur_pheno = ctx->pheno_x_d;
+        cur_pheno_means = ctx->pheno_x_means;
         nm_precomp = common->nm_precomp_x;
         cur_covars_cmaj = ctx->covars_cmaj_x_d;
         cur_parameter_subset = common->parameter_subset_x;
@@ -446,6 +472,7 @@ THREAD_FUNC_DECL GlmLinearThread(void* raw_arg) {
         cur_sample_include = common->sample_include;
         cur_sample_include_cumulative_popcounts = common->sample_include_cumulative_popcounts;
         cur_pheno = ctx->pheno_d;
+        cur_pheno_means = ctx->pheno_means;
         nm_precomp = common->nm_precomp;
         cur_covars_cmaj = ctx->covars_cmaj_d;
         cur_parameter_subset = common->parameter_subset;
@@ -817,6 +844,24 @@ THREAD_FUNC_DECL GlmLinearThread(void* raw_arg) {
           machr2_dosage_ssqs[1 - omitted_allele_idx] = dosage_ssq;
           machr2_dosage_sums[omitted_allele_idx] = kDosageMax * S_CAST(uint64_t, nm_sample_ct) - dosage_sum;
           machr2_dosage_ssqs[omitted_allele_idx] = kDosageMax * (kDosageMax * S_CAST(uint64_t, nm_sample_ct) - 2 * dosage_sum) + dosage_ssq;
+        } else if (pgv.dosage_ct) {
+          // multiallelic, with dosages: same column layout as the hardcall
+          // case below (see the geno_col computation further down)
+          multi_start = &(nm_predictors_pmaj_buf[(expected_predictor_ct - allele_ct_m2) * nm_sample_ct]);
+          double* allele_cols[kPglMaxAlleleCt];
+          for (uint32_t allele_idx = 0; allele_idx != allele_ct; ++allele_idx) {
+            if (allele_idx == omitted_allele_idx) {
+              allele_cols[allele_idx] = nullptr;
+            } else if (allele_idx > (!omitted_allele_idx)) {
+              allele_cols[allele_idx] = &(nm_predictors_pmaj_buf[(expected_predictor_ct - (allele_ct - allele_idx) + (allele_idx < omitted_allele_idx)) * nm_sample_ct]);
+            } else {
+              allele_cols[allele_idx] = genotype_vals;
+            }
+          }
+          if (unlikely(GlmFillMultiallelicDosageColsD(&pgv, sample_nm, nullptr, cur_sample_ct, nm_sample_ct, allele_ct, nm_sample_ct, allele_cols, machr2_dosage_sums, machr2_dosage_ssqs, const_alleles, nullptr, md_u, md_d))) {
+            new_err_info = (S_CAST(uint64_t, variant_uidx) << 32) | S_CAST(uint32_t, kPglRetMalformedInput);
+            goto GlmLinearThread_err;
+          }
         } else {
           // multiallelic.
           // If some but not all alleles have constant dosages, we remove just
@@ -826,8 +871,6 @@ THREAD_FUNC_DECL GlmLinearThread(void* raw_arg) {
           // the ones corresponding to the constant alleles have NA values.
           // Punt on sparse_optimization for now; may be worth revisiting after
           // multiallelic dosage implemented.
-          // dosage_ct == 0 temporarily guaranteed if we reach here.
-          assert(!pgv.dosage_ct);
           multi_start = &(nm_predictors_pmaj_buf[(expected_predictor_ct - allele_ct_m2) * nm_sample_ct]);
           ZeroU64Arr(allele_ct, machr2_dosage_sums);
           ZeroU64Arr(allele_ct, machr2_dosage_ssqs);
@@ -1050,11 +1093,13 @@ THREAD_FUNC_DECL GlmLinearThread(void* raw_arg) {
           }
         }
         const double mach_r2 = MultiallelicDiploidMachR2(machr2_dosage_sums, machr2_dosage_ssqs, nm_sample_ct, allele_ct);
+        const uint32_t cur_const_allele_ct = PopcountWords(const_alleles, allele_ctl);
         for (uint32_t allele_idx = 0; allele_idx != allele_ct; ++allele_idx) {
           if (allele_idx == omitted_allele_idx) {
             continue;
           }
           block_aux_iter->sample_obs_ct = nm_sample_ct;
+          block_aux_iter->const_allele_ct = cur_const_allele_ct;
           block_aux_iter->allele_obs_ct = allele_obs_ct;
           double a1_dosage = u63tod(machr2_dosage_sums[allele_idx]) * kRecipDosageMid;
           if (is_xchr_model_1) {
@@ -1259,7 +1304,7 @@ THREAD_FUNC_DECL GlmLinearThread(void* raw_arg) {
                   if (covar_idx < local_covar_ct) {
                     cur_covar_col = &(local_covars_iter[covar_idx * max_sample_ct]);
                   } else {
-                    cur_covar_col = &(cur_covars_cmaj[covar_idx * cur_sample_ct]);
+                    cur_covar_col = &(cur_covars_cmaj[(covar_idx - local_covar_ct) * cur_sample_ct]);
                   }
                   if ((!cur_parameter_subset) || IsSet(cur_parameter_subset, parameter_uidx)) {
                     uintptr_t sample_midx_base = 0;
@@ -1578,7 +1623,8 @@ THREAD_FUNC_DECL GlmLinearThread(void* raw_arg) {
                 // constant, this writes the beta/se values for the first
                 // nonconstant, non-omitted allele where the results for the
                 // first allele belong.  We correct that below.
-                *beta_se_iter2++ = fitted_coefs[pred_uidx];
+                // phenotype was mean-centered, see FillPhenoAndXtY()
+                *beta_se_iter2++ = (pred_uidx || (!cur_pheno_means))? fitted_coefs[pred_uidx] : (fitted_coefs[0] + cur_pheno_means[0]);
                 *beta_se_iter2++ = dbl_2d_buf[pred_uidx];
               }
               // move this up since dbl_2d_buf may be clobbered
@@ -1735,7 +1781,7 @@ PglErr GlmLinear(const char* cur_pheno_name, const char* const* test_names, cons
     const uint32_t covar_ct_x = common->covar_ct_x;
     const uint32_t covar_ct_y = common->covar_ct_y;
 
-    uint32_t max_sample_ct = MAXV(sample_ct, sample_ct_x);
+    uintptr_t max_sample_ct = MAXV(sample_ct, sample_ct_x);
     if (max_sample_ct < sample_ct_y) {
       max_sample_ct = sample_ct_y;
     }
@@ -1794,8 +1840,11 @@ PglErr GlmLinear(const char* cur_pheno_name, const char* const* test_names, cons
 
     const uint32_t max_extra_allele_ct = common->max_extra_allele_ct;
     uint32_t biallelic_predictor_ct = 2 + domdev_third + covar_ct * (1 + add_interactions * domdev_third_p1);
-    uint32_t biallelic_predictor_ct_x = 2 + covar_ct_x * (1 + add_interactions);
-    uint32_t biallelic_predictor_ct_y = 2 + covar_ct_y * (1 + add_interactions);
+    // Same formula as for the rest of the genome.  (domdev_third can currently
+    // only be set here when chrX/chrY are skipped or analyzed with the main
+    // sample set, so the extra terms are a safeguard.)
+    uint32_t biallelic_predictor_ct_x = 2 + domdev_third + covar_ct_x * (1 + add_interactions * domdev_third_p1);
+    uint32_t biallelic_predictor_ct_y = 2 + domdev_third + covar_ct_y * (1 + add_interactions * domdev_third_p1);
     const uintptr_t* parameter_subset = common->parameter_subset;
     const uintptr_t* parameter_subset_x = common->parameter_subset_x;
     const uintptr_t* parameter_subset_y = common->parameter_subset_y;
@@ -1892,6 +1941,7 @@ PglErr GlmLinear(const char* cur_pheno_name, const char* const* test_names, cons
       }
     }
     const uint32_t dosage_is_present = pgfip->gflags & kfPgenGlobalDosagePresent;
+    GlmReserveMultidosageWorkspace(max_sample_ct, common, &workspace_alloc);
     // +1 is for top-level common->workspace_bufs
     uintptr_t thread_xalloc_cacheline_ct = (workspace_alloc / kCacheline) + 1;
 
@@ -2068,6 +2118,7 @@ PglErr GlmLinear(const char* cur_pheno_name, const char* const* test_names, cons
     uint32_t cur_constraint_ct = 0;
 
     const char* const* cur_test_names = nullptr;
+    const double* cur_test_mults = nullptr;
     uint32_t prev_block_variant_ct = 0;
     uint32_t pct = 0;
     uint32_t next_print_variant_idx = (variant_ct + 99) / 100;
@@ -2090,7 +2141,7 @@ PglErr GlmLinear(const char* cur_pheno_name, const char* const* test_names, cons
         } else {
           double* prev_local_covar_row_d = nullptr;
           if (variant_idx) {
-            prev_local_covar_row_d = &(ctx->local_covars_vcmaj_d[1 - parity][S_CAST(uintptr_t, read_block_size - 1) * max_sample_ct * local_covar_ct]);
+            prev_local_covar_row_d = &(ctx->local_covars_vcmaj_d[1 - parity][(read_block_size - 1) * max_sample_ct * local_covar_ct]);
           }
           reterr = ReadRfmix2Block(common, variant_bps, local_sample_uidx_order, nullptr, prev_local_covar_row_d, uidx_start, uidx_end, cur_block_variant_ct, local_sample_ct, glm_info_ptr->local_cat_ct, glm_info_ptr->local_chrom_col, glm_info_ptr->local_bp_col, glm_info_ptr->local_first_covar_col, local_covar_txsp, &local_line_iter, &local_line_idx, &local_prev_chr_code, &local_chr_code, &local_bp, &local_skip_chr, nullptr, ctx->local_covars_vcmaj_d[parity], local_sample_idx_order);
           /*
@@ -2148,16 +2199,19 @@ PglErr GlmLinear(const char* cur_pheno_name, const char* const* test_names, cons
               cur_biallelic_predictor_ct = biallelic_predictor_ct_x;
               cur_constraint_ct = constraint_ct_x;
               cur_test_names = test_names_x;
+              cur_test_mults = common->test_beta_mults_x;
             } else if ((chr_idx == y_code) && sample_ct_y) {
               cur_biallelic_reported_test_ct = biallelic_reported_test_ct_y;
               cur_biallelic_predictor_ct = biallelic_predictor_ct_y;
               cur_constraint_ct = constraint_ct_y;
               cur_test_names = test_names_y;
+              cur_test_mults = common->test_beta_mults_y;
             } else {
               cur_biallelic_reported_test_ct = biallelic_reported_test_ct;
               cur_biallelic_predictor_ct = biallelic_predictor_ct;
               cur_constraint_ct = constraint_ct;
               cur_test_names = test_names;
+              cur_test_mults = common->test_beta_mults;
             }
             suppress_mach_r2 = (chr_idx == x_code) || (chr_idx == mt_code);
             if (cur_constraint_ct) {
@@ -2211,10 +2265,10 @@ PglErr GlmLinear(const char* cur_pheno_name, const char* const* test_names, cons
                     primary_ln_pval = -DBL_MAX;
                   } else {
                     const double primary_tstat = primary_beta / primary_se;
-                    primary_ln_pval = TstatToLnP(primary_tstat, auxp->sample_obs_ct - cur_biallelic_predictor_ct - extra_allele_ct);
+                    primary_ln_pval = TstatToLnP(primary_tstat, auxp->sample_obs_ct + auxp->const_allele_ct - cur_biallelic_predictor_ct - extra_allele_ct);
                   }
                 } else {
-                  primary_ln_pval = FstatToLnP(primary_se / u31tod(cur_constraint_ct), cur_constraint_ct, auxp->sample_obs_ct);
+                  primary_ln_pval = FstatToLnP(primary_se / u31tod(cur_constraint_ct), cur_constraint_ct, auxp->sample_obs_ct + auxp->const_allele_ct - cur_biallelic_predictor_ct - extra_allele_ct);
                 }
                 if (primary_ln_pval > ln_pfilter) {
                   if (orig_ln_pvals) {
@@ -2371,7 +2425,13 @@ PglErr GlmLinear(const char* cur_pheno_name, const char* const* test_names, cons
                   test_is_valid = (se != -9.0);
                   if (test_is_valid) {
                     tstat = beta / se;
-                    ln_pval = TstatToLnP(tstat, auxp->sample_obs_ct - cur_biallelic_predictor_ct - extra_allele_ct);
+                    ln_pval = TstatToLnP(tstat, auxp->sample_obs_ct + auxp->const_allele_ct - cur_biallelic_predictor_ct - extra_allele_ct);
+                  }
+                  if (cur_test_mults && test_is_valid && (test_idx < cur_biallelic_reported_test_ct)) {
+                    // translate back to original covariate units
+                    const double cur_mult = cur_test_mults[test_idx];
+                    beta *= cur_mult;
+                    se *= cur_mult;
                   }
                   if (beta_col) {
                     *cswritep++ = '\t';
@@ -2430,7 +2490,7 @@ PglErr GlmLinear(const char* cur_pheno_name, const char* const* test_names, cons
                   }
                   // could avoid recomputing
                   if (test_is_valid) {
-                    ln_pval = FstatToLnP(primary_se / u31tod(cur_constraint_ct), cur_constraint_ct, auxp->sample_obs_ct);
+                    ln_pval = FstatToLnP(primary_se / u31tod(cur_constraint_ct), cur_constraint_ct, auxp->sample_obs_ct + auxp->const_allele_ct - cur_biallelic_predictor_ct - extra_allele_ct);
                   }
                 }
                 if (p_col) {
@@ -2626,6 +2686,10 @@ THREAD_FUNC_DECL GlmLinearSubbatchThread(void* raw_arg) {
     pgv.dosage_main = common->dosage_mains[tidx];
   }
   unsigned char* workspace_buf = common->workspace_bufs[tidx];
+  uint32_t* md_u;
+  int32_t* md_d;
+  uint32_t* md_hc_cts;
+  GlmInitThreadMultidosage(common, workspace_buf, &pgv, &md_u, &md_d, &md_hc_cts);
   const uintptr_t* variant_include = common->variant_include;
   const uintptr_t* allele_idx_offsets = common->allele_idx_offsets;
   const AlleleCode* omitted_alleles = common->omitted_alleles;
@@ -2729,6 +2793,7 @@ THREAD_FUNC_DECL GlmLinearSubbatchThread(void* raw_arg) {
       const uint32_t* cur_sample_include_cumulative_popcounts;
       const double* cur_pheno_pmaj;
       const RegressionNmPrecomp* nm_precomp;
+      const double* cur_pheno_means;
       const double* cur_covars_cmaj;
       const uintptr_t* cur_parameter_subset;
       const uintptr_t* cur_joint_test_params;
@@ -2739,6 +2804,7 @@ THREAD_FUNC_DECL GlmLinearSubbatchThread(void* raw_arg) {
         cur_sample_include = common->sample_include_y;
         cur_sample_include_cumulative_popcounts = common->sample_include_y_cumulative_popcounts;
         cur_pheno_pmaj = ctx->pheno_y_d;
+        cur_pheno_means = ctx->pheno_y_means;
         nm_precomp = common->nm_precomp_y;
         cur_covars_cmaj = ctx->covars_cmaj_y_d;
         cur_parameter_subset = common->parameter_subset_y;
@@ -2750,6 +2816,7 @@ THREAD_FUNC_DECL GlmLinearSubbatchThread(void* raw_arg) {
         cur_sample_include = common->sample_include_x;
         cur_sample_include_cumulative_popcounts = common->sample_include_x_cumulative_popcounts;
         cur_pheno_pmaj = ctx->pheno_x_d;
+        cur_pheno_means = ctx->pheno_x_means;
         nm_precomp = common->nm_precomp_x;
         cur_covars_cmaj = ctx->covars_cmaj_x_d;
         cur_parameter_subset = common->parameter_subset_x;
@@ -2761,6 +2828,7 @@ THREAD_FUNC_DECL GlmLinearSubbatchThread(void* raw_arg) {
         cur_sample_include = common->sample_include;
         cur_sample_include_cumulative_popcounts = common->sample_include_cumulative_popcounts;
         cur_pheno_pmaj = ctx->pheno_d;
+        cur_pheno_means = ctx->pheno_means;
         nm_precomp = common->nm_precomp;
         cur_covars_cmaj = ctx->covars_cmaj_d;
         cur_parameter_subset = common->parameter_subset;
@@ -2951,7 +3019,7 @@ THREAD_FUNC_DECL GlmLinearSubbatchThread(void* raw_arg) {
           genocounts[difflist_common_geno] = cur_sample_ct - difflist_len;
           missing_ct = genocounts[3];
         } else {
-          if (difflist_common_geno <= 2) {
+          if (difflist_common_geno != UINT32_MAX) {
             PgrDifflistToGenovecUnsafe(raregeno, difflist_sample_ids, difflist_common_geno, cur_sample_ct, difflist_len, pgv.genovec);
             difflist_common_geno = UINT32_MAX;
           }
@@ -3098,6 +3166,24 @@ THREAD_FUNC_DECL GlmLinearSubbatchThread(void* raw_arg) {
           machr2_dosage_ssqs[1 - omitted_allele_idx] = dosage_ssq;
           machr2_dosage_sums[omitted_allele_idx] = kDosageMax * S_CAST(uint64_t, nm_sample_ct) - dosage_sum;
           machr2_dosage_ssqs[omitted_allele_idx] = kDosageMax * (kDosageMax * S_CAST(uint64_t, nm_sample_ct) - 2 * dosage_sum) + dosage_ssq;
+        } else if (pgv.dosage_ct) {
+          // multiallelic, with dosages: same column layout as the hardcall
+          // case below (see the geno_col computation further down)
+          multi_start = &(nm_predictors_pmaj_buf[(expected_predictor_ct - allele_ct_m2) * nm_sample_ct]);
+          double* allele_cols[kPglMaxAlleleCt];
+          for (uint32_t allele_idx = 0; allele_idx != allele_ct; ++allele_idx) {
+            if (allele_idx == omitted_allele_idx) {
+              allele_cols[allele_idx] = nullptr;
+            } else if (allele_idx > (!omitted_allele_idx)) {
+              allele_cols[allele_idx] = &(nm_predictors_pmaj_buf[(expected_predictor_ct - (allele_ct - allele_idx) + (allele_idx < omitted_allele_idx)) * nm_sample_ct]);
+            } else {
+              allele_cols[allele_idx] = genotype_vals;
+            }
+          }
+          if (unlikely(GlmFillMultiallelicDosageColsD(&pgv, sample_nm, nullptr, cur_sample_ct, nm_sample_ct, allele_ct, nm_sample_ct, allele_cols, machr2_dosage_sums, machr2_dosage_ssqs, const_alleles, nullptr, md_u, md_d))) {
+            new_err_info = (S_CAST(uint64_t, variant_uidx) << 32) | S_CAST(uint32_t, kPglRetMalformedInput);
+            goto GlmLinearSubbatchThread_err;
+          }
         } else {
           // multiallelic.
           // If some but not all alleles have constant dosages, we remove just
@@ -3107,8 +3193,6 @@ THREAD_FUNC_DECL GlmLinearSubbatchThread(void* raw_arg) {
           // the ones corresponding to the constant alleles have NA values.
           // Punt on sparse_optimization for now; may be worth revisiting after
           // multiallelic dosage implemented.
-          // dosage_ct == 0 temporarily guaranteed if we reach here.
-          assert(!pgv.dosage_ct);
           multi_start = &(nm_predictors_pmaj_buf[(expected_predictor_ct - allele_ct_m2) * nm_sample_ct]);
           ZeroU64Arr(allele_ct, machr2_dosage_sums);
           ZeroU64Arr(allele_ct, machr2_dosage_ssqs);
@@ -3331,11 +3415,13 @@ THREAD_FUNC_DECL GlmLinearSubbatchThread(void* raw_arg) {
           }
         }
         const double mach_r2 = MultiallelicDiploidMachR2(machr2_dosage_sums, machr2_dosage_ssqs, nm_sample_ct, allele_ct);
+        const uint32_t cur_const_allele_ct = PopcountWords(const_alleles, allele_ctl);
         for (uint32_t allele_idx = 0; allele_idx != allele_ct; ++allele_idx) {
           if (allele_idx == omitted_allele_idx) {
             continue;
           }
           block_aux_iter->sample_obs_ct = nm_sample_ct;
+          block_aux_iter->const_allele_ct = cur_const_allele_ct;
           block_aux_iter->allele_obs_ct = allele_obs_ct;
           double a1_dosage = u63tod(machr2_dosage_sums[allele_idx]) * kRecipDosageMid;
           if (is_xchr_model_1) {
@@ -3543,7 +3629,7 @@ THREAD_FUNC_DECL GlmLinearSubbatchThread(void* raw_arg) {
                   if (covar_idx < local_covar_ct) {
                     cur_covar_col = &(local_covars_iter[covar_idx * max_sample_ct]);
                   } else {
-                    cur_covar_col = &(cur_covars_cmaj[covar_idx * cur_sample_ct]);
+                    cur_covar_col = &(cur_covars_cmaj[(covar_idx - local_covar_ct) * cur_sample_ct]);
                   }
                   if ((!cur_parameter_subset) || IsSet(cur_parameter_subset, parameter_uidx)) {
                     uintptr_t sample_midx_base = 0;
@@ -3916,7 +4002,8 @@ THREAD_FUNC_DECL GlmLinearSubbatchThread(void* raw_arg) {
                   // constant, this writes the beta/se values for the first
                   // nonconstant, non-omitted allele where the results for the
                   // first allele belong.  We correct that below.
-                  *beta_se_iter2++ = tmp_fitted_coefs[pred_uidx];
+                  // phenotype was mean-centered, see FillPhenoAndXtY()
+                  *beta_se_iter2++ = (pred_uidx || (!cur_pheno_means))? tmp_fitted_coefs[pred_uidx] : (tmp_fitted_coefs[0] + cur_pheno_means[pheno_idx]);
                   *beta_se_iter2++ = dbl_2d_buf[pred_uidx];
                 }
                 // move this up since dbl_2d_buf may be clobbered
@@ -4093,7 +4180,7 @@ PglErr GlmLinearBatch(const uintptr_t* pheno_batch, const PhenoCol* pheno_cols, 
     const uint32_t covar_ct_x = common->covar_ct_x;
     const uint32_t covar_ct_y = common->covar_ct_y;
 
-    uint32_t max_sample_ct = MAXV(sample_ct, sample_ct_x);
+    uintptr_t max_sample_ct = MAXV(sample_ct, sample_ct_x);
     if (max_sample_ct < sample_ct_y) {
       max_sample_ct = sample_ct_y;
     }
@@ -4146,8 +4233,11 @@ PglErr GlmLinearBatch(const uintptr_t* pheno_batch, const PhenoCol* pheno_cols, 
 
     const uint32_t max_extra_allele_ct = common->max_extra_allele_ct;
     uint32_t biallelic_predictor_ct = 2 + domdev_third + covar_ct * (1 + add_interactions * domdev_third_p1);
-    uint32_t biallelic_predictor_ct_x = 2 + covar_ct_x * (1 + add_interactions);
-    uint32_t biallelic_predictor_ct_y = 2 + covar_ct_y * (1 + add_interactions);
+    // Same formula as for the rest of the genome.  (domdev_third can currently
+    // only be set here when chrX/chrY are skipped or analyzed with the main
+    // sample set, so the extra terms are a safeguard.)
+    uint32_t biallelic_predictor_ct_x = 2 + domdev_third + covar_ct_x * (1 + add_interactions * domdev_third_p1);
+    uint32_t biallelic_predictor_ct_y = 2 + domdev_third + covar_ct_y * (1 + add_interactions * domdev_third_p1);
     const uintptr_t* parameter_subset = common->parameter_subset;
     const uintptr_t* parameter_subset_x = common->parameter_subset_x;
     const uintptr_t* parameter_subset_y = common->parameter_subset_y;
@@ -4257,6 +4347,9 @@ PglErr GlmLinearBatch(const uintptr_t* pheno_batch, const PhenoCol* pheno_cols, 
     const uint32_t is_qt_residualize = (glm_flags / kfGlmQtResidualize) & 1;
     const uintptr_t qt_residualize_alloc_size = is_qt_residualize? GetResidualizedPhenoAndXtYWorkspaceSize(max_sample_ct, max_covar_ct) : 0;
     double* pheno_d = nullptr;
+    double* pheno_means = nullptr;
+    double* pheno_x_means = nullptr;
+    double* pheno_y_means = nullptr;
     double* pheno_x_d = nullptr;
     double* pheno_y_d = nullptr;
     uintptr_t workspace_alloc;
@@ -4269,7 +4362,10 @@ PglErr GlmLinearBatch(const uintptr_t* pheno_batch, const PhenoCol* pheno_cols, 
         goto GlmLinearBatch_ret_NOMEM;
       }
       BigstackReset(bigstack_mark2);
-      if (bigstack_alloc_d(sample_ct * subbatch_size, &pheno_d)) {
+      if (bigstack_alloc_d(sample_ct * subbatch_size, &pheno_d) ||
+          bigstack_alloc_d(subbatch_size, &pheno_means) ||
+          bigstack_alloc_d(subbatch_size, &pheno_x_means) ||
+          bigstack_alloc_d(subbatch_size, &pheno_y_means)) {
         continue;
       }
       if (common->nm_precomp) {
@@ -4282,8 +4378,8 @@ PglErr GlmLinearBatch(const uintptr_t* pheno_batch, const PhenoCol* pheno_cols, 
           continue;
         }
         if (common->nm_precomp_x) {
-          // domdev_third can't be set here.
-          if (bigstack_alloc_d((2 + (1 - is_qt_residualize) * covar_ct_x) * subbatch_size, &(common->nm_precomp_x->xt_y_image))) {
+          // Stride matches the FillPhenoAndXtY() calls below.
+          if (bigstack_alloc_d((2 + domdev_third + (1 - is_qt_residualize) * covar_ct_x) * subbatch_size, &(common->nm_precomp_x->xt_y_image))) {
             continue;
           }
         }
@@ -4293,7 +4389,7 @@ PglErr GlmLinearBatch(const uintptr_t* pheno_batch, const PhenoCol* pheno_cols, 
           continue;
         }
         if (common->nm_precomp_y) {
-          if (bigstack_alloc_d((2 + (1 - is_qt_residualize) * covar_ct_y) * subbatch_size, &(common->nm_precomp_y->xt_y_image))) {
+          if (bigstack_alloc_d((2 + domdev_third + (1 - is_qt_residualize) * covar_ct_y) * subbatch_size, &(common->nm_precomp_y->xt_y_image))) {
             continue;
           }
         }
@@ -4311,6 +4407,7 @@ PglErr GlmLinearBatch(const uintptr_t* pheno_batch, const PhenoCol* pheno_cols, 
           workspace_alloc = workspace_alloc_y;
         }
       }
+      GlmReserveMultidosageWorkspace(max_sample_ct, common, &workspace_alloc);
       uintptr_t thread_xalloc_cacheline_ct = (workspace_alloc / kCacheline) + 1;
       uintptr_t per_variant_xalloc_byte_ct = max_sample_ct * local_covar_ct * sizeof(double);
       uintptr_t per_alt_allele_xalloc_byte_ct = sizeof(LinearAuxResult);
@@ -4498,14 +4595,17 @@ PglErr GlmLinearBatch(const uintptr_t* pheno_batch, const PhenoCol* pheno_cols, 
         cswritep_arr[fidx] = cswritep;
 
         if (!is_qt_residualize) {
-          FillPhenoAndXtY(sample_include, pheno_cols[pheno_uidx].data.qt, ctx->covars_cmaj_d, sample_ct, domdev_third_p1, covar_ct, common->nm_precomp? (&(common->nm_precomp->xt_y_image[fidx * (1 + domdev_third_p1 + covar_ct)])) : nullptr, &(pheno_d[fidx * sample_ct]));
+          FillPhenoAndXtY(sample_include, pheno_cols[pheno_uidx].data.qt, ctx->covars_cmaj_d, sample_ct, domdev_third_p1, covar_ct, common->nm_precomp? (&(common->nm_precomp->xt_y_image[fidx * (1 + domdev_third_p1 + covar_ct)])) : nullptr, &(pheno_d[fidx * sample_ct]), &(pheno_means[fidx]));
           if (sample_ct_x) {
-            FillPhenoAndXtY(common->sample_include_x, pheno_cols[pheno_uidx].data.qt, ctx->covars_cmaj_x_d, sample_ct_x, domdev_third_p1, covar_ct_x, common->nm_precomp_x? (&(common->nm_precomp_x->xt_y_image[fidx * (1 + domdev_third_p1 + covar_ct_x)])) : nullptr, &(pheno_x_d[fidx * sample_ct_x]));
+            FillPhenoAndXtY(common->sample_include_x, pheno_cols[pheno_uidx].data.qt, ctx->covars_cmaj_x_d, sample_ct_x, domdev_third_p1, covar_ct_x, common->nm_precomp_x? (&(common->nm_precomp_x->xt_y_image[fidx * (1 + domdev_third_p1 + covar_ct_x)])) : nullptr, &(pheno_x_d[fidx * sample_ct_x]), &(pheno_x_means[fidx]));
           }
           if (sample_ct_y) {
-            FillPhenoAndXtY(common->sample_include_y, pheno_cols[pheno_uidx].data.qt, ctx->covars_cmaj_y_d, sample_ct_y, domdev_third_p1, covar_ct_y, common->nm_precomp_y? (&(common->nm_precomp_y->xt_y_image[fidx * (1 + domdev_third_p1 + covar_ct_y)])) : nullptr, &(pheno_y_d[fidx * sample_ct_y]));
+            FillPhenoAndXtY(common->sample_include_y, pheno_cols[pheno_uidx].data.qt, ctx->covars_cmaj_y_d, sample_ct_y, domdev_third_p1, covar_ct_y, common->nm_precomp_y? (&(common->nm_precomp_y->xt_y_image[fidx * (1 + domdev_third_p1 + covar_ct_y)])) : nullptr, &(pheno_y_d[fidx * sample_ct_y]), &(pheno_y_means[fidx]));
           }
         } else {
+          pheno_means[fidx] = 0.0;
+          pheno_x_means[fidx] = 0.0;
+          pheno_y_means[fidx] = 0.0;
           if (unlikely(FillResidualizedPhenoAndXtY(sample_include, pheno_cols[pheno_uidx].data.qt, ctx->covars_cmaj_d, sample_ct, domdev_third_p1, covar_ct, &(common->nm_precomp->xt_y_image[fidx * (1 + domdev_third_p1)]), &(pheno_d[fidx * sample_ct])))) {
             assert(0);
             goto GlmLinearBatch_ret_NOMEM;
@@ -4520,6 +4620,9 @@ PglErr GlmLinearBatch(const uintptr_t* pheno_batch, const PhenoCol* pheno_cols, 
         ctx->pheno_d = pheno_d;
         ctx->pheno_x_d = pheno_x_d;
         ctx->pheno_y_d = pheno_y_d;
+        ctx->pheno_means = pheno_means;
+        ctx->pheno_x_means = pheno_x_means;
+        ctx->pheno_y_means = pheno_y_means;
       }
       if (is_qt_residualize) {
         common->covar_ct = 0;
@@ -4560,6 +4663,7 @@ PglErr GlmLinearBatch(const uintptr_t* pheno_batch, const PhenoCol* pheno_cols, 
       uint32_t cur_constraint_ct = 0;
 
       const char* const* cur_test_names = nullptr;
+      const double* cur_test_mults = nullptr;
       uint32_t prev_block_variant_ct = 0;
       uint32_t pct = 0;
       uint32_t next_print_variant_idx = (variant_ct + 99) / 100;
@@ -4588,7 +4692,7 @@ PglErr GlmLinearBatch(const uintptr_t* pheno_batch, const PhenoCol* pheno_cols, 
           } else {
             double* prev_local_covar_row_d = nullptr;
             if (variant_idx) {
-              prev_local_covar_row_d = &(ctx->local_covars_vcmaj_d[1 - parity][S_CAST(uintptr_t, read_block_size - 1) * max_sample_ct * local_covar_ct]);
+              prev_local_covar_row_d = &(ctx->local_covars_vcmaj_d[1 - parity][(read_block_size - 1) * max_sample_ct * local_covar_ct]);
             }
             reterr = ReadRfmix2Block(common, variant_bps, local_sample_uidx_order, nullptr, prev_local_covar_row_d, uidx_start, uidx_end, cur_block_variant_ct, local_sample_ct, glm_info_ptr->local_cat_ct, glm_info_ptr->local_chrom_col, glm_info_ptr->local_bp_col, glm_info_ptr->local_first_covar_col, local_covar_txsp, &local_line_iter, &local_line_idx, &local_prev_chr_code, &local_chr_code, &local_bp, &local_skip_chr, nullptr, ctx->local_covars_vcmaj_d[parity], local_sample_idx_order);
           }
@@ -4637,16 +4741,19 @@ PglErr GlmLinearBatch(const uintptr_t* pheno_batch, const PhenoCol* pheno_cols, 
                 cur_biallelic_predictor_ct = biallelic_predictor_ct_x;
                 cur_constraint_ct = constraint_ct_x;
                 cur_test_names = test_names_x;
+                cur_test_mults = common->test_beta_mults_x;
               } else if ((chr_idx == y_code) && sample_ct_y) {
                 cur_biallelic_reported_test_ct = biallelic_reported_test_ct_y;
                 cur_biallelic_predictor_ct = biallelic_predictor_ct_y;
                 cur_constraint_ct = constraint_ct_y;
                 cur_test_names = test_names_y;
+                cur_test_mults = common->test_beta_mults_y;
               } else {
                 cur_biallelic_reported_test_ct = biallelic_reported_test_ct;
                 cur_biallelic_predictor_ct = biallelic_predictor_ct;
                 cur_constraint_ct = constraint_ct;
                 cur_test_names = test_names;
+                cur_test_mults = common->test_beta_mults;
               }
               suppress_mach_r2 = (chr_idx == x_code) || (chr_idx == mt_code);
               if (cur_constraint_ct) {
@@ -4704,10 +4811,10 @@ PglErr GlmLinearBatch(const uintptr_t* pheno_batch, const PhenoCol* pheno_cols, 
                         primary_ln_pval = -DBL_MAX;
                       } else {
                         const double primary_tstat = primary_beta / primary_se;
-                        primary_ln_pval = TstatToLnP(primary_tstat, auxp->sample_obs_ct - cur_biallelic_predictor_ct - extra_allele_ct);
+                        primary_ln_pval = TstatToLnP(primary_tstat, auxp->sample_obs_ct + auxp->const_allele_ct - cur_biallelic_predictor_ct - extra_allele_ct);
                       }
                     } else {
-                      primary_ln_pval = FstatToLnP(primary_se / u31tod(cur_constraint_ct), cur_constraint_ct, auxp->sample_obs_ct);
+                      primary_ln_pval = FstatToLnP(primary_se / u31tod(cur_constraint_ct), cur_constraint_ct, auxp->sample_obs_ct + auxp->const_allele_ct - cur_biallelic_predictor_ct - extra_allele_ct);
                     }
                     if (primary_ln_pval > ln_pfilter) {
                       goto GlmLinearBatch_allele_iterate;
@@ -4866,7 +4973,13 @@ PglErr GlmLinearBatch(const uintptr_t* pheno_batch, const PhenoCol* pheno_cols, 
                       test_is_valid = (se != -9.0);
                       if (test_is_valid) {
                         tstat = beta / se;
-                        ln_pval = TstatToLnP(tstat, auxp->sample_obs_ct - cur_biallelic_predictor_ct - extra_allele_ct);
+                        ln_pval = TstatToLnP(tstat, auxp->sample_obs_ct + auxp->const_allele_ct - cur_biallelic_predictor_ct - extra_allele_ct);
+                      }
+                      if (cur_test_mults && test_is_valid && (test_idx < cur_biallelic_reported_test_ct)) {
+                        // translate back to original covariate units
+                        const double cur_mult = cur_test_mults[test_idx];
+                        beta *= cur_mult;
+                        se *= cur_mult;
                       }
                       if (beta_col) {
                         *cswritep++ = '\t';
@@ -4925,7 +5038,7 @@ PglErr GlmLinearBatch(const uintptr_t* pheno_batch, const PhenoCol* pheno_cols, 
                       }
                       // could avoid recomputing
                       if (test_is_valid) {
-                        ln_pval = FstatToLnP(primary_se / u31tod(cur_constraint_ct), cur_constraint_ct, auxp->sample_obs_ct);
+                        ln_pval = FstatToLnP(primary_se / u31tod(cur_constraint_ct), cur_constraint_ct, auxp->sample_obs_ct + auxp->const_allele_ct - cur_biallelic_predictor_ct - extra_allele_ct);
                       }
                     }
                     if (p_col) {
@@ -5042,7 +5155,7 @@ PglErr GlmLinearBatch(const uintptr_t* pheno_batch, const PhenoCol* pheno_cols, 
 }
 
 static_assert(kMaxLinearSubbatchSize * (12 + kMaxDoubleGSlen) <= kTextbufSize, "GlmLinearPerm() needs to be updated.");
-PglErr GlmLinearPerm(const char* cur_pheno_name, const double* orig_pheno_qt, const uint32_t* variant_bps, const char* const* variant_ids, const uintptr_t* valid_alleles, const char* const* allele_storage, const GlmInfo* glm_info_ptr, const PermConfig* perm_config_ptr, const uint32_t* local_sample_uidx_order, const uintptr_t* local_variant_include, const double* orig_ln_pvals, const PhenoCol* permute_within_phenocol, const uintptr_t* orig_covar_include, const uintptr_t* orig_covar_include_x, const uintptr_t* orig_covar_include_y, const PhenoCol* covar_cols, const char* covar_names, uint32_t raw_sample_ct, uint32_t raw_variant_ct, uint32_t orig_variant_ct, uintptr_t orig_allele_ct, uintptr_t valid_allele_ct, uint32_t max_chr_blen, double ln_pfilter, uint32_t max_thread_ct, uintptr_t pgr_alloc_cacheline_ct, uintptr_t overflow_buf_size, uint32_t local_sample_ct, uint32_t orig_covar_ct, uint32_t orig_covar_ct_x, uint32_t orig_covar_ct_y, uint32_t covar_max_nonnull_cat_ct, uint32_t extra_cat_ct, uint32_t extra_cat_ct_x, uint32_t extra_cat_ct_y, uintptr_t max_covar_name_blen, PgenFileInfo* pgfip, GlmLinearCtx* ctx, sfmt_t* sfmtp, TextStream* local_covar_txsp, uintptr_t* remaining_variants, char* outname, char* outname_end) {
+PglErr GlmLinearPerm(const char* cur_pheno_name, const double* orig_pheno_qt, const uint32_t* variant_bps, const char* const* variant_ids, const uintptr_t* valid_alleles, const char* const* allele_storage, const GlmInfo* glm_info_ptr, const PermConfig* perm_config_ptr, const uint32_t* local_sample_uidx_order, const uintptr_t* local_variant_include, const double* orig_ln_pvals, const PhenoCol* permute_within_phenocol, const uintptr_t* sex_male, const uintptr_t* orig_covar_include, const uintptr_t* orig_covar_include_x, const uintptr_t* orig_covar_include_y, const PhenoCol* covar_cols, const char* covar_names, uint32_t raw_sample_ct, uint32_t raw_variant_ct, uint32_t orig_variant_ct, uintptr_t orig_allele_ct, uintptr_t valid_allele_ct, uint32_t max_chr_blen, double ln_pfilter, uint32_t max_thread_ct, uintptr_t pgr_alloc_cacheline_ct, uintptr_t overflow_buf_size, uint32_t local_sample_ct, uint32_t orig_covar_ct, uint32_t orig_covar_ct_x, uint32_t orig_covar_ct_y, uint32_t covar_max_nonnull_cat_ct, uint32_t extra_cat_ct, uint32_t extra_cat_ct_x, uint32_t extra_cat_ct_y, uintptr_t max_covar_name_blen, PgenFileInfo* pgfip, GlmLinearCtx* ctx, sfmt_t* sfmtp, TextStream* local_covar_txsp, uintptr_t* remaining_variants, char* outname, char* outname_end) {
   // This is based on GlmLinearSubbatchThread, so initialization is similar
   // to GlmLinearBatch().
   unsigned char* bigstack_mark = g_bigstack_base;
@@ -5086,18 +5199,20 @@ PglErr GlmLinearPerm(const char* cur_pheno_name, const double* orig_pheno_qt, co
       const double vif_thresh = common->vif_thresh;
       // this technically wastes a bit of memory
       const char** cur_covar_names_unused = nullptr;
+      double* covar_beta_mults_unused;
+      const uint32_t covar_center_ok = !(glm_flags & (kfGlmIntercept | kfGlmInteraction));
       GlmErr glm_err;
-      if (unlikely(GlmAllocFillAndTestCovarsQt(sample_include, orig_covar_include, covar_cols, covar_names, sample_ct, orig_covar_ct, 0, covar_max_nonnull_cat_ct, extra_cat_ct, max_covar_name_blen, max_corr, vif_thresh, domdev_third_p1, &(common->nm_precomp), &late_qtr_covars_cmaj_d, &cur_covar_names_unused, &glm_err))) {
+      if (unlikely(GlmAllocFillAndTestCovarsQt(sample_include, orig_covar_include, covar_cols, covar_names, sample_ct, orig_covar_ct, 0, covar_max_nonnull_cat_ct, extra_cat_ct, max_covar_name_blen, max_corr, vif_thresh, covar_center_ok, domdev_third_p1, &(common->nm_precomp), &late_qtr_covars_cmaj_d, &covar_beta_mults_unused, &cur_covar_names_unused, &glm_err))) {
         goto GlmLinearPerm_ret_NOMEM;
       }
       assert(!glm_err);
       if (sample_ct_x) {
-        if (unlikely(GlmAllocFillAndTestCovarsQt(common->sample_include_x, orig_covar_include_x, covar_cols, covar_names, sample_ct_x, orig_covar_ct_x, 0, covar_max_nonnull_cat_ct, extra_cat_ct_x, max_covar_name_blen, max_corr, vif_thresh, domdev_third_p1, &(common->nm_precomp_x), &late_qtr_covars_cmaj_x_d, &cur_covar_names_unused, &glm_err))) {
+        if (unlikely(GlmAllocFillAndTestCovarsQt(common->sample_include_x, orig_covar_include_x, covar_cols, covar_names, sample_ct_x, orig_covar_ct_x, 0, covar_max_nonnull_cat_ct, extra_cat_ct_x, max_covar_name_blen, max_corr, vif_thresh, covar_center_ok, domdev_third_p1, &(common->nm_precomp_x), &late_qtr_covars_cmaj_x_d, &covar_beta_mults_unused, &cur_covar_names_unused, &glm_err))) {
           goto GlmLinearPerm_ret_NOMEM;
         }
       }
       if (sample_ct_y) {
-        if (unlikely(GlmAllocFillAndTestCovarsQt(common->sample_include_y, orig_covar_include_y, covar_cols, covar_names, sample_ct_y, orig_covar_ct_y, 0, covar_max_nonnull_cat_ct, extra_cat_ct_y, max_covar_name_blen, max_corr, vif_thresh, domdev_third_p1, &(common->nm_precomp_y), &late_qtr_covars_cmaj_y_d, &cur_covar_names_unused, &glm_err))) {
+        if (unlikely(GlmAllocFillAndTestCovarsQt(common->sample_include_y, orig_covar_include_y, covar_cols, covar_names, sample_ct_y, orig_covar_ct_y, 0, covar_max_nonnull_cat_ct, extra_cat_ct_y, max_covar_name_blen, max_corr, vif_thresh, covar_center_ok, domdev_third_p1, &(common->nm_precomp_y), &late_qtr_covars_cmaj_y_d, &covar_beta_mults_unused, &cur_covar_names_unused, &glm_err))) {
           goto GlmLinearPerm_ret_NOMEM;
         }
       }
@@ -5122,13 +5237,13 @@ PglErr GlmLinearPerm(const char* cur_pheno_name, const double* orig_pheno_qt, co
     const uint32_t covar_ct_x = common->covar_ct_x;
     const uint32_t covar_ct_y = common->covar_ct_y;
 
-    uint32_t max_sample_ct = MAXV(sample_ct, sample_ct_x);
+    uintptr_t max_sample_ct = MAXV(sample_ct, sample_ct_x);
     if (max_sample_ct < sample_ct_y) {
       max_sample_ct = sample_ct_y;
     }
-    uint32_t max_orig_covar_ct = MAXV(orig_covar_ct, orig_covar_ct_x);
-    if (max_orig_covar_ct < orig_covar_ct_y) {
-      max_orig_covar_ct = orig_covar_ct_y;
+    uint32_t max_orig_covar_ct = MAXV(orig_covar_ct + extra_cat_ct, orig_covar_ct_x + extra_cat_ct_x);
+    if (max_orig_covar_ct < orig_covar_ct_y + extra_cat_ct_y) {
+      max_orig_covar_ct = orig_covar_ct_y + extra_cat_ct_y;
     }
     uint32_t* local_sample_idx_order = nullptr;
     uint32_t local_line_idx = 0;
@@ -5166,8 +5281,10 @@ PglErr GlmLinearPerm(const char* cur_pheno_name, const double* orig_pheno_qt, co
     const uintptr_t* sample_include_union = sample_include;
     uint32_t sample_union_ct = sample_ct;
     if (sample_ct_x || sample_ct_y) {
-      const uint32_t x_samples_are_different = (sample_ct_x != sample_ct) || (!wordsequal(sample_include, common->sample_include_x, raw_sample_ctl));
-      const uint32_t y_samples_are_different = (sample_ct_y != sample_ct) || (!wordsequal(sample_include, common->sample_include_y, raw_sample_ctl));
+      // sample_ct_x == 0 means chrX uses the main sample set, and
+      // sample_include_x is null then; likewise for chrY.
+      const uint32_t x_samples_are_different = sample_ct_x && ((sample_ct_x != sample_ct) || (!wordsequal(sample_include, common->sample_include_x, raw_sample_ctl)));
+      const uint32_t y_samples_are_different = sample_ct_y && ((sample_ct_y != sample_ct) || (!wordsequal(sample_include, common->sample_include_y, raw_sample_ctl)));
       if (x_samples_are_different || y_samples_are_different) {
         uintptr_t* sample_include_union_tmp;
         if (unlikely(bigstack_alloc_w(raw_sample_ctl, &sample_include_union_tmp))) {
@@ -5212,8 +5329,11 @@ PglErr GlmLinearPerm(const char* cur_pheno_name, const double* orig_pheno_qt, co
 
     const uint32_t max_extra_allele_ct = common->max_extra_allele_ct;
     uint32_t biallelic_predictor_ct = 2 + domdev_third + covar_ct * (1 + add_interactions * domdev_third_p1);
-    uint32_t biallelic_predictor_ct_x = 2 + covar_ct_x * (1 + add_interactions);
-    uint32_t biallelic_predictor_ct_y = 2 + covar_ct_y * (1 + add_interactions);
+    // Same formula as for the rest of the genome.  (domdev_third can currently
+    // only be set here when chrX/chrY are skipped or analyzed with the main
+    // sample set, so the extra terms are a safeguard.)
+    uint32_t biallelic_predictor_ct_x = 2 + domdev_third + covar_ct_x * (1 + add_interactions * domdev_third_p1);
+    uint32_t biallelic_predictor_ct_y = 2 + domdev_third + covar_ct_y * (1 + add_interactions * domdev_third_p1);
     const uintptr_t* parameter_subset = common->parameter_subset;
     const uintptr_t* parameter_subset_x = common->parameter_subset_x;
     const uintptr_t* parameter_subset_y = common->parameter_subset_y;
@@ -5286,6 +5406,14 @@ PglErr GlmLinearPerm(const char* cur_pheno_name, const double* orig_pheno_qt, co
     uint32_t cat_ct;
     if (unlikely(PermuteWithinInit(sample_include_union, permute_within_phenocol, nullptr, raw_sample_ctl, sample_union_ct, &cat_ct, &perm_idx_to_orig_uidx, &cat_cumulative_sizes, nullptr))) {
       goto GlmLinearPerm_ret_NOMEM;
+    }
+    if (PermMixesSexesOnXy(cip, remaining_variants, sex_male, perm_idx_to_orig_uidx, cat_cumulative_sizes, cat_ct)) {
+      // Label swaps between the sexes aren't exchangeable on chrX/chrY when
+      // the phenotype is associated with sex.
+      if (unlikely(PermuteWithinSplitBySex(sex_male, nullptr, perm_idx_to_orig_uidx, &cat_ct, &cat_cumulative_sizes, nullptr))) {
+        goto GlmLinearPerm_ret_NOMEM;
+      }
+      logprintfww("--glm: Permutations for phenotype '%s' are stratified by sex, since chrX/chrY variants are present.\n", cur_pheno_name);
     }
 
     uint32_t* valid_allele_emp1_ctx2s;  // x2 since tie treated as 0.5
@@ -5464,8 +5592,8 @@ PglErr GlmLinearPerm(const char* cur_pheno_name, const double* orig_pheno_qt, co
           continue;
         }
         if (common->nm_precomp_x) {
-          // domdev_third can't be set here.
-          if (bigstack_alloc_d((2 + covar_ct_x) * max_subbatch_size, &(common->nm_precomp_x->xt_y_image))) {
+          // Stride matches the FillPhenoAndXtY() calls below.
+          if (bigstack_alloc_d((2 + domdev_third + covar_ct_x) * max_subbatch_size, &(common->nm_precomp_x->xt_y_image))) {
             continue;
           }
         }
@@ -5475,7 +5603,7 @@ PglErr GlmLinearPerm(const char* cur_pheno_name, const double* orig_pheno_qt, co
           continue;
         }
         if (common->nm_precomp_y) {
-          if (bigstack_alloc_d((2 + covar_ct_y) * max_subbatch_size, &(common->nm_precomp_y->xt_y_image))) {
+          if (bigstack_alloc_d((2 + domdev_third + covar_ct_y) * max_subbatch_size, &(common->nm_precomp_y->xt_y_image))) {
             continue;
           }
         }
@@ -5500,6 +5628,7 @@ PglErr GlmLinearPerm(const char* cur_pheno_name, const double* orig_pheno_qt, co
           workspace_alloc = workspace_alloc_y;
         }
       }
+      GlmReserveMultidosageWorkspace(max_sample_ct, common, &workspace_alloc);
       uintptr_t thread_xalloc_cacheline_ct = (workspace_alloc / kCacheline) + 1;
       uintptr_t per_variant_xalloc_byte_ct = max_sample_ct * local_covar_ct * sizeof(double);
       uintptr_t per_alt_allele_xalloc_byte_ct = sizeof(LinearAuxResult);
@@ -5595,29 +5724,32 @@ PglErr GlmLinearPerm(const char* cur_pheno_name, const double* orig_pheno_qt, co
       for (uint32_t pidx = 0; pidx != subbatch_size; ++pidx) {
         PermuteWithinD(perm_idx_to_orig_uidx, cat_cumulative_sizes, orig_pheno_qt, cat_ct, sfmtp, pheno_qt_tmp, perm_buf);
         if (!late_qt_residualize) {
-          FillPhenoAndXtY(sample_include, pheno_qt_tmp, ctx->covars_cmaj_d, sample_ct, domdev_third_p1, covar_ct, common->nm_precomp? (&(common->nm_precomp->xt_y_image[pidx * (1 + domdev_third_p1 + covar_ct)])) : nullptr, &(pheno_d[pidx * sample_ct]));
+          FillPhenoAndXtY(sample_include, pheno_qt_tmp, ctx->covars_cmaj_d, sample_ct, domdev_third_p1, covar_ct, common->nm_precomp? (&(common->nm_precomp->xt_y_image[pidx * (1 + domdev_third_p1 + covar_ct)])) : nullptr, &(pheno_d[pidx * sample_ct]), nullptr);
           if (sample_ct_x) {
-            FillPhenoAndXtY(common->sample_include_x, pheno_qt_tmp, ctx->covars_cmaj_x_d, sample_ct_x, domdev_third_p1, covar_ct_x, common->nm_precomp_x? (&(common->nm_precomp_x->xt_y_image[pidx * (1 + domdev_third_p1 + covar_ct_x)])) : nullptr, &(pheno_x_d[pidx * sample_ct_x]));
+            FillPhenoAndXtY(common->sample_include_x, pheno_qt_tmp, ctx->covars_cmaj_x_d, sample_ct_x, domdev_third_p1, covar_ct_x, common->nm_precomp_x? (&(common->nm_precomp_x->xt_y_image[pidx * (1 + domdev_third_p1 + covar_ct_x)])) : nullptr, &(pheno_x_d[pidx * sample_ct_x]), nullptr);
           }
           if (sample_ct_y) {
-            FillPhenoAndXtY(common->sample_include_y, pheno_qt_tmp, ctx->covars_cmaj_y_d, sample_ct_y, domdev_third_p1, covar_ct_y, common->nm_precomp_y? (&(common->nm_precomp_y->xt_y_image[pidx * (1 + domdev_third_p1 + covar_ct_y)])) : nullptr, &(pheno_y_d[pidx * sample_ct_y]));
+            FillPhenoAndXtY(common->sample_include_y, pheno_qt_tmp, ctx->covars_cmaj_y_d, sample_ct_y, domdev_third_p1, covar_ct_y, common->nm_precomp_y? (&(common->nm_precomp_y->xt_y_image[pidx * (1 + domdev_third_p1 + covar_ct_y)])) : nullptr, &(pheno_y_d[pidx * sample_ct_y]), nullptr);
           }
         } else {
-          if (unlikely(FillResidualizedPhenoAndXtY(sample_include, pheno_qt_tmp, late_qtr_covars_cmaj_d, sample_ct, domdev_third_p1, orig_covar_ct, &(common->nm_precomp->xt_y_image[pidx * (1 + domdev_third_p1)]), &(pheno_d[pidx * sample_ct])))) {
+          if (unlikely(FillResidualizedPhenoAndXtY(sample_include, pheno_qt_tmp, late_qtr_covars_cmaj_d, sample_ct, domdev_third_p1, orig_covar_ct + extra_cat_ct, &(common->nm_precomp->xt_y_image[pidx * (1 + domdev_third_p1)]), &(pheno_d[pidx * sample_ct])))) {
             assert(0);
             goto GlmLinearPerm_ret_NOMEM;
           }
           if (sample_ct_x) {
-            FillResidualizedPhenoAndXtY(common->sample_include_x, pheno_qt_tmp, late_qtr_covars_cmaj_x_d, sample_ct_x, domdev_third_p1, orig_covar_ct_x, &(common->nm_precomp_x->xt_y_image[pidx * (1 + domdev_third_p1)]), &(pheno_x_d[pidx * sample_ct_x]));
+            FillResidualizedPhenoAndXtY(common->sample_include_x, pheno_qt_tmp, late_qtr_covars_cmaj_x_d, sample_ct_x, domdev_third_p1, orig_covar_ct_x + extra_cat_ct_x, &(common->nm_precomp_x->xt_y_image[pidx * (1 + domdev_third_p1)]), &(pheno_x_d[pidx * sample_ct_x]));
           }
           if (sample_ct_y) {
-            FillResidualizedPhenoAndXtY(common->sample_include_y, pheno_qt_tmp, late_qtr_covars_cmaj_y_d, sample_ct_y, domdev_third_p1, orig_covar_ct_y, &(common->nm_precomp_y->xt_y_image[pidx * (1 + domdev_third_p1)]), &(pheno_y_d[pidx * sample_ct_y]));
+            FillResidualizedPhenoAndXtY(common->sample_include_y, pheno_qt_tmp, late_qtr_covars_cmaj_y_d, sample_ct_y, domdev_third_p1, orig_covar_ct_y + extra_cat_ct_y, &(common->nm_precomp_y->xt_y_image[pidx * (1 + domdev_third_p1)]), &(pheno_y_d[pidx * sample_ct_y]));
           }
         }
       }
       ctx->pheno_d = pheno_d;
       ctx->pheno_x_d = pheno_x_d;
       ctx->pheno_y_d = pheno_y_d;
+      ctx->pheno_means = nullptr;
+      ctx->pheno_x_means = nullptr;
+      ctx->pheno_y_means = nullptr;
       if (late_qt_residualize) {
         ClearNmPrecompCovars(sample_ct, domdev_third_p1, common->nm_precomp);
         if (sample_ct_x) {
@@ -5670,7 +5802,7 @@ PglErr GlmLinearPerm(const char* cur_pheno_name, const double* orig_pheno_qt, co
           } else {
             double* prev_local_covar_row_d = nullptr;
             if (variant_idx) {
-              prev_local_covar_row_d = &(ctx->local_covars_vcmaj_d[1 - parity][S_CAST(uintptr_t, read_block_size - 1) * max_sample_ct * local_covar_ct]);
+              prev_local_covar_row_d = &(ctx->local_covars_vcmaj_d[1 - parity][(read_block_size - 1) * max_sample_ct * local_covar_ct]);
             }
             reterr = ReadRfmix2Block(common, variant_bps, local_sample_uidx_order, nullptr, prev_local_covar_row_d, uidx_start, uidx_end, cur_block_variant_ct, local_sample_ct, glm_info_ptr->local_cat_ct, glm_info_ptr->local_chrom_col, glm_info_ptr->local_bp_col, glm_info_ptr->local_first_covar_col, local_covar_txsp, &local_line_iter, &local_line_idx, &local_prev_chr_code, &local_chr_code, &local_bp, &local_skip_chr, nullptr, ctx->local_covars_vcmaj_d[parity], local_sample_idx_order);
           }
@@ -5780,15 +5912,13 @@ PglErr GlmLinearPerm(const char* cur_pheno_name, const double* orig_pheno_qt, co
                       primary_ln_pval = -DBL_MAX;
                     } else {
                       const double primary_tstat = primary_beta / primary_se;
-                      primary_ln_pval = TstatToLnP(primary_tstat, auxp->sample_obs_ct - cur_biallelic_predictor_ct - extra_allele_ct);
+                      primary_ln_pval = TstatToLnP(primary_tstat, auxp->sample_obs_ct + auxp->const_allele_ct - cur_biallelic_predictor_ct - extra_allele_ct);
                     }
                   } else {
-                    primary_ln_pval = FstatToLnP(primary_se / u31tod(cur_constraint_ct), cur_constraint_ct, auxp->sample_obs_ct);
+                    primary_ln_pval = FstatToLnP(primary_se / u31tod(cur_constraint_ct), cur_constraint_ct, auxp->sample_obs_ct + auxp->const_allele_ct - cur_biallelic_predictor_ct - extra_allele_ct);
                   }
                   const double orig_ln_pval = orig_ln_pvals[valid_allele_idx];
-                  if (orig_ln_pval >= primary_ln_pval) {
-                    valid_allele_emp1_ctx2s[valid_allele_idx] += 1 + (orig_ln_pval > primary_ln_pval);
-                  }
+                  valid_allele_emp1_ctx2s[valid_allele_idx] += PermstatEmp1Incr2(orig_ln_pval, primary_ln_pval, 1);
                   if (perm_adapt) {
                     if (pidx == adapt_check_pidx) {
                       const uint32_t perm_ct = perm_idx_start + pidx + 1;
@@ -5798,7 +5928,6 @@ PglErr GlmLinearPerm(const char* cur_pheno_name, const double* orig_pheno_qt, co
                         valid_allele_emp1_denoms[valid_allele_idx] = perm_ct + 1;
                         goto GlmLinearPerm_allele_iterate;
                       }
-                      adapt_check_pidx += S_CAST(int32_t, adaptive_intercept + u31tod(perm_ct) * adaptive_slope);
                     }
                   } else {
                     if (primary_ln_pval < cur_mperm_best_stats[pidx]) {
@@ -5815,6 +5944,14 @@ PglErr GlmLinearPerm(const char* cur_pheno_name, const double* orig_pheno_qt, co
                   beta_se_iter2 = &(beta_se_iter2[subbatch_size * (2 * k1LU) * max_reported_test_ct]);
                 }
               }  // for nonomitted_allele_idx
+              if (perm_adapt && (pidx == adapt_check_pidx)) {
+                // Advance only after every allele of this variant has been
+                // checked.  (This used to happen inside the allele loop, so
+                // later alleles skipped the check while an earlier allele was
+                // still active.)
+                const uint32_t perm_ct = perm_idx_start + pidx + 1;
+                adapt_check_pidx += S_CAST(int32_t, adaptive_intercept + u31tod(perm_ct) * adaptive_slope);
+              }
               beta_se_iter = &(beta_se_iter[2 * max_reported_test_ct]);
             }  // for pidx
             if (!beta_se_multiallelic_fused) {
