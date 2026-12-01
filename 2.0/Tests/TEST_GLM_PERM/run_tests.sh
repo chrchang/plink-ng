@@ -19,6 +19,8 @@
 #     code, so exact ties often differed in the last bits and counted as 0 or
 #     1 instead of 1/2.  Identity permutations (--permute-within with one
 #     sample per category) make every permutation statistic a tie.
+#   - Permutation swapped phenotypes between males and females, which isn't
+#     valid on chrX/chrY when the phenotype is associated with sex.
 
 set -exo pipefail
 
@@ -73,3 +75,24 @@ python3 check_perm.py identity tmp_fident.CC.glm.firth.mperm 40
 covars=""
 glm two TWO allow-no-covars mperm=1000 --mperm-save-all
 python3 check_perm.py ties tmp_two.TWO.glm.linear.mperm.dump.all tmp_two.TWO.glm.linear.mperm
+
+# 4. Label swaps between the sexes aren't exchangeable on chrX/chrY when the
+# phenotype is associated with sex, so with chrX/chrY variants present,
+# permutation is stratified by sex, crossed with any --permute-within
+# categories.  That must match an explicit --permute-within on the
+# corresponding sex-crossed category (SXC, RCS).
+covars="--covar tmp_data.psam --covar-name COV1,COV2"
+glm sx QT,SXC mperm=200
+grep -q "stratified by sex" tmp_sx.log
+glm sx_w QT,SXC mperm=200 -- --permute-within SXC
+if grep -q "stratified by sex" tmp_sx_w.log; then exit 1; fi
+cmp tmp_sx.QT.glm.linear.mperm tmp_sx_w.QT.glm.linear.mperm
+glm fsx CC,SXC firth mperm=100
+glm fsx_w CC,SXC firth mperm=100 -- --permute-within SXC
+cmp tmp_fsx.CC.glm.firth.mperm tmp_fsx_w.CC.glm.firth.mperm
+glm rc QT,RC mperm=200 -- --permute-within RC
+glm rc_w QT,RCS mperm=200 -- --permute-within RCS
+cmp tmp_rc.QT.glm.linear.mperm tmp_rc_w.QT.glm.linear.mperm
+# Without chrX/chrY variants, permutation isn't stratified by sex.
+glm sx_auto QT,SXC mperm=20 -- --chr 1,2
+if grep -q "stratified by sex" tmp_sx_auto.log; then exit 1; fi

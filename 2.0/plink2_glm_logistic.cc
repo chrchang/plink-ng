@@ -7153,7 +7153,7 @@ PglErr GlmLogistic(const char* cur_pheno_name, const char* const* test_names, co
   return reterr;
 }
 
-PglErr GlmFirthPerm(const char* cur_pheno_name, const uintptr_t* orig_pheno_cc, const uint32_t* variant_bps, const char* const* variant_ids, const uintptr_t* valid_alleles, const char* const* allele_storage, const GlmInfo* glm_info_ptr, const PermConfig* perm_config_ptr, const uint32_t* local_sample_uidx_order, const uintptr_t* local_variant_include, const double* orig_logistic_permstats, const PhenoCol* permute_within_phenocol, uint32_t raw_sample_ct, uint32_t raw_variant_ct, uint32_t orig_variant_ct, uintptr_t orig_allele_ct, uintptr_t valid_allele_ct, uint32_t max_chr_blen, double ln_pfilter, uint32_t max_thread_ct, uintptr_t pgr_alloc_cacheline_ct, uintptr_t overflow_buf_size, uint32_t local_sample_ct, PgenFileInfo* pgfip, GlmLogisticCtx* ctx, sfmt_t* sfmtp, TextStream* local_covar_txsp, uintptr_t* remaining_variants, char* outname, char* outname_end) {
+PglErr GlmFirthPerm(const char* cur_pheno_name, const uintptr_t* orig_pheno_cc, const uint32_t* variant_bps, const char* const* variant_ids, const uintptr_t* valid_alleles, const char* const* allele_storage, const GlmInfo* glm_info_ptr, const PermConfig* perm_config_ptr, const uint32_t* local_sample_uidx_order, const uintptr_t* local_variant_include, const double* orig_logistic_permstats, const PhenoCol* permute_within_phenocol, const uintptr_t* sex_male, uint32_t raw_sample_ct, uint32_t raw_variant_ct, uint32_t orig_variant_ct, uintptr_t orig_allele_ct, uintptr_t valid_allele_ct, uint32_t max_chr_blen, double ln_pfilter, uint32_t max_thread_ct, uintptr_t pgr_alloc_cacheline_ct, uintptr_t overflow_buf_size, uint32_t local_sample_ct, PgenFileInfo* pgfip, GlmLogisticCtx* ctx, sfmt_t* sfmtp, TextStream* local_covar_txsp, uintptr_t* remaining_variants, char* outname, char* outname_end) {
   unsigned char* bigstack_mark = g_bigstack_base;
   char* cswritep = nullptr;
   char* mperm_all_cswritep = nullptr;
@@ -7362,6 +7362,14 @@ PglErr GlmFirthPerm(const char* cur_pheno_name, const uintptr_t* orig_pheno_cc, 
     uint32_t cat_ct;
     if (unlikely(PermuteWithinInit(sample_include_union, permute_within_phenocol, orig_pheno_cc, raw_sample_ctl, sample_union_ct, &cat_ct, &perm_idx_to_orig_uidx, &cat_cumulative_sizes, &cat_case_cts))) {
       goto GlmFirthPerm_ret_NOMEM;
+    }
+    if (PermMixesSexesOnXy(cip, remaining_variants, sex_male, perm_idx_to_orig_uidx, cat_cumulative_sizes, cat_ct)) {
+      // Label swaps between the sexes aren't exchangeable on chrX/chrY when
+      // the phenotype is associated with sex.
+      if (unlikely(PermuteWithinSplitBySex(sex_male, orig_pheno_cc, perm_idx_to_orig_uidx, &cat_ct, &cat_cumulative_sizes, &cat_case_cts))) {
+        goto GlmFirthPerm_ret_NOMEM;
+      }
+      logprintfww("--glm: Permutations for phenotype '%s' are stratified by sex, since chrX/chrY variants are present.\n", cur_pheno_name);
     }
 
     uint32_t* valid_allele_emp1_ctx2s;  // x2 since tie treated as 0.5
