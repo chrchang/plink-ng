@@ -89,7 +89,7 @@ static const struct cpu_feature x86_cpu_feature_table[] = {
 LIBDEFLATE_ATOMIC(u32) libdeflate_x86_cpu_features = 0;
 
 static inline bool
-os_supports_avx512(u64 xcr0)
+os_supports_avx512(__attribute__((unused)) u64 xcr0)
 {
 #ifdef __APPLE__
 	/*
