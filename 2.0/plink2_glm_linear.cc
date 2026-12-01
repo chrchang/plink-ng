@@ -5155,7 +5155,7 @@ PglErr GlmLinearBatch(const uintptr_t* pheno_batch, const PhenoCol* pheno_cols, 
 }
 
 static_assert(kMaxLinearSubbatchSize * (12 + kMaxDoubleGSlen) <= kTextbufSize, "GlmLinearPerm() needs to be updated.");
-PglErr GlmLinearPerm(const char* cur_pheno_name, const double* orig_pheno_qt, const uint32_t* variant_bps, const char* const* variant_ids, const uintptr_t* valid_alleles, const char* const* allele_storage, const GlmInfo* glm_info_ptr, const PermConfig* perm_config_ptr, const uint32_t* local_sample_uidx_order, const uintptr_t* local_variant_include, const double* orig_ln_pvals, const PhenoCol* permute_within_phenocol, const uintptr_t* orig_covar_include, const uintptr_t* orig_covar_include_x, const uintptr_t* orig_covar_include_y, const PhenoCol* covar_cols, const char* covar_names, uint32_t raw_sample_ct, uint32_t raw_variant_ct, uint32_t orig_variant_ct, uintptr_t orig_allele_ct, uintptr_t valid_allele_ct, uint32_t max_chr_blen, double ln_pfilter, uint32_t max_thread_ct, uintptr_t pgr_alloc_cacheline_ct, uintptr_t overflow_buf_size, uint32_t local_sample_ct, uint32_t orig_covar_ct, uint32_t orig_covar_ct_x, uint32_t orig_covar_ct_y, uint32_t covar_max_nonnull_cat_ct, uint32_t extra_cat_ct, uint32_t extra_cat_ct_x, uint32_t extra_cat_ct_y, uintptr_t max_covar_name_blen, PgenFileInfo* pgfip, GlmLinearCtx* ctx, sfmt_t* sfmtp, TextStream* local_covar_txsp, uintptr_t* remaining_variants, char* outname, char* outname_end) {
+PglErr GlmLinearPerm(const char* cur_pheno_name, const double* orig_pheno_qt, const uint32_t* variant_bps, const char* const* variant_ids, const uintptr_t* valid_alleles, const char* const* allele_storage, const GlmInfo* glm_info_ptr, const PermConfig* perm_config_ptr, const uint32_t* local_sample_uidx_order, const uintptr_t* local_variant_include, const double* orig_ln_pvals, const PhenoCol* permute_within_phenocol, const uintptr_t* sex_male, const uintptr_t* orig_covar_include, const uintptr_t* orig_covar_include_x, const uintptr_t* orig_covar_include_y, const PhenoCol* covar_cols, const char* covar_names, uint32_t raw_sample_ct, uint32_t raw_variant_ct, uint32_t orig_variant_ct, uintptr_t orig_allele_ct, uintptr_t valid_allele_ct, uint32_t max_chr_blen, double ln_pfilter, uint32_t max_thread_ct, uintptr_t pgr_alloc_cacheline_ct, uintptr_t overflow_buf_size, uint32_t local_sample_ct, uint32_t orig_covar_ct, uint32_t orig_covar_ct_x, uint32_t orig_covar_ct_y, uint32_t covar_max_nonnull_cat_ct, uint32_t extra_cat_ct, uint32_t extra_cat_ct_x, uint32_t extra_cat_ct_y, uintptr_t max_covar_name_blen, PgenFileInfo* pgfip, GlmLinearCtx* ctx, sfmt_t* sfmtp, TextStream* local_covar_txsp, uintptr_t* remaining_variants, char* outname, char* outname_end) {
   // This is based on GlmLinearSubbatchThread, so initialization is similar
   // to GlmLinearBatch().
   unsigned char* bigstack_mark = g_bigstack_base;
@@ -5406,6 +5406,14 @@ PglErr GlmLinearPerm(const char* cur_pheno_name, const double* orig_pheno_qt, co
     uint32_t cat_ct;
     if (unlikely(PermuteWithinInit(sample_include_union, permute_within_phenocol, nullptr, raw_sample_ctl, sample_union_ct, &cat_ct, &perm_idx_to_orig_uidx, &cat_cumulative_sizes, nullptr))) {
       goto GlmLinearPerm_ret_NOMEM;
+    }
+    if (PermMixesSexesOnXy(cip, remaining_variants, sex_male, perm_idx_to_orig_uidx, cat_cumulative_sizes, cat_ct)) {
+      // Label swaps between the sexes aren't exchangeable on chrX/chrY when
+      // the phenotype is associated with sex.
+      if (unlikely(PermuteWithinSplitBySex(sex_male, nullptr, perm_idx_to_orig_uidx, &cat_ct, &cat_cumulative_sizes, nullptr))) {
+        goto GlmLinearPerm_ret_NOMEM;
+      }
+      logprintfww("--glm: Permutations for phenotype '%s' are stratified by sex, since chrX/chrY variants are present.\n", cur_pheno_name);
     }
 
     uint32_t* valid_allele_emp1_ctx2s;  // x2 since tie treated as 0.5

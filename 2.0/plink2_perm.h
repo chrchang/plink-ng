@@ -99,6 +99,20 @@ CONSTI32(kApermMax, 1073241823);
 // error = out of memory
 BoolErr PermuteWithinInit(const uintptr_t* sample_include, const PhenoCol* permute_within_phenocol, const uintptr_t* orig_pheno_cc, uint32_t raw_sample_ctl, uint32_t sample_ct, uint32_t* cat_ct_ptr, uint32_t** perm_idx_to_orig_uidx_ptr, uint32_t** cat_cumulative_sizes_ptr, uint32_t** cat_case_cts_ptr);
 
+// Returns 1 iff variant_include has a chrX or chrY variant and some
+// permutation category (as returned by PermuteWithinInit) contains both a male
+// and a nonmale.  Unstratified label swaps aren't exchangeable on chrX/chrY
+// when the phenotype is associated with sex.
+uint32_t PermMixesSexesOnXy(const ChrInfo* cip, const uintptr_t* variant_include, const uintptr_t* sex_male, const uint32_t* perm_idx_to_orig_uidx, const uint32_t* cat_cumulative_sizes, uint32_t cat_ct);
+
+// Splits each permutation category into its male and nonmale parts, males
+// first (empty parts are dropped; each part keeps its original order),
+// reordering perm_idx_to_orig_uidx[] in place and
+// allocating new cat_cumulative_sizes (and, if orig_pheno_cc is non-null,
+// cat_case_cts) arrays.
+// error = out of memory
+BoolErr PermuteWithinSplitBySex(const uintptr_t* sex_male, const uintptr_t* orig_pheno_cc, uint32_t* perm_idx_to_orig_uidx, uint32_t* cat_ct_ptr, uint32_t** cat_cumulative_sizes_ptr, uint32_t** cat_case_cts_ptr);
+
 void PermuteWithinB(const uint32_t* perm_idx_to_orig_uidx, const uint32_t* cat_cumulative_sizes, const uint32_t* cat_case_cts, uint32_t raw_sample_ctl, uint32_t cat_ct, sfmt_t* sfmtp, uintptr_t* permuted_pheno_cc);
 
 void PermuteWithinD(const uint32_t* perm_idx_to_orig_uidx, const uint32_t* cat_cumulative_sizes, const double* orig_pheno_qt, uint32_t cat_ct, sfmt_t* sfmtp, double* permuted_pheno_qt, uint32_t* perm_buf);

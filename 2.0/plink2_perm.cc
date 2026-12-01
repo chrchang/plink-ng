@@ -139,6 +139,86 @@ BoolErr PermuteWithinInit(const uintptr_t* sample_include, const PhenoCol* permu
   return 0;
 }
 
+uint32_t PermMixesSexesOnXy(const ChrInfo* cip, const uintptr_t* variant_include, const uintptr_t* sex_male, const uint32_t* perm_idx_to_orig_uidx, const uint32_t* cat_cumulative_sizes, uint32_t cat_ct) {
+  if ((!XymtIsNonempty(variant_include, cip, kChrOffsetX)) && (!XymtIsNonempty(variant_include, cip, kChrOffsetY))) {
+    return 0;
+  }
+  uint32_t cat_start = 0;
+  for (uint32_t cat_idx = 0; cat_idx != cat_ct; ++cat_idx) {
+    const uint32_t cat_end = cat_cumulative_sizes[cat_idx + 1];
+    uint32_t male_ct = 0;
+    for (uint32_t perm_idx = cat_start; perm_idx != cat_end; ++perm_idx) {
+      male_ct += IsSet(sex_male, perm_idx_to_orig_uidx[perm_idx]);
+    }
+    if (male_ct && (male_ct != cat_end - cat_start)) {
+      return 1;
+    }
+    cat_start = cat_end;
+  }
+  return 0;
+}
+
+BoolErr PermuteWithinSplitBySex(const uintptr_t* sex_male, const uintptr_t* orig_pheno_cc, uint32_t* perm_idx_to_orig_uidx, uint32_t* cat_ct_ptr, uint32_t** cat_cumulative_sizes_ptr, uint32_t** cat_case_cts_ptr) {
+  const uint32_t old_cat_ct = *cat_ct_ptr;
+  const uint32_t* old_cat_cumulative_sizes = *cat_cumulative_sizes_ptr;
+  uint32_t* new_cat_cumulative_sizes;
+  if (unlikely(bigstack_alloc_u32(2 * old_cat_ct + 1, &new_cat_cumulative_sizes))) {
+    return 1;
+  }
+  uint32_t* new_cat_case_cts = nullptr;
+  if (orig_pheno_cc) {
+    if (unlikely(bigstack_alloc_u32(2 * old_cat_ct, &new_cat_case_cts))) {
+      return 1;
+    }
+  }
+  uint32_t* nonmale_buf;
+  if (unlikely(bigstack_alloc_u32(old_cat_cumulative_sizes[old_cat_ct], &nonmale_buf))) {
+    return 1;
+  }
+  new_cat_cumulative_sizes[0] = 0;
+  uint32_t new_cat_ct = 0;
+  uint32_t cat_start = 0;
+  for (uint32_t old_cat_idx = 0; old_cat_idx != old_cat_ct; ++old_cat_idx) {
+    const uint32_t cat_end = old_cat_cumulative_sizes[old_cat_idx + 1];
+    // Stable partition, males first.
+    uint32_t write_idx = cat_start;
+    uint32_t nonmale_ct = 0;
+    for (uint32_t read_idx = cat_start; read_idx != cat_end; ++read_idx) {
+      const uint32_t sample_uidx = perm_idx_to_orig_uidx[read_idx];
+      if (IsSet(sex_male, sample_uidx)) {
+        perm_idx_to_orig_uidx[write_idx++] = sample_uidx;
+      } else {
+        nonmale_buf[nonmale_ct++] = sample_uidx;
+      }
+    }
+    memcpy(&(perm_idx_to_orig_uidx[write_idx]), nonmale_buf, nonmale_ct * sizeof(int32_t));
+    const uint32_t part_ends[2] = {write_idx, cat_end};
+    uint32_t part_start = cat_start;
+    for (uint32_t part_idx = 0; part_idx != 2; ++part_idx) {
+      const uint32_t part_end = part_ends[part_idx];
+      if (part_end == part_start) {
+        continue;
+      }
+      if (new_cat_case_cts) {
+        uint32_t case_ct = 0;
+        for (uint32_t perm_idx = part_start; perm_idx != part_end; ++perm_idx) {
+          case_ct += IsSet(orig_pheno_cc, perm_idx_to_orig_uidx[perm_idx]);
+        }
+        new_cat_case_cts[new_cat_ct] = case_ct;
+      }
+      new_cat_cumulative_sizes[++new_cat_ct] = part_end;
+      part_start = part_end;
+    }
+    cat_start = cat_end;
+  }
+  *cat_ct_ptr = new_cat_ct;
+  *cat_cumulative_sizes_ptr = new_cat_cumulative_sizes;
+  if (new_cat_case_cts) {
+    *cat_case_cts_ptr = new_cat_case_cts;
+  }
+  return 0;
+}
+
 void PermuteWithinB(const uint32_t* perm_idx_to_orig_uidx, const uint32_t* cat_cumulative_sizes, const uint32_t* cat_case_cts, uint32_t raw_sample_ctl, uint32_t cat_ct, sfmt_t* sfmtp, uintptr_t* permuted_pheno_cc) {
   // not currently a bottleneck, so we don't replicate plink 1.9's
   // more-than-half-cases branches
