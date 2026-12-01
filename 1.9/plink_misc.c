@@ -5398,7 +5398,6 @@ int32_t meta_analysis(char* input_fnames, char* chrfield_search_order, char* snp
   uintptr_t cur_data_slots;
   uintptr_t variants_remaining;
   uintptr_t cur_var_idx;
-  uintptr_t first_var_idx;
   uintptr_t htable_write_limit;
   uintptr_t ulii;
   Ll_str** htable;
@@ -6131,7 +6130,6 @@ int32_t meta_analysis(char* input_fnames, char* chrfield_search_order, char* snp
     }
     max_var_id_len_p5 = max_var_id_len_p1 + 4;
     while (1) {
-      first_var_idx = last_var_idx;
       // memory requrirements per current-window variant:
       // - 2 * sizeof(intptr_t) for cur_data pointer and current file write
       //     index; this grows from bottom of stack, while pointed-to stuff is
@@ -6172,7 +6170,9 @@ int32_t meta_analysis(char* input_fnames, char* chrfield_search_order, char* snp
 	  memcpy(&cur_combined_allele_len, &(bufptr2[file_ct_byte_width]), combined_allele_len_byte_width);
 	  cur_data_slots += (8 / BYTECT) * ((cur_combined_allele_len + 7) / 8);
 	}
-	cur_data_ptr = &(cur_data[-((intptr_t)cur_data_slots)]);
+	// cur_data_slots is in sizeof(intptr_t) units, which are half the size
+	// of a double on 32-bit systems.
+	cur_data_ptr = &(cur_data[-((intptr_t)((cur_data_slots * sizeof(intptr_t)) / sizeof(double)))]);
 	cur_data_slots += window_entry_base_cost + (16 / BYTECT) * (cur_file_ct_m1 + 1 + weighted_z);
 	ulii += cur_data_slots;
 	if (ulii > total_data_slots) {
@@ -6182,10 +6182,12 @@ int32_t meta_analysis(char* input_fnames, char* chrfield_search_order, char* snp
 	  fill_ulong_zero(file_ct64 * (8 / BYTECT), (uintptr_t*)cur_data_ptr);
 	}
 	if (weighted_z) {
-	  cur_data[-2] = 0.0;
-	  cur_data[-1] = 0.0;
+	  // weighted Z-score numerator and squared denominator, immediately
+	  // below the allele codes/file bitfield
+	  cur_data_ptr[-2] = 0.0;
+	  cur_data_ptr[-1] = 0.0;
 	}
-	cur_data = &(cur_data[-((intptr_t)(cur_data_slots - window_entry_base_cost))]);
+	cur_data = &(cur_data[-((intptr_t)(((cur_data_slots - window_entry_base_cost) * sizeof(intptr_t)) / sizeof(double)))]);
 	// <effect sizes/SEs, reverse order> [WZ] [file idx bitfield] [A1/A2]
 	//                                       ^
 	//                                       |
@@ -6349,12 +6351,14 @@ int32_t meta_analysis(char* input_fnames, char* chrfield_search_order, char* snp
 	    memcpy(&cur_var_idx, &(cur_window_marker_ids[(((uint32_t)ii) * max_var_id_len_p5) + max_var_id_len_p1]), 4);
 	  } else {
 	    bufptr[var_id_len] = '\0';
+	    // cur_entry_list_window starts at the window's first variant, so
+	    // this is already a window-relative index.
 	    ulii = (uint32_t)bsearch_str_natural(bufptr, cur_entry_list_window, master_var_entry_len, cur_variant_ct);
 	    // this comparison catches -1 return value
-	    if ((ulii >= last_var_idx) || (ulii < first_var_idx)) {
+	    if (ulii >= cur_variant_ct) {
 	      continue;
 	    }
-	    cur_var_idx = ulii - first_var_idx;
+	    cur_var_idx = ulii;
 	  }
 	  cur_data_ptr = (double*)cur_data_index[2 * cur_var_idx];
 	  cur_file_ct_m1 = cur_data_index[2 * cur_var_idx + 1];

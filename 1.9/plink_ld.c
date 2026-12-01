@@ -3772,7 +3772,7 @@ THREAD_RET_TYPE fast_epi_thread(void* arg) {
   uintptr_t block_idx1_start = g_epi_idx1_block_bounds[tidx];
   uintptr_t block_idx1_end = g_epi_idx1_block_bounds[tidx + 1];
   uintptr_t idx1_block_start16 = g_epi_idx1_block_bounds16[tidx];
-  uintptr_t marker_idx1 = g_epi_marker_idx1 + block_idx1_start;
+  uintptr_t marker_idx1;
   uintptr_t marker_ct = g_epi_marker_ct;
   uint32_t case_ct = g_epi_case_ct;
   uint32_t ctrl_ct = g_epi_ctrl_ct;
@@ -3852,6 +3852,9 @@ THREAD_RET_TYPE fast_epi_thread(void* arg) {
   tot1[4] = 0;
   tot1[5] = 0;
   while (1) {
+    // Worker threads persist across idx2 blocks, so this must be reset on
+    // every pass.
+    marker_idx1 = g_epi_marker_idx1 + block_idx1_start;
     idx2_block_size = g_epi_idx2_block_size;
     cur_idx2_block_size = idx2_block_size;
     idx2_block_start = g_epi_idx2_block_start;
@@ -4177,7 +4180,7 @@ THREAD_RET_TYPE epi_linear_thread(void* arg) {
   uintptr_t block_idx1_start = g_epi_idx1_block_bounds[tidx];
   uintptr_t block_idx1_end = g_epi_idx1_block_bounds[tidx + 1];
   uintptr_t idx1_block_start16 = g_epi_idx1_block_bounds16[tidx];
-  uintptr_t marker_idx1 = g_epi_marker_idx1 + block_idx1_start;
+  uintptr_t marker_idx1;
   uintptr_t marker_ct = g_epi_marker_ct;
   double alpha1sq = g_epi_alpha1sq[0];
   double alpha2sq = g_epi_alpha2sq[0];
@@ -4275,6 +4278,9 @@ THREAD_RET_TYPE epi_linear_thread(void* arg) {
   uint32_t cur_sample_ct;
   uint32_t woffset;
   while (1) {
+    // Worker threads persist across idx2 blocks, so this must be reset on
+    // every pass.
+    marker_idx1 = g_epi_marker_idx1 + block_idx1_start;
     idx2_block_size = g_epi_idx2_block_size;
     cur_idx2_block_size = idx2_block_size;
     idx2_block_start = g_epi_idx2_block_start;
@@ -4621,7 +4627,7 @@ THREAD_RET_TYPE epi_logistic_thread(void* arg) {
   uintptr_t block_idx1_start = g_epi_idx1_block_bounds[tidx];
   uintptr_t block_idx1_end = g_epi_idx1_block_bounds[tidx + 1];
   uintptr_t idx1_block_start16 = g_epi_idx1_block_bounds16[tidx];
-  uintptr_t marker_idx1 = g_epi_marker_idx1 + block_idx1_start;
+  uintptr_t marker_idx1;
   uintptr_t marker_ct = g_epi_marker_ct;
   float alpha1sq = (float)g_epi_alpha1sq[0];
   float alpha2sq = (float)g_epi_alpha2sq[0];
@@ -4684,6 +4690,9 @@ THREAD_RET_TYPE epi_logistic_thread(void* arg) {
   uint32_t sample_idx;
   uint32_t cur_sample_ct;
   while (1) {
+    // Worker threads persist across idx2 blocks, so this must be reset on
+    // every pass.
+    marker_idx1 = g_epi_marker_idx1 + block_idx1_start;
     idx2_block_size = g_epi_idx2_block_size;
     cur_idx2_block_size = idx2_block_size;
     idx2_block_start = g_epi_idx2_block_start;
