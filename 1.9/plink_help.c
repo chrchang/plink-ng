@@ -2175,7 +2175,9 @@ int32_t disp_help(uint32_t param_ct, char** argv) {
 "  --output-min-p <p> : Specify minimum p-value to write to reports.\n"
 	       );
     help_print("debug", &help_ctrl, 0,
-"  --debug            : Use slower, more crash-resistant logging method.\n"
+"  --debug            : Use slower, more crash-resistant logging method.  This\n"
+"                       also lets --memory go below its usual 64 MB minimum,\n"
+"                       for testing low-memory code paths.\n"
 	       );
 #ifndef STABLE_BUILD
     if (!param_ct) {

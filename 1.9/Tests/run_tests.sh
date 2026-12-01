@@ -152,4 +152,9 @@ cd TEST_19_NOREF_FLAGS
 cd ..
 echo "TEST_19_NOREF_FLAGS passed."
 
+cd TEST_19_LOW_MEMORY
+./run_tests.sh "$p19" $d $3 $4 > TEST_19_LOW_MEMORY.log
+cd ..
+echo "TEST_19_LOW_MEMORY passed."
+
 echo "All tests passed."
