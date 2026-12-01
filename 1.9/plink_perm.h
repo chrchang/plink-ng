@@ -259,6 +259,12 @@ HEADER_INLINE void unroll_zero_incr_8_32(uintptr_t* acc8, uintptr_t* acc32, uint
 }
 #endif
 
+// Warns when a label-swapping permutation test covers chrX/chrY variants
+// without being stratified by sex.  Under a sex-associated phenotype, such
+// permutations are not exchangeable on chrX/chrY (sexes are coded or included
+// differently there), and empirical p-values can be anti-conservative.
+void sexchr_perm_warning(const char* flag_name, const Chrom_info* chrom_info_ptr, const uintptr_t* marker_exclude, uint32_t check_x, uint32_t check_y, uintptr_t unfiltered_sample_ct, const uintptr_t* pheno_nm, const uintptr_t* sex_male, const uint32_t* cluster_map, const uint32_t* cluster_starts, uint32_t cluster_ct);
+
 int32_t make_perm_pheno(pthread_t* threads, char* outname, char* outname_end, uintptr_t unfiltered_sample_ct, uintptr_t* sample_exclude, uintptr_t sample_ct, char* sample_ids, uintptr_t max_sample_id_len, uint32_t cluster_ct, uint32_t* cluster_map, uint32_t* cluster_starts, uint32_t pheno_nm_ct, uintptr_t* pheno_nm, uintptr_t* pheno_c, double* pheno_d, char* output_missing_pheno, uint32_t permphe_ct);
 
 #endif // __PLINK_PERM_H__

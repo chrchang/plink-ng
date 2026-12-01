@@ -1502,7 +1502,11 @@ int32_t disp_help(uint32_t param_ct, char** argv) {
 "                             file.\n"
 	       );
     help_print("within\tmwithin\tfamily", &help_ctrl, 0,
-"  --within <f> ['keep-NA'] : Specify initial cluster assignments.\n"
+"  --within <f> ['keep-NA'] : Specify initial cluster assignments.  (Permutation\n"
+"                             tests restricted to within-cluster label swaps\n"
+"                             should use clusters that separate males and\n"
+"                             females when chrX/chrY variants are included and\n"
+"                             the phenotype may be associated with sex.)\n"
 "  --mwithin <n>            : Load cluster assignments from column n+2.\n"
 "  --family                 : Create a cluster for each family ID.\n"
 	       );
