@@ -1,4 +1,4 @@
-# MinGW/MinGW-w64 Makefile for PLINK 2.00.
+# MinGW/MinGW-w64 Makefile for PLINK 2.0.
 #
 # Compilation options (leave blank after "=" to disable, put "= 1" to enable):
 #   Do not use AVX2 instructions: NO_AVX2
@@ -19,7 +19,7 @@ FC ?= gfortran
 
 include ../Makefile.src
 OPENBLAS_ROOT = ../../openblas
-ZLIB_STATIC = ../../zlib-${ZLIB_VER}/libz.a
+ZLIB_STATIC = ../../zlib-${ZLIB_VER_WIN}/libz.a
 
 BASEFLAGS=
 # ***** end configuration *****
