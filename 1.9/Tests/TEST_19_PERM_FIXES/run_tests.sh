@@ -168,4 +168,41 @@ perm_run --file tmp_tm --test-missing perm perm-count --aperm 5 1000 0.05 1e-4 2
 test -s tmp_tm_ad.missing.perm && test "$(awk '{ print $2, $3 }' tmp_tm_ad.missing.perm)" = "$(awk '{ print $2, $3 }' tmp_tm_best.missing.mperm)"
 check "--test-missing max(T) EMP1 matches adaptive permutation" $?
 
+# --logistic perm/mperm with --within built its cluster permutation template
+# in the 2-bit layout while drawing 1-bit permutations, so permuted phenotypes
+# were garbage (and some cluster layouts hung).  With every cluster
+# phenotype-homogeneous, no labels can be swapped, so every permutation's
+# statistics must equal the original ones (line 0 of the dump).
+awk -v out=lw -v n=120 -v seed=5 -v qt=0 -v mdiff=0 -v sparse=0 \
+    -v chrs=1,1,1,1,1,1,1,1 -f make_data.awk
+awk '{ print $1, $2, "c" $6 }' tmp_lw.ped > tmp_lw.clst
+perm_run --file tmp_lw --logistic mperm=20 --mperm-save-all --within tmp_lw.clst --out tmp_lw
+test -s tmp_lw.mperm.dump.all && awk 'NR == 1 { $1 = ""; orig = $0; next } { $1 = ""; if ($0 != orig) bad = 1 } END { exit bad + (NR != 21) }' tmp_lw.mperm.dump.all
+check "--logistic --within permutations keep phenotype-homogeneous clusters fixed" $?
+
+# Label-swapping permutation tests that cover chrX/chrY warn unless --within
+# clusters separate the sexes (sex-associated phenotypes make unstratified
+# chrX/chrY permutations anti-conservative).
+awk -v out=sx -v n=80 -v seed=7 -v qt=0 -v mdiff=0 -v sparse=0 \
+    -v chrs=1,1,1,X,X,X,Y,Y,Y -f make_data.awk
+awk '{ print $1, $2, "s" $5 }' tmp_sx.ped > tmp_sx_sex.clst
+awk '{ print $1, $2, "c" (NR % 3) }' tmp_sx.ped > tmp_sx_mix.clst
+sx_warns() {
+    plink --file tmp_sx "$@" --aperm 5 20 --seed 1 --threads 1 --out tmp_sx > /dev/null 2>&1
+    grep -q "not stratified by sex" tmp_sx.log
+}
+sx_ok=0
+sx_warns --assoc perm || sx_ok=1
+sx_warns --model mperm=20 --chr 23 || sx_ok=1
+sx_warns --logistic perm || sx_ok=1
+sx_warns --test-missing perm || sx_ok=1
+sx_warns --mh perm --within tmp_sx_mix.clst || sx_ok=1
+sx_warns --assoc perm --within tmp_sx_mix.clst || sx_ok=1
+sx_warns --assoc perm --within tmp_sx_sex.clst && sx_ok=1
+sx_warns --assoc perm --chr 1 && sx_ok=1
+sx_warns --model mperm=20 --chr 24 && sx_ok=1
+sx_warns --logistic perm --xchr-model 0 && sx_ok=1
+sx_warns --assoc && sx_ok=1
+check "chrX/chrY unstratified permutation warning" $sx_ok
+
 exit $failed

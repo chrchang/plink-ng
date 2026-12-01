@@ -399,6 +399,9 @@ int32_t plink(char* outname, char* outname_end, char* bedname, char* bimname, ch
   uintptr_t* marker_exclude = nullptr;
   uintptr_t marker_exclude_ct = 0;
   uintptr_t marker_ct = 0;
+  // bit 0: --assoc/--model, bit 1: --linear/--logistic, bit 2: --mh/--bd,
+  // bit 3: --test-missing
+  uint32_t sexchr_perm_warned = 0;
   uintptr_t max_marker_id_blen = 0;
   // set_allele_freqs = .bed set bit frequency in middle of loading process, A2
   //   allele frequency later.
@@ -2105,6 +2108,11 @@ int32_t plink(char* outname, char* outname_end, char* bedname, char* bimname, ch
       }
     plink_skip_all_pheno:
       if (calculation_type & CALC_MODEL) {
+        if ((model_modifier & (MODEL_PERM | MODEL_MPERM)) && (!(sexchr_perm_warned & 1))) {
+          // --model's non-allelic tests skip chrY.
+          sexchr_perm_warning((model_modifier & MODEL_ASSOC)? "--assoc" : "--model", chrom_info_ptr, marker_exclude, 1, pheno_d || (model_modifier & MODEL_ASSOC), unfiltered_sample_ct, pheno_nm, sex_male, cluster_map, loop_assoc_fname? nullptr : cluster_starts, cluster_ct);
+          sexchr_perm_warned |= 1;
+        }
 	if (pheno_d) {
 	  if (model_modifier & MODEL_ASSOC) {
 	    retval = qassoc(threads, bedfile, bed_offset, outname, outname_end2, model_modifier, model_mperm_val, pfilter, output_min_p, mtest_adjust, adjust_lambda, unfiltered_marker_ct, marker_exclude, marker_ct, marker_ids, max_marker_id_blen, plink_maxsnp, marker_pos, marker_allele_ptrs, marker_reverse, chrom_info_ptr, unfiltered_sample_ct, cluster_ct, cluster_map, cluster_starts, apip, mperm_save, pheno_nm_ct, pheno_nm, pheno_d, founder_info, sex_male, hh_exists, ldip->modifier & LD_IGNORE_X, perm_batch_size, sip);
@@ -2118,6 +2126,10 @@ int32_t plink(char* outname, char* outname_end, char* bedname, char* bimname, ch
       }
       if (calculation_type & CALC_GLM) {
 	if (!(glm_modifier & GLM_NO_SNP)) {
+          if ((glm_modifier & (GLM_PERM | GLM_MPERM)) && glm_xchr_model && (!(sexchr_perm_warned & 2))) {
+            sexchr_perm_warning(pheno_d? "--linear" : "--logistic", chrom_info_ptr, marker_exclude, 1, 1, unfiltered_sample_ct, pheno_nm, sex_male, cluster_map, cluster_starts, cluster_ct);
+            sexchr_perm_warned |= 2;
+          }
 	  if (pheno_d) {
 #ifndef NOLAPACK
 	    retval = glm_linear_assoc(threads, bedfile, bed_offset, outname, outname_end2, glm_modifier, glm_vif_thresh, glm_xchr_model, glm_mperm_val, parameters_range_list_ptr, tests_range_list_ptr, ci_size, ci_zt, pfilter, output_min_p, mtest_adjust, adjust_lambda, unfiltered_marker_ct, marker_exclude, marker_ct, marker_ids, max_marker_id_blen, plink_maxsnp, marker_pos, marker_allele_ptrs, max_marker_allele_blen, marker_reverse, condition_mname, condition_fname, chrom_info_ptr, unfiltered_sample_ct, sample_ct, sample_exclude, cluster_ct, cluster_map, cluster_starts, apip, mperm_save, pheno_nm_ct, pheno_nm, pheno_d, covar_ct, covar_names, max_covar_name_len, covar_nm, covar_d, founder_info, sex_nm, sex_male, ldip->modifier & LD_IGNORE_X, hh_exists, perm_batch_size, sip);
@@ -2158,6 +2170,10 @@ int32_t plink(char* outname, char* outname_end, char* bedname, char* bimname, ch
       }
       if ((calculation_type & CALC_CMH) && pheno_c) {
 	if (!(cluster_ptr->modifier & CLUSTER_CMH2)) {
+          if ((cluster_ptr->modifier & (CLUSTER_CMH_PERM | CLUSTER_CMH_PERM_BD | CLUSTER_CMH_MPERM)) && (!(sexchr_perm_warned & 4))) {
+            sexchr_perm_warning((cluster_ptr->modifier & CLUSTER_CMH_BD)? "--bd" : "--mh", chrom_info_ptr, marker_exclude, 1, 1, unfiltered_sample_ct, pheno_nm, sex_male, cluster_map, cluster_starts, cluster_ct);
+            sexchr_perm_warned |= 4;
+          }
           retval = cmh_assoc(threads, bedfile, bed_offset, outname, outname_end2, cluster_ptr->cmh_mperm_val, cluster_ptr->modifier, ci_size, pfilter, output_min_p, mtest_adjust, adjust_lambda, unfiltered_marker_ct, marker_exclude, marker_ct, marker_ids, max_marker_id_blen, plink_maxsnp, marker_pos, marker_allele_ptrs, marker_reverse, chrom_info_ptr, set_allele_freqs, unfiltered_sample_ct, cluster_ct, cluster_map, cluster_starts, apip, mperm_save, pheno_nm_ct, pheno_nm, pheno_c, sex_male, hh_exists, sip);
 	} else {
           retval = cmh2_assoc(bedfile, bed_offset, outname, outname_end2, output_min_p, unfiltered_marker_ct, marker_exclude, marker_ct, marker_ids, max_marker_id_blen, marker_reverse, chrom_info_ptr, unfiltered_sample_ct, cluster_ct, cluster_map, cluster_starts, pheno_nm_ct, pheno_nm, pheno_c, sex_male, hh_exists);
@@ -2173,6 +2189,10 @@ int32_t plink(char* outname, char* outname_end, char* bedname, char* bimname, ch
 	}
       }
       if ((calculation_type & CALC_TESTMISS) && pheno_c) {
+        if ((testmiss_modifier & (TESTMISS_PERM | TESTMISS_MPERM)) && (!(sexchr_perm_warned & 8))) {
+          sexchr_perm_warning("--test-missing", chrom_info_ptr, marker_exclude, 1, 1, unfiltered_sample_ct, pheno_nm, sex_male, cluster_map, loop_assoc_fname? nullptr : cluster_starts, cluster_ct);
+          sexchr_perm_warned |= 8;
+        }
         retval = testmiss(threads, bedfile, bed_offset, outname, outname_end2, testmiss_mperm_val, testmiss_modifier, pfilter, output_min_p, mtest_adjust, adjust_lambda, unfiltered_marker_ct, marker_exclude, marker_ct, marker_ids, max_marker_id_blen, plink_maxsnp, chrom_info_ptr, unfiltered_sample_ct, cluster_ct, cluster_map, loop_assoc_fname? nullptr : cluster_starts, apip, mperm_save, pheno_nm_ct, pheno_nm, pheno_c, sex_male, hh_exists);
         if (retval) {
 	  goto plink_ret_1;
