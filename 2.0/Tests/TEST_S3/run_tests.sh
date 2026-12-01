@@ -409,6 +409,12 @@ echo "=== auth: anonymous ==="
 
 run_freq "anonymous, no credentials anywhere" anon "s3://$PUBLIC_BUCKET/data/ref"
 
+printf '%s\n' "--pfile s3://$PUBLIC_BUCKET/data/ref --freq" > remote_args.txt
+plink2_s3 "$PLINK2" --script remote_args.txt --out remote_script --silent > /dev/null ||
+    fail "remote input via --script: plink2 exited nonzero"
+cmp local_ref.afreq remote_script.afreq || fail "remote input via --script: .afreq differs"
+pass "remote input via --script"
+
 run_freq "anonymous fallback with unusable credentials" anon_fallback \
     "s3://$PUBLIC_BUCKET/data/ref" \
     "AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE" \

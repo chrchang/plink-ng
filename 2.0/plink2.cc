@@ -4593,7 +4593,11 @@ int main(int argc, char** argv) {
 
     char* flagname_write_iter = pcm.flag_buf;
     uint32_t cur_flag_idx = 0;
+    uint32_t any_s3 = 0;
     for (arg_idx = first_arg_idx; arg_idx != S_CAST(uint32_t, argc); ++arg_idx) {
+      if ((!any_s3) && IsS3Uri(argvk[arg_idx])) {
+        any_s3 = 1;
+      }
       flagname_p = IsCmdlineFlagStart(argvk[arg_idx]);
       if (flagname_p) {
         const uint32_t flag_slen = strlen(flagname_p);
@@ -16164,6 +16168,26 @@ int main(int argc, char** argv) {
       rseeds = nullptr;
     }
 
+    // Apply S3 options before phase 3 frees the expanded command line.
+    if (any_s3 || s3_flags_seen) {
+#ifdef USE_S3
+      S3SetNoSignRequest(s3_no_sign_request);
+      S3SetRequesterPays(s3_requester_pays);
+      if (unlikely(S3SetExpectedBucketOwner(s3_expected_bucket_owner))) {
+        logerrputs("Error: --s3-expected-bucket-owner requires a 12-digit AWS account ID.\n");
+        goto main_ret_INVALID_CMDLINE_A;
+      }
+      EnsureS3Ready();
+#else
+      (void)s3_no_sign_request;
+      (void)s3_requester_pays;
+      (void)s3_expected_bucket_owner;
+      logerrputs("Error: S3 URI or --s3-* flag detected but plink2 was not compiled with S3 support.\n"
+                 "Rebuild with USE_S3=1 to enable S3 support.\n");
+      goto main_ret_INVALID_CMDLINE;
+#endif  // USE_S3
+    }
+
     if (unlikely(CmdlineParsePhase3(0, malloc_size_mib, memory_require, &pcm, &bigstack_ua))) {
       goto main_ret_NOMEM;
     }
@@ -16240,39 +16264,6 @@ int main(int argc, char** argv) {
       }
       if (skip_main) {
         goto main_ret_1;
-      }
-    }
-
-    // If any input filename is remote, initialize libcurl so
-    // that OpenMaybeS3() calls in pgenlib_read.cc and plink2_text.cc can
-    // stream the data on-demand via S3 range requests.  Scanning the whole
-    // command line rather than just the main input triple covers the other
-    // file-taking flags (--keep, --extract, --pheno, ...).
-    {
-      uint32_t any_s3 = 0;
-      for (int s3_scan_idx = 1; s3_scan_idx != argc; ++s3_scan_idx) {
-        if (IsS3Uri(argvk[s3_scan_idx])) {
-          any_s3 = 1;
-          break;
-        }
-      }
-      if (any_s3 || s3_flags_seen) {
-#ifdef USE_S3
-        S3SetNoSignRequest(s3_no_sign_request);
-        S3SetRequesterPays(s3_requester_pays);
-        if (unlikely(S3SetExpectedBucketOwner(s3_expected_bucket_owner))) {
-          logerrputs("Error: --s3-expected-bucket-owner requires a 12-digit AWS account ID.\n");
-          goto main_ret_INVALID_CMDLINE_A;
-        }
-        EnsureS3Ready();
-#else
-        (void)s3_no_sign_request;
-        (void)s3_requester_pays;
-        (void)s3_expected_bucket_owner;
-        logerrputs("Error: S3 URI or --s3-* flag detected but plink2 was not compiled with S3 support.\n"
-                   "Rebuild with USE_S3=1 to enable S3 support.\n");
-        goto main_ret_INVALID_CMDLINE;
-#endif  // USE_S3
       }
     }
 
