@@ -1126,7 +1126,6 @@ int32_t disp_help(uint32_t param_ct, char** argv) {
 "      parent-of-origin test Z score; 'pat'/'mat' cause paternal or maternal TDT\n"
 "      chi-square statistics, respectively, to be considered instead.\n\n"
 	       );
-#ifndef STABLE_BUILD
     help_print("dfam", &help_ctrl, 1,
 "  --dfam ['no-unrelateds'] ['perm' | 'mperm='<value>] ['perm-count']\n"
 "         ['set-test']\n"
@@ -1142,7 +1141,6 @@ int32_t disp_help(uint32_t param_ct, char** argv) {
 "      missing parental calls) is permuted differently at the two, so max(T)\n"
 "      results can be slightly conservative in that case.\n\n"
 	       );
-#endif
     help_print("qfam\tqfam-between\tqfam-parents\tqfam-total", &help_ctrl, 1,
 "  --qfam ['perm' | 'mperm='<value>] ['perm-count'] ['emp-se']\n"
 "  --qfam-parents ['perm' | 'mperm='<value>] ['perm-count'] ['emp-se']\n"

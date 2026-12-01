@@ -109,10 +109,10 @@ static const char ver_str[] =
 #else
   " 32-bit"
 #endif
-  " (30 Nov 2026)";
+  " (1 Dec 2026)";
 static const char ver_str2[] =
   // include leading space if day < 10, so character length stays the same
-  ""
+  " "
 #ifdef STABLE_BUILD
   "          " // adjust based on length of version number
 #else
@@ -369,7 +369,28 @@ static inline int32_t relationship_or_ibc_req(uint64_t calculation_type) {
 // pedigrees, and treated chrX/chrY/MT as autosomal.  1.9 used to accept the
 // flag and silently run an ordinary label-swapping permutation test instead,
 // which is invalid for related samples.
-static const char g_genedrop_errstr[] = "Error: Gene-dropping permutation ('genedrop', --genedrop) is not supported.\n(PLINK 1.07's implementation was invalid.)  For family-based association\ntesting, consider --tdt, --dfam, or --qfam with permutation, or a mixed-model\nassociation tool.\n";
+//
+// With that said, Google search on gene-dropping points to PLINK 1.x as I
+// write this.  So I think it is still best to provide a serviceable
+// implementation in a future 1.9 build.  Opus 5.5 notes for when that happens:
+//
+//   The niche gene-dropping still fills is a stratification-robust empirical
+//   p-value for an arbitrary population-based statistic, with founders held
+//   fixed.
+//
+//   If it were implemented properly, it would:
+//   - randomise transmitted vs untransmitted alleles per meiosis, using the
+//     child's genotype to determine the transmitted allele (and a coin flip
+//     only where all three are heterozygous);
+//   - draw independent indicators per chromosome, ideally with recombination
+//     along a cM map;
+//   - process the pedigree in topological order;
+//   - handle haploid chromosomes correctly.
+//
+// (It will be worth getting a second opinion on the cM map bit, that's the
+// main difference from PLINK 1.x's other permutations.)
+
+static const char g_genedrop_errstr[] = "Error: Gene-dropping permutation ('genedrop', --genedrop) is not yet supported.\n(PLINK 1.07's implementation was invalid.)  For family-based association\ntesting, consider --tdt, --dfam, or --qfam with permutation, or a mixed-model\nassociation tool.\n";
 
 int32_t plink(char* outname, char* outname_end, char* bedname, char* bimname, char* famname, char* cm_map_fname, char* cm_map_chrname, char* phenoname, char* extractname, char* excludename, char* keepname, char* removename, char* keepfamname, char* removefamname, char* filtername, char* freqname, char* distance_wts_fname, char* read_dists_fname, char* read_dists_id_fname, char* evecname, char* mergename1, char* mergename2, char* mergename3, char* missing_mid_template, char* missing_marker_id_match, char* makepheno_str, char* phenoname_str, Two_col_params* a1alleles, Two_col_params* a2alleles, char* recode_allele_name, char* covar_fname, char* update_alleles_fname, char* read_genome_fname, Two_col_params* qual_filter, Two_col_params* update_chr, Two_col_params* update_cm, Two_col_params* update_map, Two_col_params* update_name, char* update_ids_fname, char* update_parents_fname, char* update_sex_fname, char* loop_assoc_fname, char* flip_fname, char* flip_subset_fname, char* sample_sort_fname, char* filtervals_flattened, char* condition_mname, char* condition_fname, char* filter_attrib_fname, char* filter_attrib_liststr, char* filter_attrib_sample_fname, char* filter_attrib_sample_liststr, char* rplugin_fname, char* rplugin_host_or_socket, int32_t rplugin_port, double qual_min_thresh, double qual_max_thresh, double thin_keep_prob, double thin_keep_sample_prob, uint32_t new_id_max_allele_len, uint32_t thin_keep_ct, uint32_t thin_keep_sample_ct, uint32_t min_bp_space, uint32_t mfilter_col, uint32_t fam_cols, int32_t missing_pheno, char* output_missing_pheno, uint32_t mpheno_col, uint32_t pheno_modifier, Chrom_info* chrom_info_ptr, Oblig_missing_info* om_ip, Family_info* fam_ip, double check_sex_fthresh, double check_sex_mthresh, uint32_t check_sex_f_yobs, uint32_t check_sex_m_yobs, double distance_exp, double min_maf, double max_maf, double geno_thresh, double mind_thresh, double hwe_thresh, double tail_bottom, double tail_top, uint64_t misc_flags, uint64_t filter_flags, uint64_t calculation_type, uint32_t dist_calc_type, uintptr_t groupdist_iters, uint32_t groupdist_d, uintptr_t regress_iters, uint32_t regress_d, uint32_t parallel_idx, uint32_t parallel_tot, uint32_t splitx_bound1, uint32_t splitx_bound2, uint32_t ppc_gap, uint32_t sex_missing_pheno, uint32_t update_sex_col, uint32_t hwe_modifier, uint32_t min_ac, uint32_t max_ac, uint32_t genome_modifier, double genome_min_pi_hat, double genome_max_pi_hat, Homozyg_info* homozyg_ptr, Cluster_info* cluster_ptr, uint32_t neighbor_n1, uint32_t neighbor_n2, Set_info* sip, Ld_info* ldip, Epi_info* epi_ip, Clump_info* clump_ip, Rel_info* relip, Score_info* sc_ip, uint32_t recode_modifier, uint32_t allelexxxx, uint32_t merge_type, uint32_t sample_sort, int32_t marker_pos_start, int32_t marker_pos_end, int32_t snp_window_size, char* markername_from, char* markername_to, char* markername_snp, Range_list* snps_range_list_ptr, uint32_t write_var_range_ct, uint32_t covar_modifier, Range_list* covar_range_list_ptr, uint32_t write_covar_modifier, uint32_t write_covar_dummy_max_categories, uint32_t dupvar_modifier, uint32_t mwithin_col, uint32_t model_modifier, uint32_t model_cell_ct, uint32_t model_mperm_val, uint32_t glm_modifier, double glm_vif_thresh, uint32_t glm_xchr_model, uint32_t glm_mperm_val, Range_list* parameters_range_list_ptr, Range_list* tests_range_list_ptr, double ci_size, double pfilter, double output_min_p, uint32_t mtest_adjust, double adjust_lambda, uint32_t gxe_mcovar, Aperm_info* apip, uint32_t mperm_save, uintptr_t ibs_test_perms, uint32_t perm_batch_size, double lasso_h2, uint32_t lasso_lambda_iters, double lasso_minlambda, Range_list* lasso_select_covars_range_list_ptr, uint32_t testmiss_modifier, uint32_t testmiss_mperm_val, uint32_t permphe_ct, int32_t known_procs, Ll_str** file_delete_list_ptr) {
   FILE* bedfile = nullptr;
