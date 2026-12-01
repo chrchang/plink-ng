@@ -157,4 +157,9 @@ cd TEST_19_LOW_MEMORY
 cd ..
 echo "TEST_19_LOW_MEMORY passed."
 
+cd TEST_19_FAMILY_PERM
+./run_tests.sh "$p19" > TEST_19_FAMILY_PERM.log
+cd ..
+echo "TEST_19_FAMILY_PERM passed."
+
 echo "All tests passed."
