@@ -71,6 +71,23 @@ plink --bfile tmp_trio --tdt mperm=1000 --seed 2 --out tmp_trio > /dev/null 2>&1
 awk 'NR == FNR { if (FNR > 1) c[$2] = $9; next } FNR > 1 { ++n; if ($1 == 23) ++nx; if ($3 != c[$2]) bad = 1 } END { exit bad || (n != 200) || (nx != 100) }' tmp_trio.tdt tmp_trio.tdt.mperm
 check "--tdt mperm statistic matches .tdt on chrX/Mendel-error data" $?
 
+# parentdt1/parentdt2 permutation excludes chrX (swapping a father's and a
+# mother's labels isn't valid there); the basic TDT permutation keeps it.
+awk 'BEGIN { for (j = 1; j <= 30; ++j) print (j > 15)? 23 : 1, "v" j, 0, 1000 * j }' > tmp_fx.map
+cp tmp_fam.ped tmp_fx.ped
+plink --file tmp_fx --make-bed --out tmp_fx > /dev/null 2>&1
+x_ok=0
+for m in parentdt1 parentdt2 basic; do
+    mods=$m
+    [[ $m == basic ]] && mods=
+    plink --bfile tmp_fx --tdt mperm=200 $mods --seed 1 --out tmp_fx_$m > /dev/null 2>&1 || x_ok=1
+done
+awk '$1 == 23 { bad = 1 } END { exit bad || (NR != 16) }' tmp_fx_parentdt1.tdt.mperm || x_ok=1
+awk '$1 == 23 { bad = 1 } END { exit bad || (NR != 16) }' tmp_fx_parentdt2.tdt.mperm || x_ok=1
+awk '$1 == 23 { ++nx } END { exit (nx != 15) || (NR != 31) }' tmp_fx_basic.tdt.mperm || x_ok=1
+grep -q "Excluding 15 chrX variants" tmp_fx_parentdt1.log || x_ok=1
+check "--tdt parentdt1/parentdt2 mperm exclude chrX; basic mperm keeps it" $x_ok
+
 # Thread count and permutation batching (--memory 12 forces several passes)
 # must not change the results.
 plink --bfile tmp_fam --tdt mperm=$n parentdt2 --seed 1 --threads 1 --out tmp_com_t1 > /dev/null

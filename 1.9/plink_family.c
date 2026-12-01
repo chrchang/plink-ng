@@ -3269,6 +3269,8 @@ static int32_t tdt_mperm(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset
   uint32_t flip_idx;
   uint32_t rand_word;
   uint32_t uii;
+  uint32_t ujj;
+  uint32_t x_ct;
   if (tdt_modifier & TDT_PARENPERM1) {
     perm_mode = TDT_PMODE_PAR;
     stat_name = "   CHISQ_PAR";
@@ -3301,14 +3303,33 @@ static int32_t tdt_mperm(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset
     goto tdt_mperm_ret_NOMEM;
   }
   memcpy(marker_exclude_tdt, marker_exclude, unfiltered_marker_ctl * sizeof(intptr_t));
+  // The parenTDT permutation swaps the case and control parents' labels,
+  // which is only valid when their genotypes are exchangeable under the null
+  // hypothesis.  That isn't true on chrX, where fathers are hemizygous, so
+  // chrX is excluded from the parentdt1/parentdt2 permutation test.
+  // (Flipping transmissions is still valid there, since only mothers can be
+  // heterozygous.)
+  x_ct = 0;
   for (chrom_fo_idx = 0; chrom_fo_idx < chrom_info_ptr->chrom_ct; chrom_fo_idx++) {
     chrom_idx = chrom_info_ptr->chrom_file_order[chrom_fo_idx];
-    if ((is_set(chrom_info_ptr->haploid_mask, chrom_idx) && ((int32_t)chrom_idx != chrom_info_ptr->xymt_codes[X_OFFSET])) || ((int32_t)chrom_idx == chrom_info_ptr->xymt_codes[MT_OFFSET])) {
+    is_x = ((int32_t)chrom_idx == chrom_info_ptr->xymt_codes[X_OFFSET]);
+    if ((is_set(chrom_info_ptr->haploid_mask, chrom_idx) && (!is_x)) || ((int32_t)chrom_idx == chrom_info_ptr->xymt_codes[MT_OFFSET]) || (is_x && (perm_mode >= TDT_PMODE_PAR))) {
       uii = chrom_info_ptr->chrom_fo_vidx_start[chrom_fo_idx];
-      fill_bits(uii, chrom_info_ptr->chrom_fo_vidx_start[chrom_fo_idx + 1] - uii, marker_exclude_tdt);
+      ujj = chrom_info_ptr->chrom_fo_vidx_start[chrom_fo_idx + 1];
+      if (is_x) {
+	x_ct = (ujj - uii) - popcount_bit_idx(marker_exclude_tdt, uii, ujj);
+      }
+      fill_bits(uii, ujj - uii, marker_exclude_tdt);
     }
   }
   marker_ct = unfiltered_marker_ct - popcount_longs(marker_exclude_tdt, unfiltered_marker_ctl);
+  if (x_ct) {
+    LOGPRINTF("--tdt %s: Excluding %u chrX variant%s from the permutation test\n(swapping fathers' and mothers' phenotypes isn't valid there).\n", (perm_mode == TDT_PMODE_PAR)? "parentdt1" : "parentdt2", x_ct, (x_ct == 1)? "" : "s");
+  }
+  if (!marker_ct) {
+    logerrprint("Warning: Skipping --tdt permutation test since no variants remain.\n");
+    goto tdt_mperm_ret_1;
+  }
   if (thread_ct > marker_ct) {
     thread_ct = marker_ct;
   }
@@ -3619,6 +3640,7 @@ static int32_t tdt_mperm(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset
     retval = RET_THREAD_CREATE_FAIL;
     break;
   }
+ tdt_mperm_ret_1:
   g_mperm_save_all = nullptr;
   fclose_cond(outfile);
   fclose_cond(outfile_msa);

@@ -1111,8 +1111,10 @@ int32_t disp_help(uint32_t param_ct, char** argv) {
 "      default, the permutation test statistic is the basic TDT chi-square\n"
 "      statistic (or exact test p-value); 'parentdt1'/'parentdt2' cause\n"
 "      parenTDT or combined test chi-square statistics, respectively, to be\n"
-"      considered instead.  Adaptive permutation is not supported for this\n"
-"      analysis; use an exact test instead.\n"
+"      considered instead.  (chrX is excluded from the 'parentdt1'/'parentdt2'\n"
+"      permutation test, since swapping fathers' and mothers' phenotypes isn't\n"
+"      valid there.)  Adaptive permutation is not supported for this analysis;\n"
+"      use an exact test instead.\n"
 "    * 'set-test' tests the significance of variant sets.  This cannot be used\n"
 "      with exact tests for now.\n"
 "    The 'poo' modifier causes a parent-of-origin analysis to be performed\n"
@@ -1135,7 +1137,10 @@ int32_t disp_help(uint32_t param_ct, char** argv) {
 "      requests a max(T) permutation test.  Each replicate swaps all affected\n"
 "      children's transmitted and untransmitted alleles in a random subset of\n"
 "      nuclear families, and shuffles the affected/unaffected labels within\n"
-"      each sibship and cluster of unrelateds.\n\n"
+"      each sibship and cluster of unrelateds.  A family whose parents are\n"
+"      informative at some variants but not others (e.g. due to sporadic\n"
+"      missing parental calls) is permuted differently at the two, so max(T)\n"
+"      results can be slightly conservative in that case.\n\n"
 	       );
 #endif
     help_print("qfam\tqfam-between\tqfam-parents\tqfam-total", &help_ctrl, 1,
