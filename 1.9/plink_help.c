@@ -908,7 +908,7 @@ int32_t disp_help(uint32_t param_ct, char** argv) {
 "    neighbors, associated Z-scores, and the identities of those neighbors.\n"
 "    Useful for outlier detection.\n\n"
 	       );
-    help_print("assoc\tmodel\tfisher\tperm\tmperm\tperm-count\tcounts\tp2\tset-test\tmodel-dom\tmodel-gen\tmodel-rec\tmodel-trend\tgenedrop\tqt-means\ttrend", &help_ctrl, 1,
+    help_print("assoc\tmodel\tfisher\tperm\tmperm\tperm-count\tcounts\tp2\tset-test\tmodel-dom\tmodel-gen\tmodel-rec\tmodel-trend\tqt-means\ttrend", &help_ctrl, 1,
 "  --assoc ['perm' | 'mperm='<value>] ['perm-count'] [{fisher | fisher-midp}]\n"
 "          ['counts'] ['set-test']\n"
 "  --assoc ['perm' | 'mperm='<value>] ['perm-count'] ['qt-means'] ['lin']\n"
@@ -925,10 +925,6 @@ int32_t disp_help(uint32_t param_ct, char** argv) {
 "    * 'perm' causes an adaptive permutation test to be performed.\n"
 "    * 'mperm='<value> causes a max(T) permutation test with the specified\n"
 "      number of replications to be performed.\n"
-	       /*
-"    * 'genedrop' causes offspring genotypes to be regenerated via gene-dropping\n"
-"      in the permutation test.\n"
-	       */
 "    * 'perm-count' causes the permutation test report to include counts instead\n"
 "      of frequencies.\n"
 "    * 'counts' causes --assoc to report allele counts instead of frequencies.\n"
@@ -1108,29 +1104,43 @@ int32_t disp_help(uint32_t param_ct, char** argv) {
 "      genotypes are treated as missing by this analysis.\n"
 "    * By default, the basic TDT p-value is based on a chi-square test unless\n"
 "      you request the exact binomial test with 'exact' or 'exact-midp'.\n"
-"    * 'perm'/'mperm=' requests a family-based adaptive or max(T) permutation\n"
-"      test.  By default, the permutation test statistic is the basic TDT\n"
-"      p-value; 'parentdt1'/'parentdt2' cause parenTDT or combined test\n"
-"      p-values, respectively, to be considered instead.\n"
+"    * 'mperm='<value> requests a family-based max(T) permutation test: each\n"
+"      replicate swaps all transmitted and untransmitted alleles in a random\n"
+"      subset of nuclear families (and, independently, swaps the phenotypes of\n"
+"      a random subset of discordant parent pairs), so LD is preserved.  By\n"
+"      default, the permutation test statistic is the basic TDT chi-square\n"
+"      statistic (or exact test p-value); 'parentdt1'/'parentdt2' cause\n"
+"      parenTDT or combined test chi-square statistics, respectively, to be\n"
+"      considered instead.  (chrX is excluded from the 'parentdt1'/'parentdt2'\n"
+"      permutation test, since swapping fathers' and mothers' phenotypes isn't\n"
+"      valid there.)  Adaptive permutation is not supported for this analysis;\n"
+"      use an exact test instead.\n"
 "    * 'set-test' tests the significance of variant sets.  This cannot be used\n"
 "      with exact tests for now.\n"
 "    The 'poo' modifier causes a parent-of-origin analysis to be performed\n"
 "    instead, with transmissions from heterozygous fathers and heterozygous\n"
 "    mothers considered separately.\n"
 "    * The parent-of-origin analysis does not currently support exact tests.\n"
-"    * By default, the permutation test statistic is the absolute\n"
+"    * Parent-of-origin permutation tests are under development.  By default,\n"
+"      the permutation test statistic will be the absolute\n"
 "      parent-of-origin test Z score; 'pat'/'mat' cause paternal or maternal TDT\n"
 "      chi-square statistics, respectively, to be considered instead.\n\n"
 	       );
-#ifndef STABLE_BUILD
     help_print("dfam", &help_ctrl, 1,
 "  --dfam ['no-unrelateds'] ['perm' | 'mperm='<value>] ['perm-count']\n"
 "         ['set-test']\n"
 "    Sib-TDT-based association test.  By default, clusters of unrelated\n"
 "    individuals are included in the test; the 'no-unrelateds' modifier removes\n"
-"    this component, leaving the original sib-TDT.\n\n"
+"    this component, leaving the original sib-TDT.\n"
+"    * 'perm' requests an adaptive permutation test, and 'mperm='<value>\n"
+"      requests a max(T) permutation test.  Each replicate swaps all affected\n"
+"      children's transmitted and untransmitted alleles in a random subset of\n"
+"      nuclear families, and shuffles the affected/unaffected labels within\n"
+"      each sibship and cluster of unrelateds.  A family whose parents are\n"
+"      informative at some variants but not others (e.g. due to sporadic\n"
+"      missing parental calls) is permuted differently at the two, so max(T)\n"
+"      results can be slightly conservative in that case.\n\n"
 	       );
-#endif
     help_print("qfam\tqfam-between\tqfam-parents\tqfam-total", &help_ctrl, 1,
 "  --qfam ['perm' | 'mperm='<value>] ['perm-count'] ['emp-se']\n"
 "  --qfam-parents ['perm' | 'mperm='<value>] ['perm-count'] ['emp-se']\n"
