@@ -8498,7 +8498,10 @@ int32_t main(int32_t argc, char** argv) {
 	  snprintf(g_logbuf, LOGBUFLEN, "Error: Invalid --memory parameter '%s'.\n", argv[cur_arg + 1]);
 	  goto main_ret_INVALID_CMDLINE_WWA;
 	}
-	if (malloc_size_mb < BIGSTACK_MIN_MB) {
+	// --debug lifts the minimum, so that tests can exercise low-memory code
+	// paths with small inputs.  (Flags are processed in sorted order, so
+	// g_debug_on has already been set.)
+	if ((malloc_size_mb < BIGSTACK_MIN_MB) && (!g_debug_on)) {
 	  snprintf(g_logbuf, LOGBUFLEN, "Error: Invalid --memory parameter '%s' (minimum %u).\n", argv[cur_arg + 1], BIGSTACK_MIN_MB);
 	  goto main_ret_INVALID_CMDLINE_WWA;
 	}
@@ -13504,7 +13507,7 @@ int32_t main(int32_t argc, char** argv) {
   }
   if (!malloc_size_mb) {
     malloc_size_mb = default_alloc_mb;
-  } else if (malloc_size_mb < BIGSTACK_MIN_MB) {
+  } else if ((malloc_size_mb < BIGSTACK_MIN_MB) && (!g_debug_on)) {
     malloc_size_mb = BIGSTACK_MIN_MB;
   }
 #ifndef __LP64__
