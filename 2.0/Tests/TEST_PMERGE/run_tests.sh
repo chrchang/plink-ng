@@ -320,15 +320,20 @@ diff -q expected_qfi_nmmatch.pvarbody qm_nmmatch_body.pvar
 #    gather path: v3's alleles are swapped in pmdisj_b (provisional REF there),
 #    and v4 is absent from pmdisj_a, so a1/a2 are missing.  v1 has two records
 #    in pmdisj_a, which must still be merged with each other as usual.
+#    Whether the gather path is used by default depends on the build (see
+#    PMERGE_GATHER_MIN_FRAG_X2), so it's also forced on and off.
 for f in a b
 do
     $1/plink2 $2 $3 --vcf pmdisj_$f.vcf --make-pgen --out tmp_pmdisj_$f
 done
 for m in nm-match nm-first first
 do
-    $1/plink2 $2 $3 --pfile tmp_pmdisj_a --pmerge tmp_pmdisj_b --merge-mode $m --out tmp_pmdisjm_$m
-    $1/plink2 $2 $3 --pfile tmp_pmdisjm_$m --export vcf --out tmp_pmdisjx_$m
-    diff -q pmdisj_expected_$m.vcfbody <(grep -v '^#' tmp_pmdisjx_$m.vcf)
+    for g in "" "--debug pmerge-gather-frag-x2=0" "--debug pmerge-gather-frag-x2=1000000"
+    do
+        $1/plink2 $2 $3 --pfile tmp_pmdisj_a --pmerge tmp_pmdisj_b --merge-mode $m $g --out tmp_pmdisjm_$m
+        $1/plink2 $2 $3 --pfile tmp_pmdisjm_$m --export vcf --out tmp_pmdisjx_$m
+        diff -q pmdisj_expected_$m.vcfbody <(grep -v '^#' tmp_pmdisjx_$m.vcf)
+    done
 done
 
 echo "TEST_PMERGE passed."

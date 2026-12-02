@@ -61,6 +61,7 @@ void InitPmerge(PmergeInfo* pmerge_info_ptr) {
   pmerge_info_ptr->merge_info_sort = kSortNone;
   pmerge_info_ptr->max_allele_ct = 0;
   pmerge_info_ptr->max_pass_fileset_ct = 0;
+  pmerge_info_ptr->gather_min_frag_x2 = UINT32_MAX;
   pmerge_info_ptr->pgen_fname = nullptr;
   pmerge_info_ptr->pvar_fname = nullptr;
   pmerge_info_ptr->psam_fname = nullptr;
@@ -5615,8 +5616,17 @@ typedef struct MergeWriterStruct {
 // genovec word) pairs where the fileset's span hits the word is at least
 // kPmergeGatherMinFragX2 / 2 times the write genovec word count.  (Below
 // that, the spans are mostly contiguous, and per-record expansion is cheap.)
+// Per-record expansion is much cheaper with BMI2 pdep (see DepositNyps()), so
+// the crossover is much higher on AVX2 builds: about 20-24 on a Cascade Lake
+// Xeon, vs. 3-4 for an SSE4.2 build on the same machine and ~3 on an M2.
+// (CPUs with microcoded pdep, such as AMD Zen 1/2, are untested; their best
+// value is probably lower.)
 #ifndef PMERGE_GATHER_MIN_FRAG_X2
-#  define PMERGE_GATHER_MIN_FRAG_X2 3
+#  ifdef USE_AVX2
+#    define PMERGE_GATHER_MIN_FRAG_X2 24
+#  else
+#    define PMERGE_GATHER_MIN_FRAG_X2 3
+#  endif
 #endif
 CONSTI32(kPmergeGatherMinFragX2, PMERGE_GATHER_MIN_FRAG_X2);
 
@@ -10237,7 +10247,8 @@ PglErr PmergePassSingle(const PmergeInfo* pmip, const SampleIdInfo* siip, const 
             nonempty_pair_ct += (span_alias[hwidx] != 0);
           }
         }
-        if (nonempty_pair_ct * 2 >= kPmergeGatherMinFragX2 * S_CAST(uintptr_t, write_sample_ctl2)) {
+        const uint32_t min_frag_x2 = (pmip->gather_min_frag_x2 != UINT32_MAX)? pmip->gather_min_frag_x2 : kPmergeGatherMinFragX2;
+        if (nonempty_pair_ct * 2 >= min_frag_x2 * S_CAST(uintptr_t, write_sample_ctl2)) {
           if (unlikely(bigstack_alloc_u32(fileset_ct + 1, &gather_slot_offsets))) {
             goto PmergePassSingle_ret_NOMEM;
           }
