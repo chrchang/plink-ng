@@ -922,3 +922,28 @@ int32_t make_perm_pheno(pthread_t* threads, char* outname, char* outname_end, ui
   fclose_cond(outfile);
   return retval;
 }
+
+int32_t mperm_dump_write_line(FILE* outfile, const double* stats, uintptr_t stat_ct, uintptr_t stride, uint32_t line_idx) {
+  // writes "<line_idx> <stat> <stat> ...\n", with NA for negative stats
+  char* wptr = uint32toa(line_idx, g_textbuf);
+  char* textbuf_flush = &(g_textbuf[MAXLINELEN]);
+  uintptr_t stat_idx;
+  double dxx;
+  for (stat_idx = 0; stat_idx < stat_ct; stat_idx++) {
+    *wptr++ = ' ';
+    dxx = stats[stat_idx * stride];
+    if (dxx >= 0) {
+      wptr = dtoa_g(dxx, wptr);
+    } else {
+      wptr = memcpya(wptr, "NA", 2);
+    }
+    if (wptr >= textbuf_flush) {
+      if (fwrite_checked(g_textbuf, (uintptr_t)(wptr - g_textbuf), outfile)) {
+	return 1;
+      }
+      wptr = g_textbuf;
+    }
+  }
+  *wptr++ = '\n';
+  return fwrite_checked(g_textbuf, (uintptr_t)(wptr - g_textbuf), outfile);
+}
