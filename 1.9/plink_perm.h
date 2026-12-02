@@ -259,6 +259,10 @@ HEADER_INLINE void unroll_zero_incr_8_32(uintptr_t* acc8, uintptr_t* acc32, uint
 }
 #endif
 
+// Writes "<line_idx> <stat> <stat> ...\n" (one --mperm-save-all line), with NA
+// for negative stats.
+int32_t mperm_dump_write_line(FILE* outfile, const double* stats, uintptr_t stat_ct, uintptr_t stride, uint32_t line_idx);
+
 // Warns when a label-swapping permutation test covers chrX/chrY variants
 // without being stratified by sex.  Under a sex-associated phenotype, such
 // permutations are not exchangeable on chrX/chrY (sexes are coded or included
