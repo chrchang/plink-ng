@@ -4118,6 +4118,7 @@ PglErr DispHelp(const char* const* argvk, uint32_t param_ct) {
                );
     HelpPrint("debug\0randmem\0", &help_ctrl, 0,
 "  --debug <lgen-block-size=[n]> <pmerge-pass-size=[n]>\n"
+"          <pmerge-gather-frag-x2=[n]>\n"
 "          <sort-vars-info-batch=[n]> <smaj-pass-samples=[n]>\n"
 "          <king-cells=[n]> <king-pairs=[n]> <vcor-window=[n]>\n"
 "          <eig-load-variants=[n]> <make-pgen-alloc-fails=[n]>\n"
@@ -4128,6 +4129,8 @@ PglErr DispHelp(const char* const* argvk, uint32_t param_ct) {
 "      memory at once.\n"
 "    * 'pmerge-pass-size=' caps the number of filesets a non-concatenating\n"
 "      --pmerge[-list] merges per pass (must be at least 2).\n"
+"    * 'pmerge-gather-frag-x2=' sets the --pmerge[-list] disjoint-sample gather\n"
+"      path's fragmentation threshold (0 = always use it when possible).\n"
 "    * 'sort-vars-info-batch=' makes --sort-vars reload the INFO column\n"
 "      through temporary files of this many variants each.\n"
 "    * 'smaj-pass-samples=' makes the sample-major --export formats (and\n"

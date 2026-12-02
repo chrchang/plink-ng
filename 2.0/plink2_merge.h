@@ -138,6 +138,10 @@ typedef struct PmergeStruct {
   // --pmerge[-list]; 0 = kPmergeMaxPassFilesetCt.  Only overridden (by the
   // pmerge-pass-size= modifier of --debug) for testing.
   uint32_t max_pass_fileset_ct;
+  // Overrides kPmergeGatherMinFragX2 (see plink2_merge.cc) unless it's
+  // UINT32_MAX.  Only set (by the pmerge-gather-frag-x2= modifier of --debug)
+  // for testing and tuning.
+  uint32_t gather_min_frag_x2;
   char* pgen_fname;
   char* pvar_fname;
   char* psam_fname;

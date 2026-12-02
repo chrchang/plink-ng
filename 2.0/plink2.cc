@@ -6676,6 +6676,16 @@ int main(int argc, char** argv) {
                 snprintf(g_logbuf, kLogbufSize, "Error: Invalid --debug sort-vars-info-batch= argument '%s'.\n", size_str);
                 goto main_ret_INVALID_CMDLINE_WWA;
               }
+            } else if (StrStartsWithUnsafe(cur_modif, "pmerge-gather-frag-x2=")) {
+              if (unlikely(pmerge_info.gather_min_frag_x2 != UINT32_MAX)) {
+                logerrputs("Error: Multiple --debug pmerge-gather-frag-x2= modifiers.\n");
+                goto main_ret_INVALID_CMDLINE;
+              }
+              const char* size_str = &(cur_modif[strlen("pmerge-gather-frag-x2=")]);
+              if (unlikely(ScanUintDefcapx(size_str, &pmerge_info.gather_min_frag_x2))) {
+                snprintf(g_logbuf, kLogbufSize, "Error: Invalid --debug pmerge-gather-frag-x2= argument '%s'.\n", size_str);
+                goto main_ret_INVALID_CMDLINE_WWA;
+              }
             } else if (likely(StrStartsWithUnsafe(cur_modif, "pmerge-pass-size="))) {
               if (unlikely(pmerge_info.max_pass_fileset_ct)) {
                 logerrputs("Error: Multiple --debug pmerge-pass-size= modifiers.\n");
