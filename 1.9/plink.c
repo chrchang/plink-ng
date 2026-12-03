@@ -3418,7 +3418,6 @@ int32_t main(int32_t argc, char** argv) {
   uint32_t cnv_freq_val = 0;
   double cnv_freq_val2 = 0.0;
   uint32_t cnv_test_window = 0;
-  uint32_t segment_modifier = 0;
   uint32_t permphe_ct = 0;
   uint32_t matrix_flag_state = 0; // 1 = present and unclaimed, 2 = claimed
   double hard_call_threshold = 0.1;
@@ -3437,7 +3436,6 @@ int32_t main(int32_t argc, char** argv) {
   uint32_t new_id_max_allele_len = 23;
 
   uint32_t aperm_present = 0;
-  char* segment_spanning_fname = nullptr;
   char* oxford_missing_code = nullptr;
   char range_delim = '-';
   uint32_t modifier_23 = 0;
@@ -5232,7 +5230,6 @@ int32_t main(int32_t argc, char** argv) {
         cluster.modifier |= CLUSTER_MISSING;
 	goto main_param_zero;
       } else if (!memcmp(argptr2, "file", 5)) {
-        UNSTABLE("cfile");
 	if (load_rare || load_params) {
 	  goto main_ret_INVALID_CMDLINE_INPUT_CONFLICT;
 	}
@@ -5254,7 +5251,6 @@ int32_t main(int32_t argc, char** argv) {
 	memcpy(memcpya(mapname, sptr, uii), ".cnv.map", 9);
 	load_rare = LOAD_RARE_CNV;
       } else if (!memcmp(argptr2, "nv-count", 9)) {
-	UNSTABLE("cnv-count");
 	if (enforce_param_ct_range(param_ct, argv[cur_arg], 1, 1)) {
 	  goto main_ret_INVALID_CMDLINE_2A;
 	}
@@ -5264,15 +5260,12 @@ int32_t main(int32_t argc, char** argv) {
 	}
 	cnv_intersect_filter_type = CNV_COUNT;
       } else if (!memcmp(argptr2, "nv-del", 7)) {
-	UNSTABLE("cnv-del");
 	cnv_calc_type |= CNV_DEL;
 	goto main_param_zero;
       } else if (!memcmp(argptr2, "nv-disrupt", 11)) {
-	UNSTABLE("cnv-disrupt");
 	cnv_overlap_type = CNV_DISRUPT;
 	goto main_param_zero;
       } else if (!memcmp(argptr2, "nv-dup", 7)) {
-	UNSTABLE("cnv-dup");
 	if (cnv_calc_type & CNV_DEL) {
 	  logerrprint("Error: --cnv-dup cannot be used with --cnv-del.\n");
 	  goto main_ret_INVALID_CMDLINE_A;
@@ -5296,7 +5289,6 @@ int32_t main(int32_t argc, char** argv) {
 	}
 	cnv_calc_type |= CNV_ENRICHMENT_TEST;
       } else if (!memcmp(argptr2, "nv-exclude", 11)) {
-	UNSTABLE("cnv-exclude");
 	if (enforce_param_ct_range(param_ct, argv[cur_arg], 1, 1)) {
 	  goto main_ret_INVALID_CMDLINE_2A;
 	}
@@ -5404,7 +5396,6 @@ int32_t main(int32_t argc, char** argv) {
 	}
 	cnv_freq_type |= CNV_FREQ_OVERLAP;
       } else if (!memcmp(argptr2, "nv-indiv-perm", 14)) {
-	UNSTABLE("cnv-indiv-perm");
 	if (enforce_param_ct_range(param_ct, argv[cur_arg], 0, 1)) {
 	  goto main_ret_INVALID_CMDLINE_2A;
 	}
@@ -5416,7 +5407,6 @@ int32_t main(int32_t argc, char** argv) {
 	}
 	cnv_calc_type |= CNV_SAMPLE_PERM;
       } else if (!memcmp(argptr2, "nv-intersect", 13)) {
-	UNSTABLE("cnv-intersect");
 	if (enforce_param_ct_range(param_ct, argv[cur_arg], 1, 1)) {
 	  goto main_ret_INVALID_CMDLINE_2A;
 	}
@@ -5430,7 +5420,6 @@ int32_t main(int32_t argc, char** argv) {
 	}
 	cnv_intersect_filter_type = CNV_INTERSECT;
       } else if (!memcmp(argptr2, "nv-kb", 6)) {
-	UNSTABLE("cnv-kb");
 	if (enforce_param_ct_range(param_ct, argv[cur_arg], 1, 1)) {
 	  goto main_ret_INVALID_CMDLINE_2A;
 	}
@@ -5440,7 +5429,6 @@ int32_t main(int32_t argc, char** argv) {
 	}
 	cnv_min_seglen = (int32_t)(dxx * 1000 * (1 + SMALL_EPSILON));
       } else if (!memcmp(argptr2, "nv-list", 8)) {
-	UNSTABLE("cnv-list");
 	if ((load_rare & (~LOAD_RARE_CNV)) || load_params) {
 	  goto main_ret_INVALID_CMDLINE_INPUT_CONFLICT;
 	}
@@ -5458,7 +5446,6 @@ int32_t main(int32_t argc, char** argv) {
 	strcpy(pedname, argv[cur_arg + 1]);
 	load_rare = LOAD_RARE_CNV;
       } else if (!memcmp(argptr2, "nv-make-map", 12)) {
-	UNSTABLE("cnv-make-map");
 	if (!(load_rare & LOAD_RARE_CNV)) {
 	  logerrprint("Error: --cnv-make-map cannot be used without a .cnv fileset.\n");
 	  goto main_ret_INVALID_CMDLINE;
@@ -5476,7 +5463,6 @@ int32_t main(int32_t argc, char** argv) {
 	  cnv_calc_type |= CNV_MAKE_MAP | CNV_MAKE_MAP_LONG;
 	}
       } else if (!memcmp(argptr2, "nv-max-kb", 10)) {
-	UNSTABLE("cnv-max-kb");
 	if (!(load_rare & LOAD_RARE_CNV)) {
 	  logerrprint("Error: --cnv-max-kb cannot be used without a .cnv fileset.\n");
 	  goto main_ret_INVALID_CMDLINE;
@@ -5494,7 +5480,6 @@ int32_t main(int32_t argc, char** argv) {
 	  goto main_ret_INVALID_CMDLINE;
 	}
       } else if (!memcmp(argptr2, "nv-max-score", 13)) {
-	UNSTABLE("cnv-max-score");
 	if (!(load_rare & LOAD_RARE_CNV)) {
 	  logerrprint("Error: --cnv-max-score cannot be used without a .cnv fileset.\n");
 	  goto main_ret_INVALID_CMDLINE;
@@ -5507,7 +5492,6 @@ int32_t main(int32_t argc, char** argv) {
 	  goto main_ret_INVALID_CMDLINE_WWA;
 	}
       } else if (!memcmp(argptr2, "nv-max-sites", 13)) {
-	UNSTABLE("cnv-max-sites");
 	if (!(load_rare & LOAD_RARE_CNV)) {
 	  logerrprint("Error: --cnv-max-sites cannot be used without a .cnv fileset.\n");
 	  goto main_ret_INVALID_CMDLINE;
@@ -5520,7 +5504,6 @@ int32_t main(int32_t argc, char** argv) {
 	  goto main_ret_INVALID_CMDLINE_WWA;
 	}
       } else if (!memcmp(argptr2, "nv-overlap", 11)) {
-	UNSTABLE("cnv-overlap");
 	if (!(load_rare & LOAD_RARE_CNV)) {
 	  logerrprint("Error: --cnv-overlap cannot be used without a .cnv fileset.\n");
 	  goto main_ret_INVALID_CMDLINE;
@@ -5547,7 +5530,6 @@ int32_t main(int32_t argc, char** argv) {
 	  }
 	}
       } else if (!memcmp(argptr2, "nv-region-overlap", 18)) {
-	UNSTABLE("cnv-region-overlap");
 	if (!(load_rare & LOAD_RARE_CNV)) {
 	  logerrprint("Error: --cnv-region-overlap cannot be used without a .cnv fileset.\n");
 	  goto main_ret_INVALID_CMDLINE;
@@ -5564,7 +5546,6 @@ int32_t main(int32_t argc, char** argv) {
 	}
 	cnv_overlap_type = CNV_OVERLAP_REGION;
       } else if (!memcmp(argptr2, "nv-score", 9)) {
-	UNSTABLE("cnv-score");
 	if (!(load_rare & LOAD_RARE_CNV)) {
 	  logerrprint("Error: --cnv-score cannot be used without a .cnv fileset.\n");
 	  goto main_ret_INVALID_CMDLINE;
@@ -5581,7 +5562,6 @@ int32_t main(int32_t argc, char** argv) {
 	  goto main_ret_INVALID_CMDLINE;
 	}
       } else if (!memcmp(argptr2, "nv-sites", 9)) {
-	UNSTABLE("cnv-sites");
 	if (!(load_rare & LOAD_RARE_CNV)) {
 	  logerrprint("Error: --cnv-sites cannot be used without a .cnv fileset.\n");
 	  goto main_ret_INVALID_CMDLINE;
@@ -5598,7 +5578,6 @@ int32_t main(int32_t argc, char** argv) {
 	  goto main_ret_INVALID_CMDLINE;
 	}
       } else if (!memcmp(argptr2, "nv-subset", 10)) {
-	UNSTABLE("cnv-subset");
 	if (!(load_rare & LOAD_RARE_CNV)) {
 	  logerrprint("Error: --cnv-subset cannot be used without a .cnv fileset.\n");
 	  goto main_ret_INVALID_CMDLINE;
@@ -5614,58 +5593,39 @@ int32_t main(int32_t argc, char** argv) {
 	  goto main_ret_1;
 	}
       } else if (!memcmp(argptr2, "nv-test", 8)) {
-	UNSTABLE("cnv-test");
 	if (!(load_rare & LOAD_RARE_CNV)) {
 	  logerrprint("Error: --cnv-test cannot be used without a .cnv fileset.\n");
 	  goto main_ret_INVALID_CMDLINE;
 	}
-	if (enforce_param_ct_range(param_ct, argv[cur_arg], 1, 2)) {
+	if (enforce_param_ct_range(param_ct, argv[cur_arg], 0, 2)) {
 	  goto main_ret_INVALID_CMDLINE_2A;
 	}
-	if (param_ct == 2) {
-	  if (!strcmp(argv[cur_arg + 1], "1sided")) {
-	    uii = 2;
-	    cnv_calc_type |= CNV_TEST_FORCE_1SIDED;
-	  } else if (!strcmp(argv[cur_arg + 1], "2sided")) {
-	    uii = 2;
-	    cnv_calc_type |= CNV_TEST_FORCE_2SIDED;
-	  } else {
-	    uii = 1;
-	    if (!strcmp(argv[cur_arg + 2], "1sided")) {
-	      cnv_calc_type |= CNV_TEST_FORCE_1SIDED;
-	    } else if (!strcmp(argv[cur_arg + 2], "2sided")) {
-	      cnv_calc_type |= CNV_TEST_FORCE_2SIDED;
-	    } else {
+	for (uii = 1; uii <= param_ct; uii++) {
+	  if ((!strcmp(argv[cur_arg + uii], "1sided")) || (!strcmp(argv[cur_arg + uii], "2sided"))) {
+	    if (cnv_calc_type & (CNV_TEST_FORCE_1SIDED | CNV_TEST_FORCE_2SIDED)) {
 	      logerrprint("Error: Invalid --cnv-test parameter sequence.\n");
 	      goto main_ret_INVALID_CMDLINE_A;
 	    }
+	    cnv_calc_type |= (argv[cur_arg + uii][0] == '1')? CNV_TEST_FORCE_1SIDED : CNV_TEST_FORCE_2SIDED;
+	  } else if (cnv_test_mperms || scan_posint_defcapx(argv[cur_arg + uii], &cnv_test_mperms)) {
+	    snprintf(g_logbuf, LOGBUFLEN, "Error: Invalid --cnv-test parameter '%s'.\n", argv[cur_arg + uii]);
+	    goto main_ret_INVALID_CMDLINE_WWA;
 	  }
-	} else {
-	  uii = 1;
-	}
-	if (scan_posint_defcapx(argv[cur_arg + uii], &cnv_test_mperms)) {
-	  snprintf(g_logbuf, LOGBUFLEN, "Error: Invalid --cnv-test permutation count '%s'.\n", argv[cur_arg + uii]);
-	  goto main_ret_INVALID_CMDLINE_WWA;
 	}
 	cnv_calc_type |= CNV_TEST;
       } else if (!memcmp(argptr2, "nv-test-1sided", 15)) {
-	UNSTABLE("cnv-test-1sided");
 	if (cnv_calc_type & CNV_TEST_FORCE_2SIDED) {
 	  logerrprint("Error: --cnv-test cannot be both 1-sided and 2-sided at the same time.\n");
 	  goto main_ret_INVALID_CMDLINE;
 	}
-	logprint("Note: --cnv-test-1sided flag deprecated.  Use \"--cnv-test 1sided\".\n");
 	cnv_calc_type |= CNV_TEST_FORCE_1SIDED;
       } else if (!memcmp(argptr2, "nv-test-2sided", 15)) {
-	UNSTABLE("cnv-test-2sided");
 	if (cnv_calc_type & CNV_TEST_FORCE_1SIDED) {
 	  logerrprint("Error: --cnv-test cannot be both 1-sided and 2-sided at the same time.\n");
 	  goto main_ret_INVALID_CMDLINE;
 	}
-	logprint("Note: --cnv-test-2sided flag deprecated.  Use \"--cnv-test 2sided\".\n");
 	cnv_calc_type |= CNV_TEST_FORCE_2SIDED;
       } else if (!memcmp(argptr2, "nv-test-region", 15)) {
-	UNSTABLE("cnv-test-region");
 	if (!(load_rare & LOAD_RARE_CNV)) {
 	  logerrprint("Error: --cnv-test-region cannot be used without a .cnv fileset.\n");
 	  goto main_ret_INVALID_CMDLINE;
@@ -5681,7 +5641,6 @@ int32_t main(int32_t argc, char** argv) {
 	}
 	cnv_calc_type |= CNV_TEST_REGION;
       } else if (!memcmp(argptr2, "nv-test-window", 15)) {
-	UNSTABLE("cnv-test-window");
 	if (!(load_rare & LOAD_RARE_CNV)) {
 	  logerrprint("Error: --cnv-test-window cannot be used without a .cnv fileset.\n");
 	  goto main_ret_INVALID_CMDLINE;
@@ -5700,7 +5659,6 @@ int32_t main(int32_t argc, char** argv) {
 	  cnv_test_window = (int32_t)(dxx * (1 + SMALL_EPSILON));
 	}
       } else if (!memcmp(argptr2, "nv-union-overlap", 17)) {
-	UNSTABLE("cnv-union-overlap");
 	if (!(load_rare & LOAD_RARE_CNV)) {
 	  logerrprint("Error: --cnv-union-overlap cannot be used without a .cnv fileset.\n");
 	  goto main_ret_INVALID_CMDLINE;
@@ -5717,7 +5675,6 @@ int32_t main(int32_t argc, char** argv) {
 	}
 	cnv_overlap_type = CNV_OVERLAP_UNION;
       } else if (!memcmp(argptr2, "nv-write", 9)) {
-	UNSTABLE("cnv-write");
 	if (!(load_rare & LOAD_RARE_CNV)) {
 	  logerrprint("Error: --cnv-write cannot be used without a .cnv fileset.\n");
 	  goto main_ret_INVALID_CMDLINE;
@@ -8432,7 +8389,7 @@ int32_t main(int32_t argc, char** argv) {
 
     case 'm':
       if (!memcmp(argptr2, "ap", 3)) {
-	if (((load_params & (LOAD_PARAMS_BFILE_ALL | LOAD_PARAMS_OX_ALL)) || (load_rare & (~(LOAD_RARE_CNV | LOAD_RARE_GVAR)))) && ((load_rare != LOAD_RARE_DOSAGE) || (load_params != LOAD_PARAMS_FAM)) && (load_rare != LOAD_RARE_LGEN)) {
+	if (((load_params & (LOAD_PARAMS_BFILE_ALL | LOAD_PARAMS_OX_ALL)) || (load_rare & (~(LOAD_RARE_CNV | LOAD_RARE_GVAR)))) && (((load_rare != LOAD_RARE_DOSAGE) && (load_rare != LOAD_RARE_CNV)) || (load_params != LOAD_PARAMS_FAM)) && (load_rare != LOAD_RARE_LGEN)) {
 	  goto main_ret_INVALID_CMDLINE_INPUT_CONFLICT;
 	}
 	load_params |= LOAD_PARAMS_MAP;
@@ -12904,15 +12861,6 @@ int32_t main(int32_t argc, char** argv) {
 	goto main_ret_INVALID_CMDLINE_A;
       }
     }
-    if (!mperm_val) {
-      if ((cnv_calc_type & CNV_SAMPLE_PERM) && (!cnv_sample_mperms)) {
-	logerrprint("Error: --cnv-indiv-perm requires a permutation count.\n");
-	goto main_ret_INVALID_CMDLINE_A;
-      } else if ((cnv_calc_type & CNV_TEST_REGION) && (!cnv_test_region_mperms)) {
-	logerrprint("Error: --cnv-test-region requires a permutation count.\n");
-	goto main_ret_INVALID_CMDLINE_A;
-      }
-    }
   } else if ((load_params & LOAD_PARAMS_BFILE_ALL) && (load_params != LOAD_PARAMS_BFILE_ALL)) {
     if ((calculation_type & (~(CALC_ONLY_BIM | CALC_ONLY_FAM))) || (filter_flags & FILTER_ALL_REQ)) {
       logerrprint("Error: A full .bed + .bim + .fam fileset is required for this.\n");
@@ -12939,8 +12887,12 @@ int32_t main(int32_t argc, char** argv) {
     snprintf(g_logbuf, LOGBUFLEN, "Error: %s + --ld-xchr 3 is not currently supported.\n", (calculation_type & CALC_FLIPSCAN)? "--flip-scan" : "--show-tags");
     goto main_ret_INVALID_CMDLINE_WWA;
   }
-  if ((cnv_intersect_filter_type & CNV_COUNT) && (!(cnv_calc_type & (CNV_SAMPLE_PERM | CNV_ENRICHMENT_TEST)))) {
-    logerrprint("Error: --cnv-count must be used with --cnv-indiv-perm or --cnv-enrichment-test.\n");
+  if (cnv_test_window && (!(cnv_calc_type & CNV_TEST))) {
+    logerrprint("Error: --cnv-test-window must be used with --cnv-test.\n");
+    goto main_ret_INVALID_CMDLINE_A;
+  }
+  if ((cnv_intersect_filter_type & CNV_COUNT) && (!(cnv_calc_type & (CNV_SAMPLE_PERM | CNV_TEST | CNV_TEST_REGION | CNV_ENRICHMENT_TEST)))) {
+    logerrprint("Error: --cnv-count must be used with --cnv-indiv-perm, --cnv-test,\n--cnv-test-region, or --cnv-enrichment-test.\n");
     goto main_ret_INVALID_CMDLINE;
   }
   if (!phenoname) {
@@ -13014,9 +12966,14 @@ int32_t main(int32_t argc, char** argv) {
     snprintf(g_logbuf, LOGBUFLEN, "Error: Deprecated parameter-free --update-%s cannot be used without\n--update-map.\n", (update_map_modifier == 1)? "chr" : "cm");
     goto main_ret_INVALID_CMDLINE_2A;
   }
-  if (((misc_flags & (MISC_FILL_MISSING_A2 | MISC_MERGEX | MISC_SET_ME_MISSING)) || splitx_bound2 || update_chr) && (((load_rare == LOAD_RARE_CNV) && (cnv_calc_type != CNV_WRITE)) || ((load_rare != LOAD_RARE_CNV) && (calculation_type != CALC_MAKE_BED)))) {
-    snprintf(g_logbuf, LOGBUFLEN, "Error: --merge-x/--split-x/--update-chr/--set-me-missing/--fill-missing-a2\nmust be used with --%s and no other commands.\n", (load_rare == LOAD_RARE_CNV)? "cnv-write" : "make-bed");
-    goto main_ret_INVALID_CMDLINE_2A;
+  if ((misc_flags & (MISC_FILL_MISSING_A2 | MISC_MERGEX | MISC_SET_ME_MISSING)) || splitx_bound2 || update_chr) {
+    if (load_rare == LOAD_RARE_CNV) {
+      logerrprint("Error: --merge-x/--split-x/--update-chr/--set-me-missing/--fill-missing-a2\ncannot be used with a .cnv fileset.\n");
+      goto main_ret_INVALID_CMDLINE_A;
+    } else if (calculation_type != CALC_MAKE_BED) {
+      logerrprint("Error: --merge-x/--split-x/--update-chr/--set-me-missing/--fill-missing-a2\nmust be used with --make-bed and no other commands.\n");
+      goto main_ret_INVALID_CMDLINE_A;
+    }
   }
   if (load_rare == LOAD_RARE_CNV) {
     if (filter_flags & FILTER_NOCNV) {
@@ -13611,7 +13568,16 @@ int32_t main(int32_t argc, char** argv) {
     }
 #endif
   } else if (load_rare & LOAD_RARE_CNV) {
-    retval = plink_cnv(outname, outname_end, pedname, mapname, famname, phenoname, keepname, removename, filtername, misc_flags, update_chr, update_cm, update_map, update_name, update_ids_fname, update_parents_fname, update_sex_fname, filtervals_flattened, filter_flags, cnv_calc_type, cnv_min_seglen, cnv_max_seglen, cnv_min_score, cnv_max_score, cnv_min_sites, cnv_max_sites, cnv_intersect_filter_type, cnv_intersect_filter_fname, cnv_subset_fname, cnv_overlap_type, cnv_overlap_val, cnv_freq_type, cnv_freq_val, cnv_freq_val2, cnv_test_window, segment_modifier, segment_spanning_fname, cnv_sample_mperms, cnv_test_mperms, cnv_test_region_mperms, cnv_enrichment_test_mperms, marker_pos_start, marker_pos_end, &chrom_info);
+    if (cnv_freq_type || (cnv_calc_type & (CNV_ENRICHMENT_TEST | CNV_WRITE_FREQ | CNV_EXCLUDE_OFF_BY_1))) {
+      logerrprint("Error: --cnv-freq-..., --cnv-enrichment-test, --cnv-write freq, and\n--cnv-exclude-off-by-1 are not supported yet.\n");
+      retval = RET_CALC_NOT_YET_SUPPORTED;
+      goto main_ret_1;
+    }
+    if (update_chr || update_cm || update_map || update_name) {
+      logerrprint("Error: --update-chr/--update-cm/--update-map/--update-name cannot be used with\na .cnv fileset.\n");
+      goto main_ret_INVALID_CMDLINE;
+    }
+    retval = plink_cnv(outname, outname_end, pedname, mapname, famname, phenoname, keepname, removename, keepfamname, removefamname, filtername, makepheno_str, phenoname_str, update_ids_fname, update_parents_fname, update_sex_fname, filtervals_flattened, filter_attrib_sample_fname, filter_attrib_sample_liststr, mfilter_col, fam_cols, missing_pheno, output_missing_pheno, mpheno_col, pheno_modifier, tail_bottom, tail_top, misc_flags, filter_flags, sex_missing_pheno, update_sex_col, &cluster, mwithin_col, cnv_calc_type, cnv_min_seglen, cnv_max_seglen, cnv_min_score, cnv_max_score, cnv_min_sites, cnv_max_sites, cnv_intersect_filter_type, cnv_intersect_filter_fname, cnv_subset_fname, cnv_overlap_type, cnv_overlap_val, cnv_test_window, cnv_sample_mperms, cnv_test_mperms, cnv_test_region_mperms, marker_pos_start, marker_pos_end, &chrom_info);
   } else if (load_rare & LOAD_RARE_GVAR) {
     retval = plink_gvar(outname, outname_end, pedname, mapname, famname);
   } else {
@@ -13817,7 +13783,6 @@ int32_t main(int32_t argc, char** argv) {
   free_cond(simulate_label);
   free_cond(cnv_intersect_filter_fname);
   free_cond(cnv_subset_fname);
-  free_cond(segment_spanning_fname);
   free_cond(fid_23);
   free_cond(iid_23);
   free_cond(paternal_id_23);
