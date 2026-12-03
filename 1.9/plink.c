@@ -5306,7 +5306,6 @@ int32_t main(int32_t argc, char** argv) {
         cnv_calc_type |= CNV_EXCLUDE_OFF_BY_1;
 	goto main_param_zero;
       } else if (!memcmp(argptr2, "nv-freq-exclude-above", 22)) {
-	UNSTABLE("cnv-freq-exclude-above");
 	if (enforce_param_ct_range(param_ct, argv[cur_arg], 1, 1)) {
           goto main_ret_INVALID_CMDLINE_2A;
 	}
@@ -5316,7 +5315,6 @@ int32_t main(int32_t argc, char** argv) {
 	}
 	cnv_freq_type = CNV_FREQ_EXCLUDE_ABOVE;
       } else if (!memcmp(argptr2, "nv-freq-exclude-below", 22)) {
-	UNSTABLE("cnv-freq-exclude-below");
 	if (cnv_freq_type) {
 	  logerrprint("Error: --cnv-freq-exclude-below cannot be used with --cnv-freq-exclude-above.\n");
 	  goto main_ret_INVALID_CMDLINE;
@@ -5330,7 +5328,6 @@ int32_t main(int32_t argc, char** argv) {
 	}
 	cnv_freq_type = CNV_FREQ_EXCLUDE_BELOW;
       } else if (!memcmp(argptr2, "nv-freq-exclude-exact", 22)) {
-	UNSTABLE("cnv-freq-exclude-exact");
 	if (cnv_freq_type) {
 	  logerrprint("Error: --cnv-freq-exclude-exact cannot be used with\n--cnv-freq-exclude-above/-below.\n");
 	  goto main_ret_INVALID_CMDLINE;
@@ -5344,7 +5341,6 @@ int32_t main(int32_t argc, char** argv) {
 	}
 	cnv_freq_type = CNV_FREQ_EXCLUDE_EXACT;
       } else if (!memcmp(argptr2, "nv-freq-include-exact", 22)) {
-	UNSTABLE("cnv-freq-include-exact");
 	if (cnv_freq_type) {
 	  logerrprint("Error: --cnv-freq-include-exact cannot be used with\n--cnv-freq-exclude-above/-below/-exact.\n");
 	  goto main_ret_INVALID_CMDLINE;
@@ -5358,7 +5354,6 @@ int32_t main(int32_t argc, char** argv) {
 	}
 	cnv_freq_type = CNV_FREQ_INCLUDE_EXACT;
       } else if (!memcmp(argptr2, "nv-freq-method2", 16)) {
-	UNSTABLE("cnv-freq-method2");
 	if (enforce_param_ct_range(param_ct, argv[cur_arg], 0, 1)) {
           goto main_ret_INVALID_CMDLINE_2A;
 	}
@@ -5374,7 +5369,6 @@ int32_t main(int32_t argc, char** argv) {
 	  cnv_freq_val2 = SMALLISH_EPSILON;
 	}
       } else if (!memcmp(argptr2, "nv-freq-overlap", 16)) {
-	UNSTABLE("cnv-freq-overlap");
 	if (!(cnv_freq_type & CNV_FREQ_FILTER)) {
 	  logerrprint("Error: --cnv-freq-overlap must be used with --cnv-freq-include-exact or\n--cnv-freq-exclude-above/-below/-exact.\n");
 	  goto main_ret_INVALID_CMDLINE;
@@ -5695,7 +5689,6 @@ int32_t main(int32_t argc, char** argv) {
 	}
 	cnv_calc_type |= CNV_WRITE;
       } else if (!memcmp(argptr2, "nv-write-freq", 14)) {
-	UNSTABLE("cnv-write-freq");
 	if (!(load_rare & LOAD_RARE_CNV)) {
 	  logerrprint("Error: --cnv-write freq cannot be used without a .cnv fileset.\n");
 	  goto main_ret_INVALID_CMDLINE;
@@ -12887,6 +12880,19 @@ int32_t main(int32_t argc, char** argv) {
     snprintf(g_logbuf, LOGBUFLEN, "Error: %s + --ld-xchr 3 is not currently supported.\n", (calculation_type & CALC_FLIPSCAN)? "--flip-scan" : "--show-tags");
     goto main_ret_INVALID_CMDLINE_WWA;
   }
+  if (cnv_freq_type && (load_rare != LOAD_RARE_CNV)) {
+    logerrprint("Error: --cnv-freq-... flags must be used with a .cnv fileset.\n");
+    goto main_ret_INVALID_CMDLINE_A;
+  }
+  if (cnv_freq_type && (!(cnv_calc_type & (CNV_WRITE | CNV_SAMPLE_PERM | CNV_TEST | CNV_TEST_REGION)))) {
+    // --cnv-make-map only applies per-segment filters
+    logerrprint("Error: --cnv-freq-... flags must be used with --cnv-write, --cnv-indiv-perm,\n--cnv-test, or --cnv-test-region.\n");
+    goto main_ret_INVALID_CMDLINE_A;
+  }
+  if ((cnv_freq_type & CNV_FREQ_METHOD2) && (!(cnv_freq_type & CNV_FREQ_FILTER)) && (!(cnv_calc_type & CNV_WRITE_FREQ))) {
+    logerrprint("Error: --cnv-freq-method2 must be used with --cnv-freq-exclude-above/-below/\n-exact, --cnv-freq-include-exact, or \"--cnv-write freq\".\n");
+    goto main_ret_INVALID_CMDLINE_A;
+  }
   if (cnv_test_window && (!(cnv_calc_type & CNV_TEST))) {
     logerrprint("Error: --cnv-test-window must be used with --cnv-test.\n");
     goto main_ret_INVALID_CMDLINE_A;
@@ -13568,8 +13574,8 @@ int32_t main(int32_t argc, char** argv) {
     }
 #endif
   } else if (load_rare & LOAD_RARE_CNV) {
-    if (cnv_freq_type || (cnv_calc_type & (CNV_ENRICHMENT_TEST | CNV_WRITE_FREQ | CNV_EXCLUDE_OFF_BY_1))) {
-      logerrprint("Error: --cnv-freq-..., --cnv-enrichment-test, --cnv-write freq, and\n--cnv-exclude-off-by-1 are not supported yet.\n");
+    if (cnv_calc_type & (CNV_ENRICHMENT_TEST | CNV_EXCLUDE_OFF_BY_1)) {
+      logerrprint("Error: --cnv-enrichment-test and --cnv-exclude-off-by-1 are not supported yet.\n");
       retval = RET_CALC_NOT_YET_SUPPORTED;
       goto main_ret_1;
     }
@@ -13577,7 +13583,7 @@ int32_t main(int32_t argc, char** argv) {
       logerrprint("Error: --update-chr/--update-cm/--update-map/--update-name cannot be used with\na .cnv fileset.\n");
       goto main_ret_INVALID_CMDLINE;
     }
-    retval = plink_cnv(outname, outname_end, pedname, mapname, famname, phenoname, keepname, removename, keepfamname, removefamname, filtername, makepheno_str, phenoname_str, update_ids_fname, update_parents_fname, update_sex_fname, filtervals_flattened, filter_attrib_sample_fname, filter_attrib_sample_liststr, mfilter_col, fam_cols, missing_pheno, output_missing_pheno, mpheno_col, pheno_modifier, tail_bottom, tail_top, misc_flags, filter_flags, sex_missing_pheno, update_sex_col, &cluster, mwithin_col, cnv_calc_type, cnv_min_seglen, cnv_max_seglen, cnv_min_score, cnv_max_score, cnv_min_sites, cnv_max_sites, cnv_intersect_filter_type, cnv_intersect_filter_fname, cnv_subset_fname, cnv_overlap_type, cnv_overlap_val, cnv_test_window, cnv_sample_mperms, cnv_test_mperms, cnv_test_region_mperms, marker_pos_start, marker_pos_end, &chrom_info);
+    retval = plink_cnv(outname, outname_end, pedname, mapname, famname, phenoname, keepname, removename, keepfamname, removefamname, filtername, makepheno_str, phenoname_str, update_ids_fname, update_parents_fname, update_sex_fname, filtervals_flattened, filter_attrib_sample_fname, filter_attrib_sample_liststr, mfilter_col, fam_cols, missing_pheno, output_missing_pheno, mpheno_col, pheno_modifier, tail_bottom, tail_top, misc_flags, filter_flags, sex_missing_pheno, update_sex_col, &cluster, mwithin_col, cnv_calc_type, cnv_min_seglen, cnv_max_seglen, cnv_min_score, cnv_max_score, cnv_min_sites, cnv_max_sites, cnv_intersect_filter_type, cnv_intersect_filter_fname, cnv_subset_fname, cnv_overlap_type, cnv_overlap_val, cnv_freq_type, cnv_freq_val, cnv_freq_val2, cnv_test_window, cnv_sample_mperms, cnv_test_mperms, cnv_test_region_mperms, marker_pos_start, marker_pos_end, &chrom_info);
   } else if (load_rare & LOAD_RARE_GVAR) {
     retval = plink_gvar(outname, outname_end, pedname, mapname, famname);
   } else {

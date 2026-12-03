@@ -1320,9 +1320,11 @@ int32_t disp_help(uint32_t param_ct, char** argv) {
 "    entries needed by old PLINK versions to be omitted.  (This is now\n"
 "    automatically invoked, with 'short', when necessary.)\n\n"
 	       );
-    help_print("cnv-write", &help_ctrl, 1,
-"  --cnv-write\n"
-"    Write a new .cnv + .fam fileset, after applying all requested filters.\n\n"
+    help_print("cnv-write\tcnv-write-freq", &help_ctrl, 1,
+"  --cnv-write ['freq']\n"
+"    Write a new .cnv + .fam fileset, after applying all requested filters.  The\n"
+"    'freq' modifier (which must be used with --cnv-freq-method2) adds a FREQ\n"
+"    column with each segment's --cnv-freq-method2 count.\n\n"
 	       );
     /*
     help_print("cnv-check-no-overlap", &help_ctrl, 1,
@@ -2245,21 +2247,25 @@ int32_t disp_help(uint32_t param_ct, char** argv) {
 "  --cnv-disrupt            : Only include/exclude segments with an endpoint in\n"
 "                             a region.\n"
 	       );
-#ifndef STABLE_BUILD
     help_print("cnv-freq-exclude-above\tcnv-freq-exclude-below\tcnv-freq-exclude-exact\tcnv-freq-include-exact\tcnv-freq-overlap\tcnv-freq-method2", &help_ctrl, 0,
-"  --cnv-freq-exclude-above <k> : Exclude all segments where any portion is\n"
-"                                 included by more than k total segments.\n"
-"  --cnv-freq-exclude-below <k> : Exclude all segments where no portion is\n"
-"                                 included by k or more total segments.\n"
-"  --cnv-freq-exclude-exact <k> : Exclude all segments which have a portion\n"
-"                                 included by at least k total segments, but no\n"
-"                                 portion included by more.\n"
-"  --cnv-freq-include-exact <k> : Reverse of --cnv-freq-exclude-exact.\n"
-"  --cnv-freq-overlap [x]   : Only count portions of length at least xn, where n\n"
-"                             is the segment size.\n"
-"  --cnv-freq-method2 [x]   : Causes k to instead be compared against the number\n"
-"                             of segments for which x >= <overlap> / <union>.\n"
+"  --cnv-freq-exclude-above <k> : Exclude all segments which intersect a region\n"
+"                                 covered by more than k segments.\n"
+"  --cnv-freq-exclude-below <k> : Exclude all segments which intersect a region\n"
+"                                 covered by fewer than k segments.\n"
+"  --cnv-freq-include-exact <k> : Exclude all segments which intersect a region\n"
+"                                 not covered by exactly k segments.\n"
+"  --cnv-freq-exclude-exact <k> : Reverse of --cnv-freq-include-exact.\n"
+"  --cnv-freq-overlap [x]   : Only count intersections of length at least xn,\n"
+"                             where n is the segment size.  (Each region is\n"
+"                             considered separately.)\n"
+"  --cnv-freq-method2 [x]   : Instead compare k against each segment's own count:\n"
+"                             the number of segments (including itself) for\n"
+"                             which <overlap> / <union> >= x (default 0, i.e.\n"
+"                             any overlap).\n"
+"    (Regions are maximal runs of consecutive .cnv.map positions satisfying the\n"
+"    condition.  Frequencies are computed after all other segment filters.)\n"
 	       );
+#ifndef STABLE_BUILD
     help_print("cnv-exclude-off-by-1", &help_ctrl, 0,
 "  --cnv-exclude-off-by-1   : Exclude .cnv segments where the terminal .cnv.map\n"
 "                             entry is off by 1.\n"

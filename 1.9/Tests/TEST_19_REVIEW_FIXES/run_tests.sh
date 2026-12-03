@@ -275,21 +275,14 @@ check "--vif is only accepted with --linear/--epistasis" $vif_ok
 
 # --cnv-write freq / --cnv-write-freq checked the --cnv-freq-method2 value
 # instead of its flag bits, so they were rejected even with
-# --cnv-freq-method2.  --cnv-freq-method2 is disabled in stable builds, so
-# this only runs on development builds, where these combinations now get
-# past the parser and are then reported as not supported yet (exit code 4).
+# --cnv-freq-method2.
 printf 'f1 i1 0 0 1 2\nf2 i2 0 0 2 1\nf3 i3 0 0 1 2\nf4 i4 0 0 2 1\n' > tmp_cnv.fam
 printf 'FID IID CHR BP1 BP2 TYPE SCORE SITES\nf1 i1 1 1000 5000 1 10 5\nf2 i2 1 2000 6000 3 10 5\nf3 i3 1 1500 4000 1 10 5\nf4 i4 2 1000 3000 0 10 5\n' > tmp_cnv.cnv
 printf '1\tp1-1000\t0\t1000\n1\tp1-1500\t0\t1500\n1\tp1-2000\t0\t2000\n1\tp1-4000\t0\t4000\n1\tp1-5000\t0\t5000\n1\tp1-6000\t0\t6000\n2\tp2-1000\t0\t1000\n2\tp2-3000\t0\t3000\n' > tmp_cnv.cnv.map
-rc_of --cfile tmp_cnv --cnv-write freq --cnv-freq-method2 0.5 > /dev/null
-if grep -q 'is either unfinished' tmp_out.txt; then
-    echo "skipped: --cnv-write freq is accepted with --cnv-freq-method2 (stable build)"
-else
-    cnv_ok=0
-    test "$(rc_of --cfile tmp_cnv --cnv-write freq --cnv-freq-method2 0.5)" -eq 4 || cnv_ok=1
-    test "$(rc_of --cfile tmp_cnv --cnv-write --cnv-write-freq --cnv-freq-method2 0.5)" -eq 4 || cnv_ok=1
-    test "$(rc_of --cfile tmp_cnv --cnv-write freq)" -eq 5 || cnv_ok=1
-    check "--cnv-write freq is accepted with --cnv-freq-method2" $cnv_ok
-fi
+cnv_ok=0
+test "$(rc_of --cfile tmp_cnv --cnv-write freq --cnv-freq-method2 0.5)" -eq 0 || cnv_ok=1
+test "$(rc_of --cfile tmp_cnv --cnv-write --cnv-write-freq --cnv-freq-method2 0.5)" -eq 0 || cnv_ok=1
+test "$(rc_of --cfile tmp_cnv --cnv-write freq)" -eq 5 || cnv_ok=1
+check "--cnv-write freq is accepted with --cnv-freq-method2" $cnv_ok
 
 exit $failed
