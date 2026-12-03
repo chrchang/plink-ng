@@ -413,6 +413,8 @@ typedef struct {
   uint32_t region_ct;
   uint32_t line_idx;
   uint32_t copy_ct;
+  // --cnv-freq-method2 count
+  uint32_t freq;
 } Cnv_seg;
 
 typedef struct {
@@ -1177,6 +1179,229 @@ static char* cnv_emp2_write(const double* sorted_max_stats, uint32_t perm_ct, do
   return dtoa_g_wxp4(((double)(greater_ct + 1)) / ((double)(perm_ct + 1)), 12, wptr);
 }
 
+static uint32_t cnv_freq_fails(uint32_t freq_type, uint32_t freq_val, uint32_t ct) {
+  // For --cnv-freq-method2, ct is the segment's own count.  For the default
+  // method, ct is the segment count at a .cnv.map position, and the return
+  // value indicates whether that position belongs to a region which removes
+  // overlapping segments (or, for --cnv-freq-exclude-exact, a region which
+  // spares them).
+  if (freq_type & CNV_FREQ_EXCLUDE_ABOVE) {
+    return (ct > freq_val);
+  } else if (freq_type & CNV_FREQ_EXCLUDE_BELOW) {
+    return (ct < freq_val);
+  }
+  return (ct != freq_val);
+}
+
+typedef struct {
+  uint32_t chrom_idx;
+  uint32_t bp1;
+  uint32_t bp2;
+  uint32_t seg_idx;
+} Cnv_seg_sort;
+
+static int32_t cnv_seg_sort_cmp(const void* aa, const void* bb) {
+  const Cnv_seg_sort* s1 = (const Cnv_seg_sort*)aa;
+  const Cnv_seg_sort* s2 = (const Cnv_seg_sort*)bb;
+  if (s1->chrom_idx != s2->chrom_idx) {
+    return (s1->chrom_idx < s2->chrom_idx)? -1 : 1;
+  }
+  if (s1->bp1 != s2->bp1) {
+    return (s1->bp1 < s2->bp1)? -1 : 1;
+  }
+  return (s1->seg_idx < s2->seg_idx)? -1 : (s1->seg_idx > s2->seg_idx);
+}
+
+// Frequency filters (--cnv-freq-exclude-above/-below/-exact,
+// --cnv-freq-include-exact), following PLINK 1.07.  Frequencies are computed
+// over all loaded segments, including those of samples with missing
+// phenotypes.
+//
+// Default method: at each .cnv.map position, count the segments covering it.
+// A "region" is a maximal run of consecutive positions on a chromosome where
+// the count is above k (--cnv-freq-exclude-above), below k (-exclude-below),
+// or different from k (-include-exact/-exclude-exact); it extends to the base
+// before the next position (or ends at the last position of the
+// chromosome).  A segment intersects a region if the overlap covers at least
+// the --cnv-freq-overlap fraction of the segment (any overlap by default);
+// regions are considered one at a time.  Segments intersecting a region are
+// removed, except under --cnv-freq-exclude-exact, which removes the segments
+// that intersect no region.
+//
+// --cnv-freq-method2 x: each segment's count is the number of segments
+// (itself included) for which <overlap> / <union> >= x, and it's compared
+// against k directly; -exclude-exact removes segments whose count equals k.
+// (PLINK 1.07 treated -exclude-exact like -include-exact here.)
+static int32_t cnv_freq_filter(uint32_t freq_type, uint32_t freq_val, double freq_val2, uint32_t marker_ct, const uint32_t* marker_pos, const uint32_t* marker_chrom_start, uint32_t chrom_code_end, Cnv_seg* segs, uintptr_t* seg_ct_ptr) {
+  unsigned char* bigstack_mark = g_bigstack_base;
+  const uintptr_t seg_ct = *seg_ct_ptr;
+  int32_t retval = 0;
+  {
+    if (!seg_ct) {
+      goto cnv_freq_filter_ret_1;
+    }
+    uintptr_t* seg_remove;
+    if (bigstack_calloc_ul(BITCT_TO_WORDCT(seg_ct), &seg_remove)) {
+      goto cnv_freq_filter_ret_NOMEM;
+    }
+    const uint32_t filter_type = freq_type & CNV_FREQ_FILTER;
+    if (freq_type & CNV_FREQ_METHOD2) {
+      // Sort by (chromosome, start); then every overlapping pair (i, j)
+      // with i before j satisfies start_j <= end_i.
+      Cnv_seg_sort* sorted_segs = (Cnv_seg_sort*)bigstack_alloc(seg_ct * sizeof(Cnv_seg_sort));
+      if (!sorted_segs) {
+        goto cnv_freq_filter_ret_NOMEM;
+      }
+      for (uintptr_t seg_idx = 0; seg_idx < seg_ct; seg_idx++) {
+        sorted_segs[seg_idx].chrom_idx = segs[seg_idx].chrom_idx;
+        sorted_segs[seg_idx].bp1 = segs[seg_idx].bp1;
+        sorted_segs[seg_idx].bp2 = segs[seg_idx].bp2;
+        sorted_segs[seg_idx].seg_idx = seg_idx;
+        segs[seg_idx].freq = 1;
+      }
+      qsort(sorted_segs, seg_ct, sizeof(Cnv_seg_sort), cnv_seg_sort_cmp);
+      for (uintptr_t sorted_idx = 0; sorted_idx < seg_ct; sorted_idx++) {
+        const Cnv_seg_sort* seg1 = &(sorted_segs[sorted_idx]);
+        const uint32_t chrom_idx = seg1->chrom_idx;
+        const uint32_t start1 = seg1->bp1;
+        const uint32_t end1 = seg1->bp2;
+        for (uintptr_t sorted_idx2 = sorted_idx + 1; sorted_idx2 < seg_ct; sorted_idx2++) {
+          const Cnv_seg_sort* seg2 = &(sorted_segs[sorted_idx2]);
+          if ((seg2->chrom_idx != chrom_idx) || (seg2->bp1 > end1)) {
+            break;
+          }
+          const uint32_t end2 = seg2->bp2;
+          // start1 <= seg2->bp1 <= end1
+          const uint32_t smaller_end = (end1 < end2)? end1 : end2;
+          const uint32_t larger_end = (end1 < end2)? end2 : end1;
+          const double overlap = ((double)(1 + smaller_end - seg2->bp1)) / ((double)(1 + larger_end - start1));
+          // PLINK 1.07 tolerance
+          if (overlap + 1e-6 > freq_val2) {
+            segs[seg1->seg_idx].freq += 1;
+            segs[seg2->seg_idx].freq += 1;
+          }
+        }
+      }
+      if (filter_type) {
+        for (uintptr_t seg_idx = 0; seg_idx < seg_ct; seg_idx++) {
+          uint32_t remove = cnv_freq_fails(freq_type, freq_val, segs[seg_idx].freq);
+          if (filter_type == CNV_FREQ_EXCLUDE_EXACT) {
+            remove = !remove;
+          }
+          if (remove) {
+            SET_BIT(seg_idx, seg_remove);
+          }
+        }
+      }
+    } else {
+      // segment count at each .cnv.map position
+      uint32_t* cover_cts;
+      if (bigstack_calloc_ui(marker_ct + 1, &cover_cts)) {
+        goto cnv_freq_filter_ret_NOMEM;
+      }
+      for (uintptr_t seg_idx = 0; seg_idx < seg_ct; seg_idx++) {
+        cover_cts[segs[seg_idx].first_marker] += 1;
+        cover_cts[segs[seg_idx].last_marker + 1] -= 1;
+      }
+      uint32_t running_ct = 0;
+      for (uint32_t marker_idx = 0; marker_idx < marker_ct; marker_idx++) {
+        running_ct += cover_cts[marker_idx];
+        cover_cts[marker_idx] = running_ct;
+      }
+      // Regions, as (start, end) pairs; on each chromosome they're disjoint
+      // and in increasing order.  There can't be more regions than positions.
+      uint32_t* region_bounds;
+      uint32_t* chrom_region_start;
+      if (bigstack_alloc_ui(2 * marker_ct, &region_bounds) ||
+          bigstack_alloc_ui(chrom_code_end + 1, &chrom_region_start)) {
+        goto cnv_freq_filter_ret_NOMEM;
+      }
+      uint32_t region_ct = 0;
+      for (uint32_t chrom_idx = 0; chrom_idx < chrom_code_end; chrom_idx++) {
+        chrom_region_start[chrom_idx] = region_ct;
+        const uint32_t chrom_end = marker_chrom_start[chrom_idx + 1];
+        uint32_t in_region = 0;
+        for (uint32_t marker_idx = marker_chrom_start[chrom_idx]; marker_idx < chrom_end; marker_idx++) {
+          const uint32_t is_region = cnv_freq_fails(freq_type, freq_val, cover_cts[marker_idx]);
+          if (in_region) {
+            if (!is_region) {
+              region_bounds[2 * region_ct + 1] = marker_pos[marker_idx] - 1;
+              ++region_ct;
+              in_region = 0;
+            }
+          } else if (is_region) {
+            region_bounds[2 * region_ct] = marker_pos[marker_idx];
+            in_region = 1;
+          }
+        }
+        if (in_region) {
+          region_bounds[2 * region_ct + 1] = marker_pos[chrom_end - 1];
+          ++region_ct;
+        }
+      }
+      chrom_region_start[chrom_code_end] = region_ct;
+      const double min_overlap = (freq_type & CNV_FREQ_OVERLAP)? freq_val2 : 0.0;
+      for (uintptr_t seg_idx = 0; seg_idx < seg_ct; seg_idx++) {
+        const Cnv_seg* cur_seg = &(segs[seg_idx]);
+        const uint32_t seg_start = cur_seg->bp1;
+        const uint32_t seg_end = cur_seg->bp2;
+        const double seg_size = (double)(1 + seg_end - seg_start);
+        uint32_t region_idx = chrom_region_start[cur_seg->chrom_idx];
+        const uint32_t region_end_idx = chrom_region_start[cur_seg->chrom_idx + 1];
+        // first region ending at or after seg_start
+        uint32_t ubound = region_end_idx;
+        while (region_idx < ubound) {
+          const uint32_t midpoint = (region_idx + ubound) / 2;
+          if (region_bounds[2 * midpoint + 1] < seg_start) {
+            region_idx = midpoint + 1;
+          } else {
+            ubound = midpoint;
+          }
+        }
+        uint32_t intersects = 0;
+        for (; region_idx < region_end_idx; region_idx++) {
+          const uint32_t region_start = region_bounds[2 * region_idx];
+          if (region_start > seg_end) {
+            break;
+          }
+          const uint32_t region_end = region_bounds[2 * region_idx + 1];
+          const uint32_t larger_start = (region_start > seg_start)? region_start : seg_start;
+          const uint32_t smaller_end = (region_end < seg_end)? region_end : seg_end;
+          if (((double)(1 + smaller_end - larger_start)) / seg_size + 1e-6 >= min_overlap) {
+            intersects = 1;
+            break;
+          }
+        }
+        if (filter_type == CNV_FREQ_EXCLUDE_EXACT) {
+          intersects = !intersects;
+        }
+        if (intersects) {
+          SET_BIT(seg_idx, seg_remove);
+        }
+      }
+    }
+    uintptr_t write_idx = 0;
+    for (uintptr_t seg_idx = 0; seg_idx < seg_ct; seg_idx++) {
+      if (!IS_SET(seg_remove, seg_idx)) {
+        segs[write_idx++] = segs[seg_idx];
+      }
+    }
+    if (filter_type) {
+      const uintptr_t removed_ct = seg_ct - write_idx;
+      LOGPRINTF("Frequency filter: %" PRIuPTR " segment%s removed, %" PRIuPTR " remaining.\n", removed_ct, (removed_ct == 1)? "" : "s", write_idx);
+    }
+    *seg_ct_ptr = write_idx;
+  }
+  while (0) {
+  cnv_freq_filter_ret_NOMEM:
+    retval = RET_NOMEM;
+    break;
+  }
+ cnv_freq_filter_ret_1:
+  bigstack_reset(bigstack_mark);
+  return retval;
+}
+
 static char* cnv_fid_iid_write(const char* sample_id, uint32_t plink_maxfid, uint32_t plink_maxiid, char* wptr) {
   const char* iid_ptr = (const char*)memchr(sample_id, '\t', MAXLINELEN);
   wptr = fw_strcpyn(plink_maxfid, (uintptr_t)(iid_ptr - sample_id), sample_id, wptr);
@@ -1187,7 +1412,7 @@ static char* cnv_fid_iid_write(const char* sample_id, uint32_t plink_maxfid, uin
   return wptr;
 }
 
-int32_t plink_cnv(char* outname, char* outname_end, char* cnvname, char* mapname, char* famname, char* phenoname, char* keepname, char* removename, char* keepfamname, char* removefamname, char* filtername, char* makepheno_str, char* phenoname_str, char* update_ids_fname, char* update_parents_fname, char* update_sex_fname, char* filtervals_flattened, char* filter_attrib_sample_fname, char* filter_attrib_sample_liststr, uint32_t mfilter_col, uint32_t fam_cols, int32_t missing_pheno, char* output_missing_pheno, uint32_t mpheno_col, uint32_t pheno_modifier, double tail_bottom, double tail_top, uint64_t misc_flags, uint64_t filter_flags, uint32_t sex_missing_pheno, uint32_t update_sex_col, Cluster_info* cluster_ptr, uint32_t mwithin_col, uint32_t cnv_calc_type, uint32_t min_seglen, uint32_t max_seglen, double min_score, double max_score, uint32_t min_sites, uint32_t max_sites, uint32_t intersect_filter_type, char* intersect_filter_fname, char* subset_fname, uint32_t overlap_type, double overlap_val, uint32_t test_window, uint32_t sample_mperms, uint32_t test_mperms, uint32_t test_region_mperms, int32_t marker_pos_start, int32_t marker_pos_end, Chrom_info* chrom_info_ptr) {
+int32_t plink_cnv(char* outname, char* outname_end, char* cnvname, char* mapname, char* famname, char* phenoname, char* keepname, char* removename, char* keepfamname, char* removefamname, char* filtername, char* makepheno_str, char* phenoname_str, char* update_ids_fname, char* update_parents_fname, char* update_sex_fname, char* filtervals_flattened, char* filter_attrib_sample_fname, char* filter_attrib_sample_liststr, uint32_t mfilter_col, uint32_t fam_cols, int32_t missing_pheno, char* output_missing_pheno, uint32_t mpheno_col, uint32_t pheno_modifier, double tail_bottom, double tail_top, uint64_t misc_flags, uint64_t filter_flags, uint32_t sex_missing_pheno, uint32_t update_sex_col, Cluster_info* cluster_ptr, uint32_t mwithin_col, uint32_t cnv_calc_type, uint32_t min_seglen, uint32_t max_seglen, double min_score, double max_score, uint32_t min_sites, uint32_t max_sites, uint32_t intersect_filter_type, char* intersect_filter_fname, char* subset_fname, uint32_t overlap_type, double overlap_val, uint32_t freq_type, uint32_t freq_val, double freq_val2, uint32_t test_window, uint32_t sample_mperms, uint32_t test_mperms, uint32_t test_region_mperms, int32_t marker_pos_start, int32_t marker_pos_end, Chrom_info* chrom_info_ptr) {
   unsigned char* bigstack_mark = g_bigstack_base;
   unsigned char* bigstack_end_mark = g_bigstack_end;
   FILE* cnvfile = nullptr;
@@ -1727,6 +1952,12 @@ int32_t plink_cnv(char* outname, char* outname_end, char* cnvname, char* mapname
       LOGPRINTF("%" PRIuPTR " did not cover any .cnv.map position.\n", unmapped_ct);
     }
     LOGPRINTF("%" PRIuPTR " segment%s remaining.\n", seg_ct, (seg_ct == 1)? "" : "s");
+    if (freq_type & (CNV_FREQ_FILTER | CNV_FREQ_METHOD2)) {
+      retval = cnv_freq_filter(freq_type, freq_val, freq_val2, marker_ct, marker_pos, marker_chrom_start, chrom_code_end, segs, &seg_ct);
+      if (retval) {
+        goto plink_cnv_ret_1;
+      }
+    }
 
     if (cnv_calc_type & CNV_WRITE) {
       // Rewrite the kept .cnv lines (with possibly-updated sample IDs), and
@@ -1739,7 +1970,8 @@ int32_t plink_cnv(char* outname, char* outname_end, char* cnvname, char* mapname
       if (fopen_checked(outname, "w", &outfile)) {
         goto plink_cnv_ret_OPEN_FAIL;
       }
-      if (fputs_checked("FID\tIID\tCHR\tBP1\tBP2\tTYPE\tSCORE\tSITES\n", outfile)) {
+      const uint32_t write_freq = (cnv_calc_type / CNV_WRITE_FREQ) & 1;
+      if (fputs_checked(write_freq? "FID\tIID\tCHR\tBP1\tBP2\tTYPE\tSCORE\tSITES\tFREQ\n" : "FID\tIID\tCHR\tBP1\tBP2\tTYPE\tSCORE\tSITES\n", outfile)) {
         goto plink_cnv_ret_WRITE_FAIL;
       }
       rewind(cnvfile);
@@ -1770,8 +2002,13 @@ int32_t plink_cnv(char* outname, char* outname_end, char* cnvname, char* mapname
         for (uii = 0; uii < 6; uii++) {
           char* token_end = token_endnn(rptr);
           wptr = memcpya(wptr, rptr, (uintptr_t)(token_end - rptr));
-          *wptr++ = (uii == 5)? '\n' : '\t';
+          *wptr++ = '\t';
           rptr = skip_initial_spaces(token_end);
+        }
+        if (write_freq) {
+          wptr = uint32toa_x(segs[seg_idx].freq, '\n', wptr);
+        } else {
+          wptr[-1] = '\n';
         }
         if (fwrite_checked(write_start, wptr - write_start, outfile)) {
           goto plink_cnv_ret_WRITE_FAIL;
