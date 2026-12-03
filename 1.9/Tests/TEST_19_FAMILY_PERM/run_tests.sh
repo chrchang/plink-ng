@@ -132,11 +132,17 @@ plink --bfile tmp_fam --tdt mperm=100 --adjust --seed 1 --out tmp_adj > /dev/nul
     test -s tmp_adj.tdt.adjusted && test -s tmp_adj.tdt.mperm
 check "--tdt mperm --adjust" $?
 
-# Parent-of-origin permutation tests are still unimplemented.
-plink --bfile tmp_fam --tdt poo mperm=100 --out tmp_poo > tmp_poo.out 2>&1
-rc=$?
-test $rc -ne 0 && grep -q "poo permutation tests are currently under development" tmp_poo.out
-check "--tdt poo mperm reports that it's under development" $?
+# Parent-of-origin analysis is asymptotic-only: permutation requests and the
+# permutation-only 'pat'/'mat' modifiers are rejected, while the plain test
+# still runs.
+poo_ok=0
+for args in "--tdt poo mperm=100" "--tdt poo perm" "--tdt poo set-test" "--tdt poo pat" "--tdt --pat --poo"; do
+  plink --bfile tmp_fam $args --out tmp_poo > tmp_poo.out 2>&1 && poo_ok=1
+  grep -q "permutation tests" tmp_poo.out || poo_ok=1
+done
+plink --bfile tmp_fam --tdt poo --out tmp_poo > /dev/null && \
+    awk 'NR > 1 && $NF != "NA" { n++ } END { exit !n }' tmp_poo.tdt.poo || poo_ok=1
+check "--tdt poo is asymptotic-only" $poo_ok
 
 # --dfam: 120 nuclear families (some with only affected children), 40
 # parentless sibships and 30 unrelated samples.  Only parents have missing

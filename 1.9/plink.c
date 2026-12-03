@@ -9487,9 +9487,8 @@ int32_t main(int32_t argc, char** argv) {
 	  family_info.mendel_exclude_one_ratio = -1;
 	}
       } else if (!memcmp(argptr2, "at", 3)) {
-	logprint("Note: --mat flag deprecated.  Use e.g. \"--tdt poo mperm=<value> mat\".\n");
-	family_info.tdt_modifier |= TDT_POOPERM_MAT;
-	goto main_param_zero;
+	logerrprint("Error: --mat has been retired, since PLINK 1.9 does not support\nparent-of-origin permutation tests.\n");
+	goto main_ret_INVALID_CMDLINE_A;
       } else if (!memcmp(argptr2, "endel", 6)) {
 	if (enforce_param_ct_range(param_ct, argv[cur_arg], 0, 1)) {
 	  goto main_ret_INVALID_CMDLINE_2A;
@@ -10281,9 +10280,8 @@ int32_t main(int32_t argc, char** argv) {
 	family_info.tdt_modifier |= TDT_PARENPERM2;
 	goto main_param_zero;
       } else if (!memcmp(argptr2, "at", 3)) {
-	logprint("Note: --pat flag deprecated.  Use e.g. \"--tdt poo mperm=<value> pat\".\n");
-	family_info.tdt_modifier |= TDT_POOPERM_PAT;
-	goto main_param_zero;
+	logerrprint("Error: --pat has been retired, since PLINK 1.9 does not support\nparent-of-origin permutation tests.\n");
+	goto main_ret_INVALID_CMDLINE_A;
       } else if ((!memcmp(argptr2, "roxy-assoc", 11)) ||
                  (!memcmp(argptr2, "roxy-drop", 10)) ||
                  (!memcmp(argptr2, "roxy-impute", 12)) ||
@@ -12169,18 +12167,9 @@ int32_t main(int32_t argc, char** argv) {
               goto main_ret_INVALID_CMDLINE_A;
 	    }
 	    family_info.tdt_modifier |= TDT_PARENPERM2;
-	  } else if (!strcmp(argv[cur_arg + uii], "pat")) {
-	    if (family_info.tdt_modifier & TDT_POOPERM_MAT) {
-	      logerrprint("Error: --tdt 'pat' and 'mat' modifiers cannot be used together.\n");
-              goto main_ret_INVALID_CMDLINE_A;
-	    }
-	    family_info.tdt_modifier |= TDT_POOPERM_PAT;
-	  } else if (!strcmp(argv[cur_arg + uii], "mat")) {
-	    if (family_info.tdt_modifier & TDT_POOPERM_PAT) {
-	      logerrprint("Error: --tdt 'pat' and 'mat' modifiers cannot be used together.\n");
-              goto main_ret_INVALID_CMDLINE_A;
-	    }
-	    family_info.tdt_modifier |= TDT_POOPERM_MAT;
+	  } else if ((!strcmp(argv[cur_arg + uii], "pat")) || (!strcmp(argv[cur_arg + uii], "mat"))) {
+	    logerrprint("Error: --tdt 'pat'/'mat' modifiers have been retired, since PLINK 1.9 does not\nsupport parent-of-origin permutation tests.\n");
+	    goto main_ret_INVALID_CMDLINE_A;
 	  } else if (!strcmp(argv[cur_arg + uii], "set-test")) {
             family_info.tdt_modifier |= TDT_SET_TEST;
 	  } else if (!strcmp(argv[cur_arg + uii], "mperm")) {
@@ -12195,9 +12184,6 @@ int32_t main(int32_t argc, char** argv) {
 	  if (family_info.tdt_modifier & TDT_PERM) {
 	    logerrprint("Error: Regular --tdt analysis no longer supports adaptive permutation.  Use an\nexact test instead.\n");
 	    goto main_ret_INVALID_CMDLINE_A;
-	  } else if (family_info.tdt_modifier & (TDT_POOPERM_PAT | TDT_POOPERM_MAT)) {
-	    logerrprint("Error: --tdt 'pat'/'mat' must be used with parent-of-origin analysis.\n");
-	    goto main_ret_INVALID_CMDLINE_A;
 	  } else if ((family_info.tdt_modifier & (TDT_PARENPERM1 | TDT_PARENPERM2 | TDT_SET_TEST)) && (!(family_info.tdt_modifier & TDT_MPERM))) {
 	    logerrprint("Error: --tdt 'parentdt1'/'parentdt2'/'set-test' requires permutation.\n");
 	    goto main_ret_INVALID_CMDLINE_A;
@@ -12206,8 +12192,10 @@ int32_t main(int32_t argc, char** argv) {
 	  if (family_info.tdt_modifier & (TDT_PARENPERM1 | TDT_PARENPERM2)) {
 	    logerrprint("Error: --tdt 'parentdt1'/'parentdt2' cannot be used with parent-of-origin\nanalysis.\n");
 	    goto main_ret_INVALID_CMDLINE_A;
-	  } else if ((family_info.tdt_modifier & (TDT_POOPERM_PAT | TDT_POOPERM_MAT | TDT_SET_TEST)) && (!(family_info.tdt_modifier & (TDT_PERM | TDT_MPERM)))) {
-	    logerrprint("Error: --tdt poo 'pat'/'mat'/'set-test' requires permutation.\n");
+	  } else if (family_info.tdt_modifier & (TDT_PERM | TDT_MPERM | TDT_SET_TEST)) {
+	    // The asymptotic Z test is kept as a quick screen.  It is confounded
+	    // by maternal genotype effects, which permutation wouldn't fix.
+	    logerrprint("Error: --tdt parent-of-origin analysis does not support permutation tests\n('perm', 'mperm=', 'set-test').  For an analysis that accounts for maternal\ngenotype effects and incomplete trios, consider EMIM or Haplin.\n");
 	    goto main_ret_INVALID_CMDLINE_A;
 	  }
 	}
@@ -13237,8 +13225,8 @@ int32_t main(int32_t argc, char** argv) {
       }
     }
   }
-  if ((family_info.tdt_modifier & (TDT_POO | TDT_PARENPERM1 | TDT_PARENPERM2 | TDT_POOPERM_PAT | TDT_POOPERM_MAT)) && (!(calculation_type & CALC_TDT))) {
-    logerrprint("Error: --poo/--parentdt1/--parentdt2/--pat/--mat must be used with --tdt.\n");
+  if ((family_info.tdt_modifier & (TDT_POO | TDT_PARENPERM1 | TDT_PARENPERM2)) && (!(calculation_type & CALC_TDT))) {
+    logerrprint("Error: --poo/--parentdt1/--parentdt2 must be used with --tdt.\n");
     goto main_ret_INVALID_CMDLINE_A;
   }
   if (calculation_type & CALC_FLIPSCAN) {
