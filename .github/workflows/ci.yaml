@@ -5,6 +5,9 @@ on:
     paths:
       - 2.0/Python/**
       - 2.0/include/**
+      - 2.0/libdeflate/**
+      - 2.0/simde/**
+      - 2.0/zstd/**
       - .github/workflows/ci.yaml
   pull_request:
     branches:
@@ -13,6 +16,9 @@ on:
     paths:
       - 2.0/Python/**
       - 2.0/include/**
+      - 2.0/libdeflate/**
+      - 2.0/simde/**
+      - 2.0/zstd/**
       - .github/workflows/ci.yaml
 
 jobs:
