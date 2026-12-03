@@ -10,7 +10,7 @@
 set -exo pipefail
 
 INC=../../include
-${CXX:-c++} -std=c++17 -O1 -g -I$INC -o tmp_multidosage_writer_test multidosage_writer_test.cc $INC/pgenlib_read.cc $INC/pgenlib_write.cc $INC/pgenlib_misc.cc $INC/plink2_base.cc $INC/plink2_bits.cc $INC/plink2_simd.cc -lz
+${CXX:-c++} -std=c++17 -O1 -g -I$INC -o tmp_multidosage_writer_test multidosage_writer_test.cc $INC/pgenlib_read.cc $INC/pgenlib_write.cc $INC/pgenlib_misc.cc $INC/plink2_base.cc $INC/plink2_bits.cc $INC/plink2_s3.cc $INC/plink2_simd.cc $INC/s3stream/s3stream.cc -lz
 ./tmp_multidosage_writer_test
 
 # plink2 --validate end to end (the validator workspace is sized in plink2.cc):
