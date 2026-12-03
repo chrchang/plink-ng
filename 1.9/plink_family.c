@@ -1744,7 +1744,7 @@ int32_t populate_pedigree_rel_info(Pedigree_rel_info* pri_ptr, uintptr_t unfilte
   return 0;
 }
 
-int32_t tdt_poo(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, char* outname, char* outname_end, double output_min_p, uintptr_t unfiltered_marker_ct, uintptr_t* marker_exclude, uintptr_t marker_ct_ax, char* marker_ids, uintptr_t max_marker_id_len, uint32_t plink_maxsnp, char** marker_allele_ptrs, uintptr_t max_marker_allele_len, uintptr_t* marker_reverse, uintptr_t unfiltered_sample_ct, uintptr_t* sex_male, uintptr_t* sample_male_include2, uint32_t* trio_nuclear_lookup, uint32_t family_ct, Aperm_info* apip, uint32_t mperm_save, char* sample_ids, uintptr_t max_sample_id_len, Chrom_info* chrom_info_ptr, uint32_t hh_exists, Family_info* fam_ip, uintptr_t* loadbuf, uintptr_t* workbuf, char* textbuf, uintptr_t textbuf_blen, double* orig_chisq, uint32_t* trio_error_lookup, uintptr_t trio_ct) {
+int32_t tdt_poo(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, char* outname, char* outname_end, double output_min_p, uintptr_t unfiltered_marker_ct, uintptr_t* marker_exclude, uintptr_t marker_ct_ax, char* marker_ids, uintptr_t max_marker_id_len, uint32_t plink_maxsnp, char** marker_allele_ptrs, uintptr_t max_marker_allele_len, uintptr_t* marker_reverse, uintptr_t unfiltered_sample_ct, uintptr_t* sex_male, uintptr_t* sample_male_include2, uint32_t* trio_nuclear_lookup, uint32_t family_ct, char* sample_ids, uintptr_t max_sample_id_len, Chrom_info* chrom_info_ptr, uint32_t hh_exists, Family_info* fam_ip, uintptr_t* loadbuf, uintptr_t* workbuf, char* textbuf, uintptr_t textbuf_blen, double* orig_chisq, uint32_t* trio_error_lookup, uintptr_t trio_ct) {
   FILE* outfile = nullptr;
   // uint64_t mendel_error_ct = 0;
   double pat_a2transmit_recip = 0.0;
@@ -1936,7 +1936,7 @@ int32_t tdt_poo(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, char* o
 
         wptr = dtoa_g_wxp4x(dxx, 12, ' ', wptr);
 	if (orig_chisq) {
-	  // todo: --pat/--mat support
+	  // --adjust input
 	  orig_chisq[markers_done] = dxx * dxx;
 	}
 	dxx = normdist(-fabs(dxx)) * 2;
@@ -2223,11 +2223,6 @@ int32_t tdt(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, char* outna
   if (alloc_raw_haploid_filters(unfiltered_sample_ct, hh_exists, 0, sample_exclude, sex_male, nullptr, &sample_male_include2)) {
     goto tdt_ret_NOMEM;
   }
-  if (poo_test && (fam_ip->tdt_modifier & (TDT_PERM | TDT_MPERM))) {
-    logerrprint("Error: --tdt poo permutation tests are currently under development.\n");
-    retval = RET_CALC_NOT_YET_SUPPORTED;
-    goto tdt_ret_1;
-  }
   ulii = 2 * max_marker_allele_len + plink_maxsnp + MAX_ID_SLEN + 256;
   if (ulii > textbuf_blen) {
     if (bigstack_alloc_c(ulii, &textbuf)) {
@@ -2236,7 +2231,7 @@ int32_t tdt(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, char* outna
     textbuf_blen = ulii;
   }
   if (poo_test) {
-    retval = tdt_poo(threads, bedfile, bed_offset, outname, outname_end, output_min_p, unfiltered_marker_ct, marker_exclude, marker_ct, marker_ids, max_marker_id_len, plink_maxsnp, marker_allele_ptrs, max_marker_allele_len, marker_reverse, unfiltered_sample_ct, sex_male, sample_male_include2, trio_nuclear_lookup, family_ct, apip, mperm_save, sample_ids, max_sample_id_len, chrom_info_ptr, hh_exists, fam_ip, loadbuf, workbuf, textbuf, textbuf_blen, orig_chisq, trio_error_lookup, trio_ct);
+    retval = tdt_poo(threads, bedfile, bed_offset, outname, outname_end, output_min_p, unfiltered_marker_ct, marker_exclude, marker_ct, marker_ids, max_marker_id_len, plink_maxsnp, marker_allele_ptrs, max_marker_allele_len, marker_reverse, unfiltered_sample_ct, sex_male, sample_male_include2, trio_nuclear_lookup, family_ct, sample_ids, max_sample_id_len, chrom_info_ptr, hh_exists, fam_ip, loadbuf, workbuf, textbuf, textbuf_blen, orig_chisq, trio_error_lookup, trio_ct);
     if (retval) {
       goto tdt_ret_1;
     }
@@ -3188,31 +3183,6 @@ THREAD_RET_TYPE tdt_maxt_thread(void* arg) {
   }
 }
 
-int32_t tdt_mperm_write_stats(FILE* outfile, const double* stats, uintptr_t stat_ct, uintptr_t stride, uint32_t line_idx) {
-  // writes "<line_idx> <stat> <stat> ...\n", with NA for negative stats
-  char* wptr = uint32toa(line_idx, g_textbuf);
-  char* textbuf_flush = &(g_textbuf[MAXLINELEN]);
-  uintptr_t stat_idx;
-  double dxx;
-  for (stat_idx = 0; stat_idx < stat_ct; stat_idx++) {
-    *wptr++ = ' ';
-    dxx = stats[stat_idx * stride];
-    if (dxx >= 0) {
-      wptr = dtoa_g(dxx, wptr);
-    } else {
-      wptr = memcpya(wptr, "NA", 2);
-    }
-    if (wptr >= textbuf_flush) {
-      if (fwrite_checked(g_textbuf, (uintptr_t)(wptr - g_textbuf), outfile)) {
-	return 1;
-      }
-      wptr = g_textbuf;
-    }
-  }
-  *wptr++ = '\n';
-  return fwrite_checked(g_textbuf, (uintptr_t)(wptr - g_textbuf), outfile);
-}
-
 static int32_t tdt_mperm(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, char* outname, char* outname_end, double pfilter, uintptr_t unfiltered_marker_ct, uintptr_t* marker_exclude, uintptr_t marker_ct, char* marker_ids, uintptr_t max_marker_id_len, uint32_t plink_maxsnp, uintptr_t* marker_reverse, uintptr_t unfiltered_sample_ct, uintptr_t* sex_male, uintptr_t* sample_male_include2, uint32_t hh_exists, Chrom_info* chrom_info_ptr, const uint32_t* trio_nuclear_lookup, uint32_t family_ct, uint32_t* trio_error_lookup, uintptr_t trio_ct, uint32_t multigen, uint32_t tdt_modifier, uint32_t mperm_val, uint32_t mperm_save) {
   // Variants and families are the same as in the main tdt() report: X is
   // included, while Y, MT, and other haploid chromosomes are skipped.
@@ -3497,11 +3467,11 @@ static int32_t tdt_mperm(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset
       }
     }
     if (outfile_msa) {
-      if ((!perms_done) && tdt_mperm_write_stats(outfile_msa, orig_stat, marker_ct, 1, 0)) {
+      if ((!perms_done) && mperm_dump_write_line(outfile_msa, orig_stat, marker_ct, 1, 0)) {
 	goto tdt_mperm_ret_WRITE_FAIL;
       }
       for (perm_idx = 0; perm_idx < perm_vec_ct; perm_idx++) {
-	if (tdt_mperm_write_stats(outfile_msa, &(g_mperm_save_all[perm_idx]), marker_ct, perm_vec_ct, perms_done + perm_idx + 1)) {
+	if (mperm_dump_write_line(outfile_msa, &(g_mperm_save_all[perm_idx]), marker_ct, perm_vec_ct, perms_done + perm_idx + 1)) {
 	  goto tdt_mperm_ret_WRITE_FAIL;
 	}
       }
@@ -4360,11 +4330,11 @@ static int32_t dfam_perm(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset
 	}
       }
       if (outfile_msa) {
-	if ((!perms_done) && tdt_mperm_write_stats(outfile_msa, perm_orig, marker_ct, 1, 0)) {
+	if ((!perms_done) && mperm_dump_write_line(outfile_msa, perm_orig, marker_ct, 1, 0)) {
 	  goto dfam_perm_ret_WRITE_FAIL;
 	}
 	for (perm_idx = 0; perm_idx < perm_vec_ct; perm_idx++) {
-	  if (tdt_mperm_write_stats(outfile_msa, &(g_mperm_save_all[perm_idx]), marker_ct, perm_vec_ct, perms_done + perm_idx + 1)) {
+	  if (mperm_dump_write_line(outfile_msa, &(g_mperm_save_all[perm_idx]), marker_ct, perm_vec_ct, perms_done + perm_idx + 1)) {
 	    goto dfam_perm_ret_WRITE_FAIL;
 	  }
 	}

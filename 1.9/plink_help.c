@@ -945,14 +945,14 @@ int32_t disp_help(uint32_t param_ct, char** argv) {
     help_print("mh\tbd\tmh2\thomog\tcmh", &help_ctrl, 1,
 "  --mh ['perm' | 'mperm='<value>] ['perm-count'] ['set-test']\n"
 "    (alias: --cmh)\n"
-"  --bd ['perm' | 'perm-bd' | 'mperm='<value>] ['perm-count'] ['set-test']\n"
+"  --bd ['perm' | 'mperm='<value>] ['perm-count'] ['set-test']\n"
 "  --mh2\n"
 "  --homog\n"
 "    Given a case/control phenotype and a set of clusters, --mh computes 2x2xK\n"
 "    Cochran-Mantel-Haenszel statistics for each variant, while --bd also\n"
-"    performs the Breslow-Day test for odds ratio homogeneity.  Permutation and\n"
-"    variant set testing based on the CMH (default) or Breslow-Day (when\n"
-"    'perm-bd' is present) statistic are supported.\n"
+"    performs the Breslow-Day test for odds ratio homogeneity.  Permutation\n"
+"    tests (which shuffle case/control labels within each cluster) are based on\n"
+"    the CMH statistic.\n"
 "    The following similar analyses are also available:\n"
 "    * --mh2 swaps the roles of case/control status and cluster membership,\n"
 "      performing a phenotype-stratified IxJxK Cochran-Mantel-Haenszel test on\n"
@@ -1095,9 +1095,9 @@ int32_t disp_help(uint32_t param_ct, char** argv) {
 	       );
 #endif
 #endif
-    help_print("tdt\tpoo\tperm\tmperm\tparentdt1\tparentdt2\tpat\tmat\tset-test", &help_ctrl, 1,
-"  --tdt [{exact | exact-midp | poo}] ['perm' | 'mperm='<value>] ['perm-count']\n"
-"        [{parentdt1 | parentdt2 | pat | mat}] ['set-test']\n"
+    help_print("tdt\tpoo\tmperm\tparentdt1\tparentdt2\tset-test", &help_ctrl, 1,
+"  --tdt [{exact | exact-midp | poo}] ['mperm='<value>] ['perm-count']\n"
+"        [{parentdt1 | parentdt2}] ['set-test']\n"
 "    Report transmission disequilibrium test statistics, given case/control\n"
 "    phenotypes and pedigree information.\n"
 "    * A Mendel error check is performed before the main tests; offending\n"
@@ -1119,12 +1119,14 @@ int32_t disp_help(uint32_t param_ct, char** argv) {
 "      with exact tests for now.\n"
 "    The 'poo' modifier causes a parent-of-origin analysis to be performed\n"
 "    instead, with transmissions from heterozygous fathers and heterozygous\n"
-"    mothers considered separately.\n"
-"    * The parent-of-origin analysis does not currently support exact tests.\n"
-"    * Parent-of-origin permutation tests are under development.  By default,\n"
-"      the permutation test statistic will be the absolute\n"
-"      parent-of-origin test Z score; 'pat'/'mat' cause paternal or maternal TDT\n"
-"      chi-square statistics, respectively, to be considered instead.\n\n"
+"    mothers considered separately, and a Z test comparing them.\n"
+"    * Only asymptotic p-values are reported; exact and permutation tests are\n"
+"      not supported.\n"
+"    * This is intended as a quick screen.  It only uses complete trios, and a\n"
+"      maternal genotype effect (e.g. via the in utero environment) can create\n"
+"      or mask an apparent parent-of-origin difference.  If maternal effects\n"
+"      are plausible, or many of your families are incomplete, consider a\n"
+"      log-linear case-parent triad method such as EMIM or Haplin instead.\n\n"
 	       );
     help_print("dfam", &help_ctrl, 1,
 "  --dfam ['no-unrelateds'] ['perm' | 'mperm='<value>] ['perm-count']\n"

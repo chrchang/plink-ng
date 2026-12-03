@@ -11062,16 +11062,874 @@ int32_t cluster_assoc_load_one(FILE* bedfile, uintptr_t bed_offset, uintptr_t* m
   return 0;
 }
 
-int32_t cmh_assoc(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, char* outname, char* outname_end, uint32_t cmh_mperm_val, uint32_t cmh_modifier, double ci_size, double pfilter, double output_min_p, uint32_t mtest_adjust, double adjust_lambda, uintptr_t unfiltered_marker_ct, uintptr_t* marker_exclude, uintptr_t marker_ct, char* marker_ids, uintptr_t max_marker_id_len, uint32_t plink_maxsnp, uint32_t* marker_pos, char** marker_allele_ptrs, uintptr_t* marker_reverse, Chrom_info* chrom_info_ptr, double* set_allele_freqs, uintptr_t unfiltered_sample_ct, uint32_t cluster_ct, uint32_t* cluster_map, uint32_t* cluster_starts, Aperm_info* apip, uint32_t mperm_save, uint32_t pheno_nm_ct, uintptr_t* pheno_nm, uintptr_t* pheno_c, uintptr_t* sex_male, uint32_t hh_or_mt_exists, Set_info* sip) {
+// --mh/--bd permutation tests.
+//
+// Case/control labels are shuffled within each valid cluster (the clusters
+// used by the main report: those with at least one case and one control),
+// and the same shuffle is applied to every variant in a replicate, so max(T)
+// is valid.  Every phenotyped member of a valid cluster takes part, including
+// samples with a missing call at the current variant (and females on chrY);
+// their labels move with them, so the per-cluster case and control allele
+// totals are recomputed for each replicate.
+//
+// Each cluster occupies a contiguous bit range in a packed layout: a cluster
+// with at most BITCT members never straddles a word boundary, and larger
+// clusters start (and their successors restart) on a word boundary.  At each
+// variant, the members' calls are expanded into four bit-planes in this
+// layout (A1 count bits 0 and 1, allele count bits 0 and 1), so a cluster's
+// case A1 count and case allele count under a replicate are a few masked
+// popcounts.  Clusters which are monomorphic among their nonmissing calls
+// contribute nothing to the statistic under any replicate and are skipped.
+//
+// When every member of a polymorphic cluster has a nonmissing call with the
+// same ploidy (the usual situation), the cluster's case allele count doesn't
+// depend on the replicate, so neither do its contributions to the expected
+// case A1 count and to the variance; only its case A1 count varies.  These
+// "fixed" clusters are flagged in a fifth bit-plane, and their combined case
+// A1 count is a single popcount pass over the whole layout, with no
+// per-cluster work.  The remaining polymorphic clusters are handled one at a
+// time.
+
+typedef struct {
+  uintptr_t mask;
+  uint32_t word_start;
+  uint32_t word_ct;
+  uint32_t allele_ct;
+  double a1_freq; // A1 / N
+  double var_mult; // (A1 * A2) / (N^2 * (N - 1))
+} Cmh_cluster_info;
+
+// chromosome classes
+#define CMH_CHROM_DIPLOID 0
+#define CMH_CHROM_X 1
+#define CMH_CHROM_Y 2
+#define CMH_CHROM_HAPLOID 3
+
+static uintptr_t* g_cmh_loadbuf;
+static const unsigned char* g_cmh_chrom_classes;
+static const uint32_t* g_cmh_marker_idxs;
+static const uint32_t* g_cmh_cluster_members;
+static const uint32_t* g_cmh_cluster_starts;
+static const uint32_t* g_cmh_cluster_bit_starts;
+static const uint32_t* g_cmh_cluster_case_cts;
+static const uintptr_t* g_cmh_member_male;
+static const uintptr_t* g_cmh_orig_case_words;
+static uintptr_t* g_cmh_case_perms;
+static uintptr_t* g_cmh_planes;
+static Cmh_cluster_info* g_cmh_active;
+static double* g_cmh_perm_orig;
+static double* g_cmh_maxt_thread_results;
+static double* g_cmh_mperm_save_all;
+static uint32_t* g_cmh_perm_2success_ct;
+static uint32_t* g_cmh_perm_attempt_ct;
+static unsigned char* g_cmh_perm_adapt_stop;
+static uintptr_t g_cmh_loadbuf_wct;
+static uintptr_t g_cmh_perm_vec_ct;
+static double g_cmh_adaptive_intercept;
+static double g_cmh_adaptive_slope;
+static double g_cmh_aperm_alpha;
+static double g_cmh_adaptive_ci_zt;
+static uint32_t g_cmh_cluster_ct;
+static uint32_t g_cmh_total_cw;
+static uint32_t g_cmh_thread_ct;
+static uint32_t g_cmh_block_size;
+static uint32_t g_cmh_perms_done;
+static uint32_t g_cmh_first_adapt_check;
+static uint32_t g_cmh_is_adaptive;
+
+static inline void cmh_cluster_add(const Cmh_cluster_info* cip, const uintptr_t* case_words, const uintptr_t* a1_lo, const uintptr_t* a1_hi, const uintptr_t* tot_lo, const uintptr_t* tot_hi, double* numer_ptr, double* denom_ptr) {
+  // Same formulas as the main cmh_assoc() loop, for the given set of cases.
+  const uintptr_t mask = cip->mask;
+  const uint32_t word_start = cip->word_start;
+  const uint32_t word_end = word_start + cip->word_ct;
+  uint32_t case_a1_ct = 0;
+  uint32_t case_tot = 0;
+  uint32_t widx;
+  for (widx = word_start; widx < word_end; widx++) {
+    const uintptr_t cur_word = case_words[widx] & mask;
+    case_a1_ct += popcount_long(cur_word & a1_lo[widx]) + 2 * popcount_long(cur_word & a1_hi[widx]);
+    case_tot += popcount_long(cur_word & tot_lo[widx]) + 2 * popcount_long(cur_word & tot_hi[widx]);
+  }
+  const uint32_t ctrl_tot = cip->allele_ct - case_tot;
+  if ((!case_tot) || (!ctrl_tot)) {
+    return;
+  }
+  const double case_totd = (double)((int32_t)case_tot);
+  *numer_ptr += ((double)((int32_t)case_a1_ct)) - case_totd * cip->a1_freq;
+  *denom_ptr += case_totd * ((double)((int32_t)ctrl_tot)) * cip->var_mult;
+}
+
+static double cmh_perm_stat(const uintptr_t* case_words, const uintptr_t* a1_lo, const uintptr_t* a1_hi, const uintptr_t* tot_lo, const uintptr_t* tot_hi, const uintptr_t* fixed_mask, uint32_t fixed_wstart, uint32_t fixed_wend, double fixed_expected, double fixed_var, const Cmh_cluster_info* active, uint32_t active_ct) {
+  // returns -1 if the variance is zero
+  uint32_t fixed_case_a1_ct = 0;
+  uint32_t widx;
+  uint32_t cluster_idx;
+  double numer;
+  double denom;
+  for (widx = fixed_wstart; widx < fixed_wend; widx++) {
+    const uintptr_t cur_word = case_words[widx] & fixed_mask[widx];
+    fixed_case_a1_ct += popcount_long(cur_word & a1_lo[widx]) + 2 * popcount_long(cur_word & a1_hi[widx]);
+  }
+  numer = ((double)((int32_t)fixed_case_a1_ct)) - fixed_expected;
+  denom = fixed_var;
+  for (cluster_idx = 0; cluster_idx < active_ct; cluster_idx++) {
+    cmh_cluster_add(&(active[cluster_idx]), case_words, a1_lo, a1_hi, tot_lo, tot_hi, &numer, &denom);
+  }
+  if (denom == 0.0) {
+    return -1;
+  }
+  return numer * numer / denom;
+}
+
+THREAD_RET_TYPE cmh_perm_thread(void* arg) {
+  uintptr_t tidx = (uintptr_t)arg;
+  const uintptr_t perm_ct = g_cmh_perm_vec_ct;
+  const uintptr_t perm_ctcl8m = round_up_pow2(perm_ct, CACHELINE_DBL);
+  const uintptr_t loadbuf_wct = g_cmh_loadbuf_wct;
+  const uint32_t thread_ct = g_cmh_thread_ct;
+  const uint32_t cluster_ct = g_cmh_cluster_ct;
+  const uint32_t total_cw = g_cmh_total_cw;
+  const uint32_t is_adaptive = g_cmh_is_adaptive;
+  const uint32_t perms_done = g_cmh_perms_done;
+  const uint32_t* cluster_members = g_cmh_cluster_members;
+  const uint32_t* cluster_starts = g_cmh_cluster_starts;
+  const uint32_t* cluster_bit_starts = g_cmh_cluster_bit_starts;
+  const uint32_t* cluster_case_cts = g_cmh_cluster_case_cts;
+  const uintptr_t* member_male = g_cmh_member_male;
+  const uintptr_t* orig_case_words = g_cmh_orig_case_words;
+  const uintptr_t* case_perms = g_cmh_case_perms;
+  uintptr_t* a1_lo = &(g_cmh_planes[tidx * 5 * ((uintptr_t)total_cw)]);
+  uintptr_t* a1_hi = &(a1_lo[total_cw]);
+  uintptr_t* tot_lo = &(a1_hi[total_cw]);
+  uintptr_t* tot_hi = &(tot_lo[total_cw]);
+  uintptr_t* fixed_mask = &(tot_hi[total_cw]);
+  Cmh_cluster_info* active = &(g_cmh_active[tidx * ((uintptr_t)cluster_ct)]);
+  double* maxt_results = is_adaptive? nullptr : (&(g_cmh_maxt_thread_results[tidx * perm_ctcl8m]));
+  double* perm_orig = g_cmh_perm_orig;
+  uint32_t* perm_2success_ct = g_cmh_perm_2success_ct;
+  double* msa_ptr = nullptr;
+  const uintptr_t* loadbuf_ptr;
+  Cmh_cluster_info* cip;
+  uintptr_t perm_idx;
+  uintptr_t cluster_mask;
+  double fixed_expected;
+  double fixed_var;
+  double a1_ctd;
+  double stat;
+  double stat_high;
+  double stat_low;
+  double pval;
+  double dxx;
+  uint32_t marker_bidx;
+  uint32_t marker_bceil;
+  uint32_t marker_idx;
+  uint32_t chrom_class;
+  uint32_t cluster_idx;
+  uint32_t member_idx;
+  uint32_t member_ct;
+  uint32_t member_start;
+  uint32_t bit_idx;
+  uint32_t ploidy;
+  uint32_t cur_geno;
+  uint32_t a1_ct;
+  uint32_t allele_ct;
+  uint32_t ploidy_seen;
+  uint32_t nm_ct;
+  uint32_t active_ct;
+  uint32_t fixed_wstart;
+  uint32_t fixed_wend;
+  uint32_t word_start;
+  uint32_t word_ct;
+  uint32_t success_2incr;
+  uint32_t next_adapt_check;
+  uint32_t uii;
+  while (1) {
+    marker_bidx = (((uint64_t)tidx) * g_cmh_block_size) / thread_ct;
+    marker_bceil = (((uint64_t)tidx + 1) * g_cmh_block_size) / thread_ct;
+    for (; marker_bidx < marker_bceil; marker_bidx++) {
+      marker_idx = g_cmh_marker_idxs[marker_bidx];
+      loadbuf_ptr = &(g_cmh_loadbuf[marker_bidx * loadbuf_wct]);
+      chrom_class = g_cmh_chrom_classes[marker_bidx];
+      if (g_cmh_mperm_save_all) {
+	msa_ptr = &(g_cmh_mperm_save_all[marker_idx * perm_ct]);
+      }
+      fill_ulong_zero(5 * ((uintptr_t)total_cw), a1_lo);
+      active_ct = 0;
+      fixed_expected = 0.0;
+      fixed_var = 0.0;
+      fixed_wstart = total_cw;
+      fixed_wend = 0;
+      for (cluster_idx = 0; cluster_idx < cluster_ct; cluster_idx++) {
+	member_start = cluster_starts[cluster_idx];
+	member_ct = cluster_starts[cluster_idx + 1] - member_start;
+	bit_idx = cluster_bit_starts[cluster_idx];
+	a1_ct = 0;
+	allele_ct = 0;
+	nm_ct = 0;
+	// bit 0: haploid call seen; bit 1: diploid call seen; bit 2: missing
+	// (or ploidy 0) seen
+	ploidy_seen = 0;
+	for (member_idx = 0; member_idx < member_ct; member_idx++, bit_idx++) {
+	  if (chrom_class == CMH_CHROM_DIPLOID) {
+	    ploidy = 2;
+	  } else if (chrom_class == CMH_CHROM_HAPLOID) {
+	    ploidy = 1;
+	  } else if (IS_SET(member_male, member_start + member_idx)) {
+	    ploidy = 1;
+	  } else {
+	    ploidy = (chrom_class == CMH_CHROM_X)? 2 : 0;
+	  }
+	  cur_geno = EXTRACT_2BIT_GENO(loadbuf_ptr, cluster_members[member_start + member_idx]);
+	  // 0 = hom A1, 1 = missing, 2 = het, 3 = hom A2.  (Heterozygous
+	  // haploid calls were already set to missing, if any were present.)
+	  if ((!ploidy) || (cur_geno == 1) || ((ploidy == 1) && (cur_geno == 2))) {
+	    ploidy_seen |= 4;
+	    continue;
+	  }
+	  nm_ct++;
+	  if (ploidy == 1) {
+	    ploidy_seen |= 1;
+	    SET_BIT(bit_idx, tot_lo);
+	    allele_ct++;
+	    if (!cur_geno) {
+	      SET_BIT(bit_idx, a1_lo);
+	      a1_ct++;
+	    }
+	  } else {
+	    ploidy_seen |= 2;
+	    SET_BIT(bit_idx, tot_hi);
+	    allele_ct += 2;
+	    if (!cur_geno) {
+	      SET_BIT(bit_idx, a1_hi);
+	      a1_ct += 2;
+	    } else if (cur_geno == 2) {
+	      SET_BIT(bit_idx, a1_lo);
+	      a1_ct++;
+	    }
+	  }
+	}
+	// A cluster with fewer than two nonmissing calls never has both case
+	// and control alleles.
+	if ((!a1_ct) || (a1_ct == allele_ct) || (nm_ct < 2)) {
+	  continue;
+	}
+	bit_idx = cluster_bit_starts[cluster_idx];
+	word_start = bit_idx / BITCT;
+	if (member_ct <= BITCT) {
+	  word_ct = 1;
+	  cluster_mask = ((member_ct == BITCT)? (~ZEROLU) : ((ONELU << member_ct) - ONELU)) << (bit_idx % BITCT);
+	} else {
+	  word_ct = BITCT_TO_WORDCT(member_ct);
+	  cluster_mask = ~ZEROLU;
+	}
+	dxx = 1.0 / ((double)((int32_t)allele_ct));
+	a1_ctd = (double)((int32_t)a1_ct);
+	if ((ploidy_seen == 1) || (ploidy_seen == 2)) {
+	  // case and control allele counts are the same in every replicate
+	  uii = ploidy_seen * cluster_case_cts[cluster_idx];
+	  fixed_expected += ((double)((int32_t)uii)) * a1_ctd * dxx;
+	  fixed_var += ((double)((int32_t)uii)) * ((double)((int32_t)(allele_ct - uii))) * a1_ctd * ((double)((int32_t)(allele_ct - a1_ct))) * dxx * dxx / ((double)((int32_t)(allele_ct - 1)));
+	  for (uii = word_start; uii < word_start + word_ct; uii++) {
+	    fixed_mask[uii] |= cluster_mask;
+	  }
+	  if (word_start < fixed_wstart) {
+	    fixed_wstart = word_start;
+	  }
+	  fixed_wend = word_start + word_ct;
+	  continue;
+	}
+	cip = &(active[active_ct++]);
+	cip->word_start = word_start;
+	cip->word_ct = word_ct;
+	cip->mask = cluster_mask;
+	cip->allele_ct = allele_ct;
+	cip->a1_freq = a1_ctd * dxx;
+	cip->var_mult = a1_ctd * ((double)((int32_t)(allele_ct - a1_ct))) * dxx * dxx / ((double)((int32_t)(allele_ct - 1)));
+      }
+      // observed statistic, computed the same way as the permuted ones so
+      // that ties are recognized
+      stat = cmh_perm_stat(orig_case_words, a1_lo, a1_hi, tot_lo, tot_hi, fixed_mask, fixed_wstart, fixed_wend, fixed_expected, fixed_var, active, active_ct);
+      if (stat < 0.0) {
+	perm_orig[marker_idx] = -9;
+	if (is_adaptive) {
+	  g_cmh_perm_adapt_stop[marker_idx] = 1;
+	  g_cmh_perm_attempt_ct[marker_idx] = 0;
+	} else if (msa_ptr) {
+	  for (perm_idx = 0; perm_idx < perm_ct; perm_idx++) {
+	    *msa_ptr++ = -9;
+	  }
+	}
+	continue;
+      }
+      perm_orig[marker_idx] = stat;
+      stat_high = stat + EPSILON;
+      stat_low = stat - EPSILON;
+      success_2incr = 0;
+      next_adapt_check = g_cmh_first_adapt_check;
+      for (perm_idx = 0; perm_idx < perm_ct; perm_idx++) {
+	stat = cmh_perm_stat(&(case_perms[perm_idx * total_cw]), a1_lo, a1_hi, tot_lo, tot_hi, fixed_mask, fixed_wstart, fixed_wend, fixed_expected, fixed_var, active, active_ct);
+	if (stat < 0.0) {
+	  stat = 0.0;
+	}
+	if (stat > stat_high) {
+	  success_2incr += 2;
+	} else if (stat > stat_low) {
+	  success_2incr++;
+	}
+	if (is_adaptive) {
+	  if (perms_done + perm_idx + 1 == next_adapt_check) {
+	    uii = perm_2success_ct[marker_idx] + success_2incr;
+	    if (uii) {
+	      pval = ((double)((int32_t)uii + 2)) / ((double)(2 * ((int32_t)next_adapt_check + 1)));
+	      dxx = g_cmh_adaptive_ci_zt * sqrt(pval * (1 - pval) / ((int32_t)next_adapt_check));
+	      if ((pval - dxx > g_cmh_aperm_alpha) || (pval + dxx < g_cmh_aperm_alpha)) {
+		g_cmh_perm_adapt_stop[marker_idx] = 1;
+		g_cmh_perm_attempt_ct[marker_idx] = next_adapt_check;
+		break;
+	      }
+	    }
+	    next_adapt_check += (int32_t)(g_cmh_adaptive_intercept + ((int32_t)next_adapt_check) * g_cmh_adaptive_slope);
+	  }
+	} else {
+	  if (maxt_results[perm_idx] < stat) {
+	    maxt_results[perm_idx] = stat;
+	  }
+	  if (msa_ptr) {
+	    *msa_ptr++ = stat;
+	  }
+	}
+      }
+      perm_2success_ct[marker_idx] += success_2incr;
+    }
+    if ((!tidx) || g_is_last_thread_block) {
+      THREAD_RETURN;
+    }
+    THREAD_BLOCK_FINISH(tidx);
+  }
+}
+
+static int32_t cmh_perm(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, char* outname, char* outname_end, const char* flag_name, uint32_t cmh_modifier, uint32_t mperm_val, double pfilter, uintptr_t* marker_exclude, uintptr_t marker_ct, char* marker_ids, uintptr_t max_marker_id_len, uint32_t plink_maxsnp, uintptr_t* marker_reverse, Chrom_info* chrom_info_ptr, uintptr_t unfiltered_sample_ct, uintptr_t* pheno_nm_11, uint32_t* sample_to_cluster_pheno, uint32_t cluster_ct, uintptr_t* sex_male, uint32_t hh_or_mt_exists, uintptr_t* sample_hh_include2, uintptr_t* sample_hh_male_include2, Aperm_info* apip, uint32_t mperm_save, uint32_t perm_batch_size) {
+  // Variants and valid clusters are the same as in the main cmh_assoc()
+  // report.
   unsigned char* bigstack_mark = g_bigstack_base;
   FILE* outfile = nullptr;
   FILE* outfile_msa = nullptr;
+  const uintptr_t unfiltered_sample_ct4 = (unfiltered_sample_ct + 3) / 4;
+  const uintptr_t unfiltered_sample_ctl2 = QUATERCT_TO_WORDCT(unfiltered_sample_ct);
+  const uintptr_t final_mask = get_final_mask(unfiltered_sample_ct);
+  const uint32_t unfiltered_sample_ctl2m1 = (unfiltered_sample_ct - 1) / BITCT2;
+  const uint32_t is_adaptive = (cmh_modifier & CLUSTER_CMH_PERM)? 1 : 0;
+  const uint32_t perm_count = cmh_modifier & CLUSTER_CMH_PERM_COUNT;
+  const uint32_t perms_total = is_adaptive? apip->max : mperm_val;
+  const int32_t x_code = chrom_info_ptr->xymt_codes[X_OFFSET];
+  const int32_t y_code = chrom_info_ptr->xymt_codes[Y_OFFSET];
+  const int32_t mt_code = chrom_info_ptr->xymt_codes[MT_OFFSET];
+  uint32_t thread_ct = MINV(g_thread_ct, MODEL_BLOCKSIZE);
+  uint32_t perms_done = 0;
+  uint32_t marker_unstopped_ct = marker_ct;
+  uint32_t pct = 0;
+  int32_t retval = 0;
+  uintptr_t* orig_case_words;
+  uintptr_t* member_male;
+  uintptr_t* case_words;
+  uint32_t* cluster_members;
+  uint32_t* cluster_starts;
+  uint32_t* cluster_bit_starts;
+  uint32_t* cluster_case_cts;
+  uint32_t* cluster_fill;
+  uint32_t* marker_idxs;
+  uint32_t* shuffle_buf;
+  unsigned char* chrom_classes;
+  double* maxt_extreme_stat = nullptr;
+  double* perm_orig;
+  double* dptr;
+  unsigned char* bigstack_mark2;
+  uintptr_t* loadbuf_ptr;
+  char* wptr_start;
+  char* wptr;
+  uintptr_t marker_uidx;
+  uintptr_t prev_uidx;
+  uintptr_t marker_idx;
+  uintptr_t sample_uidx;
+  uintptr_t perm_vec_ct;
+  uintptr_t perm_vec_ctcl8m;
+  uintptr_t bytes_per_perm;
+  uintptr_t bytes_avail;
+  uintptr_t perm_idx;
+  uintptr_t ulii;
+  double pval;
+  double dxx;
+  double dyy;
+  uint32_t total_cw;
+  uint32_t bit_ct;
+  uint32_t max_cluster_size;
+  uint32_t cluster_idx;
+  uint32_t member_ct;
+  uint32_t member_idx;
+  uint32_t case_ct;
+  uint32_t chrom_fo_idx;
+  uint32_t chrom_idx;
+  uint32_t chrom_end;
+  uint32_t chrom_class;
+  uint32_t is_x;
+  uint32_t is_y;
+  uint32_t min_ploidy_1;
+  uint32_t block_size;
+  uint32_t is_last_block;
+  uint32_t lbound;
+  uint32_t urand;
+  uint32_t uii;
+  uint32_t ujj;
+  if (thread_ct > marker_ct) {
+    thread_ct = marker_ct;
+  }
+  // Cluster membership, from cluster_assoc_init()'s sample_to_cluster_pheno
+  // encoding: phenotyped samples in valid clusters, in increasing sample
+  // index order within each cluster.
+  if (bigstack_calloc_ui(cluster_ct + 1, &cluster_starts) ||
+      bigstack_alloc_ui(cluster_ct + 1, &cluster_bit_starts) ||
+      bigstack_calloc_ui(cluster_ct + 1, &cluster_case_cts) ||
+      bigstack_alloc_ui(cluster_ct + 1, &cluster_fill)) {
+    goto cmh_perm_ret_NOMEM;
+  }
+  for (sample_uidx = 0; sample_uidx < unfiltered_sample_ct; sample_uidx++) {
+    if (IS_SET_DBL(pheno_nm_11, sample_uidx)) {
+      uii = sample_to_cluster_pheno[sample_uidx];
+      cluster_starts[(uii / 2) + 1] += 1;
+      cluster_case_cts[uii / 2] += uii & 1;
+    }
+  }
+  bit_ct = 0;
+  max_cluster_size = 0;
+  for (cluster_idx = 0; cluster_idx < cluster_ct; cluster_idx++) {
+    member_ct = cluster_starts[cluster_idx + 1];
+    cluster_starts[cluster_idx + 1] = cluster_starts[cluster_idx] + member_ct;
+    cluster_fill[cluster_idx] = cluster_starts[cluster_idx];
+    if (member_ct > max_cluster_size) {
+      max_cluster_size = member_ct;
+    }
+    // small clusters never straddle a word boundary; large clusters occupy
+    // whole words
+    if ((member_ct > BITCT) || ((bit_ct % BITCT) + member_ct > BITCT)) {
+      bit_ct = round_up_pow2(bit_ct, BITCT);
+    }
+    cluster_bit_starts[cluster_idx] = bit_ct;
+    bit_ct += member_ct;
+    if (member_ct > BITCT) {
+      bit_ct = round_up_pow2(bit_ct, BITCT);
+    }
+  }
+  cluster_bit_starts[cluster_ct] = bit_ct;
+  total_cw = BITCT_TO_WORDCT(bit_ct);
+  if (bigstack_alloc_ui(cluster_starts[cluster_ct] + 1, &cluster_members) ||
+      bigstack_calloc_ul(total_cw + 1, &orig_case_words) ||
+      bigstack_calloc_ul(BITCT_TO_WORDCT(cluster_starts[cluster_ct]) + 1, &member_male) ||
+      bigstack_alloc_ui(max_cluster_size + 1, &shuffle_buf)) {
+    goto cmh_perm_ret_NOMEM;
+  }
+  for (sample_uidx = 0; sample_uidx < unfiltered_sample_ct; sample_uidx++) {
+    if (IS_SET_DBL(pheno_nm_11, sample_uidx)) {
+      uii = sample_to_cluster_pheno[sample_uidx];
+      cluster_idx = uii / 2;
+      ujj = cluster_fill[cluster_idx]++;
+      cluster_members[ujj] = sample_uidx;
+      if (IS_SET(sex_male, sample_uidx)) {
+	SET_BIT(ujj, member_male);
+      }
+      if (uii & 1) {
+	SET_BIT(cluster_bit_starts[cluster_idx] + ujj - cluster_starts[cluster_idx], orig_case_words);
+      }
+    }
+  }
+
+  if (bigstack_alloc_d(marker_ct, &perm_orig) ||
+      bigstack_calloc_ui(marker_ct, &g_cmh_perm_2success_ct) ||
+      bigstack_alloc_ui(MODEL_BLOCKSIZE, &marker_idxs) ||
+      bigstack_alloc_uc(MODEL_BLOCKSIZE, &chrom_classes) ||
+      bigstack_alloc_ul(MODEL_BLOCKSIZE * unfiltered_sample_ctl2, &g_cmh_loadbuf) ||
+      bigstack_alloc_ul(5 * ((uintptr_t)total_cw) * thread_ct + 1, &g_cmh_planes) ||
+      bigstack_alloc_uc(((uintptr_t)thread_ct) * cluster_ct * sizeof(Cmh_cluster_info) + 1, (unsigned char**)(&g_cmh_active))) {
+    goto cmh_perm_ret_NOMEM;
+  }
+  if (is_adaptive) {
+    if (bigstack_alloc_ui(marker_ct, &g_cmh_perm_attempt_ct) ||
+        bigstack_calloc_uc(round_up_pow2(marker_ct, BYTECT), &g_cmh_perm_adapt_stop)) {
+      goto cmh_perm_ret_NOMEM;
+    }
+    for (marker_idx = 0; marker_idx < marker_ct; marker_idx++) {
+      g_cmh_perm_attempt_ct[marker_idx] = perms_total;
+    }
+    g_cmh_aperm_alpha = apip->alpha;
+    g_cmh_adaptive_ci_zt = ltqnorm(1 - apip->beta / (2.0 * ((intptr_t)marker_ct)));
+    g_cmh_adaptive_intercept = apip->init_interval;
+    g_cmh_adaptive_slope = apip->interval_slope;
+    if (apip->min < apip->init_interval) {
+      g_cmh_first_adapt_check = (int32_t)(apip->init_interval);
+    } else {
+      g_cmh_first_adapt_check = apip->min;
+    }
+    mperm_save = 0;
+  } else {
+    if (bigstack_calloc_d(perms_total, &maxt_extreme_stat)) {
+      goto cmh_perm_ret_NOMEM;
+    }
+    // never reached, since the first check is past the last permutation
+    g_cmh_first_adapt_check = 0xffffffffU;
+  }
+  if (mperm_save & MPERM_DUMP_ALL) {
+    memcpy(outname_end, ".mperm.dump.all", 16);
+    if (fopen_checked(outname, "w", &outfile_msa)) {
+      goto cmh_perm_ret_OPEN_FAIL;
+    }
+    LOGPRINTFWW("Dumping all permutation chi-square values to %s .\n", outname);
+  }
+  g_cmh_marker_idxs = marker_idxs;
+  g_cmh_chrom_classes = chrom_classes;
+  g_cmh_cluster_members = cluster_members;
+  g_cmh_cluster_starts = cluster_starts;
+  g_cmh_cluster_bit_starts = cluster_bit_starts;
+  g_cmh_cluster_case_cts = cluster_case_cts;
+  g_cmh_member_male = member_male;
+  g_cmh_orig_case_words = orig_case_words;
+  g_cmh_perm_orig = perm_orig;
+  g_cmh_loadbuf_wct = unfiltered_sample_ctl2;
+  g_cmh_cluster_ct = cluster_ct;
+  g_cmh_total_cw = total_cw;
+  g_cmh_thread_ct = thread_ct;
+  g_cmh_is_adaptive = is_adaptive;
+  g_cmh_mperm_save_all = nullptr;
+
+  // Batch sizing: max(T) permutations are sized to fit in the remaining
+  // workspace (usually one pass); adaptive permutations use
+  // --perm-batch-size, so that stopped variants stop costing anything.  The
+  // random numbers are consumed in permutation order, so results don't
+  // depend on the batch size or thread count.
+  bytes_per_perm = total_cw * sizeof(intptr_t);
+  if (!is_adaptive) {
+    bytes_per_perm += thread_ct * sizeof(double);
+    if (mperm_save & MPERM_DUMP_ALL) {
+      bytes_per_perm += marker_ct * sizeof(double);
+    }
+  }
+  ulii = 4 * CACHELINE + thread_ct * CACHELINE;
+  bytes_avail = bigstack_left();
+  if (bytes_avail <= ulii + bytes_per_perm) {
+    goto cmh_perm_ret_NOMEM;
+  }
+  perm_vec_ct = (bytes_avail - ulii) / bytes_per_perm;
+  if (is_adaptive && (perm_vec_ct > perm_batch_size)) {
+    perm_vec_ct = perm_batch_size;
+  }
+  if (perm_vec_ct > perms_total) {
+    perm_vec_ct = perms_total;
+  }
+
+  fputs("0%", stdout);
+  fflush(stdout);
+  do {
+    bigstack_mark2 = g_bigstack_base;
+    if (perm_vec_ct > perms_total - perms_done) {
+      perm_vec_ct = perms_total - perms_done;
+    }
+    g_cmh_perm_vec_ct = perm_vec_ct;
+    g_cmh_perms_done = perms_done;
+    perm_vec_ctcl8m = round_up_pow2(perm_vec_ct, CACHELINE_DBL);
+    if (bigstack_calloc_ul(total_cw * perm_vec_ct + 1, &g_cmh_case_perms)) {
+      goto cmh_perm_ret_NOMEM;
+    }
+    if (!is_adaptive) {
+      if (bigstack_calloc_d(thread_ct * perm_vec_ctcl8m, &g_cmh_maxt_thread_results)) {
+	goto cmh_perm_ret_NOMEM;
+      }
+      if (mperm_save & MPERM_DUMP_ALL) {
+	if (bigstack_alloc_d(marker_ct * perm_vec_ct, &g_cmh_mperm_save_all)) {
+	  goto cmh_perm_ret_NOMEM;
+	}
+      }
+    } else if (perms_done) {
+      while (g_cmh_first_adapt_check <= perms_done) {
+	// APERM_MAX prevents an infinite loop here
+	g_cmh_first_adapt_check += (int32_t)(apip->init_interval + ((int32_t)g_cmh_first_adapt_check) * apip->interval_slope);
+      }
+    }
+    // For each permutation, a uniformly random set of case_ct cases within
+    // each cluster (partial Fisher-Yates shuffle).
+    for (perm_idx = 0; perm_idx < perm_vec_ct; perm_idx++) {
+      case_words = &(g_cmh_case_perms[perm_idx * total_cw]);
+      for (cluster_idx = 0; cluster_idx < cluster_ct; cluster_idx++) {
+	member_ct = cluster_starts[cluster_idx + 1] - cluster_starts[cluster_idx];
+	case_ct = cluster_case_cts[cluster_idx];
+	for (member_idx = 0; member_idx < member_ct; member_idx++) {
+	  shuffle_buf[member_idx] = member_idx;
+	}
+	for (member_idx = 0; member_idx < case_ct; member_idx++) {
+	  ujj = member_ct - member_idx;
+	  lbound = (uint32_t)(4294967296LLU % ujj);
+	  do {
+	    urand = sfmt_genrand_uint32(&g_sfmt);
+	  } while (urand < lbound);
+	  uii = member_idx + (urand % ujj);
+	  ujj = shuffle_buf[uii];
+	  shuffle_buf[uii] = shuffle_buf[member_idx];
+	  shuffle_buf[member_idx] = ujj;
+	  SET_BIT(cluster_bit_starts[cluster_idx] + ujj, case_words);
+	}
+      }
+    }
+
+    marker_uidx = next_unset_unsafe(marker_exclude, 0);
+    marker_idx = 0;
+    if (is_adaptive) {
+      while (g_cmh_perm_adapt_stop[marker_idx]) {
+	marker_idx++;
+	marker_uidx++;
+	next_unset_ul_unsafe_ck(marker_exclude, &marker_uidx);
+      }
+    }
+    if (fseeko(bedfile, bed_offset + ((uint64_t)marker_uidx) * unfiltered_sample_ct4, SEEK_SET)) {
+      goto cmh_perm_ret_READ_FAIL;
+    }
+    chrom_end = 0;
+    chrom_class = CMH_CHROM_DIPLOID;
+    is_x = 0;
+    is_y = 0;
+    min_ploidy_1 = 0;
+    ujj = 0; // unstopped variants processed so far in this pass
+    do {
+      block_size = 0;
+      do {
+	if (marker_uidx >= chrom_end) {
+	  chrom_fo_idx = get_variant_chrom_fo_idx(chrom_info_ptr, marker_uidx);
+	  chrom_end = chrom_info_ptr->chrom_fo_vidx_start[chrom_fo_idx + 1];
+	  chrom_idx = chrom_info_ptr->chrom_file_order[chrom_fo_idx];
+	  is_x = (chrom_idx == (uint32_t)x_code);
+	  is_y = (chrom_idx == (uint32_t)y_code);
+	  min_ploidy_1 = is_set(chrom_info_ptr->haploid_mask, chrom_idx) || (chrom_idx == (uint32_t)mt_code);
+	  if (!min_ploidy_1) {
+	    chrom_class = CMH_CHROM_DIPLOID;
+	  } else if (is_x) {
+	    chrom_class = CMH_CHROM_X;
+	  } else if (is_y) {
+	    chrom_class = CMH_CHROM_Y;
+	  } else {
+	    chrom_class = CMH_CHROM_HAPLOID;
+	  }
+	}
+	loadbuf_ptr = &(g_cmh_loadbuf[block_size * unfiltered_sample_ctl2]);
+	if (load_raw2(unfiltered_sample_ct4, unfiltered_sample_ctl2m1, final_mask, bedfile, loadbuf_ptr)) {
+	  goto cmh_perm_ret_READ_FAIL;
+	}
+	if (IS_SET(marker_reverse, marker_uidx)) {
+	  reverse_loadbuf(unfiltered_sample_ct, (unsigned char*)loadbuf_ptr);
+	}
+	if (min_ploidy_1 && hh_or_mt_exists) {
+	  haploid_fix(hh_or_mt_exists, sample_hh_include2, sample_hh_male_include2, unfiltered_sample_ct, is_x, is_y, (unsigned char*)loadbuf_ptr);
+	}
+	chrom_classes[block_size] = chrom_class;
+	marker_idxs[block_size++] = marker_idx;
+	prev_uidx = marker_uidx;
+	if (++ujj == marker_unstopped_ct) {
+	  break;
+	}
+	// advance to the next unstopped variant
+	do {
+	  marker_idx++;
+	  marker_uidx++;
+	  next_unset_ul_unsafe_ck(marker_exclude, &marker_uidx);
+	} while (is_adaptive && g_cmh_perm_adapt_stop[marker_idx]);
+	if ((marker_uidx != prev_uidx + 1) && fseeko(bedfile, bed_offset + ((uint64_t)marker_uidx) * unfiltered_sample_ct4, SEEK_SET)) {
+	  goto cmh_perm_ret_READ_FAIL;
+	}
+      } while (block_size < MODEL_BLOCKSIZE);
+      g_cmh_block_size = block_size;
+      is_last_block = (ujj == marker_unstopped_ct);
+      if (spawn_threads2(threads, &cmh_perm_thread, thread_ct, is_last_block)) {
+	goto cmh_perm_ret_THREAD_CREATE_FAIL;
+      }
+      ulii = 0;
+      cmh_perm_thread((void*)ulii);
+      join_threads2(threads, thread_ct, is_last_block);
+    } while (!is_last_block);
+
+    if (!is_adaptive) {
+      for (uii = 0; uii < thread_ct; uii++) {
+	dptr = &(g_cmh_maxt_thread_results[uii * perm_vec_ctcl8m]);
+	for (perm_idx = 0; perm_idx < perm_vec_ct; perm_idx++) {
+	  if (dptr[perm_idx] > maxt_extreme_stat[perms_done + perm_idx]) {
+	    maxt_extreme_stat[perms_done + perm_idx] = dptr[perm_idx];
+	  }
+	}
+      }
+      if (outfile_msa) {
+	if ((!perms_done) && mperm_dump_write_line(outfile_msa, perm_orig, marker_ct, 1, 0)) {
+	  goto cmh_perm_ret_WRITE_FAIL;
+	}
+	for (perm_idx = 0; perm_idx < perm_vec_ct; perm_idx++) {
+	  if (mperm_dump_write_line(outfile_msa, &(g_cmh_mperm_save_all[perm_idx]), marker_ct, perm_vec_ct, perms_done + perm_idx + 1)) {
+	    goto cmh_perm_ret_WRITE_FAIL;
+	  }
+	}
+	g_cmh_mperm_save_all = nullptr;
+      }
+    }
+    perms_done += perm_vec_ct;
+    bigstack_reset(bigstack_mark2);
+    if (is_adaptive) {
+      marker_unstopped_ct = marker_ct - popcount01_longs((uintptr_t*)g_cmh_perm_adapt_stop, (marker_ct + sizeof(intptr_t) - 1) / sizeof(intptr_t));
+    }
+    if ((perms_done < perms_total) && marker_unstopped_ct && (((perms_done * 100LLU) / perms_total) != pct)) {
+      if (pct >= 10) {
+	putc_unlocked('\b', stdout);
+      }
+      pct = (perms_done * 100LLU) / perms_total;
+      printf("\b\b%u%%", pct);
+      fflush(stdout);
+    }
+  } while ((perms_done < perms_total) && marker_unstopped_ct);
+  if (pct >= 10) {
+    putc_unlocked('\b', stdout);
+  }
+  fputs("\b\b", stdout);
+  if (is_adaptive) {
+    uii = 0;
+    for (marker_idx = 0; marker_idx < marker_ct; marker_idx++) {
+      if (g_cmh_perm_attempt_ct[marker_idx] > uii) {
+	uii = g_cmh_perm_attempt_ct[marker_idx];
+      }
+    }
+    LOGPRINTF("%s: %u adaptive permutation%s complete.\n", flag_name, uii, (uii == 1)? "" : "s");
+  } else {
+    LOGPRINTF("%s: %u max(T) permutation%s complete.\n", flag_name, perms_total, (perms_total == 1)? "" : "s");
+  }
+  if (outfile_msa && fclose_null(&outfile_msa)) {
+    goto cmh_perm_ret_WRITE_FAIL;
+  }
+
+  if (mperm_save & MPERM_DUMP_BEST) {
+    memcpy(outname_end, ".mperm.dump.best", 17);
+    LOGPRINTFWW("Dumping best permutation chi-square values to %s .\n", outname);
+    if (fopen_checked(outname, "w", &outfile)) {
+      goto cmh_perm_ret_OPEN_FAIL;
+    }
+    dxx = 0.0;
+    for (marker_idx = 0; marker_idx < marker_ct; marker_idx++) {
+      if (perm_orig[marker_idx] > dxx) {
+	dxx = perm_orig[marker_idx];
+      }
+    }
+    memcpy(g_textbuf, "0 ", 2);
+    wptr = dtoa_gx(dxx, '\n', &(g_textbuf[2]));
+    if (fwrite_checked(g_textbuf, (uintptr_t)(wptr - g_textbuf), outfile)) {
+      goto cmh_perm_ret_WRITE_FAIL;
+    }
+    for (perm_idx = 0; perm_idx < perms_total; perm_idx++) {
+      wptr = uint32toa_x(perm_idx + 1, ' ', g_textbuf);
+      wptr = dtoa_gx(maxt_extreme_stat[perm_idx], '\n', wptr);
+      if (fwrite_checked(g_textbuf, (uintptr_t)(wptr - g_textbuf), outfile)) {
+	goto cmh_perm_ret_WRITE_FAIL;
+      }
+    }
+    if (fclose_null(&outfile)) {
+      goto cmh_perm_ret_WRITE_FAIL;
+    }
+  }
+
+  memcpy(outname_end, is_adaptive? ".cmh.perm" : ".cmh.mperm", is_adaptive? 10 : 11);
+  if (fopen_checked(outname, "w", &outfile)) {
+    goto cmh_perm_ret_OPEN_FAIL;
+  }
+  snprintf(g_textbuf, TEXTBUF_SIZE, " CHR %%%us         EMP1 %s \n", plink_maxsnp, is_adaptive? "          NP" : "        EMP2");
+  fprintf(outfile, g_textbuf, "SNP");
+  if (!is_adaptive) {
+#ifdef __cplusplus
+    std::sort(maxt_extreme_stat, &(maxt_extreme_stat[perms_total]));
+#else
+    qsort(maxt_extreme_stat, perms_total, sizeof(double), double_cmp);
+#endif
+  }
+  dyy = 1.0 / ((double)((int32_t)perms_total + 1));
+  marker_uidx = next_unset_unsafe(marker_exclude, 0);
+  chrom_end = 0;
+  wptr_start = nullptr;
+  for (marker_idx = 0; marker_idx < marker_ct; marker_idx++, marker_uidx++) {
+    next_unset_ul_unsafe_ck(marker_exclude, &marker_uidx);
+    if (marker_uidx >= chrom_end) {
+      chrom_fo_idx = get_variant_chrom_fo_idx(chrom_info_ptr, marker_uidx);
+      chrom_end = chrom_info_ptr->chrom_fo_vidx_start[chrom_fo_idx + 1];
+      wptr_start = width_force(4, g_textbuf, chrom_name_write(chrom_info_ptr, chrom_info_ptr->chrom_file_order[chrom_fo_idx], g_textbuf));
+      *wptr_start++ = ' ';
+    }
+    uii = is_adaptive? g_cmh_perm_attempt_ct[marker_idx] : perms_total;
+    pval = ((double)(g_cmh_perm_2success_ct[marker_idx] + 2)) / ((double)(2 * (uii + 1)));
+    if (perm_orig[marker_idx] < 0) {
+      if (pfilter != 2.0) {
+	continue;
+      }
+    } else if (pval > pfilter) {
+      continue;
+    }
+    wptr = fw_strcpy(plink_maxsnp, &(marker_ids[marker_uidx * max_marker_id_len]), wptr_start);
+    *wptr++ = ' ';
+    if (perm_orig[marker_idx] < 0) {
+      wptr = memcpya(wptr, "          NA           NA", 25);
+    } else {
+      if (!perm_count) {
+	wptr = dtoa_g_wxp4x(pval, 12, ' ', wptr);
+      } else {
+	wptr = dtoa_g_wxp4x(((double)g_cmh_perm_2success_ct[marker_idx]) * 0.5, 12, ' ', wptr);
+      }
+      if (is_adaptive) {
+	wptr = memseta(wptr, 32, 2);
+	wptr = uint32toa_w10(uii, wptr);
+      } else {
+	ujj = perms_total - doublearr_greater_than(maxt_extreme_stat, perms_total, perm_orig[marker_idx] - EPSILON);
+	if (!perm_count) {
+	  wptr = dtoa_g_wxp4(((double)(ujj + 1)) * dyy, 12, wptr);
+	} else {
+	  wptr = dtoa_g_wxp4((double)ujj, 12, wptr);
+	}
+      }
+    }
+    wptr = memcpya(wptr, " \n", 2);
+    if (fwrite_checked(g_textbuf, (uintptr_t)(wptr - g_textbuf), outfile)) {
+      goto cmh_perm_ret_WRITE_FAIL;
+    }
+  }
+  if (fclose_null(&outfile)) {
+    goto cmh_perm_ret_WRITE_FAIL;
+  }
+  LOGPRINTFWW("%s: Permutation test report written to %s .\n", flag_name, outname);
+  while (0) {
+  cmh_perm_ret_NOMEM:
+    retval = RET_NOMEM;
+    break;
+  cmh_perm_ret_OPEN_FAIL:
+    retval = RET_OPEN_FAIL;
+    break;
+  cmh_perm_ret_READ_FAIL:
+    retval = RET_READ_FAIL;
+    break;
+  cmh_perm_ret_WRITE_FAIL:
+    retval = RET_WRITE_FAIL;
+    break;
+  cmh_perm_ret_THREAD_CREATE_FAIL:
+    retval = RET_THREAD_CREATE_FAIL;
+    break;
+  }
+  g_cmh_mperm_save_all = nullptr;
+  fclose_cond(outfile);
+  fclose_cond(outfile_msa);
+  bigstack_reset(bigstack_mark);
+  return retval;
+}
+
+int32_t cmh_assoc(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, char* outname, char* outname_end, uint32_t cmh_mperm_val, uint32_t cmh_modifier, double ci_size, double pfilter, double output_min_p, uint32_t mtest_adjust, double adjust_lambda, uintptr_t unfiltered_marker_ct, uintptr_t* marker_exclude, uintptr_t marker_ct, char* marker_ids, uintptr_t max_marker_id_len, uint32_t plink_maxsnp, uint32_t* marker_pos, char** marker_allele_ptrs, uintptr_t* marker_reverse, Chrom_info* chrom_info_ptr, double* set_allele_freqs, uintptr_t unfiltered_sample_ct, uint32_t cluster_ct, uint32_t* cluster_map, uint32_t* cluster_starts, Aperm_info* apip, uint32_t mperm_save, uint32_t pheno_nm_ct, uintptr_t* pheno_nm, uintptr_t* pheno_c, uintptr_t* sex_male, uint32_t hh_or_mt_exists, uint32_t perm_batch_size, Set_info* sip) {
+  unsigned char* bigstack_mark = g_bigstack_base;
+  FILE* outfile = nullptr;
   uintptr_t* sample_hh_include2 = nullptr;
   uintptr_t* sample_hh_male_include2 = nullptr;
-  uint32_t* orig_df = nullptr;
   char* chrom_name_ptr = nullptr;
   uint32_t breslow_day = cmh_modifier & CLUSTER_CMH_BD;
-  uint32_t perm_bd = cmh_modifier & CLUSTER_CMH_PERM_BD;
   uint32_t chrom_fo_idx = 0xffffffffU; // deliberate overflow
   uint32_t chrom_end = 0;
   uint32_t chrom_name_len = 0;
@@ -11145,15 +12003,12 @@ int32_t cmh_assoc(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, char*
   uint32_t uii;
   int32_t cur_df;
 
-  // The best data structures for permutation testing are somewhat different
-  // from those for the single-pass computation, so we separate the logic.
-
   retval = cluster_assoc_init("--mh/--bd", unfiltered_sample_ct, pheno_nm, pheno_c, sex_male, cluster_ct, cluster_map, cluster_starts, nullptr, &pheno_nm_11, &pheno_nm_nonmale_11, &pheno_nm_male_11, &sample_to_cluster_pheno, &cluster_pheno_gtots, &cur_cluster_pheno_gtots, &cluster_geno_cts, &loadbuf_raw, &cluster_ct2);
   if (retval) {
     goto cmh_assoc_ret_1;
   }
-  if (breslow_day && (cluster_ct2 > 10) && (!perm_bd)) {
-    logerrprint("Warning: Breslow-Day statistics are unreliable with a large number of small\nclusters.  You may want to look at empirical p-values from the 'perm-bd'\nadaptive permutation test.\n");
+  if (breslow_day && (cluster_ct2 > 10)) {
+    logerrprint("Warning: Breslow-Day statistics are unreliable with a large number of small\nclusters.\n");
   }
 
   memcpy(outname_end, ".cmh", 5);
@@ -11189,11 +12044,6 @@ int32_t cmh_assoc(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, char*
   }
   if (bigstack_alloc_d(marker_ct, &orig_chisq)) {
     goto cmh_assoc_ret_NOMEM;
-  }
-  if (perm_bd) {
-    if (bigstack_alloc_ui(marker_ct, &orig_df)) {
-      goto cmh_assoc_ret_NOMEM;
-    }
   }
   if (fseeko(bedfile, bed_offset, SEEK_SET)) {
     goto cmh_assoc_ret_READ_FAIL;
@@ -11387,33 +12237,9 @@ int32_t cmh_assoc(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, char*
     retval = multcomp(outname, outname_end, marker_idx_to_uidx, marker_ct, marker_ids, max_marker_id_len, plink_maxsnp, chrom_info_ptr, orig_chisq, pfilter, output_min_p, mtest_adjust, 0, adjust_lambda, nullptr, nullptr);
   }
 
-  if (cmh_modifier & (CLUSTER_CMH_PERM | CLUSTER_CMH_MPERM)) {
-    logerrprint("Error: --mh/--bd permutation tests are currently under development.\n");
-    goto cmh_assoc_ret_INVALID_CMDLINE;
+  if ((!retval) && (cmh_modifier & (CLUSTER_CMH_PERM | CLUSTER_CMH_MPERM))) {
+    retval = cmh_perm(threads, bedfile, bed_offset, outname, outname_end, breslow_day? "--bd" : "--mh", cmh_modifier, cmh_mperm_val, pfilter, marker_exclude, marker_ct, marker_ids, max_marker_id_len, plink_maxsnp, marker_reverse, chrom_info_ptr, unfiltered_sample_ct, pheno_nm_11, sample_to_cluster_pheno, cluster_ct2, sex_male, hh_or_mt_exists, sample_hh_include2, sample_hh_male_include2, apip, mperm_save, perm_batch_size);
   }
-
-  // Given the genotypes at a marker, the following quantities are invariant
-  // through permutations:
-  // * set of possibly valid clusters (2+ nonmissing genotypes)
-  // * allele counts in each cluster
-  // while the following quantities need to be recomputed:
-  // * [case x A1] and [case x A2] counts in each cluster (control counts can
-  //   then be determined via subtraction; but note that [case x A2] CANNOT
-  //   generally be determined from [case x A1] because the number of cases
-  //   with missing genotypes may vary, though we could special-case
-  //   no-missing-genotypes if this ever becomes popular enough to justify the
-  //   complexity)
-  //
-  // To handle both large and small clusters efficiently without too much
-  // special-casing, we preprocess the raw data so that each cluster's
-  // genotypes occupy separate words.  (Exception: on 64-bit systems, clusters
-  // of size <= 16 are stuffed into 4 bytes, to improve memory efficiency.)
-  // This allows the inner loops to be based on bitwise operations and
-  // sequential memory accessses.  We also scan for clusters containing only a
-  // single genotype, or less than two nonmissing genotypes, and exclude them
-  // from the main loop.
-
-  // ...
 
   while (0) {
   cmh_assoc_ret_NOMEM:
@@ -11428,14 +12254,10 @@ int32_t cmh_assoc(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, char*
   cmh_assoc_ret_WRITE_FAIL:
     retval = RET_WRITE_FAIL;
     break;
-  cmh_assoc_ret_INVALID_CMDLINE:
-    retval = RET_INVALID_CMDLINE;
-    break;
   }
  cmh_assoc_ret_1:
   bigstack_reset(bigstack_mark);
   fclose_cond(outfile);
-  fclose_cond(outfile_msa);
   return retval;
 }
 

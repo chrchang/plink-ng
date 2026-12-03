@@ -92,7 +92,7 @@ static PREFER_CONSTEXPR char ver_str[] = "PLINK v2.0.0-b.2-dev"
 #elif defined(USE_AOCL)
   " AMD"
 #endif
-  " (1 Dec 2026)";
+  " (2 Dec 2026)";
 static PREFER_CONSTEXPR char ver_str2[] =
   // include leading space if day < 10, so character length stays the same
   " "
@@ -6686,6 +6686,16 @@ int main(int argc, char** argv) {
               const char* size_str = &(cur_modif[strlen("sort-vars-info-batch=")]);
               if (unlikely(ScanPosintDefcapx(size_str, &g_debug_sort_vars_info_batch_size))) {
                 snprintf(g_logbuf, kLogbufSize, "Error: Invalid --debug sort-vars-info-batch= argument '%s'.\n", size_str);
+                goto main_ret_INVALID_CMDLINE_WWA;
+              }
+            } else if (StrStartsWithUnsafe(cur_modif, "pmerge-gather-frag-x2=")) {
+              if (unlikely(pmerge_info.gather_min_frag_x2 != UINT32_MAX)) {
+                logerrputs("Error: Multiple --debug pmerge-gather-frag-x2= modifiers.\n");
+                goto main_ret_INVALID_CMDLINE;
+              }
+              const char* size_str = &(cur_modif[strlen("pmerge-gather-frag-x2=")]);
+              if (unlikely(ScanUintDefcapx(size_str, &pmerge_info.gather_min_frag_x2))) {
+                snprintf(g_logbuf, kLogbufSize, "Error: Invalid --debug pmerge-gather-frag-x2= argument '%s'.\n", size_str);
                 goto main_ret_INVALID_CMDLINE_WWA;
               }
             } else if (likely(StrStartsWithUnsafe(cur_modif, "pmerge-pass-size="))) {

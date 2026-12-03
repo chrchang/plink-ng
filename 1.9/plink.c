@@ -109,7 +109,7 @@ static const char ver_str[] =
 #else
   " 32-bit"
 #endif
-  " (1 Dec 2026)";
+  " (2 Dec 2026)";
 static const char ver_str2[] =
   // include leading space if day < 10, so character length stays the same
   " "
@@ -2170,11 +2170,11 @@ int32_t plink(char* outname, char* outname_end, char* bedname, char* bimname, ch
       }
       if ((calculation_type & CALC_CMH) && pheno_c) {
 	if (!(cluster_ptr->modifier & CLUSTER_CMH2)) {
-          if ((cluster_ptr->modifier & (CLUSTER_CMH_PERM | CLUSTER_CMH_PERM_BD | CLUSTER_CMH_MPERM)) && (!(sexchr_perm_warned & 4))) {
+          if ((cluster_ptr->modifier & (CLUSTER_CMH_PERM | CLUSTER_CMH_MPERM)) && (!(sexchr_perm_warned & 4))) {
             sexchr_perm_warning((cluster_ptr->modifier & CLUSTER_CMH_BD)? "--bd" : "--mh", chrom_info_ptr, marker_exclude, 1, 1, unfiltered_sample_ct, pheno_nm, sex_male, cluster_map, cluster_starts, cluster_ct);
             sexchr_perm_warned |= 4;
           }
-          retval = cmh_assoc(threads, bedfile, bed_offset, outname, outname_end2, cluster_ptr->cmh_mperm_val, cluster_ptr->modifier, ci_size, pfilter, output_min_p, mtest_adjust, adjust_lambda, unfiltered_marker_ct, marker_exclude, marker_ct, marker_ids, max_marker_id_blen, plink_maxsnp, marker_pos, marker_allele_ptrs, marker_reverse, chrom_info_ptr, set_allele_freqs, unfiltered_sample_ct, cluster_ct, cluster_map, cluster_starts, apip, mperm_save, pheno_nm_ct, pheno_nm, pheno_c, sex_male, hh_exists, sip);
+          retval = cmh_assoc(threads, bedfile, bed_offset, outname, outname_end2, cluster_ptr->cmh_mperm_val, cluster_ptr->modifier, ci_size, pfilter, output_min_p, mtest_adjust, adjust_lambda, unfiltered_marker_ct, marker_exclude, marker_ct, marker_ids, max_marker_id_blen, plink_maxsnp, marker_pos, marker_allele_ptrs, marker_reverse, chrom_info_ptr, set_allele_freqs, unfiltered_sample_ct, cluster_ct, cluster_map, cluster_starts, apip, mperm_save, pheno_nm_ct, pheno_nm, pheno_c, sex_male, hh_exists, perm_batch_size, sip);
 	} else {
           retval = cmh2_assoc(bedfile, bed_offset, outname, outname_end2, output_min_p, unfiltered_marker_ct, marker_exclude, marker_ct, marker_ids, max_marker_id_blen, marker_reverse, chrom_info_ptr, unfiltered_sample_ct, cluster_ct, cluster_map, cluster_starts, pheno_nm_ct, pheno_nm, pheno_c, sex_male, hh_exists);
 	}
@@ -4864,28 +4864,16 @@ int32_t main(int32_t argc, char** argv) {
 	for (uii = 1; uii <= param_ct; uii++) {
 	  if (!strcmp(argv[cur_arg + uii], "perm")) {
 	    if (cluster.modifier & CLUSTER_CMH_MPERM) {
-	      logerrprint("Error: --bd 'mperm' and 'perm[-bd]' cannot be used together.\n");
-	      goto main_ret_INVALID_CMDLINE_A;
-	    } else if (cluster.modifier & CLUSTER_CMH_PERM_BD) {
-	      logerrprint("Error: --bd 'perm' and 'perm-bd' modifiers cannot be used together.\n");
+	      logerrprint("Error: --bd 'mperm' and 'perm' cannot be used together.\n");
 	      goto main_ret_INVALID_CMDLINE_A;
 	    }
 	    cluster.modifier |= CLUSTER_CMH_PERM;
 	  } else if (!strcmp(argv[cur_arg + uii], "perm-bd")) {
-	    if (cluster.modifier & CLUSTER_CMH_MPERM) {
-	      logerrprint("Error: --bd 'mperm' and 'perm[-bd]' cannot be used together.\n");
-	      goto main_ret_INVALID_CMDLINE_A;
-	    } else if ((cluster.modifier & (CLUSTER_CMH_PERM | CLUSTER_CMH_PERM_BD)) == CLUSTER_CMH_PERM) {
-	      logerrprint("Error: --bd 'perm' and 'perm-bd' modifiers cannot be used together.\n");
-	      goto main_ret_INVALID_CMDLINE_A;
-	    } else if (mtest_adjust) {
-	      logerrprint("Error: --bd 'perm-bd' mode cannot currently be used with --adjust.\n");
-	      goto main_ret_INVALID_CMDLINE_A;
-	    }
-	    cluster.modifier |= CLUSTER_CMH_PERM_BD;
+	    logerrprint("Error: --bd 'perm-bd' has been retired, since shuffling case/control labels\nwithin clusters does not generate the Breslow-Day test's null distribution.\n('perm' and 'mperm=' are still supported; they use the CMH statistic.)\n");
+	    goto main_ret_INVALID_CMDLINE_A;
 	  } else if ((strlen(argv[cur_arg + uii]) > 6) && (!memcmp(argv[cur_arg + uii], "mperm=", 6))) {
 	    if (cluster.modifier & CLUSTER_CMH_PERM) {
-	      logerrprint("Error: --bd 'mperm' and 'perm[-bd]' cannot be used together.\n");
+	      logerrprint("Error: --bd 'mperm' and 'perm' cannot be used together.\n");
 	      goto main_ret_INVALID_CMDLINE_A;
 	    } else if (cluster.modifier & CLUSTER_CMH_MPERM) {
 	      logerrprint("Error: Duplicate --bd 'mperm' modifier.\n");
@@ -9499,9 +9487,8 @@ int32_t main(int32_t argc, char** argv) {
 	  family_info.mendel_exclude_one_ratio = -1;
 	}
       } else if (!memcmp(argptr2, "at", 3)) {
-	logprint("Note: --mat flag deprecated.  Use e.g. \"--tdt poo mperm=<value> mat\".\n");
-	family_info.tdt_modifier |= TDT_POOPERM_MAT;
-	goto main_param_zero;
+	logerrprint("Error: --mat has been retired, since PLINK 1.9 does not support\nparent-of-origin permutation tests.\n");
+	goto main_ret_INVALID_CMDLINE_A;
       } else if (!memcmp(argptr2, "endel", 6)) {
 	if (enforce_param_ct_range(param_ct, argv[cur_arg], 0, 1)) {
 	  goto main_ret_INVALID_CMDLINE_2A;
@@ -10132,9 +10119,6 @@ int32_t main(int32_t argc, char** argv) {
           if (cluster.modifier & CLUSTER_CMH_MPERM) {
 	    snprintf(g_logbuf, LOGBUFLEN, "Error: --perm cannot be used with --%s mperm.\n", (cluster.modifier & CLUSTER_CMH_BD)? "bd" : "mh");
 	    goto main_ret_INVALID_CMDLINE_2A;
-	  } else if (cluster.modifier & CLUSTER_CMH_PERM_BD) {
-	    logerrprint("Error: --perm cannot be used with --bd perm-bd.\n");
-	    goto main_ret_INVALID_CMDLINE_A;
 	  }
 	}
 	model_modifier |= MODEL_PERM;
@@ -10296,9 +10280,8 @@ int32_t main(int32_t argc, char** argv) {
 	family_info.tdt_modifier |= TDT_PARENPERM2;
 	goto main_param_zero;
       } else if (!memcmp(argptr2, "at", 3)) {
-	logprint("Note: --pat flag deprecated.  Use e.g. \"--tdt poo mperm=<value> pat\".\n");
-	family_info.tdt_modifier |= TDT_POOPERM_PAT;
-	goto main_param_zero;
+	logerrprint("Error: --pat has been retired, since PLINK 1.9 does not support\nparent-of-origin permutation tests.\n");
+	goto main_ret_INVALID_CMDLINE_A;
       } else if ((!memcmp(argptr2, "roxy-assoc", 11)) ||
                  (!memcmp(argptr2, "roxy-drop", 10)) ||
                  (!memcmp(argptr2, "roxy-impute", 12)) ||
@@ -12184,18 +12167,9 @@ int32_t main(int32_t argc, char** argv) {
               goto main_ret_INVALID_CMDLINE_A;
 	    }
 	    family_info.tdt_modifier |= TDT_PARENPERM2;
-	  } else if (!strcmp(argv[cur_arg + uii], "pat")) {
-	    if (family_info.tdt_modifier & TDT_POOPERM_MAT) {
-	      logerrprint("Error: --tdt 'pat' and 'mat' modifiers cannot be used together.\n");
-              goto main_ret_INVALID_CMDLINE_A;
-	    }
-	    family_info.tdt_modifier |= TDT_POOPERM_PAT;
-	  } else if (!strcmp(argv[cur_arg + uii], "mat")) {
-	    if (family_info.tdt_modifier & TDT_POOPERM_PAT) {
-	      logerrprint("Error: --tdt 'pat' and 'mat' modifiers cannot be used together.\n");
-              goto main_ret_INVALID_CMDLINE_A;
-	    }
-	    family_info.tdt_modifier |= TDT_POOPERM_MAT;
+	  } else if ((!strcmp(argv[cur_arg + uii], "pat")) || (!strcmp(argv[cur_arg + uii], "mat"))) {
+	    logerrprint("Error: --tdt 'pat'/'mat' modifiers have been retired, since PLINK 1.9 does not\nsupport parent-of-origin permutation tests.\n");
+	    goto main_ret_INVALID_CMDLINE_A;
 	  } else if (!strcmp(argv[cur_arg + uii], "set-test")) {
             family_info.tdt_modifier |= TDT_SET_TEST;
 	  } else if (!strcmp(argv[cur_arg + uii], "mperm")) {
@@ -12210,9 +12184,6 @@ int32_t main(int32_t argc, char** argv) {
 	  if (family_info.tdt_modifier & TDT_PERM) {
 	    logerrprint("Error: Regular --tdt analysis no longer supports adaptive permutation.  Use an\nexact test instead.\n");
 	    goto main_ret_INVALID_CMDLINE_A;
-	  } else if (family_info.tdt_modifier & (TDT_POOPERM_PAT | TDT_POOPERM_MAT)) {
-	    logerrprint("Error: --tdt 'pat'/'mat' must be used with parent-of-origin analysis.\n");
-	    goto main_ret_INVALID_CMDLINE_A;
 	  } else if ((family_info.tdt_modifier & (TDT_PARENPERM1 | TDT_PARENPERM2 | TDT_SET_TEST)) && (!(family_info.tdt_modifier & TDT_MPERM))) {
 	    logerrprint("Error: --tdt 'parentdt1'/'parentdt2'/'set-test' requires permutation.\n");
 	    goto main_ret_INVALID_CMDLINE_A;
@@ -12221,8 +12192,10 @@ int32_t main(int32_t argc, char** argv) {
 	  if (family_info.tdt_modifier & (TDT_PARENPERM1 | TDT_PARENPERM2)) {
 	    logerrprint("Error: --tdt 'parentdt1'/'parentdt2' cannot be used with parent-of-origin\nanalysis.\n");
 	    goto main_ret_INVALID_CMDLINE_A;
-	  } else if ((family_info.tdt_modifier & (TDT_POOPERM_PAT | TDT_POOPERM_MAT | TDT_SET_TEST)) && (!(family_info.tdt_modifier & (TDT_PERM | TDT_MPERM)))) {
-	    logerrprint("Error: --tdt poo 'pat'/'mat'/'set-test' requires permutation.\n");
+	  } else if (family_info.tdt_modifier & (TDT_PERM | TDT_MPERM | TDT_SET_TEST)) {
+	    // The asymptotic Z test is kept as a quick screen.  It is confounded
+	    // by maternal genotype effects, which permutation wouldn't fix.
+	    logerrprint("Error: --tdt parent-of-origin analysis does not support permutation tests\n('perm', 'mperm=', 'set-test').  For an analysis that accounts for maternal\ngenotype effects and incomplete trios, consider EMIM or Haplin.\n");
 	    goto main_ret_INVALID_CMDLINE_A;
 	  }
 	}
@@ -13252,8 +13225,8 @@ int32_t main(int32_t argc, char** argv) {
       }
     }
   }
-  if ((family_info.tdt_modifier & (TDT_POO | TDT_PARENPERM1 | TDT_PARENPERM2 | TDT_POOPERM_PAT | TDT_POOPERM_MAT)) && (!(calculation_type & CALC_TDT))) {
-    logerrprint("Error: --poo/--parentdt1/--parentdt2/--pat/--mat must be used with --tdt.\n");
+  if ((family_info.tdt_modifier & (TDT_POO | TDT_PARENPERM1 | TDT_PARENPERM2)) && (!(calculation_type & CALC_TDT))) {
+    logerrprint("Error: --poo/--parentdt1/--parentdt2 must be used with --tdt.\n");
     goto main_ret_INVALID_CMDLINE_A;
   }
   if (calculation_type & CALC_FLIPSCAN) {
@@ -13407,7 +13380,7 @@ int32_t main(int32_t argc, char** argv) {
       (!(family_info.tdt_modifier & TDT_PERM)) &&
       (!(family_info.dfam_modifier & DFAM_PERM)) &&
       (!(family_info.qfam_modifier & QFAM_PERM)) &&
-      (!(cluster.modifier & (CLUSTER_CMH_PERM | CLUSTER_CMH_PERM_BD)))) {
+      (!(cluster.modifier & CLUSTER_CMH_PERM))) {
     // If --aperm is present, at least one association analysis command which
     // supports adaptive permutation testing was also specified, but no actual
     // adaptive permutation test is happening, the user is likely to be
