@@ -182,22 +182,20 @@ double LdscNormalIsf(double p) {
 // program reads and then writes back out at three decimals: one sitting on a
 // rounding boundary would come out a digit different from every other tool's.
 uint32_t LdscScanDouble(const char* str_iter, double* valp) {
-  // strtod also accepts hexadecimal floats, nan and infinity; a summary
-  // statistic file has no business containing those.
-  // possible todo: use ffc_parse_options
-  const char* digits = str_iter;
-  if ((*digits == '-') || (*digits == '+')) {
-    ++digits;
-  }
-  if ((digits[0] == '0') && ((digits[1] == 'x') || (digits[1] == 'X'))) {
+  // The whole token must be a decimal number, with an optional leading '+' or
+  // '-'.  (strtod also accepts hexadecimal floats, nan and infinity; a summary
+  // statistic file has no business containing those.)  A value too small for
+  // a double reads as zero, as with Python's float(), so e.g. a p-value of
+  // 1e-400 is reported as out of bounds rather than missing.  A value too
+  // large for a double is rejected.
+  const char* token_end = &(str_iter[strlen_se(str_iter)]);
+  ffc_parse_options options = ffc_parse_options_default();
+  options.format |= FFC_FORMAT_FLAG_ALLOW_LEADING_PLUS | FFC_FORMAT_FLAG_NO_INFNAN;
+  const ffc_result result = ffc_from_chars_double_options(str_iter, token_end, valp, options);
+  if (result.ptr != token_end) {
     return 0;
   }
-  const uintptr_t slen = strlen_se(str_iter);
-  ffc_result result = ffc_parse_double(slen, str_iter, valp);
-  if ((result.outcome != FFC_OUTCOME_OK) || (!isfinite(*valp))) {
-    return 0;
-  }
-  return 1;
+  return (result.outcome == FFC_OUTCOME_OK) || ((result.outcome == FFC_OUTCOME_OUT_OF_RANGE) && (*valp == 0.0));
 }
 
 // P(Z > z) for a standard normal.

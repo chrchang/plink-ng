@@ -36,6 +36,14 @@ SIGNED_NULLS = {'Z': 0.0, 'OR': 1.0, 'BETA': 0.0, 'LOG_ODDS': 0.0}
 MISSING = {'.', '?', 'NA', 'na', ''}
 
 
+def is_number(val):
+    try:
+        float(val)
+    except ValueError:
+        return False
+    return True
+
+
 def clean(name):
     return name.upper().replace('-', '_').replace('.', '_')
 
@@ -119,7 +127,7 @@ def main():
         a2 = get('A2')
         sign_raw = None if signed is None else (
             None if fl[signed[0]] in MISSING else fl[signed[0]])
-        if snp is None or p_raw is None:
+        if snp is None or p_raw is None or not is_number(p_raw):
             continue
         if not args.a1_inc and sign_raw is None:
             continue
