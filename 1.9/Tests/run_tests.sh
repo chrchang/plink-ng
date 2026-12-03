@@ -167,4 +167,9 @@ cd TEST_19_MH_PERM
 cd ..
 echo "TEST_19_MH_PERM passed."
 
+cd TEST_19_CNV
+./run_tests.sh "$p19" > TEST_19_CNV.log
+cd ..
+echo "TEST_19_CNV passed."
+
 echo "All tests passed."

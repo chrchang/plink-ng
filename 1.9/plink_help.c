@@ -344,10 +344,12 @@ int32_t disp_help(uint32_t param_ct, char** argv) {
 "  --23file <fname> [FID] [IID] [sex] [pheno] [pat. ID] [mat. ID] :\n"
 "    Specify 23andMe input file.\n\n"
 	       );
-#ifndef STABLE_BUILD
-    help_print("cfile\tcnv-list\tgfile", &help_ctrl, 1,
+    help_print("cfile\tcnv-list", &help_ctrl, 1,
 "  --cfile <prefix> : Specify .cnv + .fam + .cnv.map (segmental CNV) prefix.\n"
-"  --cnv-list <fn>  : Specify full name of .cnv file.\n"
+"  --cnv-list <fn>  : Specify full name of .cnv file.\n\n"
+	       );
+#ifndef STABLE_BUILD
+    help_print("gfile", &help_ctrl, 1,
 "  --gfile <prefix> : Specify .gvar + .fam + .map (genetic variant) prefix.\n\n"
 	       );
 #endif
@@ -1311,19 +1313,16 @@ int32_t disp_help(uint32_t param_ct, char** argv) {
 "    have tried to execute are logged to a file.)\n\n"
 	       );
 #endif
-#ifndef STABLE_BUILD
     help_print("cnv-make-map", &help_ctrl, 1,
 "  --cnv-make-map ['short']\n"
 "    Given a .cnv file, this generates the corresponding .cnv.map file needed\n"
 "    by " PROG_NAME_CAPS "'s other CNV analysis commands.  The 'short' modifier causes\n"
-"    causes entries needed by old PLINK versions to be omitted.  (This is now\n"
+"    entries needed by old PLINK versions to be omitted.  (This is now\n"
 "    automatically invoked, with 'short', when necessary.)\n\n"
 	       );
     help_print("cnv-write", &help_ctrl, 1,
-"  --cnv-write ['freq']\n"
-"    Write a new .cnv fileset, after applying all requested filters.  The 'freq'\n"
-"    modifier (which must be used with --cnv-freq-method2) causes an additional\n"
-"    'FREQ' field to be written with CNV-CNV overlap counts.\n\n"
+"  --cnv-write\n"
+"    Write a new .cnv + .fam fileset, after applying all requested filters.\n\n"
 	       );
     /*
     help_print("cnv-check-no-overlap", &help_ctrl, 1,
@@ -1331,19 +1330,34 @@ int32_t disp_help(uint32_t param_ct, char** argv) {
 "    Given a .cnv fileset, this checks for within-sample CNV overlaps.\n\n"
 	       );
     */
-    help_print("cnv-indiv-perm\tcnv-test\tcnv-test-region\tcnv-enrichment-test\tmperm\tcnv-test-1sided\tcnv-test-2sided", &help_ctrl, 1,
-"  --cnv-indiv-perm <permutation count>\n"
-"  --cnv-test [{1sided | 2sided}] <permutation count>\n"
-"  --cnv-test-region <permutation count>\n"
+    help_print("cnv-indiv-perm\tcnv-test\tcnv-test-region\tmperm\tcnv-test-1sided\tcnv-test-2sided", &help_ctrl, 1,
+"  --cnv-indiv-perm [permutation count]\n"
+"  --cnv-test [{1sided | 2sided}] [permutation count]\n"
+"  --cnv-test-region [permutation count]\n"
+"    Given a .cnv fileset, these write a per-sample segment summary\n"
+"    (.cnv.indiv), and:\n"
+"    * --cnv-indiv-perm compares case and control CNV burden (segment rate,\n"
+"      fraction of samples with a segment, total and mean segment length, and\n"
+"      with --cnv-count, region intersection statistics); results are written\n"
+"      to .cnv.grp.summary.\n"
+"    * --cnv-test counts case and control segments at each .cnv.map position\n"
+"      (.cnv.summary).  For quantitative traits, it instead reports the mean\n"
+"      phenotype of samples with and without a segment there (.cnv.qt.summary).\n"
+"    * --cnv-test-region counts case and control segments intersecting each\n"
+"      region in the --cnv-intersect/--cnv-count file (.cnv.regional.summary).\n"
+"    When a permutation count is provided, a label-swapping permutation test is\n"
+"    also performed (within clusters, if --within/--family is specified), and\n"
+"    empirical p-values are written to a .mperm file.\n"
+"    By default, case/control tests are 1-sided (excess of segments in cases),\n"
+"    while quantitative trait tests are 2-sided.  '2sided' (or the\n"
+"    --cnv-test-2sided flag) makes all case/control CNV tests 2-sided, while\n"
+"    '1sided' (or --cnv-test-1sided) makes the quantitative trait test 1-sided.\n\n"
+	       );
+#ifndef STABLE_BUILD
+    help_print("cnv-enrichment-test", &help_ctrl, 1,
 "  --cnv-enrichment-test [permutation count]\n"
-"    Given a .cnv fileset,\n"
-"    * --cnv-indiv-perm performs a case/control CNV burden test.\n"
-"    * --cnv-test performs a basic permutation-based CNV association test.  By\n"
-"      default, this is 1-sided for case/control phenotypes and 2-sided for\n"
-"      quantitative traits; you can use '1sided'/'2sided' to force the opposite.\n"
-"    * --cnv-test-region reports case/ctrl association test results by region.\n"
-"    * --cnv-enrichment-test performs Raychaudhuri et al.'s geneset enrichment\n"
-"      test.  Gene locations must be loaded with --cnv-count.\n\n"
+"    Given a .cnv fileset, this performs Raychaudhuri et al.'s geneset\n"
+"    enrichment test.  Gene locations must be loaded with --cnv-count.\n\n"
 	       );
 #endif
     help_print("write-var-ranges", &help_ctrl, 1,
@@ -2195,7 +2209,6 @@ int32_t disp_help(uint32_t param_ct, char** argv) {
 "                       also lets --memory go below its usual 64 MB minimum,\n"
 "                       for testing low-memory code paths.\n"
 	       );
-#ifndef STABLE_BUILD
     if (!param_ct) {
       fputs(
 "\nThese flags only apply to .cnv fileset analysis:\n"
@@ -2206,7 +2219,8 @@ int32_t disp_help(uint32_t param_ct, char** argv) {
 "  --cnv-dup                : Exclude all variants with fewer than three copies.\n"
 	       );
     help_print("cnv-kb\tcnv-max-kb", &help_ctrl, 0,
-"  --cnv-kb <kb len>        : Exclude segments shorter than the given length.\n"
+"  --cnv-kb <kb len>        : Exclude segments shorter than the given length\n"
+"                             (BP2 - BP1).\n"
 "  --cnv-max-kb <kb len>    : Exclude segments longer than the given length.\n"
 	       );
     help_print("cnv-score\tcnv-max-score", &help_ctrl, 0,
@@ -2231,6 +2245,7 @@ int32_t disp_help(uint32_t param_ct, char** argv) {
 "  --cnv-disrupt            : Only include/exclude segments with an endpoint in\n"
 "                             a region.\n"
 	       );
+#ifndef STABLE_BUILD
     help_print("cnv-freq-exclude-above\tcnv-freq-exclude-below\tcnv-freq-exclude-exact\tcnv-freq-include-exact\tcnv-freq-overlap\tcnv-freq-method2", &help_ctrl, 0,
 "  --cnv-freq-exclude-above <k> : Exclude all segments where any portion is\n"
 "                                 included by more than k total segments.\n"
@@ -2249,14 +2264,18 @@ int32_t disp_help(uint32_t param_ct, char** argv) {
 "  --cnv-exclude-off-by-1   : Exclude .cnv segments where the terminal .cnv.map\n"
 "                             entry is off by 1.\n"
 	       );
-    help_print("cnv-test-window\tcnv-test", &help_ctrl, 0,
-"  --cnv-test-window <size> : Specify window size (in kb) for CNV assoc. test.\n"
-	       );
-    help_print("cnv-count\tcnv-indiv-perm\tcnv-enrichment-test", &help_ctrl, 0,
-"  --cnv-count <fname>      : Specify region list for --cnv-indiv-perm\n"
-"                             (optional) or --cnv-enrichment-test (required).\n"
-	       );
 #endif
+    help_print("cnv-test-window\tcnv-test", &help_ctrl, 0,
+"  --cnv-test-window <size> : Make --cnv-test treat each segment as extending\n"
+"                             <size> kb further in each direction.\n"
+	       );
+    help_print("cnv-count\tcnv-indiv-perm\tcnv-test-region\tcnv-enrichment-test", &help_ctrl, 0,
+"  --cnv-count <fname>      : Count each segment's intersections with regions in\n"
+"                             the given list.  This adds a COUNT column to\n"
+"                             .cnv.indiv and region-based --cnv-indiv-perm\n"
+"                             statistics, and can provide --cnv-test-region's\n"
+"                             region list.\n"
+	       );
     if (!param_ct) {
       fputs(
 "\nPrimary methods paper:\n"
