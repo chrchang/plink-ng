@@ -292,8 +292,8 @@ expect "print -p 17" "printf 'a\n' | $P print -p 17 '0.1, 1 / 3' -" '0.100000000
 expect "print big integers" "printf 'a\n' | $P print '400999 * 1000000, -3000000000, 2147483648' -" '400999000000\t-3000000000\t2147483648\n'
 expect "print large values" "printf 'a\n' | $P print '4e15 + 0.5, 1e19, -0.0' -" '4e+15\t1e+19\t0\n'
 expect "print exact ties" "printf 'a\n' | $P print -p 3 '80050.5 - 0.5, 0.125, 1.0625, 1000.5' -" '80050\t0.125\t1.06\t1e+03\n'
-# Values on or within an ulp of a decimal tie take the Ryu fallback in
-# FormatNum(); compare with awk's printf at several precisions.
+# Values on or within an ulp of a decimal tie are the hard cases for correct
+# rounding; compare with awk's printf at several precisions.
 for prec in 1 2 3 6 9 12 15; do
   check "print near ties -p $prec" "printf 'a\n' | awk -v OFS='\t' -v OFMT=%.${prec}g '{print 0.15 + 0, 0.25 + 0, 0.35 + 0, 2.675 + 0, 1.0000005 + 0, 0.0001234565 + 0, 1234.5625 + 0, 9.9999995 + 0, 99999.95 + 0, 1e-300 / 3, 123456789012.5 + 0.25}'" "printf 'a\n' | $P print -p $prec '0.15, 0.25, 0.35, 2.675, 1.0000005, 0.0001234565, 1234.5625, 9.9999995, 99999.95, 1e-300 / 3, 123456789012.5 + 0.25' -"
 done

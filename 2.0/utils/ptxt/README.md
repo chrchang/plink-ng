@@ -215,11 +215,10 @@ ptxt print '"chr" $1, $2 - 1, $2' ss.tsv         # BED-like
   name: the `as` name, the header text of a bare field, or else the
   expression's own text.
 
-Numbers are correctly rounded. Most go through a fast path that scales the
-value into an integer with one multiply or divide; values within 8 ulps of a
-rounding tie, and `-p 0`, `-p 16` and `-p 17`, go to
-[Ryu](https://github.com/ulfjack/ryu) (`2.0/ryu/`). That is about 14 ns per
-number, against 40 ns for Ryu alone and 107 ns for printf. The output agrees
+Numbers are correctly rounded, using a C port of Russ Cox's
+[fpfmt](https://research.swtch.com/fp) (`2.0/fpfmt/`). That is about 13 ns
+per number at the default `-p 6`, 18 ns at `-p 17` and 20 ns at `-p 0`,
+against 105 ns for printf. The output agrees
 with glibc's printf; macOS's printf (and so awk on macOS) leaves a
 trailing zero in some exact ties, e.g. `%.3g` of 80050 gives `8.00e+04`
 instead of `8e+04`. That can't happen for a non-integral value, and awk
