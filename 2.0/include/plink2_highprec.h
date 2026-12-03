@@ -215,19 +215,6 @@ HEADER_INLINE dd_real ddr_sloppy_add(const dd_real a, const dd_real b) {
   return ddr_make(s, e);
 }
 
-// Like ddr_sloppy_add(), but without the final renormalization: the high word
-// is fl(a.x[0] + b.x[0]), and the low word collects that sum's rounding error
-// along with both low words.  The low word can then exceed half an ulp of the
-// high word (it grows with each chained addition), so the result is only
-// meaningful as the unevaluated sum x[0] + x[1]; don't pass it to functions
-// that assume a normalized dd_real (comparisons, ddr_exp(), etc.) without
-// renormalizing first.
-HEADER_INLINE dd_real ddr_sloppier_add(const dd_real a, const dd_real b) {
-  double e;
-  const double s = qd_two_sum(a.x[0], b.x[0], &e);
-  return ddr_make(s, e + a.x[1] + b.x[1]);
-}
-
 /*
 HEADER_INLINE dd_real ddr_ieee_add(const dd_real a, const dd_real b) {
   double s2;
@@ -262,13 +249,6 @@ HEADER_INLINE dd_real ddr_sloppy_sub(const dd_real a, const dd_real b) {
   e -= b.x[1];
   s = qd_quick_two_sum(s, e, &e);
   return ddr_make(s, e);
-}
-
-// Non-renormalizing subtraction; see ddr_sloppier_add().
-HEADER_INLINE dd_real ddr_sloppier_sub(const dd_real a, const dd_real b) {
-  double e;
-  const double s = qd_two_diff(a.x[0], b.x[0], &e);
-  return ddr_make(s, e + a.x[1] - b.x[1]);
 }
 
 HEADER_INLINE dd_real ddr_ieee_sub(const dd_real a, const dd_real b) {
@@ -444,10 +424,69 @@ HEADER_INLINE dd_real ddr_sub(const dd_real a, const dd_real b) {
 
 // Returns exp(a) rounded to double precision, cheaply: exp(a.x[0]) *
 // (1 + a.x[1]).  The relative error is a few ulps (exp()'s error, two
-// roundings, and O(a.x[1]^2)), so a needn't be normalized, as long as |a.x[1]| is tiny (e.g. a was produced by
-// a short chain of ddr_sloppier_add() calls).  Use ddr_exp() when a full
-// dd_real result is needed.
+// roundings, and O(a.x[1]^2)).  Use ddr_exp() when a full dd_real result is
+// needed.
 HEADER_INLINE double ddr_exp_to_double(const dd_real a) {
+  return exp(a.x[0]) * (1.0 + a.x[1]);
+}
+
+// Unnormalized double-double: the value is the unevaluated sum x[0] + x[1],
+// with |x[1]| small relative to |x[0]| but not necessarily below half an ulp
+// of it.  Additions skip dd_real's final renormalization step, which makes
+// them noticeably cheaper in long chains of log-factorial sums; the price is
+// that each addition can grow x[1] by up to half an ulp of x[0] in addition
+// to the incoming low words, so accuracy degrades (gracefully) with chain
+// length.  Callers must budget for that, e.g. with a tie margin proportional
+// to the number of operations.
+//
+// This is a separate type, rather than dd_real with extra functions, so that
+// an unnormalized value can't silently reach a function that assumes
+// normalization (comparisons, ddr_exp(), etc.).  A normalized dd_real is a
+// valid ddu_real (ddu_from_ddr()); the reverse requires ddu_normalize().
+typedef struct ddu_real_struct {
+  double x[2];
+} ddu_real;
+
+HEADER_CINLINE ddu_real ddu_make(const double a, const double b) {
+  const ddu_real retval = {{a, b}};
+  return retval;
+}
+
+HEADER_CINLINE ddu_real ddu_from_ddr(const dd_real a) {
+  return ddu_make(a.x[0], a.x[1]);
+}
+
+HEADER_INLINE dd_real ddu_normalize(const ddu_real a) {
+  double e;
+  const double s = qd_two_sum(a.x[0], a.x[1], &e);
+  return ddr_make(s, e);
+}
+
+// The high word is fl(a.x[0] + b.x[0]); the low word collects that sum's
+// rounding error along with both low words.
+HEADER_INLINE ddu_real ddu_add(const ddu_real a, const ddu_real b) {
+  double e;
+  const double s = qd_two_sum(a.x[0], b.x[0], &e);
+  return ddu_make(s, e + a.x[1] + b.x[1]);
+}
+
+HEADER_INLINE ddu_real ddu_sub(const ddu_real a, const ddu_real b) {
+  double e;
+  const double s = qd_two_diff(a.x[0], b.x[0], &e);
+  return ddu_make(s, e + a.x[1] - b.x[1]);
+}
+
+HEADER_CINLINE ddu_real ddu_negate(const ddu_real a) {
+  return ddu_make(-a.x[0], -a.x[1]);
+}
+
+HEADER_INLINE double ddu_to_double(const ddu_real a) {
+  return a.x[0] + a.x[1];
+}
+
+// Same formula and error bound as ddr_exp_to_double(), which holds as long
+// as |a.x[1]| is tiny.
+HEADER_INLINE double ddu_exp_to_double(const ddu_real a) {
   return exp(a.x[0]) * (1.0 + a.x[1]);
 }
 
