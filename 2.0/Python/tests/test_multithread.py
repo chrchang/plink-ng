@@ -192,7 +192,8 @@ def main(tmp_path, also_plot: bool = True):
         shapes.append(nvars)
 
         # invalidate result if using mean or median would give different conclusions
-        invalid = ((s_mean-t_mean)/abs(s_mean-t_mean)) != ((s_med-t_med)/abs(s_med-t_med))
+        # (np.sign, not x/abs(x): an exact tie must not raise ZeroDivisionError)
+        invalid = np.sign(s_mean - t_mean) != np.sign(s_med - t_med)
         if s_std > 0.001 and invalid:
             valid_result = False
             print(
