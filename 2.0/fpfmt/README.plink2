@@ -1,0 +1,18 @@
+fpfmt (https://github.com/rsc/fpfmt) by Russ Cox, BSD-3-Clause (LICENSE).
+The algorithm is described at https://research.swtch.com/fp.
+
+C99 port of FixedWidth() and Short() from fpfmt.go at commit
+ec108cbb39e2cae8e1961d79ba34bd9cc8249f80 (27 Feb 2026):
+  fpfmt.c, fpfmt.h     the two functions and their helpers
+  fpfmt_pow10tab.h     pow10tab.go's table, values unchanged
+
+The repository's own C translation (bench/uscalec/) was not used: its copy of
+the power-of-10 table predates a fix to the entries for exact powers
+(10^28 through 10^55) in pow10tab.go.
+
+Changes from the Go code: names; FpfmtMul64() and FpfmtClz64() stand in for
+math/bits, with portable fallbacks (define FPFMT_NO_INT128 to test the
+32-bit multiply path); uscale() relies on 0 < s < 64, which holds for both
+callers, instead of masking the shift.
+
+Used by utils/ptxt for number output.  Parse() is not ported yet.

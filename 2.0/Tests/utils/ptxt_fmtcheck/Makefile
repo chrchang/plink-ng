@@ -1,5 +1,5 @@
 # Builds and runs fmtcheck, which checks ptxt's number formatter (FormatNum()
-# in 2.0/utils/ptxt/ptxt.cc) against Ryu and printf.
+# in 2.0/utils/ptxt/ptxt.cc) against printf.
 #
 #   make          build fmtcheck
 #   make check    build and run it (N=... sets values per pattern/precision)
@@ -18,8 +18,8 @@ fmt_extracted.h: $(PTXT_CC)
 	grep -q '^static uint32_t FormatNum(double d' $@ || { rm -f $@; echo "fmt_extracted.h: markers not found in ptxt.cc" >&2; exit 1; }
 
 fmtcheck: fmtcheck.cc fmt_extracted.h
-	$(CC) -O2 -std=gnu99 -I$(ROOT) -c $(ROOT)/ryu/d2s.c $(ROOT)/ryu/d2fixed.c
-	$(CXX) -std=c++17 -O2 -I$(ROOT)/include -I$(ROOT) -I. fmtcheck.cc $(ROOT)/include/plink2_base.cc d2s.o d2fixed.o -o $@
+	$(CC) -O2 -std=gnu99 -c $(ROOT)/fpfmt/fpfmt.c
+	$(CXX) -std=c++17 -O2 -I$(ROOT)/include -I$(ROOT) -I. fmtcheck.cc $(ROOT)/include/plink2_base.cc fpfmt.o -o $@
 
 .PHONY: check clean
 check: fmtcheck

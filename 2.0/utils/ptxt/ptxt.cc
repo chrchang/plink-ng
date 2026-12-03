@@ -27,7 +27,7 @@
 #include "../../include/plink2_htable.h"
 #include "../../include/plink2_text.h"
 #include "../../include/plink2_thread.h"
-#include "../../ryu/ryu.h"
+#include "../../fpfmt/fpfmt.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
@@ -1671,35 +1671,6 @@ static uint32_t LayoutG(uint32_t neg, const char* dig, uint32_t nd, int32_t x, i
 // Room for any FormatNum() result, e.g. "-2.2250738585072014e-308".
 enum { kNumBufSize = 48 };
 
-// Formats a finite, nonzero d with Ryu: %.<prec>g, or the shortest
-// round-trip digits if prec is 0.
-static uint32_t FormatNumRyu(double d, uint32_t prec, char* buf) {
-  // Both Ryu forms are [-]D[.DDD](e|E)[+|-]X; split out the digits and x.
-  char tmp[kNumBufSize];
-  const int tlen = prec ? d2exp_buffered_n(d, prec - 1, tmp) : d2s_buffered_n(d, tmp);
-  const char* t = tmp;
-  const char* tend = &(tmp[tlen]);
-  const uint32_t neg = (*t == '-');
-  t += neg;
-  char dig[24];
-  uint32_t nd = 0;
-  for (; t != tend && *t != 'e' && *t != 'E'; ++t) {
-    if (*t != '.') dig[nd++] = *t;
-  }
-  ++t;
-  int32_t xsign = 1;
-  if (*t == '-' || *t == '+') xsign = (*t++ == '-') ? -1 : 1;
-  int32_t x = 0;
-  for (; t != tend; ++t) x = x * 10 + (*t - '0');
-  // For shortest output, switch to exponential notation at 17 digits, past
-  // where any non-integral double can be.
-  return LayoutG(neg, dig, nd, xsign * x, prec ? prec : 17, buf);
-}
-
-static const double kPow10D[23] = {
-  1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13,
-  1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
-
 // Converts a number to text the way awk does with OFMT/CONVFMT "%.<prec>g":
 // integral values as integers, everything else correctly rounded to prec
 // significant digits.  prec 0 gives the shortest digits that read back as the
@@ -1719,42 +1690,20 @@ static uint32_t FormatNum(double d, uint32_t prec, char* buf) {
     memcpy(buf, "inf", 3);
     return 3;
   }
-  if ((!prec) || (prec > 15) || (a < 1e-290)) return FormatNumRyu(d, prec, buf);
-  // Fast path: scale a by a power of 10 into [10^(prec-1), 10^prec) with one
-  // correctly rounded multiply or divide (relative error <= 2^-53), and round
-  // to an integer.  That rounding is right unless the scaled value lies within
-  // the error of a tie, in which case Ryu decides.
-  int32_t ex;
-  frexp(a, &ex);
-  // Estimate of floor(log10(a)); may be one too low or high.
-  int32_t e10 = S_CAST(int32_t, floor((ex - 1) * 0.30102999566398120));
-  const double lo = kPow10D[prec - 1];
-  const double hi = kPow10D[prec];
-  double x = 0;
-  for (uint32_t tries = 0; ; ++tries) {
-    const int32_t sc = S_CAST(int32_t, prec) - 1 - e10;
-    if (sc > 22 || sc < -22 || tries == 3) return FormatNumRyu(d, prec, buf);
-    x = (sc >= 0) ? a * kPow10D[sc] : a / kPow10D[-sc];
-    if (x >= hi) ++e10;
-    else if (x < lo) --e10;
-    else break;
+  // fpfmt (2.0/fpfmt/) produces correctly rounded or shortest round-trip
+  // digits as an integer d and exponent p with |d| ~= dd * 10^p.
+  uint64_t dd;
+  int32_t p;
+  if (prec) {
+    FpfmtFixedWidth(d, prec, &dd, &p);
+  } else {
+    FpfmtShort(d, &dd, &p);
   }
-  const double r = floor(x);
-  const double frac = x - r;
-  // 2^-50 * x is 8 ulps of x.
-  if (fabs(frac - 0.5) <= x * 8.881784197001252e-16) return FormatNumRyu(d, prec, buf);
-  uint64_t m = S_CAST(uint64_t, r) + (frac > 0.5);
-  if (m == S_CAST(uint64_t, hi)) {
-    m = S_CAST(uint64_t, lo);
-    ++e10;
-  }
-  char dig[16];
-  for (uint32_t k = prec; k; ) {
-    --k;
-    dig[k] = '0' + (m % 10);
-    m /= 10;
-  }
-  return LayoutG(d < 0, dig, prec, e10, prec, buf);
+  char dig[24];
+  const uint32_t nd = i64toa(S_CAST(int64_t, dd), dig) - dig;
+  // For shortest output, switch to exponential notation at 17 digits, past
+  // where any non-integral double can be.
+  return LayoutG(d < 0, dig, nd, p + S_CAST(int32_t, nd) - 1, prec ? prec : 17, buf);
 }
 
 static Val EvalExpr(const ExprNode* nodes, uint32_t idx, ExprLine* lc);
