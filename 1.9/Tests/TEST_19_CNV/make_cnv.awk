@@ -9,6 +9,9 @@
 #   gene_ct  number of regions
 #   seed     random seed
 #   prefix   output file prefix
+#   span     (optional) segment starts are drawn from [1000, 2 * span];
+#            default 60000
+#   max_len  (optional) maximum segment length / 2; default 15000
 #
 # Segment coordinates are even and region coordinates are odd, so no segment
 # shares an endpoint with a region; PLINK 1.07's --cnv-count used a strict
@@ -28,6 +31,12 @@ function rint(lo, hi) {
 
 BEGIN {
     lcg = seed + 12345
+    if (!span) {
+        span = 60000
+    }
+    if (!max_len) {
+        max_len = 15000
+    }
     for (i = 0; i < 5; i++) {
         rnd()
     }
@@ -51,15 +60,15 @@ BEGIN {
         seg_ct = rint(0, max_seg)
         for (k = 0; k < seg_ct; k++) {
             chr = (rnd() < 0.5)? 1 : ((rnd() < 0.5)? 2 : 3)
-            bp1 = 2 * rint(500, 60000)
-            bp2 = bp1 + 2 * rint(1, 15000)
+            bp1 = 2 * rint(500, span)
+            bp2 = bp1 + 2 * rint(1, max_len)
             printf "%s %s %d %d %d %d %.3f %d\n", "F" i, "S" (i * 7), chr, bp1, bp2, types[rint(1, 6)], rnd() * 50, rint(3, 200) > cnv
         }
     }
     printf "" > genes
     for (g = 1; g <= gene_ct; g++) {
         chr = rint(1, 3)
-        start = 2 * rint(500, 64000) + 1
+        start = 2 * rint(500, span + 4000) + 1
         stop = start + 2 * rint(500, 8000)
         print chr, start, stop, "G" g > genes
     }

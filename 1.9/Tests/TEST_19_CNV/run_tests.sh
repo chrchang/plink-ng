@@ -158,12 +158,72 @@ plink --cfile tmp_wr --cnv-indiv-perm --out tmp_wr_reload > /dev/null
 cmp -s tmp_wr_direct.cnv.indiv tmp_wr_reload.cnv.indiv && cmp -s tmp_wr_direct.cnv.grp.summary tmp_wr_reload.cnv.grp.summary
 check "--cnv-write output reloads to the same results as filtering directly" $?
 
+# Frequency filters, against freq_ref.awk.  Frequencies include the segments
+# of samples with missing phenotypes.
+awk -v n=150 -v max_seg=4 -v qt=0 -v miss=0.1 -v gene_ct=0 -v seed=61 -v span=400000 -v prefix=tmp_fq -f make_cnv.awk
+plink --cfile tmp_fq --cnv-make-map --out tmp_fq > /dev/null
+total_ct=$(awk 'NR > 1' tmp_fq.cnv | wc -l)
+r=0
+while read -r mode k x m2 flags; do
+    plink --cfile tmp_fq --cnv-write $flags --out tmp_fqo > /dev/null || r=1
+    awk 'NR > 1 {print $1, $2, $3, $4, $5}' tmp_fqo.cnv > tmp_fq_19.txt
+    awk -v cnv=tmp_fq.cnv -v map=tmp_fq.cnv.map -v mode=$mode -v k=$k -v x=$x -v method2=$m2 -f freq_ref.awk > tmp_fq_ref.txt
+    kept_ct=$(wc -l < tmp_fq_ref.txt)
+    if ! cmp -s tmp_fq_19.txt tmp_fq_ref.txt || [[ $kept_ct -eq 0 || $kept_ct -eq $total_ct ]]; then
+        echo "  (mismatch or trivial result: $flags)"
+        r=1
+    fi
+done <<EOF
+above 3 0 0 --cnv-freq-exclude-above 3
+above 3 0.5 0 --cnv-freq-exclude-above 3 --cnv-freq-overlap 0.5
+below 4 0 0 --cnv-freq-exclude-below 4
+below 4 0.3 0 --cnv-freq-exclude-below 4 --cnv-freq-overlap 0.3
+incl 2 0 0 --cnv-freq-include-exact 2
+incl 2 0.5 0 --cnv-freq-include-exact 2 --cnv-freq-overlap 0.5
+excl 2 0 0 --cnv-freq-exclude-exact 2
+excl 3 0.4 0 --cnv-freq-exclude-exact 3 --cnv-freq-overlap 0.4
+above 2 0 1 --cnv-freq-method2 --cnv-freq-exclude-above 2
+below 3 0.3 1 --cnv-freq-method2 0.3 --cnv-freq-exclude-below 3
+incl 2 0.5 1 --cnv-freq-method2 0.5 --cnv-freq-include-exact 2
+excl 1 0.5 1 --cnv-freq-method2 0.5 --cnv-freq-exclude-exact 1
+EOF
+for x in 0 0.5 1; do
+    plink --cfile tmp_fq --cnv-write freq --cnv-freq-method2 $x --out tmp_fqo > /dev/null || r=1
+    awk 'NR > 1 {print $1, $2, $3, $4, $5, $9}' tmp_fqo.cnv > tmp_fq_19.txt
+    awk -v cnv=tmp_fq.cnv -v map=tmp_fq.cnv.map -v mode=counts -v x=$x -v method2=1 -f freq_ref.awk > tmp_fq_ref.txt
+    cmp -s tmp_fq_19.txt tmp_fq_ref.txt || r=1
+done
+check "--cnv-freq-... filters and --cnv-write freq counts match the reference implementation" $r
+
+# The frequency filters don't depend on whether the .cnv.map has segment end
+# positions; the deprecated --cnv-overlap spelling works; and analyses see
+# the filtered segments.
+mkdir -p tmp_fq_short
+cp tmp_fq.cnv tmp_fq.fam tmp_fq_short/
+rm -f tmp_fq_short/tmp_fq.cnv.map
+f="--cnv-freq-exclude-above 3 --cnv-freq-overlap 0.5"
+plink --cfile tmp_fq $f --cnv-write --out tmp_fq_long > /dev/null
+plink --cfile tmp_fq_short/tmp_fq $f --cnv-write --out tmp_fq_short/out > /dev/null
+cmp -s tmp_fq_long.cnv tmp_fq_short/out.cnv
+r=$?
+plink --cfile tmp_fq --cnv-freq-exclude-above 3 --cnv-overlap 0.5 --cnv-write --out tmp_fq_dep > /dev/null
+cmp -s tmp_fq_long.cnv tmp_fq_dep.cnv || r=1
+cp tmp_fq.cnv.map tmp_fq_long.cnv.map
+plink --cfile tmp_fq $f --cnv-indiv-perm --out tmp_fq_direct > /dev/null
+plink --cfile tmp_fq_long --cnv-indiv-perm --out tmp_fq_reload > /dev/null
+cmp -s tmp_fq_direct.cnv.indiv tmp_fq_reload.cnv.indiv || r=1
+cmp -s tmp_fq_direct.cnv.grp.summary tmp_fq_reload.cnv.grp.summary || r=1
+check "frequency filters: short .cnv.map, --cnv-overlap spelling, and downstream analysis" $r
+
 # Errors.
 r=0
 plink --cfile tmp_qt --cnv-indiv-perm --out tmp_err > /dev/null 2>&1 && r=1
 plink --cfile tmp_small --cnv-test-region --out tmp_err > /dev/null 2>&1 && r=1
 plink --cfile tmp_small --out tmp_err > /dev/null 2>&1 && r=1
 plink --cfile tmp_small --cnv-write --cnv-test-window 5 --out tmp_err > /dev/null 2>&1 && r=1
+plink --cfile tmp_small --cnv-write --cnv-freq-method2 0.5 --out tmp_err > /dev/null 2>&1 && r=1
+plink --dummy 8 8 --cnv-freq-exclude-above 3 --make-bed --out tmp_err > /dev/null 2>&1 && r=1
+plink --cfile tmp_small --cnv-make-map --cnv-freq-exclude-above 3 --out tmp_err > /dev/null 2>&1 && r=1
 check "invalid CNV command combinations are rejected" $r
 
 # Comparisons with PLINK 1.07.
@@ -176,6 +236,7 @@ checks107=(
     "--within .cnv.grp.summary matches PLINK 1.07"
     "--cnv-test-region .cnv.regional.summary matches PLINK 1.07"
     "QT --cnv-test .cnv.qt.summary matches PLINK 1.07"
+    "--cnv-freq-... filters match PLINK 1.07"
 )
 if [[ ! -x "$plink107" ]]; then
     echo "note: PLINK 1.07 not found at $plink107; skipping checks that need it"
@@ -258,5 +319,33 @@ p107 --cfile tmp_107q/tmp_q107 --mperm 1 --out tmp_107q/out > /dev/null
 plink --cfile tmp_q107 --cnv-test --out tmp_q19 > /dev/null
 awk -v c1=1,2,3,4,5,6 -v c2=1,2,3,4,5,6 -f ../compare_cols.awk tmp_107q/out.cnv.qt.summary tmp_q19.cnv.qt.summary
 check "${checks107[7]}" $?
+
+# PLINK 1.07's --cnv-freq-method2 mishandles --cnv-freq-exclude-above (it
+# also removes segments with counts below k) and --cnv-freq-exclude-exact
+# (treated like --cnv-freq-include-exact), so those aren't compared.
+awk -v n=150 -v max_seg=4 -v qt=0 -v miss=0 -v gene_ct=0 -v seed=71 -v span=400000 -v prefix=tmp_fq107 -f make_cnv.awk
+plink --cfile tmp_fq107 --cnv-make-map --out tmp_fq107 > /dev/null
+r=0
+while IFS='|' read -r f107 f19; do
+    p107 --cfile tmp_fq107 --cnv-write $f107 --out tmp_fqw107 > /dev/null
+    plink --cfile tmp_fq107 --cnv-write $f19 --out tmp_fqw19 > /dev/null
+    awk 'NR > 1 {print $1, $2, $3, $4, $5, $9}' tmp_fqw107.cnv > tmp_fqw107.txt
+    awk 'NR > 1 {print $1, $2, $3, $4, $5, $9}' tmp_fqw19.cnv > tmp_fqw19.txt
+    if ! cmp -s tmp_fqw107.txt tmp_fqw19.txt; then
+        echo "  (--cnv-write $f19)"
+        r=1
+    fi
+done <<EOF
+--cnv-freq-exclude-above 3|--cnv-freq-exclude-above 3
+--cnv-freq-exclude-above 3 --cnv-overlap 0.5|--cnv-freq-exclude-above 3 --cnv-freq-overlap 0.5
+--cnv-freq-exclude-below 4 --cnv-overlap 0.3|--cnv-freq-exclude-below 4 --cnv-freq-overlap 0.3
+--cnv-freq-include-exact 2|--cnv-freq-include-exact 2
+--cnv-freq-exclude-exact 3 --cnv-overlap 0.4|--cnv-freq-exclude-exact 3 --cnv-freq-overlap 0.4
+--cnv-freq-method2 0.3 --cnv-freq-exclude-below 3|--cnv-freq-method2 0.3 --cnv-freq-exclude-below 3
+--cnv-freq-method2 0.5 --cnv-freq-include-exact 2|--cnv-freq-method2 0.5 --cnv-freq-include-exact 2
+--cnv-freq-method2 0.5 --cnv-write-freq|freq --cnv-freq-method2 0.5
+--cnv-freq-method2 1 --cnv-write-freq|freq --cnv-freq-method2 1
+EOF
+check "${checks107[8]}" $r
 
 exit $failed
