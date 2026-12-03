@@ -15,4 +15,5 @@ math/bits, with portable fallbacks (define FPFMT_NO_INT128 to test the
 32-bit multiply path); uscale() relies on 0 < s < 64, which holds for both
 callers, instead of masking the shift.
 
-Used by utils/ptxt for number output.  Parse() is not ported yet.
+Used by utils/ptxt for number output.  Parse() is deliberately not ported:
+against include/ffc.h it was no faster in practice (see PR #833).
