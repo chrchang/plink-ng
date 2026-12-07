@@ -665,7 +665,9 @@ typedef struct MetaRecordStruct {
     if (id_cmp) {
       return (id_cmp < 0);
     }
-    return (file_idx < rhs.file_idx);
+    // The string arena is filled in input order, so comparing ID pointers
+    // orders same-ID records by file and then by line.
+    return (id < rhs.id);
   }
 #endif
 } MetaRecord;
@@ -678,9 +680,24 @@ int32_t MetaRecordCmp(const void* aa, const void* bb) {
   if (id_cmp) {
     return id_cmp;
   }
-  return S_CAST(int32_t, mr1->file_idx) - S_CAST(int32_t, mr2->file_idx);
+  return (mr1->id > mr2->id) - (mr1->id < mr2->id);
 }
 #endif
+
+// Compares a record's alleles against a group's reference orientation.
+// Returns 1 on a same-orientation match, -1 on an A1/A2 swap, 0 if the two
+// are incompatible.  When both records name A2, the whole pair must match;
+// otherwise only A1 can be compared.
+static int32_t MetaAlleleMatch(const MetaRecord* cur_rec, const char* ref_a1, const char* ref_a2) {
+  const uint32_t a1_match = !strcmp(cur_rec->a1, ref_a1);
+  if (ref_a2 && cur_rec->a2) {
+    if (a1_match) {
+      return !strcmp(cur_rec->a2, ref_a2);
+    }
+    return ((!strcmp(cur_rec->a1, ref_a2)) && (!strcmp(cur_rec->a2, ref_a1)))? -1 : 0;
+  }
+  return a1_match;
+}
 
 // ID-major, so same-variant rows are adjacent; file index breaks ties so a
 // group's order is deterministic.
@@ -1084,15 +1101,34 @@ PglErr MetaAnalysis(const MetaInfo* mip, uint32_t max_thread_ct, char* outname, 
 
     STD_SORT(record_ct, MetaRecordCmp, records);
 
-    // Group by ID, then order the groups genomically.
+    // Count the ID groups, and drop every record after the first for an ID
+    // within a file: repeats are not independent observations.  The sort put
+    // same-file records for an ID in input order.
     uintptr_t group_ct = 0;
-    for (uintptr_t rec_idx = 0; rec_idx != record_ct; ) {
-      uintptr_t rec_idx_end = rec_idx + 1;
-      while ((rec_idx_end != record_ct) && (!strcmp(records[rec_idx_end].id, records[rec_idx].id))) {
-        ++rec_idx_end;
+    uintptr_t dup_ct = 0;
+    {
+      uintptr_t write_idx = 0;
+      for (uintptr_t read_idx = 0; read_idx != record_ct; ++read_idx) {
+        const MetaRecord* cur_rec = &(records[read_idx]);
+        if (write_idx) {
+          const MetaRecord* prev_rec = &(records[write_idx - 1]);
+          if (!strcmp(cur_rec->id, prev_rec->id)) {
+            if (cur_rec->file_idx == prev_rec->file_idx) {
+              ++dup_ct;
+              continue;
+            }
+          } else {
+            ++group_ct;
+          }
+        } else {
+          group_ct = 1;
+        }
+        if (write_idx != read_idx) {
+          records[write_idx] = *cur_rec;
+        }
+        ++write_idx;
       }
-      ++group_ct;
-      rec_idx = rec_idx_end;
+      record_ct = write_idx;
     }
     MetaGroup* groups;
     if (unlikely(BIGSTACK_ALLOC_X(MetaGroup, group_ct, &groups))) {
@@ -1154,20 +1190,13 @@ PglErr MetaAnalysis(const MetaInfo* mip, uint32_t max_thread_ct, char* outname, 
     }
     // RE2 needs the per-study effects and variances together; they are
     // gathered during the Cochran's Q pass, which already applies the
-    // allele-flip rules.
+    // allele-flip rules.  After deduplication, a group has at most one record
+    // per file.
     double* re2_betas = nullptr;
     double* re2_vars = nullptr;
     if (re2) {
-      // A file may contain the same ID more than once, so size by the largest
-      // group rather than by file_ct.
-      uintptr_t max_group_rec_ct = file_ct;
-      for (uintptr_t group_idx = 0; group_idx != group_ct; ++group_idx) {
-        if (groups[group_idx].rec_ct > max_group_rec_ct) {
-          max_group_rec_ct = groups[group_idx].rec_ct;
-        }
-      }
-      if (unlikely(bigstack_alloc_d(max_group_rec_ct, &re2_betas) ||
-                   bigstack_alloc_d(max_group_rec_ct, &re2_vars))) {
+      if (unlikely(bigstack_alloc_d(file_ct, &re2_betas) ||
+                   bigstack_alloc_d(file_ct, &re2_vars))) {
         goto MetaAnalysis_ret_NOMEM;
       }
     }
@@ -1198,14 +1227,14 @@ PglErr MetaAnalysis(const MetaInfo* mip, uint32_t max_thread_ct, char* outname, 
         const MetaRecord* cur_rec = &(group_recs[rec_idx]);
         double cur_beta = cur_rec->beta;
         if (!no_allele) {
-          if (strcmp(cur_rec->a1, ref_a1)) {
-            // An A1/A2 swap is recoverable when both files name A2.
-            if (ref_a2 && cur_rec->a2 && (!strcmp(cur_rec->a1, ref_a2)) && (!strcmp(cur_rec->a2, ref_a1))) {
-              cur_beta = -cur_beta;
-            } else {
-              ++flip_discard_ct;
-              continue;
-            }
+          // An A1/A2 swap is recoverable when both files name A2.
+          const int32_t allele_match = MetaAlleleMatch(cur_rec, ref_a1, ref_a2);
+          if (!allele_match) {
+            ++flip_discard_ct;
+            continue;
+          }
+          if (allele_match < 0) {
+            cur_beta = -cur_beta;
           }
         }
         const double cur_w = 1.0 / (cur_rec->se * cur_rec->se);
@@ -1242,12 +1271,12 @@ PglErr MetaAnalysis(const MetaInfo* mip, uint32_t max_thread_ct, char* outname, 
         const MetaRecord* cur_rec = &(group_recs[rec_idx]);
         double cur_beta = cur_rec->beta;
         if (!no_allele) {
-          if (strcmp(cur_rec->a1, ref_a1)) {
-            if (ref_a2 && cur_rec->a2 && (!strcmp(cur_rec->a1, ref_a2)) && (!strcmp(cur_rec->a2, ref_a1))) {
-              cur_beta = -cur_beta;
-            } else {
-              continue;
-            }
+          const int32_t allele_match = MetaAlleleMatch(cur_rec, ref_a1, ref_a2);
+          if (!allele_match) {
+            continue;
+          }
+          if (allele_match < 0) {
+            cur_beta = -cur_beta;
           }
         }
         const double cur_var = cur_rec->se * cur_rec->se;
@@ -1276,12 +1305,12 @@ PglErr MetaAnalysis(const MetaInfo* mip, uint32_t max_thread_ct, char* outname, 
               const MetaRecord* cur_rec = &(group_recs[rec_idx]);
               double cur_beta = cur_rec->beta;
               if (!no_allele) {
-                if (strcmp(cur_rec->a1, ref_a1)) {
-                  if (ref_a2 && cur_rec->a2 && (!strcmp(cur_rec->a1, ref_a2)) && (!strcmp(cur_rec->a2, ref_a1))) {
-                    cur_beta = -cur_beta;
-                  } else {
-                    continue;
-                  }
+                const int32_t allele_match = MetaAlleleMatch(cur_rec, ref_a1, ref_a2);
+                if (!allele_match) {
+                  continue;
+                }
+                if (allele_match < 0) {
+                  cur_beta = -cur_beta;
                 }
               }
               const double cur_wr = 1.0 / (cur_rec->se * cur_rec->se + tau2);
@@ -1381,6 +1410,9 @@ PglErr MetaAnalysis(const MetaInfo* mip, uint32_t max_thread_ct, char* outname, 
       goto MetaAnalysis_ret_WRITE_FAIL;
     }
     logprintfww("--meta-analysis: %" PRIuPTR " variant%s written to %s .\n", written_ct, (written_ct == 1)? "" : "s", outname);
+    if (dup_ct) {
+      logerrprintfww("Warning: %" PRIuPTR " duplicate row%s ignored (only the first usable row for a variant ID in each file is used).\n", dup_ct, (dup_ct == 1)? "" : "s");
+    }
     if (flip_discard_ct) {
       logerrprintf("Warning: %" PRIuPTR " row%s discarded due to an unresolvable allele mismatch.\n", flip_discard_ct, (flip_discard_ct == 1)? "" : "s");
     }
