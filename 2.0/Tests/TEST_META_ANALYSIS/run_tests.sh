@@ -100,3 +100,43 @@ fi
 $BUILD/plink2 $EXTRA1 $EXTRA2 --meta-analysis tmp_r1.assoc.logistic tmp_r2.assoc.logistic + zs --out plink2_zs
 $BUILD/plink2 $EXTRA1 $EXTRA2 --zst-decompress plink2_zs.meta.zst > plink2_zs.meta
 diff -q plink2.meta plink2_zs.meta
+
+# 8. A variant ID repeated within one report counts once, using its first
+#    usable row (issue #834).  Before each of the first 10 variants, insert a
+#    copy with an NA effect, which is unusable and so must not count as the
+#    first appearance; after the last row, append a copy of the next 20 with
+#    the effect reversed, which must be ignored.  The result must be the
+#    unmodified 'logscale' report.
+awk 'NR == 1 {print; next}
+     NR <= 11 {na = $0; $7 = "NA"; print; print na; next}
+     NR <= 31 {line[NR] = $0}
+     {print}
+     END {for (i = 12; i <= 31; ++i) {$0 = line[i]; $7 = -$7; print}}' tmp_b1.assoc.logistic > tmp_dup1.txt
+$BUILD/plink2 $EXTRA1 $EXTRA2 --meta-analysis tmp_dup1.txt tmp_b2.assoc.logistic + logscale --out plink2_dup
+diff -q plink2_log.meta plink2_dup.meta
+# (The NA rows are skipped while reading, so only the appended copies count.)
+grep -q "^Warning: 20 duplicate rows ignored" plink2_dup.log
+# PLINK 1.9 also keeps the first appearance, so it agrees on the
+# appended-copies half.
+awk 'NR > 11 && NR <= 31 {line[NR] = $0}
+     {print}
+     END {for (i = 12; i <= 31; ++i) {$0 = line[i]; $7 = -$7; print}}' tmp_b1.assoc.logistic > tmp_dup1b.txt
+plink --meta-analysis tmp_dup1b.txt tmp_b2.assoc.logistic + logscale --out plink19_dup
+$BUILD/plink2 $EXTRA1 $EXTRA2 --meta-analysis tmp_dup1b.txt tmp_b2.assoc.logistic + logscale --out plink2_dupb
+compare plink19_dup.meta plink2_dupb.meta
+
+# 9. When both reports name A2, the whole allele pair has to match, possibly
+#    swapped; matching A1 alone is not enough (issue #835).
+printf 'CHR BP SNP A1 A2 BETA SE\n1 100 rs_same A G 0.4 0.1\n1 200 rs_swap A G 0.4 0.1\n1 300 rs_a2mm A G 0.4 0.1\n1 400 rs_a1mm A G 0.4 0.1\n' > tmp_al1.txt
+printf 'CHR BP SNP A1 A2 BETA SE\n1 100 rs_same A G 0.2 0.1\n1 200 rs_swap G A -0.2 0.1\n1 300 rs_a2mm A C 0.2 0.1\n1 400 rs_a1mm C G 0.2 0.1\n' > tmp_al2.txt
+plink --meta-analysis tmp_al1.txt tmp_al2.txt + qt report-all --out plink19_al
+$BUILD/plink2 $EXTRA1 $EXTRA2 --meta-analysis tmp_al1.txt tmp_al2.txt + qt report-all --out plink2_al
+compare plink19_al.meta plink2_al.meta
+awk '!/^#/ {n[$3] = $6} END {exit !(n["rs_same"] == 2 && n["rs_swap"] == 2 && n["rs_a2mm"] == 1 && n["rs_a1mm"] == 1)}' plink2_al.meta
+grep -q "^Warning: 2 rows discarded due to an unresolvable allele mismatch" plink2_al.log
+# Without an A2 column in one report, only A1 can be compared, in either file
+# order.
+printf 'CHR BP SNP A1 BETA SE\n1 300 rs_a2mm A 0.2 0.1\n' > tmp_al3.txt
+$BUILD/plink2 $EXTRA1 $EXTRA2 --meta-analysis tmp_al1.txt tmp_al3.txt + qt --out plink2_al13
+$BUILD/plink2 $EXTRA1 $EXTRA2 --meta-analysis tmp_al3.txt tmp_al1.txt + qt --out plink2_al31
+awk '!/^#/ && $3 == "rs_a2mm" {print $6}' plink2_al13.meta plink2_al31.meta | tr '\n' ' ' | grep -qx "2 2 "
