@@ -198,6 +198,37 @@ for mods in "weighted-z" "weighted-z study report-all" "weighted-z no-map"; do
     check "windowed --meta-analysis ($mods) matches single-window run" $st
 done
 
+# Repeated IDs: both load passes must keep the same copy of each (the first
+# usable one with compatible alleles, as in PLINK 1.07), since the first
+# pass's per-variant file counts size the second pass's buffers.  In the
+# first report, put an NA copy ahead of every 7th variant's real row and a
+# reversed copy after every 11th; in the third, put an A/C copy ahead of
+# every 13th.  (In the first report containing the variant, the A/C copy
+# would become its reference; in the third, that only happens to variants
+# reported once, which aren't written without 'report-all'.)
+# The windowed run must still match the single-window run, and both must
+# match the run on the original files.
+awk 'NR == 1 { print; next }
+    { line = $0 }
+    NR % 7 == 0 { $7 = "NA"; print; $0 = line }
+    { print }
+    NR % 11 == 0 { $7 = 1 / $7; print }' tmp_meta1.txt > tmp_meta1_dup.txt
+awk 'NR == 1 { print; next }
+    NR % 13 == 0 { line = $0; $5 = "C"; $7 = 2; print; $0 = line }
+    { print }' tmp_meta3.txt > tmp_meta3_dup.txt
+rm -f tmp_meta_n.* tmp_meta_l.* tmp_meta_o.*
+plink --meta-analysis tmp_meta1.txt tmp_meta2.txt tmp_meta3.txt + weighted-z study --out tmp_meta_o > /dev/null
+plink --meta-analysis tmp_meta1_dup.txt tmp_meta2.txt tmp_meta3_dup.txt + weighted-z study --out tmp_meta_n > /dev/null
+st=1
+for mem in 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24; do
+    if plink_mem $mem --meta-analysis tmp_meta1_dup.txt tmp_meta2.txt tmp_meta3_dup.txt + weighted-z study --out tmp_meta_l > /dev/null 2>&1; then
+        cmp -s tmp_meta_o.meta tmp_meta_n.meta && cmp -s tmp_meta_n.meta tmp_meta_l.meta
+        st=$?
+        break
+    fi
+done
+check "windowed --meta-analysis with repeated IDs keeps each file's first usable row" $st
+
 # --- set-based tests ---
 
 # construct_ld_map() (--set-test's within-set LD) runs in several blocks.

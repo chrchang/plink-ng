@@ -68,6 +68,25 @@ plink --meta-analysis tmp_meta_dup.txt tmp_meta2.txt --out tmp_md_off > /dev/nul
 cmp -s tmp_md_on.prob <(printf 'tmp_meta_dup.txt\tv38\tDUPLICATE\ntmp_meta_dup.txt\tv39\tDUPLICATE\ntmp_meta_dup.txt\tv40\tDUPLICATE\n') && test ! -e tmp_md_off.prob
 check "--meta-analysis-report-dups lists repeated variants" $?
 
+# Only a usable row counts as a variant's first appearance in a file: an NA
+# copy ahead of the real row must not shadow it, and is reported as BAD_ES
+# rather than turning the real row into a DUPLICATE.  This is checked with
+# and without --extract and 'no-map', since 'no-map' with --extract tracks
+# duplicates in a bitfield instead of a hash table.
+awk 'NR == 1 { print; next } NR <= 4 { line = $0; $6 = "NA"; print; print line; next } { print }' tmp_meta1.txt > tmp_meta_nafirst.txt
+awk 'NR > 1 { print $2 }' tmp_meta1.txt > tmp_meta_all_ids.txt
+st=0
+for ext in "" "--extract tmp_meta_all_ids.txt"; do
+    for mods in "study" "study no-map"; do
+        rm -f tmp_mn_ref.* tmp_mn.*
+        plink --meta-analysis tmp_meta1.txt tmp_meta2.txt + $mods $ext --out tmp_mn_ref > /dev/null 2>&1
+        plink --meta-analysis tmp_meta_nafirst.txt tmp_meta2.txt + $mods --meta-analysis-report-dups $ext --out tmp_mn > /dev/null 2>&1
+        { test -s tmp_mn_ref.meta && cmp -s tmp_mn_ref.meta tmp_mn.meta && \
+            cmp -s tmp_mn.prob <(printf 'tmp_meta_nafirst.txt\tv1\tBAD_ES\ntmp_meta_nafirst.txt\tv2\tBAD_ES\ntmp_meta_nafirst.txt\tv3\tBAD_ES\n'); } || st=1
+    done
+done
+check "--meta-analysis uses a variant's first usable row in each file" $st
+
 # --gene-report-snp-field (only relevant with --extract): the report from a
 # copy with the SNP column renamed must match, apart from the header name.
 printf '1 2500 9500 GA\n1 15000 30000 GB\n' > tmp_genes.txt

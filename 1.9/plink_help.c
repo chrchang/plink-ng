@@ -1227,9 +1227,15 @@ int32_t disp_help(uint32_t param_ct, char** argv) {
 "      betas.\n"
 "    * 'CHR', 'BP', and 'A1' fields are also normally required.  'no-map' causes\n"
 "      them to all be ignored, while 'no-allele' causes just 'A1' to be ignored.\n"
-"    * If 'A2' fields are present, and neither 'no-map' nor 'no-allele' was\n"
-"      specified, A1/A2 allele flips are handled properly.  Otherwise, A1\n"
-"      mismatches are thrown out.\n"
+"    * Variants are matched by chromosome, position, and ID (just ID with\n"
+"      'no-map').\n"
+"    * Unless 'no-map' or 'no-allele' was specified, each row's alleles are\n"
+"      compared with those of the variant's first row.  When both reports have\n"
+"      'A2' fields, both alleles must match, possibly with A1/A2 flipped (which\n"
+"      is handled properly); when neither does, A1 must match; a report with an\n"
+"      'A2' field never matches one without.  Mismatches are thrown out.\n"
+"    * If a variant appears more than once in the same file, only its first\n"
+"      usable row with matching alleles is used.\n"
 "    * 'study' causes study-specific effect estimates to be collated in the\n"
 "      meta-analysis report.\n"
 "    * 'report-all' causes variants present in only a single input file to be\n"
@@ -2128,7 +2134,8 @@ int32_t disp_help(uint32_t param_ct, char** argv) {
 	       );
     help_print("meta-analysis-report-dups\tmeta-analysis", &help_ctrl, 0,
 "  --meta-analysis-report-dups      : When a variant appears multiple times in\n"
-"                                     in the same file, report that.\n"
+"                                     the same file, list the ignored copies in\n"
+"                                     the .prob file.\n"
 	       );
     help_print("gene-list-border\tgene-report\tgene-subset\tgene-list\tgene-report-snp-field", &help_ctrl, 0,
 "  --gene-list-border <kbs>   : Extend --gene-report regions by given # of kbs.\n"
