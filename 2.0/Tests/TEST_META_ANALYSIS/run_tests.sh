@@ -134,9 +134,26 @@ $BUILD/plink2 $EXTRA1 $EXTRA2 --meta-analysis tmp_al1.txt tmp_al2.txt + qt repor
 compare plink19_al.meta plink2_al.meta
 awk '!/^#/ {n[$3] = $6} END {exit !(n["rs_same"] == 2 && n["rs_swap"] == 2 && n["rs_a2mm"] == 1 && n["rs_a1mm"] == 1)}' plink2_al.meta
 grep -q "^Warning: 2 rows discarded due to an unresolvable allele mismatch" plink2_al.log
-# Without an A2 column in one report, only A1 can be compared, in either file
-# order.
-printf 'CHR BP SNP A1 BETA SE\n1 300 rs_a2mm A 0.2 0.1\n' > tmp_al3.txt
-$BUILD/plink2 $EXTRA1 $EXTRA2 --meta-analysis tmp_al1.txt tmp_al3.txt + qt --out plink2_al13
-$BUILD/plink2 $EXTRA1 $EXTRA2 --meta-analysis tmp_al3.txt tmp_al1.txt + qt --out plink2_al31
-awk '!/^#/ && $3 == "rs_a2mm" {print $6}' plink2_al13.meta plink2_al31.meta | tr '\n' ' ' | grep -qx "2 2 "
+# As in PLINK 1.07, a report with an A2 column never matches one without, in
+# either file order; two reports without A2 are matched on A1.
+printf 'CHR BP SNP A1 BETA SE\n1 100 rs_same A 0.2 0.1\n1 300 rs_a2mm A 0.2 0.1\n' > tmp_al3.txt
+printf 'CHR BP SNP A1 BETA SE\n1 100 rs_same A 0.3 0.1\n1 300 rs_a2mm C 0.3 0.1\n' > tmp_al4.txt
+$BUILD/plink2 $EXTRA1 $EXTRA2 --meta-analysis tmp_al1.txt tmp_al3.txt + qt report-all --out plink2_al13
+$BUILD/plink2 $EXTRA1 $EXTRA2 --meta-analysis tmp_al3.txt tmp_al1.txt + qt report-all --out plink2_al31
+$BUILD/plink2 $EXTRA1 $EXTRA2 --meta-analysis tmp_al3.txt tmp_al4.txt + qt report-all --out plink2_al34
+awk '!/^#/ && $3 == "rs_same" {print $6}' plink2_al13.meta plink2_al31.meta plink2_al34.meta | tr '\n' ' ' | grep -qx "1 1 2 "
+awk '!/^#/ && $3 == "rs_a2mm" {print $6}' plink2_al34.meta | grep -qx "1"
+
+# 10. As in PLINK 1.07, a variant is identified by chromosome, position and ID
+#     (just ID with 'no-map'); chromosome names are normalized ("chr1" is "1",
+#     "23" is "X").  Within a file, a row with mismatched alleles does not count
+#     as the variant's first appearance.
+printf 'CHR BP SNP A1 A2 BETA SE\n1 100 rs_pos A G 0.4 0.1\nchrX 200 rs_x A G 0.4 0.1\n1 300 rs_mm A G 0.34 0.1\n' > tmp_key1.txt
+printf 'CHR BP SNP A1 A2 BETA SE\n1 500 rs_pos A G 0.4 0.1\n23 200 rs_x A G 0.4 0.1\n1 300 rs_mm A C 0.9 0.1\n1 300 rs_mm A G 0.34 0.1\n' > tmp_key2.txt
+$BUILD/plink2 $EXTRA1 $EXTRA2 --meta-analysis tmp_key1.txt tmp_key2.txt + qt report-all --out plink2_key
+awk '!/^#/ {print $1, $2, $3, $6}' plink2_key.meta | tr '\n' ',' | grep -qx "1 100 rs_pos 1,1 300 rs_mm 2,1 500 rs_pos 1,chrX 200 rs_x 2,"
+grep -q "^Warning: 1 row discarded due to an unresolvable allele mismatch" plink2_key.log
+# 'no-map' implies 'no-allele', so there the A/C row is rs_mm's first
+# appearance in tmp_key2.txt (BETA (0.34 + 0.9) / 2).
+$BUILD/plink2 $EXTRA1 $EXTRA2 --meta-analysis tmp_key1.txt tmp_key2.txt + qt report-all no-map --out plink2_key_nomap
+awk '!/^#/ {print $1, $2, $5}' plink2_key_nomap.meta | tr '\n' ',' | grep -qx "rs_mm 2 0.62,rs_pos 2 0.4,rs_x 2 0.4,"
