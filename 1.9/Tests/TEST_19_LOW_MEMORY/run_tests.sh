@@ -82,8 +82,13 @@ cp tmp_big.fam tmp_shuf.fam
 # 1500 samples x 4000 variants: 1.5 MB of genotypes, so a 1 MB workspace
 # needs at least two passes.  Variants of it with multi-character alleles
 # (ped_to_bed_multichar_allele()) and with an unsorted .map.
+# The multi-character allele copy edits whole lines instead of assigning
+# fields: mawk rebuilds the 8006-field record on every field assignment, which
+# took tens of minutes.  Two passes are needed because each match consumes the
+# space after the allele, so the next allele of a consecutive pair is missed.
+# (None of the first six fields is "A".)
 plink --dummy 1500 4000 0.05 acgt --seed 3 --recode --out tmp_ped > /dev/null
-awk '{ for (i = 7; i <= NF; i++) if ($i == "A") $i = "AT"; print }' tmp_ped.ped > tmp_pedmc.ped
+awk '{ s = $0 " "; gsub(/ A /, " AT ", s); gsub(/ A /, " AT ", s); print substr(s, 1, length(s) - 1) }' tmp_ped.ped > tmp_pedmc.ped
 cp tmp_ped.map tmp_pedmc.map
 awk 'BEGIN { s = 7 }
      { s = (s * 69069 + 1) % 4294967296; $4 = 1 + int(s / 430); print }' OFS='\t' tmp_ped.map > tmp_pedus.map
