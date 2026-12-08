@@ -5294,7 +5294,64 @@ uint32_t meta_analysis_allelic_match(const char* existing_a1ptr, char** token_pt
   if (memcmp(existing_a1ptr, cur_a1ptr, a1lenp1)) {
     return ((token_ct & 1) && (!memcmp(existing_a1ptr, token_ptrs[8], a2lenp1) && (!memcmp(&(existing_a1ptr[a2lenp1]), cur_a1ptr, a1lenp1)))) * 2;
   }
-  return ((!(token_ct & 1)) || (!memcmp(&(existing_a1ptr[a1lenp1]), token_ptrs[8], a2lenp1)));
+  // As in PLINK 1.07, a report without an A2 field has an empty A2, so the
+  // two reports must agree on whether A2 is known.
+  if (!(token_ct & 1)) {
+    return !existing_a1ptr[a1lenp1];
+  }
+  return !memcmp(&(existing_a1ptr[a1lenp1]), token_ptrs[8], a2lenp1);
+}
+
+// Per-file duplicate tracking for --meta-analysis.  As in PLINK 1.07, a
+// variant is identified by its ID plus, unless 'no-map' was specified, its
+// chromosome code and position, so an entry is the null-terminated ID
+// followed by the chromosome byte and the 4-byte position.
+// Returns the address of the matching entry's pointer, or of the chain's
+// terminating null pointer when there is no match.
+static Ll_str** meta_dup_find(Ll_str** dup_htable, const char* id, uint32_t id_slen, uint32_t use_map, uint32_t chrom, uint32_t bp) {
+  Ll_str** ll_pptr = &(dup_htable[hashval2(id, id_slen)]);
+  while (1) {
+    Ll_str* ll_ptr = *ll_pptr;
+    if (!ll_ptr) {
+      return ll_pptr;
+    }
+    if (!strcmp(id, ll_ptr->ss)) {
+      if (!use_map) {
+        return ll_pptr;
+      }
+      const unsigned char* pos_ptr = (const unsigned char*)(&(ll_ptr->ss[id_slen + 1]));
+      if ((pos_ptr[0] == (unsigned char)chrom) && (!memcmp(&(pos_ptr[1]), &bp, 4))) {
+        return ll_pptr;
+      }
+    }
+    ll_pptr = &(ll_ptr->next);
+  }
+}
+
+static inline uintptr_t meta_dup_entry_size(uint32_t id_slen, uint32_t use_map) {
+  return sizeof(intptr_t) + round_up_pow2(id_slen + 1 + 5 * use_map, BYTECT);
+}
+
+static void meta_dup_entry_fill(const char* id, uint32_t id_slen, uint32_t use_map, uint32_t chrom, uint32_t bp, Ll_str** ll_pptr, Ll_str* entry) {
+  *ll_pptr = entry;
+  entry->next = nullptr;
+  char* wptr = memcpyax(entry->ss, id, id_slen, '\0');
+  if (use_map) {
+    *wptr++ = (unsigned char)chrom;
+    memcpy(wptr, &bp, 4);
+  }
+}
+
+// First load pass: entries are allocated downward from *write_ptr, and must
+// stay above floor.  Returns 1 on out-of-memory.
+static uint32_t meta_dup_add_down(const char* id, uint32_t id_slen, uint32_t use_map, uint32_t chrom, uint32_t bp, Ll_str** ll_pptr, uintptr_t floor, Ll_str** write_ptr) {
+  const uintptr_t entry_size = meta_dup_entry_size(id_slen, use_map);
+  if (floor + entry_size > ((uintptr_t)(*write_ptr))) {
+    return 1;
+  }
+  *write_ptr = (Ll_str*)(((uintptr_t)(*write_ptr)) - entry_size);
+  meta_dup_entry_fill(id, id_slen, use_map, chrom, bp, ll_pptr, *write_ptr);
+  return 0;
 }
 
 static inline char* uint32_encode_5_hi_uchar(uint32_t uii, char* start) {
@@ -5339,6 +5396,11 @@ int32_t meta_analysis(char* input_fnames, char* chrfield_search_order, char* snp
   char* sorted_extract_ids = nullptr;
   uintptr_t* duplicate_id_bitfield = nullptr;
   Ll_str** duplicate_id_htable = nullptr;
+  Ll_str** dup_ll_pptr = nullptr;
+  uint32_t dup_extract_idx = 0;
+  // With 'no-map', variant IDs are the whole key, so --extract's ID index can
+  // track duplicates in a bitfield.
+  uint32_t dup_bitfield_mode = 0;
   uintptr_t header_dict_ct = 1; // BETA/OR
   uintptr_t max_header_len = 3;
   uintptr_t extract_ct = 0;
@@ -5695,6 +5757,9 @@ int32_t meta_analysis(char* input_fnames, char* chrfield_search_order, char* snp
 	bigstack_shrink_top(sorted_extract_ids, extract_ct * max_extract_id_len);
       }
       extract_ctl = BITCT_TO_WORDCT(extract_ct);
+      dup_bitfield_mode = 1 - use_map;
+    }
+    if (dup_bitfield_mode) {
       if (bigstack_alloc_ul(extract_ctl, &duplicate_id_bitfield)) {
 	goto meta_analysis_ret_NOMEM;
       }
@@ -5743,7 +5808,7 @@ int32_t meta_analysis(char* input_fnames, char* chrfield_search_order, char* snp
     htable_write = (Ll_str*)g_bigstack_base;
     bigstack_end_mark[-1] = ' ';
     for (file_idx = 0; file_idx < file_ct; file_idx++) {
-      if (sorted_extract_ids) {
+      if (dup_bitfield_mode) {
 	fill_ulong_zero(extract_ctl, duplicate_id_bitfield);
       } else {
 	for (uii = 0; uii < HASHSIZE; uii++) {
@@ -5822,34 +5887,7 @@ int32_t meta_analysis(char* input_fnames, char* chrfield_search_order, char* snp
 	  if (ii == -1) {
 	    continue;
 	  }
-	  if (is_set(duplicate_id_bitfield, ii)) {
-	    problem_mask = 0x200;
-	    goto meta_analysis_report_error;
-	  }
-	  set_bit(ii, duplicate_id_bitfield);
-	} else {
-	  ll_pptr = &(duplicate_id_htable[uii]);
-	  while (1) {
-	    ll_ptr = *ll_pptr;
-	    if ((!ll_ptr) || (!strcmp(bufptr, ll_ptr->ss))) {
-	      break;
-	    }
-	    ll_pptr = &(ll_ptr->next);
-	  }
-	  if (ll_ptr) {
-	    problem_mask = 0x200;
-	    goto meta_analysis_report_error;
-	  }
-	  // word-align for now
-	  // note that it is NOT safe to use uii here.
-	  ulii = sizeof(intptr_t) + round_up_pow2(var_id_len, BYTECT);
-	  if (((uintptr_t)htable_write) + ulii > ((uintptr_t)duplicate_id_htable_write)) {
-	    goto meta_analysis_ret_NOMEM;
-	  }
-	  duplicate_id_htable_write = (Ll_str*)(((uintptr_t)duplicate_id_htable_write) - ulii);
-	  *ll_pptr = duplicate_id_htable_write;
-	  duplicate_id_htable_write->next = nullptr;
-	  memcpy(duplicate_id_htable_write->ss, bufptr, var_id_len);
+	  dup_extract_idx = ii;
 	}
 	ll_pptr = &(htable[uii]);
 
@@ -5912,11 +5950,15 @@ int32_t meta_analysis(char* input_fnames, char* chrfield_search_order, char* snp
 	    problem_mask |= 0x100;
 	  }
 	}
-	// check main hash table
+	// check main hash table.  As in PLINK 1.07, a variant is identified by
+	// chromosome, position and ID (just ID with 'no-map').
 	bufptr = token_ptrs[0];
 	while (1) {
 	  ll_ptr = *ll_pptr;
-	  if ((!ll_ptr) || (!strcmp(bufptr, &(ll_ptr->ss[slen_base])))) {
+	  if (!ll_ptr) {
+	    break;
+	  }
+	  if ((!strcmp(bufptr, &(ll_ptr->ss[slen_base]))) && ((!use_map) || ((((unsigned char)ll_ptr->ss[file_ct_byte_width]) == ((unsigned char)cur_chrom)) && (!memcmp(&(ll_ptr->ss[file_ct_byte_width + 1]), &cur_bp, 4))))) {
 	    break;
 	  }
 	  ll_pptr = &(ll_ptr->next);
@@ -5959,10 +6001,41 @@ int32_t meta_analysis(char* input_fnames, char* chrfield_search_order, char* snp
 	  if ((((uintptr_t)htable_write) > ((uintptr_t)duplicate_id_htable_write)) || (((uintptr_t)htable_write) > htable_write_limit)) {
 	    goto meta_analysis_ret_NOMEM;
 	  }
+	  // A new variant can't be a duplicate, but later rows for it in this
+	  // file are.
+	  if (dup_bitfield_mode) {
+	    set_bit(dup_extract_idx, duplicate_id_bitfield);
+	  } else {
+	    dup_ll_pptr = meta_dup_find(duplicate_id_htable, token_ptrs[0], var_id_len - 1, use_map, cur_chrom, cur_bp);
+	    if (meta_dup_add_down(token_ptrs[0], var_id_len - 1, use_map, cur_chrom, cur_bp, dup_ll_pptr, (uintptr_t)htable_write, &duplicate_id_htable_write)) {
+	      goto meta_analysis_ret_NOMEM;
+	    }
+	  }
 	} else {
 	  if ((token_ct - 2 * weighted_z < 6) || meta_analysis_allelic_match(&(ll_ptr->ss[slen_base + var_id_len]), token_ptrs, token_ct, a1lenp1, a2lenp1)) {
 	    if (problem_mask) {
 	      goto meta_analysis_report_error;
+	    }
+	    // As in PLINK 1.07, only a file's first usable row with compatible
+	    // alleles counts; this is checked after the allele comparison, so a
+	    // mismatched row doesn't shadow a later compatible one.  The second
+	    // load pass must make the same choices, since this pass's per-variant
+	    // file counts size its buffers.
+	    if (dup_bitfield_mode) {
+	      if (is_set(duplicate_id_bitfield, dup_extract_idx)) {
+		problem_mask = 0x200;
+		goto meta_analysis_report_error;
+	      }
+	      set_bit(dup_extract_idx, duplicate_id_bitfield);
+	    } else {
+	      dup_ll_pptr = meta_dup_find(duplicate_id_htable, token_ptrs[0], var_id_len - 1, use_map, cur_chrom, cur_bp);
+	      if (*dup_ll_pptr) {
+		problem_mask = 0x200;
+		goto meta_analysis_report_error;
+	      }
+	      if (meta_dup_add_down(token_ptrs[0], var_id_len - 1, use_map, cur_chrom, cur_bp, dup_ll_pptr, (uintptr_t)htable_write, &duplicate_id_htable_write)) {
+		goto meta_analysis_ret_NOMEM;
+	      }
 	    }
 	    // increment file count.  Assume little-endian machine
 	    uiptr = (uint32_t*)ll_ptr->ss;
@@ -6002,7 +6075,7 @@ int32_t meta_analysis(char* input_fnames, char* chrfield_search_order, char* snp
 	goto meta_analysis_ret_READ_FAIL;
       }
       gz_infile = nullptr;
-      if (!sorted_extract_ids) {
+      if (!dup_bitfield_mode) {
 	ulii = ((uintptr_t)loadbuf) - ((uintptr_t)duplicate_id_htable_write);
 	if (ulii > duplicate_id_htable_max_alloc) {
 	  duplicate_id_htable_max_alloc = ulii;
@@ -6084,7 +6157,7 @@ int32_t meta_analysis(char* input_fnames, char* chrfield_search_order, char* snp
     qsort(master_var_list, final_variant_ct, master_var_entry_len, strcmp_natural);
     // don't need htable anymore
     bigstack_reset(bigstack_mark2);
-    if (!sorted_extract_ids) {
+    if (!dup_bitfield_mode) {
       bigstack_alloc(duplicate_id_htable_max_alloc);
     }
     total_data_slots = bigstack_left() / sizeof(uintptr_t);
@@ -6122,10 +6195,10 @@ int32_t meta_analysis(char* input_fnames, char* chrfield_search_order, char* snp
 
     cur_data_index = (uintptr_t*)g_bigstack_base;
     if (use_map) {
-      // chr/bp values can be discordant; when they are, we can't directly
-      // search master_var_list for variant IDs.  Instead, we populate
-      // cur_window_marker_ids with an ASCII-sorted list (marker ID,
-      // cur_var_idx) tuples.
+      // master_var_list is in natural genomic order, so it can't be searched
+      // directly by variant ID.  Instead, we populate cur_window_marker_ids
+      // with an ASCII-sorted list of (marker ID, cur_var_idx) tuples; entries
+      // sharing an ID are then told apart by chromosome and position.
       window_entry_base_cost += (max_var_id_len_p1 + sizeof(int32_t) + sizeof(intptr_t) - 1) / sizeof(intptr_t);
     }
     max_var_id_len_p5 = max_var_id_len_p1 + 4;
@@ -6218,7 +6291,7 @@ int32_t meta_analysis(char* input_fnames, char* chrfield_search_order, char* snp
       }
       fname_ptr = input_fnames;
       for (file_idx = 0; file_idx < file_ct; file_idx++) {
-	if (sorted_extract_ids) {
+	if (dup_bitfield_mode) {
 	  fill_ulong_zero(extract_ctl, duplicate_id_bitfield);
 	} else {
 	  for (uii = 0; uii < HASHSIZE; uii++) {
@@ -6264,28 +6337,7 @@ int32_t meta_analysis(char* input_fnames, char* chrfield_search_order, char* snp
 	    if (ii == -1) {
 	      continue;
 	    }
-	    if (is_set(duplicate_id_bitfield, ii)) {
-	      continue;
-	    }
-	    set_bit(ii, duplicate_id_bitfield);
-	  } else {
-	    uii = hashval2(bufptr, var_id_len);
-	    ll_pptr = &(duplicate_id_htable[uii]);
-	    while (1) {
-	      ll_ptr = *ll_pptr;
-	      if ((!ll_ptr) || (!strcmp(bufptr, ll_ptr->ss))) {
-		break;
-	      }
-	      ll_pptr = &(ll_ptr->next);
-	    }
-	    if (ll_ptr) {
-	      continue;
-	    }
-	    *ll_pptr = duplicate_id_htable_write;
-	    duplicate_id_htable_write->next = nullptr;
-	    memcpy(duplicate_id_htable_write->ss, bufptr, var_id_len + 1);
-	    ulii = sizeof(intptr_t) + ((var_id_len + BYTECT) & (~(BYTECT - 1)));
-	    duplicate_id_htable_write = (Ll_str*)(((uintptr_t)duplicate_id_htable_write) + ulii);
+	    dup_extract_idx = ii;
 	  }
 	  if (use_map) {
 	    ii = get_chrom_code_destructive(chrom_info_ptr, token_ptrs[5]);
@@ -6345,10 +6397,30 @@ int32_t meta_analysis(char* input_fnames, char* chrfield_search_order, char* snp
 	    if (ii == -1) {
 	      continue;
 	    }
+	    // Variants are identified by chromosome, position and ID, so several
+	    // window entries can share this ID; find the one at this row's
+	    // position.
+	    while (ii && (!strcmp(bufptr, &(cur_window_marker_ids[((uint32_t)(ii - 1)) * max_var_id_len_p5])))) {
+	      ii--;
+	    }
+	    while (1) {
 #ifdef __LP64__
-	    cur_var_idx = 0; // clear high 32 bits
+	      cur_var_idx = 0; // clear high 32 bits
 #endif
-	    memcpy(&cur_var_idx, &(cur_window_marker_ids[(((uint32_t)ii) * max_var_id_len_p5) + max_var_id_len_p1]), 4);
+	      memcpy(&cur_var_idx, &(cur_window_marker_ids[(((uint32_t)ii) * max_var_id_len_p5) + max_var_id_len_p1]), 4);
+	      bufptr2 = &(cur_entry_list_window[cur_var_idx * master_var_entry_len]);
+	      if ((((unsigned char)bufptr2[0]) == ((unsigned char)cur_chrom)) && (uint32_decode_5_hi_uchar(&(bufptr2[1])) == cur_bp)) {
+		break;
+	      }
+	      ii++;
+	      if ((((uint32_t)ii) == cur_variant_ct) || strcmp(bufptr, &(cur_window_marker_ids[((uint32_t)ii) * max_var_id_len_p5]))) {
+		ii = -1;
+		break;
+	      }
+	    }
+	    if (ii == -1) {
+	      continue;
+	    }
 	  } else {
 	    bufptr[var_id_len] = '\0';
 	    // cur_entry_list_window starts at the window's first variant, so
@@ -6385,6 +6457,21 @@ int32_t meta_analysis(char* input_fnames, char* chrfield_search_order, char* snp
 		cur_beta = -cur_beta;
 	      }
 	    }
+	  }
+	  // same first-appearance rule as the first load pass: only the file's
+	  // first usable row with compatible alleles counts
+	  if (dup_bitfield_mode) {
+	    if (is_set(duplicate_id_bitfield, dup_extract_idx)) {
+	      continue;
+	    }
+	    set_bit(dup_extract_idx, duplicate_id_bitfield);
+	  } else {
+	    dup_ll_pptr = meta_dup_find(duplicate_id_htable, token_ptrs[0], var_id_len, use_map, cur_chrom, cur_bp);
+	    if (*dup_ll_pptr) {
+	      continue;
+	    }
+	    meta_dup_entry_fill(token_ptrs[0], var_id_len, use_map, cur_chrom, cur_bp, dup_ll_pptr, duplicate_id_htable_write);
+	    duplicate_id_htable_write = (Ll_str*)(((uintptr_t)duplicate_id_htable_write) + meta_dup_entry_size(var_id_len, use_map));
 	  }
 	  if (report_study_specific) {
 	    set_bit(file_idx, (uintptr_t*)cur_data_ptr);
