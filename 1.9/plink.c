@@ -97,7 +97,7 @@
 
 static const char ver_str[] =
 #ifdef STABLE_BUILD
-  "PLINK v1.9.2-pre"
+  "PLINK v1.9.2"
 #else
   "PLINK v1.9.2-dev"
 #endif
