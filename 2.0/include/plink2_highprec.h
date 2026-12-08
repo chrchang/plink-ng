@@ -215,7 +215,6 @@ HEADER_INLINE dd_real ddr_sloppy_add(const dd_real a, const dd_real b) {
   return ddr_make(s, e);
 }
 
-/*
 HEADER_INLINE dd_real ddr_ieee_add(const dd_real a, const dd_real b) {
   double s2;
   double t2;
@@ -227,7 +226,6 @@ HEADER_INLINE dd_real ddr_ieee_add(const dd_real a, const dd_real b) {
   s1 = qd_quick_two_sum(s1, s2, &s2);
   return ddr_make(s1, s2);
 }
-*/
 
 HEADER_CINLINE dd_real ddr_negate(const dd_real a) {
   return ddr_make(-a.x[0], -a.x[1]);
