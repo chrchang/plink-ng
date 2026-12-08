@@ -141,8 +141,8 @@ int32_t cnv_intersect_load(uint32_t intersect_filter_type, char* intersect_filte
   uintptr_t reverse_warning_ct = 0;
   uintptr_t region_ct = 0;
   uintptr_t name_bytes = 0;
-  Cnv_region* regions;
-  char* name_buf;
+  Cnv_region* regions = nullptr;
+  char* name_buf = nullptr;
   int32_t retval = 0;
   {
     if (fopen_checked(intersect_filter_fname, "r", &intersect_file)) {
