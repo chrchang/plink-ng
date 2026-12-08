@@ -228,7 +228,9 @@ def main():
     # Raw summary statistics for --munge, with the problems it has to catch:
     # nonstandard column names, a low INFO score, a rare variant, a p-value
     # out of range, a missing p-value, a strand-ambiguous variant, a
-    # duplicated ID, and a low sample size.
+    # duplicated ID, and a low sample size.  Number parsing: a leading '+' is
+    # accepted, a p-value that underflows a double is zero (out of bounds,
+    # not missing), and a token with trailing junk is not a number.
     munge_rows = []
     for j in range(M):
         beta = rand.gauss(0.0, 0.05)
@@ -251,6 +253,9 @@ def main():
         f.write('rs_ambig\tA\tT\t0.01\t0.03\t0.5\t0.99\t0.3\t100000\n')
         f.write('rs_badp\tA\tG\t0.01\t0.03\t2.0\t0.99\t0.3\t100000\n')
         f.write('rs_nop\tA\tG\t0.01\t0.03\tNA\t0.99\t0.3\t100000\n')
+        f.write('rs_plus\tA\tG\t+0.01\t0.03\t+0.5\t0.99\t0.3\t100000\n')
+        f.write('rs_tinyp\tA\tG\t0.01\t0.03\t1e-400\t0.99\t0.3\t100000\n')
+        f.write('rs_junkp\tA\tG\t0.01\t0.03\t0.5abc\t0.99\t0.3\t100000\n')
 
     # Case/control counts that vary by variant, with an odds ratio as the
     # signed statistic.
