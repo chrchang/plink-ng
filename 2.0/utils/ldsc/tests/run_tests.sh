@@ -141,8 +141,11 @@ $L --munge raw.txt --out t_munge
 python3 munge_oracle.py --raw raw.txt --munged t_munge.sumstats
 grep -q "Removed 1 variants that were not SNPs or were strand-ambiguous" \
    t_munge.log
-grep -q "Removed 1 variants with out-of-bounds p-values" t_munge.log
-grep -q "Removed 1 variants with missing values" t_munge.log
+# rs_badp (p = 2) and rs_tinyp (p = 1e-400, zero as a double); rs_nop (NA)
+# and rs_junkp (0.5abc).  rs_plus (+0.5) survives.
+grep -q "Removed 2 variants with out-of-bounds p-values" t_munge.log
+grep -q "Removed 2 variants with missing values" t_munge.log
+grep -q "^rs_plus	" t_munge.sumstats
 grep -q "variants with duplicated IDs" t_munge.log
 grep -q "Median BETA was" t_munge.log
 
