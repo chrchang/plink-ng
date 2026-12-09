@@ -47,8 +47,7 @@ ZCSRC = zstd/lib/common/debug.c \
 
 ZSSRC = zstd/lib/decompress/huf_decompress_amd64.S
 
-RYU_CSRC = ryu/d2s.c \
-           ryu/d2fixed.c
+FPFMT_CSRC = fpfmt/fpfmt.c
 
 # pgenlib_read.cc and plink2_text.cc call OpenMaybeS3(), so anything built
 # from PGENLIB_CCSRC or TEXTLIB_CCSRC needs these too -- not just plink2.
@@ -139,20 +138,20 @@ OBJ_NO_ZSTD = $(CSRC:.c=.o) $(CCSRC:.cc=.o)
 OBJ = $(CSRC:.c=.o) $(ZCSRC:.c=.o) $(ZSSRC:.S=.o) $(CCSRC:.cc=.o)
 PGENLIB_OBJ = $(PGENLIB_CCSRC:.cc=.o)
 PLINK2LIB_OBJ = $(CSRC:.c=.o) $(ZCSRC:.c=.o) $(ZSSRC:.S=.o) $(PLINK2LIB_CCSRC:.cc=.o)
-RYU_OBJ = $(RYU_CSRC:.c=.o)
+FPFMT_OBJ = $(FPFMT_CSRC:.c=.o)
 TEXTLIB_OBJ = $(CSRC:.c=.o) $(ZCSRC:.c=.o) $(ZSSRC:.S=.o) $(TEXTLIB_CCSRC:.cc=.o)
 TSTATSLIB_OBJ = $(CSRC:.c=.o) $(ZCSRC:.c=.o) $(ZSSRC:.S=.o) $(TSTATSLIB_CCSRC:.cc=.o)
 OBJL = $(notdir $(OBJ))
 PGENLIB_OBJL = $(notdir $(PGENLIB_OBJ))
 PLINK2LIB_OBJL = $(notdir $(PLINK2LIB_OBJ))
-RYU_OBJL = $(notdir $(RYU_OBJ))
+FPFMT_OBJL = $(notdir $(FPFMT_OBJ))
 TEXTLIB_OBJL = $(notdir $(TEXTLIB_OBJ))
 TSTATSLIB_OBJL = $(notdir $(TSTATSLIB_OBJ))
 
 CSRC2 = $(foreach fname,$(CSRC),../$(fname))
 ZCSRC2 = $(foreach fname,$(ZCSRC),../$(fname))
 ZSSRC2 = $(foreach fname,$(ZSSRC),../$(fname))
-RYU_CSRC2 = $(foreach fname,$(RYU_CSRC),../$(fname))
+FPFMT_CSRC2 = $(foreach fname,$(FPFMT_CSRC),../$(fname))
 CCSRC2 = $(foreach fname,$(CCSRC),../$(fname))
 PGENLIB_CCSRC2 = $(foreach fname,$(PGENLIB_CCSRC),../$(fname))
 PLINK2LIB_CCSRC2 = $(foreach fname,$(PLINK2LIB_CCSRC),../$(fname))
@@ -163,7 +162,7 @@ OBJ2 = $(CSRC2:.c=.o) $(ZCSRC2:.c=.o) $(ZSSRC2:.S=.o) $(CCSRC2:.cc=.o)
 CSRC3 = $(foreach fname,$(CSRC),../../$(fname))
 ZCSRC3 = $(foreach fname,$(ZCSRC),../../$(fname))
 ZSSRC3 = $(foreach fname,$(ZSSRC),../../$(fname))
-RYU_CCSRC3 = $(foreach fname,$(RYU_CSRC),../../$(fname))
+FPFMT_CCSRC3 = $(foreach fname,$(FPFMT_CSRC),../../$(fname))
 CCSRC3 = $(foreach fname,$(CCSRC),../../$(fname))
 PLINK2LIB_CCSRC3 = $(foreach fname,$(PLINK2LIB_CCSRC),../../$(fname))
 TEXTLIB_CCSRC3 = $(foreach fname,$(TEXTLIB_CCSRC),../../$(fname))
@@ -196,7 +195,7 @@ CLEAN = *.o \
         zstd/lib/common/*.o \
         zstd/lib/compress/*.o \
         zstd/lib/decompress/*.o \
-        ryu/*.o \
+        fpfmt/*.o \
         pgenlibr/src/*.a \
         pgenlibr/src/*.o \
         pgenlibr/src/Makevars \
