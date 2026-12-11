@@ -203,6 +203,11 @@ cd TEST_INFO_TO_COLS
 cd ..
 echo "TEST_INFO_TO_COLS passed."
 
+cd TEST_INFO_FROM_COLS
+./run_tests.sh $d $2 $3 > TEST_INFO_FROM_COLS.log
+cd ..
+echo "TEST_INFO_FROM_COLS passed."
+
 cd TEST_ATTRIB
 ./run_tests.sh $d $2 $3 > TEST_ATTRIB.log
 cd ..

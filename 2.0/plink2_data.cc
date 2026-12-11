@@ -391,6 +391,804 @@ PglErr PvarInfoPermuteReloadAndWrite(const AlleleCode* cur_allele_permute, const
   return PvarInfoPermuteWrite(cur_allele_permute, info_keys, info_keys_htable, variant_id, *line_iterp, info_keys_htable_size, allele_ct, is_pr, write_iter_ptr, info_allele_val_starts, info_allele_val_slens);
 }
 
+void InitInfoFromCols(InfoFromColsParams* ifc_params_ptr) {
+  ifc_params_ptr->fname = nullptr;
+  ifc_params_ptr->colkeys_flattened = nullptr;
+}
+
+void CleanupInfoFromCols(InfoFromColsParams* ifc_params_ptr) {
+  free_cond(ifc_params_ptr->fname);
+  free_cond(ifc_params_ptr->colkeys_flattened);
+}
+
+// VCF 4.3+: ^([A-Za-z_][0-9A-Za-z_.]*|1000G)$
+static uint32_t IsValidInfoKey(const char* key, uint32_t slen) {
+  if ((!slen) || (slen > kMaxInfoKeySlen)) {
+    return 0;
+  }
+  if (strequal_k(key, "1000G", slen)) {
+    return 1;
+  }
+  for (uint32_t pos = 0; pos != slen; ++pos) {
+    const unsigned char ucc = key[pos];
+    if ((ucc == '_') || (S_CAST(unsigned char, (ucc | 0x20) - 'a') < 26)) {
+      continue;
+    }
+    if (pos && (IsDigit(ucc) || (ucc == '.'))) {
+      continue;
+    }
+    return 0;
+  }
+  return 1;
+}
+
+static uint32_t InfoFromColsKeyIdx(const InfoFromCols* ifcp, const char* key, uint32_t key_slen) {
+  const char* const* keys = ifcp->keys;
+  const uint32_t* key_slens = ifcp->key_slens;
+  const uint32_t key_ct = ifcp->key_ct;
+  for (uint32_t key_idx = 0; key_idx != key_ct; ++key_idx) {
+    if ((key_slens[key_idx] == key_slen) && memequal(keys[key_idx], key, key_slen)) {
+      return key_idx;
+    }
+  }
+  return UINT32_MAX;
+}
+
+// info_start points to the INFO field just written for variant_uidx, and
+// *write_iter_ptr to its end.  This removes the variant's entries for any
+// key being replaced, and appends the imported entries.
+void InfoFromColsApply(const InfoFromCols* ifcp, const AlleleCode* cur_allele_permute, uint32_t variant_uidx, uint32_t allele_ct, char* info_start, char** write_iter_ptr, const char** info_allele_val_starts, uint32_t* info_allele_val_slens) {
+  const char* new_str = ifcp->variant_strs[variant_uidx];
+  if (!new_str) {
+    return;
+  }
+  char* write_iter = *write_iter_ptr;
+  if ((write_iter == &(info_start[1])) && (info_start[0] == '.')) {
+    write_iter = info_start;
+  } else if (ifcp->replaced_key_ct) {
+    char* info_end = write_iter;
+    char* read_iter = info_start;
+    write_iter = info_start;
+    while (1) {
+      char* entry_end = AdvToDelimOrEnd(read_iter, info_end, ';');
+      char* key_end = AdvToDelimOrEnd(read_iter, entry_end, '=');
+      const uint32_t key_idx = InfoFromColsKeyIdx(ifcp, read_iter, key_end - read_iter);
+      if ((key_idx == UINT32_MAX) || (!IsSet(ifcp->replaced_keys, key_idx))) {
+        const uint32_t entry_slen = entry_end - read_iter;
+        if (write_iter != read_iter) {
+          memmove(write_iter, read_iter, entry_slen);
+        }
+        write_iter = &(write_iter[entry_slen]);
+        *write_iter++ = ';';
+      }
+      if (entry_end == info_end) {
+        break;
+      }
+      read_iter = &(entry_end[1]);
+    }
+    if (write_iter != info_start) {
+      --write_iter;
+    }
+  }
+  if (!new_str[0]) {
+    if (write_iter == info_start) {
+      *write_iter++ = '.';
+    }
+    *write_iter_ptr = write_iter;
+    return;
+  }
+  if (write_iter != info_start) {
+    *write_iter++ = ';';
+  }
+  uint32_t alleles_permuted = 0;
+  if (ifcp->ar_key_ct && cur_allele_permute) {
+    for (uint32_t aidx = 0; aidx != allele_ct; ++aidx) {
+      if (cur_allele_permute[aidx] != aidx) {
+        alleles_permuted = 1;
+        break;
+      }
+    }
+  }
+  if (!alleles_permuted) {
+    *write_iter_ptr = strcpya(write_iter, new_str);
+    return;
+  }
+  // Same Number=A/R remapping as PvarInfoPermuteWrite(); value counts were
+  // validated at load time.
+  const char* new_str_end = &(new_str[strlen(new_str)]);
+  const char* entry_iter = new_str;
+  while (1) {
+    const char* entry_end = AdvToDelimOrEnd(entry_iter, new_str_end, ';');
+    const char* key_end = AdvToDelimOrEnd(entry_iter, entry_end, '=');
+    const uint32_t key_slen = key_end - entry_iter;
+    const int32_t knum = ifcp->key_nums[InfoFromColsKeyIdx(ifcp, entry_iter, key_slen)];
+    if ((!IsInfoVtypeARSkip(knum)) || (key_end == entry_end) || strequal_k(key_end, "=.", entry_end - key_end)) {
+      write_iter = memcpyax(write_iter, entry_iter, entry_end - entry_iter, ';');
+    } else {
+      write_iter = memcpyax(write_iter, entry_iter, key_slen, '=');
+      const uint32_t aidx_start = knum - kInfoVtypeR;
+      if (knum == kInfoVtypeA) {
+        info_allele_val_starts[0] = &(g_one_char_strs[92]);  // '.'
+        info_allele_val_slens[0] = 1;
+      }
+      const char* val_iter = &(key_end[1]);
+      for (uint32_t read_aidx = aidx_start; read_aidx != allele_ct; ++read_aidx) {
+        const char* val_end = AdvToDelimOrEnd(val_iter, entry_end, ',');
+        info_allele_val_starts[read_aidx] = val_iter;
+        info_allele_val_slens[read_aidx] = val_end - val_iter;
+        val_iter = &(val_end[1]);
+      }
+      for (uint32_t write_aidx = aidx_start; write_aidx != allele_ct; ++write_aidx) {
+        const uint32_t read_aidx = cur_allele_permute[write_aidx];
+        if (read_aidx == kMissingAlleleCode) {
+          break;
+        }
+        write_iter = memcpyax(write_iter, info_allele_val_starts[read_aidx], info_allele_val_slens[read_aidx], ',');
+      }
+      write_iter[-1] = ';';
+    }
+    if (entry_end == new_str_end) {
+      break;
+    }
+    entry_iter = &(entry_end[1]);
+  }
+  *write_iter_ptr = &(write_iter[-1]);
+}
+
+// Sets *num_ptr to the header-declared Number of key, or kInfoVtypeSkip when
+// the header does not declare it.
+static BoolErr InfoHeaderKeyNum(const char* xheader, uintptr_t xheader_blen, const char* key, uint32_t key_slen, int32_t* num_ptr) {
+  *num_ptr = kInfoVtypeSkip;
+  const char* xheader_end = &(xheader[xheader_blen]);
+  for (const char* line_end = xheader; line_end != xheader_end; ) {
+    const char* xheader_iter = line_end;
+    line_end = AdvPastDelim(xheader_iter, '\n');
+    if (!StrStartsWithUnsafe(xheader_iter, "##INFO=<")) {
+      continue;
+    }
+    xheader_iter = &(xheader_iter[strlen("##INFO=<")]);
+    const char* idval;
+    uint32_t id_slen;
+    if (unlikely(HkvlineIdK(&xheader_iter, &idval, &id_slen))) {
+      return 1;
+    }
+    if ((id_slen != key_slen) || (!memequal(idval, key, key_slen))) {
+      continue;
+    }
+    const char* numstr;
+    uint32_t num_slen;
+    uint32_t dummy;
+    return HkvlineFindK(xheader_iter, "Number", &numstr, &num_slen) || FillInfoVtypeNum(numstr, num_slen, &dummy, num_ptr);
+  }
+  return 0;
+}
+
+// Per-key value-shape tracking, for keys the header doesn't declare.
+CONSTI32(kfIfcSeenValue, 1);
+CONSTI32(kfIfcNotInt, 2);
+CONSTI32(kfIfcNotFloat, 4);
+CONSTI32(kfIfcNotSingle, 8);
+CONSTI32(kfIfcNotA, 16);
+CONSTI32(kfIfcNotR, 32);
+
+// Token types when lexing an --info-from-cols line; imported key k is
+// kIfcColFirstKey + k.
+CONSTI32(kIfcColId, 0);
+CONSTI32(kIfcColChrom, 1);
+CONSTI32(kIfcColPos, 2);
+CONSTI32(kIfcColRef, 3);
+CONSTI32(kIfcColAlt, 4);
+CONSTI32(kIfcColFirstKey, 5);
+
+static uint32_t StrequalCounted(const char* nts, const char* buf, uint32_t slen) {
+  return (strlen(nts) == slen) && memequal(nts, buf, slen);
+}
+
+PglErr LoadInfoFromCols(const InfoFromColsParams* ifc_params_ptr, const uintptr_t* variant_include, const ChrInfo* cip, const uint32_t* variant_bps, const char* const* variant_ids, const uintptr_t* allele_idx_offsets, const char* const* allele_storage, const char* xheader, uintptr_t xheader_blen, uint32_t raw_variant_ct, uint32_t variant_ct, uint32_t max_variant_id_slen, uint32_t max_thread_ct, InfoFromCols* ifcp, char** new_xheader_ptr, uintptr_t* new_xheader_blen_ptr) {
+  unsigned char* bigstack_mark = g_bigstack_base;
+  unsigned char* bigstack_end_mark = g_bigstack_end;
+  const char* fname = ifc_params_ptr->fname;
+  const char* mismatch_variant_id = nullptr;
+  uintptr_t line_idx = 0;
+  PglErr reterr = kPglRetSuccess;
+  TextStream txs;
+  PreinitTextStream(&txs);
+  {
+    uintptr_t* already_seen;
+    const char** variant_strs;
+    if (unlikely(bigstack_calloc_w(BitCtToWordCt(raw_variant_ct), &already_seen) ||
+                 bigstack_end_calloc_kcp(raw_variant_ct, &variant_strs))) {
+      goto LoadInfoFromCols_ret_NOMEM;
+    }
+    // Imported values are stored off the end of bigstack, so don't let the
+    // text stream take most of the workspace.
+    reterr = SizeAndInitTextStream(fname, bigstack_left() / 4, MAXV(max_thread_ct - 1, 1), &txs);
+    if (unlikely(reterr)) {
+      goto LoadInfoFromCols_ret_TSTREAM_FAIL;
+    }
+    char* line_start;
+    do {
+      ++line_idx;
+      line_start = TextGet(&txs);
+      if (unlikely(!line_start)) {
+        if (TextStreamErrcode2(&txs, &reterr)) {
+          goto LoadInfoFromCols_ret_TSTREAM_FAIL;
+        }
+        snprintf(g_logbuf, kLogbufSize, "Error: %s has no header line.\n", fname);
+        goto LoadInfoFromCols_ret_MALFORMED_INPUT_WW;
+      }
+    } while (StrStartsWithUnsafe(line_start, "##"));
+
+    // Header line.  A leading '#' belongs to the first column name.
+    char* header_iter = line_start;
+    if (*header_iter == '#') {
+      ++header_iter;
+    }
+    uint32_t col_ct = 0;
+    for (char* col_iter = header_iter; ; ) {
+      ++col_ct;
+      col_iter = FirstNonTspace(CurTokenEnd(col_iter));
+      if (IsEolnKns(*col_iter)) {
+        break;
+      }
+    }
+    const char** col_names;
+    uint32_t* col_slens;
+    uint32_t* col_to_type;
+    if (unlikely(bigstack_alloc_kcp(col_ct, &col_names) ||
+                 bigstack_alloc_u32(col_ct, &col_slens) ||
+                 bigstack_alloc_u32(col_ct, &col_to_type))) {
+      goto LoadInfoFromCols_ret_NOMEM;
+    }
+    SetAllU32Arr(col_ct, col_to_type);
+    {
+      char* col_iter = header_iter;
+      for (uint32_t col_idx = 0; col_idx != col_ct; ++col_idx) {
+        char* token_end = CurTokenEnd(col_iter);
+        col_names[col_idx] = col_iter;
+        col_slens[col_idx] = token_end - col_iter;
+        col_iter = FirstNonTspace(token_end);
+      }
+    }
+    uint32_t special_cols_present = 0;  // bit i set = column type i present
+    for (uint32_t col_idx = 0; col_idx != col_ct; ++col_idx) {
+      const char* col_name = col_names[col_idx];
+      const uint32_t col_slen = col_slens[col_idx];
+      uint32_t col_type = UINT32_MAX;
+      if (strequal_k(col_name, "ID", col_slen)) {
+        col_type = kIfcColId;
+      } else if (strequal_k(col_name, "CHROM", col_slen)) {
+        col_type = kIfcColChrom;
+      } else if (strequal_k(col_name, "POS", col_slen)) {
+        col_type = kIfcColPos;
+      } else if (strequal_k(col_name, "REF", col_slen)) {
+        col_type = kIfcColRef;
+      } else if (strequal_k(col_name, "ALT", col_slen)) {
+        col_type = kIfcColAlt;
+      } else if (strequal_k(col_name, "PROVISIONAL_REF?", col_slen)) {
+        col_type = kIfcColFirstKey;  // never imported by default
+      }
+      if (col_type < kIfcColFirstKey) {
+        if (unlikely(special_cols_present & (1 << col_type))) {
+          snprintf(g_logbuf, kLogbufSize, "Error: Duplicate %s column in %s.\n", col_name, fname);
+          goto LoadInfoFromCols_ret_MALFORMED_INPUT_WW;
+        }
+        special_cols_present |= 1 << col_type;
+        col_to_type[col_idx] = col_type;
+      } else if (col_type == kIfcColFirstKey) {
+        // mark as reserved without assigning a key
+        col_to_type[col_idx] = UINT32_MAXM1;
+      }
+    }
+    if (unlikely(!(special_cols_present & (1 << kIfcColId)))) {
+      snprintf(g_logbuf, kLogbufSize, "Error: No ID column in %s.\n", fname);
+      goto LoadInfoFromCols_ret_MALFORMED_INPUT_WW;
+    }
+
+    // Imported columns.  Key and column-name strings are copied to the end of
+    // bigstack, since the header line won't survive the next TextGet().
+    uint32_t key_ct = 0;
+    const char* colkeys_iter = ifc_params_ptr->colkeys_flattened;
+    if (colkeys_iter) {
+      for (const char* iter = colkeys_iter; *iter; iter = strnul(strnul(iter) + 1) + 1) {
+        ++key_ct;
+      }
+    } else {
+      for (uint32_t col_idx = 0; col_idx != col_ct; ++col_idx) {
+        key_ct += (col_to_type[col_idx] == UINT32_MAX);
+      }
+    }
+    if (unlikely(!key_ct)) {
+      snprintf(g_logbuf, kLogbufSize, "Error: No columns to import from %s.\n", fname);
+      goto LoadInfoFromCols_ret_INCONSISTENT_INPUT_WW;
+    }
+    const char** keys;
+    const char** key_col_names;
+    uint32_t* key_slens;
+    int32_t* key_nums;
+    uint32_t* key_seen_flags;
+    uintptr_t* replaced_keys;
+    if (unlikely(bigstack_end_alloc_kcp(key_ct, &keys) ||
+                 bigstack_end_alloc_kcp(key_ct, &key_col_names) ||
+                 bigstack_end_alloc_u32(key_ct, &key_slens) ||
+                 bigstack_end_alloc_i32(key_ct, &key_nums) ||
+                 bigstack_end_calloc_u32(key_ct, &key_seen_flags) ||
+                 bigstack_end_calloc_w(BitCtToWordCt(key_ct), &replaced_keys))) {
+      goto LoadInfoFromCols_ret_NOMEM;
+    }
+    {
+      uint32_t col_idx = 0;
+      for (uint32_t key_idx = 0; key_idx != key_ct; ++key_idx) {
+        const char* col_name;
+        uint32_t col_slen;
+        const char* key;
+        uint32_t key_slen;
+        if (colkeys_iter) {
+          col_name = colkeys_iter;
+          col_slen = strlen(col_name);
+          key = &(colkeys_iter[col_slen + 1]);
+          key_slen = strlen(key);
+          colkeys_iter = &(key[key_slen + 1]);
+          uint32_t found_col_idx = UINT32_MAX;
+          for (uint32_t cur_col_idx = 0; cur_col_idx != col_ct; ++cur_col_idx) {
+            if ((col_slens[cur_col_idx] == col_slen) && memequal(col_names[cur_col_idx], col_name, col_slen)) {
+              if (unlikely(found_col_idx != UINT32_MAX)) {
+                snprintf(g_logbuf, kLogbufSize, "Error: Column name '%s' appears multiple times in %s.\n", col_name, fname);
+                goto LoadInfoFromCols_ret_MALFORMED_INPUT_WW;
+              }
+              found_col_idx = cur_col_idx;
+            }
+          }
+          if (unlikely(found_col_idx == UINT32_MAX)) {
+            snprintf(g_logbuf, kLogbufSize, "Error: No column named '%s' in %s.\n", col_name, fname);
+            goto LoadInfoFromCols_ret_INCONSISTENT_INPUT_WW;
+          }
+          const uint32_t prev_col_type = col_to_type[found_col_idx];
+          if (unlikely(prev_col_type != UINT32_MAX)) {
+            if ((prev_col_type >= kIfcColFirstKey) && (prev_col_type != UINT32_MAXM1)) {
+              snprintf(g_logbuf, kLogbufSize, "Error: Column '%s' is named more than once in --info-from-cols.\n", col_name);
+            } else {
+              snprintf(g_logbuf, kLogbufSize, "Error: --info-from-cols cannot import the %s column.\n", col_name);
+            }
+            goto LoadInfoFromCols_ret_INCONSISTENT_INPUT_WW;
+          }
+          col_to_type[found_col_idx] = kIfcColFirstKey + key_idx;
+        } else {
+          while (col_to_type[col_idx] != UINT32_MAX) {
+            ++col_idx;
+          }
+          col_name = col_names[col_idx];
+          col_slen = col_slens[col_idx];
+          key = col_name;
+          key_slen = col_slen;
+          col_to_type[col_idx] = kIfcColFirstKey + key_idx;
+          ++col_idx;
+        }
+        if (unlikely(!IsValidInfoKey(key, key_slen))) {
+          char* write_iter = strcpya_k(g_logbuf, "Error: '");
+          write_iter = memcpya(write_iter, key, MINV(key_slen, 80));
+          strcpy_k(write_iter, "' is not a valid INFO key. (Use --info-from-cols's <column>=<key> syntax to import the column under a different name.)\n");
+          goto LoadInfoFromCols_ret_INCONSISTENT_INPUT_WW;
+        }
+        if (unlikely(strequal_k(key, "PR", key_slen))) {
+          logerrputs("Error: --info-from-cols cannot write INFO/PR, since " PROG_NAME_STR " reserves it for the\nprovisional-reference flag.\n");
+          goto LoadInfoFromCols_ret_INCONSISTENT_INPUT;
+        }
+        char* key_copy;
+        char* col_name_copy;
+        if (unlikely(bigstack_end_alloc_c(key_slen + 1, &key_copy) ||
+                     bigstack_end_alloc_c(col_slen + 1, &col_name_copy))) {
+          goto LoadInfoFromCols_ret_NOMEM;
+        }
+        memcpyx(key_copy, key, key_slen, '\0');
+        memcpyx(col_name_copy, col_name, col_slen, '\0');
+        for (uint32_t prev_key_idx = 0; prev_key_idx != key_idx; ++prev_key_idx) {
+          if (unlikely((key_slens[prev_key_idx] == key_slen) && memequal(keys[prev_key_idx], key_copy, key_slen))) {
+            snprintf(g_logbuf, kLogbufSize, "Error: INFO key '%s' would be imported more than once.\n", key_copy);
+            goto LoadInfoFromCols_ret_INCONSISTENT_INPUT_WW;
+          }
+        }
+        keys[key_idx] = key_copy;
+        key_col_names[key_idx] = col_name_copy;
+        key_slens[key_idx] = key_slen;
+        if (xheader) {
+          if (unlikely(InfoHeaderKeyNum(xheader, xheader_blen, key_copy, key_slen, &key_nums[key_idx]))) {
+            logerrputs("Error: Malformed ##INFO header line in variant file.\n");
+            goto LoadInfoFromCols_ret_MALFORMED_INPUT;
+          }
+        } else {
+          key_nums[key_idx] = kInfoVtypeSkip;
+        }
+        if (key_nums[key_idx] != kInfoVtypeSkip) {
+          SetBit(key_idx, replaced_keys);
+        }
+      }
+    }
+    // Lexing plan: relevant columns in file order.
+    uint32_t* col_types;
+    uint32_t* col_skips;
+    const char** token_ptrs;
+    uint32_t* token_slens;
+    const uint32_t type_ct = kIfcColFirstKey + key_ct;
+    if (unlikely(bigstack_alloc_u32(col_ct, &col_types) ||
+                 bigstack_alloc_u32(col_ct, &col_skips) ||
+                 bigstack_alloc_kcp(type_ct, &token_ptrs) ||
+                 bigstack_alloc_u32(type_ct, &token_slens))) {
+      goto LoadInfoFromCols_ret_NOMEM;
+    }
+    uint32_t relevant_col_ct = 0;
+    {
+      uint32_t prev_col_idx = 0;
+      for (uint32_t col_idx = 0; col_idx != col_ct; ++col_idx) {
+        const uint32_t col_type = col_to_type[col_idx];
+        if (col_type >= type_ct) {
+          continue;
+        }
+        col_types[relevant_col_ct] = col_type;
+        col_skips[relevant_col_ct] = col_idx - prev_col_idx;
+        prev_col_idx = col_idx;
+        ++relevant_col_ct;
+      }
+    }
+    const uint32_t check_chrom = (special_cols_present >> kIfcColChrom) & 1;
+    const uint32_t check_pos = (special_cols_present >> kIfcColPos) & 1;
+    const uint32_t check_ref = (special_cols_present >> kIfcColRef) & 1;
+    const uint32_t check_alt = (special_cols_present >> kIfcColAlt) & 1;
+
+    uintptr_t key_slen_sum = 0;
+    for (uint32_t key_idx = 0; key_idx != key_ct; ++key_idx) {
+      key_slen_sum += key_slens[key_idx] + 2;
+    }
+    // Files written by plink2 from the same dataset list variants in dataset
+    // order, so we first try the variant after the last match, and only
+    // build an ID hash table the first time that fails.
+    uint32_t* variant_id_htable = nullptr;
+    uint32_t* htable_dup_base = nullptr;
+    uint32_t variant_id_htable_size = 0;
+    uint32_t next_seq_uidx = variant_ct? AdvTo1Bit(variant_include, 0) : raw_variant_ct;
+    char* alloc_base = R_CAST(char*, g_bigstack_base);
+    char* alloc_end = R_CAST(char*, g_bigstack_end);
+    uint32_t max_slen = 0;
+    uintptr_t miss_ct = 0;
+    uint32_t hit_ct = 0;
+    while (1) {
+      ++line_idx;
+      line_start = TextGet(&txs);
+      if (!line_start) {
+        if (likely(!TextStreamErrcode2(&txs, &reterr))) {
+          break;
+        }
+        goto LoadInfoFromCols_ret_TSTREAM_FAIL;
+      }
+      const char* line_iter = TokenLexK0(line_start, col_types, col_skips, relevant_col_ct, token_ptrs, token_slens);
+      if (unlikely(!line_iter)) {
+        goto LoadInfoFromCols_ret_MISSING_TOKENS;
+      }
+      uint32_t variant_uidx;
+      if ((next_seq_uidx != raw_variant_ct) && StrequalCounted(variant_ids[next_seq_uidx], token_ptrs[kIfcColId], token_slens[kIfcColId])) {
+        variant_uidx = next_seq_uidx;
+      } else {
+        if (!variant_id_htable) {
+          // Workspace between the text stream and the stored strings.
+          BigstackBaseSet(alloc_base);
+          BigstackEndSet(alloc_end);
+          reterr = AllocAndPopulateIdHtableMt(variant_include, variant_ids, variant_ct, bigstack_left() / 8, max_thread_ct, &variant_id_htable, &htable_dup_base, &variant_id_htable_size, nullptr);
+          if (unlikely(reterr)) {
+            goto LoadInfoFromCols_ret_1;
+          }
+          alloc_base = R_CAST(char*, g_bigstack_base);
+        }
+        uint32_t cur_llidx;
+        variant_uidx = VariantIdDupHtableFind(token_ptrs[kIfcColId], variant_ids, variant_id_htable, htable_dup_base, token_slens[kIfcColId], variant_id_htable_size, max_variant_id_slen, &cur_llidx);
+        if (variant_uidx == UINT32_MAX) {
+          ++miss_ct;
+          continue;
+        }
+        if (unlikely(cur_llidx != UINT32_MAX)) {
+          snprintf(g_logbuf, kLogbufSize, "Error: --info-from-cols variant ID '%s' appears multiple times in dataset.\n", variant_ids[variant_uidx]);
+          goto LoadInfoFromCols_ret_INCONSISTENT_INPUT_WW;
+        }
+      }
+      next_seq_uidx = (variant_uidx + 1 == raw_variant_ct)? raw_variant_ct : AdvBoundedTo1Bit(variant_include, variant_uidx + 1, raw_variant_ct);
+      const char* variant_id = variant_ids[variant_uidx];
+      if (unlikely(IsSet(already_seen, variant_uidx))) {
+        snprintf(g_logbuf, kLogbufSize, "Error: Variant ID '%s' appears multiple times in %s.\n", variant_id, fname);
+        goto LoadInfoFromCols_ret_INCONSISTENT_INPUT_WW;
+      }
+      SetBit(variant_uidx, already_seen);
+      if (check_chrom) {
+        const uint32_t chr_code = GetChrCodeCounted(cip, token_slens[kIfcColChrom], K_CAST(char*, token_ptrs[kIfcColChrom]));
+        if (unlikely(chr_code != GetVariantChr(cip, variant_uidx))) {
+          snprintf(g_logbuf, kLogbufSize, "Error: Line %" PRIuPTR " of %s has a different chromosome than variant '%s'.\n", line_idx, fname, variant_id);
+          goto LoadInfoFromCols_ret_INCONSISTENT_INPUT_WW;
+        }
+      }
+      if (check_pos) {
+        uint32_t bp;
+        if (unlikely(ScanUintDefcap(token_ptrs[kIfcColPos], &bp) || (bp != variant_bps[variant_uidx]))) {
+          snprintf(g_logbuf, kLogbufSize, "Error: Line %" PRIuPTR " of %s has a different position than variant '%s'.\n", line_idx, fname, variant_id);
+          goto LoadInfoFromCols_ret_INCONSISTENT_INPUT_WW;
+        }
+      }
+      uintptr_t allele_idx_offset_base = variant_uidx * 2;
+      uint32_t allele_ct = 2;
+      if (allele_idx_offsets) {
+        allele_idx_offset_base = allele_idx_offsets[variant_uidx];
+        allele_ct = allele_idx_offsets[variant_uidx + 1] - allele_idx_offset_base;
+      }
+      const char* const* cur_alleles = &(allele_storage[allele_idx_offset_base]);
+      if (check_ref) {
+        if (unlikely(!StrequalCounted(cur_alleles[0], token_ptrs[kIfcColRef], token_slens[kIfcColRef]))) {
+          mismatch_variant_id = variant_id;
+          goto LoadInfoFromCols_ret_ALLELE_MISMATCH;
+        }
+      }
+      if (check_alt) {
+        const char* alt_iter = token_ptrs[kIfcColAlt];
+        const char* alt_end = &(alt_iter[token_slens[kIfcColAlt]]);
+        for (uint32_t aidx = 1; ; ++aidx) {
+          const char* cur_alt_end = AdvToDelimOrEnd(alt_iter, alt_end, ',');
+          if (unlikely((aidx == allele_ct) || (!StrequalCounted(cur_alleles[aidx], alt_iter, cur_alt_end - alt_iter)))) {
+            mismatch_variant_id = variant_id;
+          goto LoadInfoFromCols_ret_ALLELE_MISMATCH;
+          }
+          if (cur_alt_end == alt_end) {
+            if (unlikely(aidx + 1 != allele_ct)) {
+              mismatch_variant_id = variant_id;
+          goto LoadInfoFromCols_ret_ALLELE_MISMATCH;
+            }
+            break;
+          }
+          alt_iter = &(cur_alt_end[1]);
+        }
+      }
+      // Upper bound on this variant's string length, then compose at
+      // alloc_base and copy to the end.
+      const uintptr_t slen_bound = S_CAST(uintptr_t, line_iter - line_start) + key_slen_sum;
+      if (unlikely(S_CAST(uintptr_t, alloc_end - alloc_base) < 2 * slen_bound + 1)) {
+        goto LoadInfoFromCols_ret_NOMEM;
+      }
+      char* write_iter = alloc_base;
+      for (uint32_t key_idx = 0; key_idx != key_ct; ++key_idx) {
+        const char* val = token_ptrs[kIfcColFirstKey + key_idx];
+        const uint32_t val_slen = token_slens[kIfcColFirstKey + key_idx];
+        if (strequal_k(val, "NA", val_slen) || strequal_k(val, ".", val_slen)) {
+          continue;
+        }
+        const int32_t knum = key_nums[key_idx];
+        if (!knum) {
+          // declared Flag
+          if (val_slen == 1) {
+            if (val[0] == '0') {
+              continue;
+            }
+            if (val[0] == '1') {
+              write_iter = memcpyax(write_iter, keys[key_idx], key_slens[key_idx], ';');
+              continue;
+            }
+          }
+          snprintf(g_logbuf, kLogbufSize, "Error: Line %" PRIuPTR " of %s has an invalid value for Flag INFO key '%s' (0, 1, or NA expected).\n", line_idx, fname, keys[key_idx]);
+          goto LoadInfoFromCols_ret_MALFORMED_INPUT_WW;
+        }
+        write_iter = memcpyax(write_iter, keys[key_idx], key_slens[key_idx], '=');
+        const char* val_end = &(val[val_slen]);
+        uint32_t elem_ct = 0;
+        uint32_t seen_flags = kfIfcSeenValue;
+        for (const char* elem_iter = val; ; ) {
+          const char* elem_end = AdvToDelimOrEnd(elem_iter, val_end, ',');
+          const uint32_t elem_slen = elem_end - elem_iter;
+          ++elem_ct;
+          if (strequal_k(elem_iter, "NA", elem_slen)) {
+            *write_iter++ = '.';
+          } else {
+            for (uint32_t pos = 0; pos != elem_slen; ++pos) {
+              const char cc = elem_iter[pos];
+              if (unlikely((cc == ';') || (cc == '='))) {
+                snprintf(g_logbuf, kLogbufSize, "Error: Line %" PRIuPTR " of %s has a value containing '%c', which INFO values cannot contain.\n", line_idx, fname, cc);
+                goto LoadInfoFromCols_ret_MALFORMED_INPUT_WW;
+              }
+            }
+            write_iter = memcpya(write_iter, elem_iter, elem_slen);
+            if (!strequal_k(elem_iter, ".", elem_slen)) {
+              // Integer: optional sign and at most 9 digits, so it fits in a
+              // VCF int32.
+              const char* digit_iter = elem_iter;
+              if ((*digit_iter == '-') || (*digit_iter == '+')) {
+                ++digit_iter;
+              }
+              const uint32_t digit_ct = elem_end - digit_iter;
+              uint32_t is_int = (digit_ct != 0) && (digit_ct < 10);
+              for (uint32_t pos = 0; is_int && (pos != digit_ct); ++pos) {
+                is_int = IsDigit(digit_iter[pos]);
+              }
+              if (!is_int) {
+                seen_flags |= kfIfcNotInt;
+                double dxx;
+                if (ScanadvDouble(elem_iter, &dxx) != elem_end) {
+                  seen_flags |= kfIfcNotFloat;
+                }
+              }
+            }
+          }
+          *write_iter++ = ',';
+          if (elem_end == val_end) {
+            break;
+          }
+          elem_iter = &(elem_end[1]);
+        }
+        write_iter[-1] = ';';
+        if (elem_ct != 1) {
+          seen_flags |= kfIfcNotSingle;
+        }
+        if (elem_ct + 1 != allele_ct) {
+          seen_flags |= kfIfcNotA;
+        }
+        if (elem_ct != allele_ct) {
+          seen_flags |= kfIfcNotR;
+        }
+        if (unlikely(((knum == kInfoVtypeA) && (seen_flags & kfIfcNotA)) || ((knum == kInfoVtypeR) && (seen_flags & kfIfcNotR)))) {
+          snprintf(g_logbuf, kLogbufSize, "Error: Line %" PRIuPTR " of %s has the wrong number of values for INFO key '%s' (declared Number=%c).\n", line_idx, fname, keys[key_idx], (knum == kInfoVtypeA)? 'A' : 'R');
+          goto LoadInfoFromCols_ret_MALFORMED_INPUT_WW;
+        }
+        key_seen_flags[key_idx] |= seen_flags;
+      }
+      if (write_iter != alloc_base) {
+        --write_iter;
+      }
+      const uint32_t slen = write_iter - alloc_base;
+      alloc_end -= slen + 1;
+      memcpyx(alloc_end, alloc_base, slen, '\0');
+      variant_strs[variant_uidx] = alloc_end;
+      if (slen > max_slen) {
+        max_slen = slen;
+      }
+      ++hit_ct;
+    }
+    BigstackEndSet(alloc_end);
+
+    // Header lines for new keys.  A Number=A key and a Number=1 key look the
+    // same when every covered variant is biallelic; an ALT_ column-name
+    // prefix (--freq's ALT_FREQS, ALT_CTS, etc.) breaks the tie.
+    uintptr_t new_xheader_blen = xheader_blen;
+    uint32_t new_key_ct = 0;
+    for (uint32_t key_idx = 0; key_idx != key_ct; ++key_idx) {
+      if (!IsSet(replaced_keys, key_idx)) {
+        ++new_key_ct;
+        new_xheader_blen += key_slens[key_idx] + 2 * strlen(key_col_names[key_idx]) + 128;
+      }
+    }
+    char* new_xheader;
+    if (unlikely(bigstack_end_alloc_c(new_xheader_blen, &new_xheader))) {
+      goto LoadInfoFromCols_ret_NOMEM;
+    }
+    char* xheader_write_iter = new_xheader;
+    if (xheader_blen) {
+      xheader_write_iter = memcpya(xheader_write_iter, xheader, xheader_blen);
+    }
+    uint32_t ar_key_ct = 0;
+    for (uint32_t key_idx = 0; key_idx != key_ct; ++key_idx) {
+      if (!IsSet(replaced_keys, key_idx)) {
+        const uint32_t seen_flags = key_seen_flags[key_idx];
+        int32_t knum;
+        const char* numstr;
+        if (!(seen_flags & kfIfcNotSingle)) {
+          if ((seen_flags & kfIfcSeenValue) && (!(seen_flags & kfIfcNotA)) && StrStartsWithUnsafe(key_col_names[key_idx], "ALT_")) {
+            knum = kInfoVtypeA;
+            numstr = "A";
+          } else {
+            knum = 1;
+            numstr = "1";
+          }
+        } else if (!(seen_flags & kfIfcNotA)) {
+          knum = kInfoVtypeA;
+          numstr = "A";
+        } else if (!(seen_flags & kfIfcNotR)) {
+          knum = kInfoVtypeR;
+          numstr = "R";
+        } else {
+          knum = kInfoVtypeUnknown;
+          numstr = ".";
+        }
+        key_nums[key_idx] = knum;
+        const char* typestr = "String";
+        if (seen_flags & kfIfcSeenValue) {
+          if (!(seen_flags & kfIfcNotInt)) {
+            typestr = "Integer";
+          } else if (!(seen_flags & kfIfcNotFloat)) {
+            typestr = "Float";
+          }
+        }
+        xheader_write_iter = strcpya_k(xheader_write_iter, "##INFO=<ID=");
+        xheader_write_iter = strcpya(xheader_write_iter, keys[key_idx]);
+        xheader_write_iter = strcpya_k(xheader_write_iter, ",Number=");
+        xheader_write_iter = strcpya(xheader_write_iter, numstr);
+        xheader_write_iter = strcpya_k(xheader_write_iter, ",Type=");
+        xheader_write_iter = strcpya(xheader_write_iter, typestr);
+        xheader_write_iter = strcpya_k(xheader_write_iter, ",Description=\"Imported from column ");
+        for (const char* col_iter = key_col_names[key_idx]; *col_iter; ++col_iter) {
+          const char cc = *col_iter;
+          if ((cc == '"') || (cc == '\\')) {
+            *xheader_write_iter++ = '\\';
+          }
+          *xheader_write_iter++ = cc;
+        }
+        xheader_write_iter = strcpya_k(xheader_write_iter, " by --info-from-cols\">");
+        AppendBinaryEoln(&xheader_write_iter);
+      }
+      if (IsInfoVtypeARSkip(key_nums[key_idx])) {
+        ++ar_key_ct;
+      }
+    }
+
+    ifcp->variant_strs = variant_strs;
+    ifcp->keys = keys;
+    ifcp->key_slens = key_slens;
+    ifcp->key_nums = key_nums;
+    ifcp->replaced_keys = replaced_keys;
+    ifcp->key_ct = key_ct;
+    ifcp->replaced_key_ct = key_ct - new_key_ct;
+    ifcp->ar_key_ct = ar_key_ct;
+    ifcp->max_slen = max_slen;
+    *new_xheader_ptr = new_xheader;
+    *new_xheader_blen_ptr = xheader_write_iter - new_xheader;
+    char* log_write_iter = strcpya_k(g_logbuf, "--info-from-cols: ");
+    log_write_iter = u32toa(key_ct, log_write_iter);
+    log_write_iter = strcpya_k(log_write_iter, " INFO key");
+    if (key_ct != 1) {
+      *log_write_iter++ = 's';
+    }
+    log_write_iter = strcpya_k(log_write_iter, " (");
+    log_write_iter = u32toa(new_key_ct, log_write_iter);
+    log_write_iter = strcpya_k(log_write_iter, " new) loaded for ");
+    log_write_iter = u32toa(hit_ct, log_write_iter);
+    log_write_iter = strcpya_k(log_write_iter, " variant");
+    if (hit_ct != 1) {
+      *log_write_iter++ = 's';
+    }
+    if (miss_ct) {
+      log_write_iter = strcpya_k(log_write_iter, "; ");
+      log_write_iter = wtoa(miss_ct, log_write_iter);
+      log_write_iter = strcpya_k(log_write_iter, " row");
+      if (miss_ct != 1) {
+        *log_write_iter++ = 's';
+      }
+      log_write_iter = strcpya_k(log_write_iter, " did not match a loaded variant");
+    }
+    strcpy_k(log_write_iter, ".\n");
+    logputsb();
+    bigstack_end_mark = g_bigstack_end;
+  }
+  while (0) {
+  LoadInfoFromCols_ret_NOMEM:
+    reterr = kPglRetNomem;
+    break;
+  LoadInfoFromCols_ret_TSTREAM_FAIL:
+    TextStreamErrPrint(fname, &txs);
+    break;
+  LoadInfoFromCols_ret_MISSING_TOKENS:
+    snprintf(g_logbuf, kLogbufSize, "Error: Line %" PRIuPTR " of %s has fewer tokens than expected.\n", line_idx, fname);
+  LoadInfoFromCols_ret_MALFORMED_INPUT_WW:
+    WordWrapB(0);
+    logerrputsb();
+  LoadInfoFromCols_ret_MALFORMED_INPUT:
+    reterr = kPglRetMalformedInput;
+    break;
+  LoadInfoFromCols_ret_ALLELE_MISMATCH:
+    snprintf(g_logbuf, kLogbufSize, "Error: Line %" PRIuPTR " of %s has different REF/ALT alleles than variant '%s'.\n", line_idx, fname, mismatch_variant_id);
+  LoadInfoFromCols_ret_INCONSISTENT_INPUT_WW:
+    WordWrapB(0);
+    logerrputsb();
+  LoadInfoFromCols_ret_INCONSISTENT_INPUT:
+    reterr = kPglRetInconsistentInput;
+    break;
+  }
+ LoadInfoFromCols_ret_1:
+  CleanupTextStream2(fname, &txs, &reterr);
+  BigstackReset(bigstack_mark);
+  BigstackEndReset(bigstack_end_mark);
+  return reterr;
+}
+
 void AppendChrsetLine(const ChrInfo* cip, char** write_iter_ptr) {
   char* write_iter = strcpya_k(*write_iter_ptr, "##chrSet=<ID=1,");
   if (!(cip->haploid_mask[0] & 1)) {
@@ -956,7 +1754,7 @@ PglErr PvarXheaderWrite(const uintptr_t* variant_include, const ChrInfo* cip, co
   return reterr;
 }
 
-BoolErr PvarInfoWriteStatus(const uintptr_t* variant_include, const uintptr_t* nonref_flags, uint32_t raw_variant_ct, InfoFlags info_flags, uint32_t nonref_flags_storage, PvarPsamFlags pvar_psam_flags, const char** pvar_info_reload_ptr, uint32_t* write_info_ptr, uint32_t* write_info_pr_ptr) {
+BoolErr PvarInfoWriteStatus(const uintptr_t* variant_include, const uintptr_t* nonref_flags, uint32_t raw_variant_ct, InfoFlags info_flags, uint32_t nonref_flags_storage, PvarPsamFlags pvar_psam_flags, uint32_t force_info, const char** pvar_info_reload_ptr, uint32_t* write_info_ptr, uint32_t* write_info_pr_ptr) {
   const uint32_t all_nonref = (nonref_flags_storage == 2);
   uint32_t write_info_pr = all_nonref;
   if ((*pvar_info_reload_ptr) && (!(pvar_psam_flags & kfPvarColXinfo))) {
@@ -965,7 +1763,9 @@ BoolErr PvarInfoWriteStatus(const uintptr_t* variant_include, const uintptr_t* n
     // other reason (e.g. VCF/BCF export, --rm-dup)
     *pvar_info_reload_ptr = nullptr;
   }
-  const uint32_t write_info = (pvar_psam_flags & kfPvarColInfo) || (*pvar_info_reload_ptr);
+  // force_info: --info-from-cols adds entries even when the input has no INFO
+  // column.
+  const uint32_t write_info = (pvar_psam_flags & kfPvarColInfo) || (*pvar_info_reload_ptr) || force_info;
   if (write_info && nonref_flags) {
     const uint32_t raw_variant_ctl = BitCtToWordCt(raw_variant_ct);
     write_info_pr = !IntersectionIsEmpty(variant_include, nonref_flags, raw_variant_ctl);
@@ -975,7 +1775,7 @@ BoolErr PvarInfoWriteStatus(const uintptr_t* variant_include, const uintptr_t* n
   return ((*write_info_pr_ptr) && (info_flags & kfInfoPrNonflagPresent));
 }
 
-PglErr WritePvar(const char* outname, const uintptr_t* variant_include, const ChrInfo* cip, const uint32_t* variant_bps, const char* const* variant_ids, const uintptr_t* allele_idx_offsets, const char* const* allele_storage, const AlleleCode* allele_permute, const uintptr_t* qual_present, const float* quals, const uintptr_t* filter_present, const uintptr_t* filter_npass, const char* const* filter_storage, const uintptr_t* nonref_flags, const char* pvar_info_reload, const double* variant_cms, const uint32_t* contig_lens, const char* const* info_keys, const uint32_t* info_keys_htable, uint32_t raw_variant_ct, uint32_t variant_ct, uint32_t max_allele_ct, uint32_t max_allele_slen, uintptr_t xheader_blen, InfoFlags info_flags, uint32_t nonref_flags_storage, uint32_t max_filter_slen, uint32_t info_reload_slen, uint32_t info_keys_htable_size, PvarPsamFlags pvar_psam_flags, char output_missing_geno_char, uint32_t write_info, uint32_t write_info_pr, uint32_t thread_ct, char* xheader) {
+PglErr WritePvar(const char* outname, const uintptr_t* variant_include, const ChrInfo* cip, const uint32_t* variant_bps, const char* const* variant_ids, const uintptr_t* allele_idx_offsets, const char* const* allele_storage, const AlleleCode* allele_permute, const uintptr_t* qual_present, const float* quals, const uintptr_t* filter_present, const uintptr_t* filter_npass, const char* const* filter_storage, const uintptr_t* nonref_flags, const char* pvar_info_reload, const double* variant_cms, const uint32_t* contig_lens, const char* const* info_keys, const uint32_t* info_keys_htable, const InfoFromCols* ifcp, uint32_t raw_variant_ct, uint32_t variant_ct, uint32_t max_allele_ct, uint32_t max_allele_slen, uintptr_t xheader_blen, InfoFlags info_flags, uint32_t nonref_flags_storage, uint32_t max_filter_slen, uint32_t info_reload_slen, uint32_t info_keys_htable_size, PvarPsamFlags pvar_psam_flags, char output_missing_geno_char, uint32_t write_info, uint32_t write_info_pr, uint32_t thread_ct, char* xheader) {
   // split/join cases handled by WritePvarSplit() and WritePvarJoin()
   unsigned char* bigstack_mark = g_bigstack_base;
   char* cswritep = nullptr;
@@ -1001,6 +1801,9 @@ PglErr WritePvar(const char* outname, const uintptr_t* variant_include, const Ch
       }
     }
     uintptr_t overflow_buf_size = kCompressStreamBlock + max_chr_blen + kMaxIdSlen + 512 + 2 * max_allele_slen + max_filter_slen + info_reload_slen;
+    if (ifcp) {
+      overflow_buf_size += ifcp->max_slen + 1;
+    }
     if (overflow_buf_size < 2 * kCompressStreamBlock) {
       overflow_buf_size = 2 * kCompressStreamBlock;
     }
@@ -1184,6 +1987,7 @@ PglErr WritePvar(const char* outname, const uintptr_t* variant_include, const Ch
 
       if (write_info) {
         *cswritep++ = '\t';
+        char* info_start = cswritep;
         const uint32_t is_pr = all_nonref || (nonref_flags && IsSet(nonref_flags, variant_uidx));
         if (pvar_info_line_iter) {
           if (cur_allele_permute) {
@@ -1215,6 +2019,9 @@ PglErr WritePvar(const char* outname, const uintptr_t* variant_include, const Ch
           } else {
             *cswritep++ = '.';
           }
+        }
+        if (ifcp) {
+          InfoFromColsApply(ifcp, cur_allele_permute, variant_uidx, cur_allele_ct, info_start, &cswritep, info_allele_val_starts, info_allele_val_slens);
         }
       }
 
@@ -11950,7 +12757,7 @@ PglErr MakePgenJoin(const uintptr_t* sample_include, const uint32_t* new_sample_
   return reterr;
 }
 
-PglErr MakePlink2NoVsort(const uintptr_t* sample_include, const PedigreeIdInfo* piip, const uintptr_t* founder_info, const uintptr_t* sex_nm, const uintptr_t* sex_male, const PhenoCol* pheno_cols, const char* pheno_names, const uint32_t* new_sample_idx_to_old, const uintptr_t* variant_include, const ChrInfo* cip, const uint32_t* variant_bps, const char* const* variant_ids, const uintptr_t* allele_idx_offsets, const char* const* allele_storage, const AlleleCode* allele_permute, const double* allele_freqs, const uintptr_t* pvar_qual_present, const float* pvar_quals, const uintptr_t* pvar_filter_present, const uintptr_t* pvar_filter_npass, const char* const* pvar_filter_storage, const char* pvar_info_reload, const double* variant_cms, const char* varid_template_str, const char* varid_multi_template_str, const char* varid_multi_nonsnp_template_str, const char* missing_varid_match, const char* output_missing_pheno, const char* legacy_output_missing_pheno, const uint32_t* contig_lens, const char* writer_ver, const char* zero_cluster_fname, const char* zero_cluster_phenoname, const FlipInfo* flip_info_ptr, uintptr_t xheader_blen, InfoFlags info_flags, uint32_t raw_sample_ct, uint32_t sample_ct, uint32_t male_ct, uint32_t nosex_ct, uint32_t pheno_ct, uintptr_t max_pheno_name_blen, uint32_t raw_variant_ct, uint32_t variant_ct, uint32_t max_allele_ct, uint32_t max_variant_id_slen, uint32_t max_allele_slen, uint32_t max_filter_slen, uint32_t info_reload_slen, char output_missing_geno_char, uint32_t max_thread_ct, uint32_t hard_call_thresh, uint32_t dosage_erase_thresh, uint32_t new_variant_id_max_allele_slen, MiscFlags misc_flags, MakePlink2Flags make_plink2_flags, PvarPsamFlags pvar_psam_flags, MergeQualMode merge_qual_mode, MergeFilterMode merge_filter_mode, MergeInfoCmMode merge_info_mode, MergeInfoCmMode merge_cm_mode, uint32_t mendel_duos, uintptr_t pgr_alloc_cacheline_ct, char* xheader, PgenFileInfo* pgfip, PgenReader* simple_pgrp, char* outname, char* outname_end) {
+PglErr MakePlink2NoVsort(const uintptr_t* sample_include, const PedigreeIdInfo* piip, const uintptr_t* founder_info, const uintptr_t* sex_nm, const uintptr_t* sex_male, const PhenoCol* pheno_cols, const char* pheno_names, const uint32_t* new_sample_idx_to_old, const uintptr_t* variant_include, const ChrInfo* cip, const uint32_t* variant_bps, const char* const* variant_ids, const uintptr_t* allele_idx_offsets, const char* const* allele_storage, const AlleleCode* allele_permute, const double* allele_freqs, const uintptr_t* pvar_qual_present, const float* pvar_quals, const uintptr_t* pvar_filter_present, const uintptr_t* pvar_filter_npass, const char* const* pvar_filter_storage, const char* pvar_info_reload, const double* variant_cms, const char* varid_template_str, const char* varid_multi_template_str, const char* varid_multi_nonsnp_template_str, const char* missing_varid_match, const char* output_missing_pheno, const char* legacy_output_missing_pheno, const uint32_t* contig_lens, const char* writer_ver, const char* zero_cluster_fname, const char* zero_cluster_phenoname, const FlipInfo* flip_info_ptr, const InfoFromCols* ifcp, uintptr_t xheader_blen, InfoFlags info_flags, uint32_t raw_sample_ct, uint32_t sample_ct, uint32_t male_ct, uint32_t nosex_ct, uint32_t pheno_ct, uintptr_t max_pheno_name_blen, uint32_t raw_variant_ct, uint32_t variant_ct, uint32_t max_allele_ct, uint32_t max_variant_id_slen, uint32_t max_allele_slen, uint32_t max_filter_slen, uint32_t info_reload_slen, char output_missing_geno_char, uint32_t max_thread_ct, uint32_t hard_call_thresh, uint32_t dosage_erase_thresh, uint32_t new_variant_id_max_allele_slen, MiscFlags misc_flags, MakePlink2Flags make_plink2_flags, PvarPsamFlags pvar_psam_flags, MergeQualMode merge_qual_mode, MergeFilterMode merge_filter_mode, MergeInfoCmMode merge_info_mode, MergeInfoCmMode merge_cm_mode, uint32_t mendel_duos, uintptr_t pgr_alloc_cacheline_ct, char* xheader, PgenFileInfo* pgfip, PgenReader* simple_pgrp, char* outname, char* outname_end) {
   unsigned char* bigstack_mark = g_bigstack_base;
   unsigned char* bigstack_end_mark = g_bigstack_end;
   FILE* outfile = nullptr;
@@ -12070,7 +12877,7 @@ PglErr MakePlink2NoVsort(const uintptr_t* sample_include, const PedigreeIdInfo* 
       }
       uint32_t write_info;
       uint32_t write_info_pr;
-      if (unlikely(PvarInfoWriteStatus(variant_include, pgfip->nonref_flags, raw_variant_ct, info_flags, nonref_flags_storage, pvar_psam_flags, &pvar_info_reload, &write_info, &write_info_pr))) {
+      if (unlikely(PvarInfoWriteStatus(variant_include, pgfip->nonref_flags, raw_variant_ct, info_flags, nonref_flags_storage, pvar_psam_flags, ifcp != nullptr, &pvar_info_reload, &write_info, &write_info_pr))) {
         logerrputs("Error: Conflicting INFO/PR definitions.  Either fix all REF alleles so that the\n\"provisional reference\" flag is no longer needed, or remove/rename the other\nuse of the INFO/PR key.\n");
         goto MakePlink2NoVsort_ret_INCONSISTENT_INPUT;
       }
@@ -12093,8 +12900,11 @@ PglErr MakePlink2NoVsort(const uintptr_t* sample_include, const PedigreeIdInfo* 
       logprintfww5("Writing %s ... ", outname);
       fflush(stdout);
       if (write_variant_ct == variant_ct) {
-        reterr = WritePvar(outname, variant_include, cip, variant_bps, variant_ids, allele_idx_offsets, allele_storage, allele_permute, pvar_qual_present, pvar_quals, pvar_filter_present, pvar_filter_npass, pvar_filter_storage, pgfip->nonref_flags, pvar_info_reload, variant_cms, contig_lens, info_keys, info_keys_htable, raw_variant_ct, variant_ct, max_allele_ct, max_allele_slen, xheader_blen, info_flags, nonref_flags_storage, max_filter_slen, info_reload_slen, info_keys_htable_size, pvar_psam_flags, output_missing_geno_char, write_info, write_info_pr, max_thread_ct, xheader);
+        reterr = WritePvar(outname, variant_include, cip, variant_bps, variant_ids, allele_idx_offsets, allele_storage, allele_permute, pvar_qual_present, pvar_quals, pvar_filter_present, pvar_filter_npass, pvar_filter_storage, pgfip->nonref_flags, pvar_info_reload, variant_cms, contig_lens, info_keys, info_keys_htable, ifcp, raw_variant_ct, variant_ct, max_allele_ct, max_allele_slen, xheader_blen, info_flags, nonref_flags_storage, max_filter_slen, info_reload_slen, info_keys_htable_size, pvar_psam_flags, output_missing_geno_char, write_info, write_info_pr, max_thread_ct, xheader);
       } else {
+        // --info-from-cols is rejected with variant split/join at the command
+        // line.
+        assert(!ifcp);
         if (write_variant_ct > variant_ct) {
           reterr = WritePvarSplit(outname, variant_include, cip, variant_bps, variant_ids, allele_idx_offsets, allele_storage, pvar_qual_present, pvar_quals, pvar_filter_present, pvar_filter_npass, pvar_filter_storage, pgfip->nonref_flags, pvar_info_reload, variant_cms, contig_lens, varid_template_str, missing_varid_match, info_keys, info_keys_htable, raw_variant_ct, variant_ct, max_allele_ct, max_allele_slen, new_variant_id_max_allele_slen, xheader_blen, info_flags, nonref_flags_storage, max_filter_slen, info_reload_slen, info_key_ct, info_keys_htable_size, misc_flags, make_plink2_flags, pvar_psam_flags, output_missing_geno_char, write_info, write_info_pr, max_thread_ct, xheader);
         } else {
@@ -13635,7 +14445,7 @@ PglErr PvarInfoReloadInterval(const uint32_t* new_variant_idx_to_old, uint32_t v
   return kPglRetSuccess;
 }
 
-PglErr WritePvarResortedInterval(const ChrInfo* write_cip, const uint32_t* variant_bps, const char* const* variant_ids, const uintptr_t* allele_idx_offsets, const char* const* allele_storage, const uintptr_t* allele_presents, const AlleleCode* allele_permute, const uintptr_t* qual_present, const float* quals, const uintptr_t* filter_present, const uintptr_t* filter_npass, const char* const* filter_storage, const uintptr_t* nonref_flags, const double* variant_cms, const uint32_t* new_variant_idx_to_old, const char* const* info_keys, const uint32_t* info_keys_htable, uint32_t variant_idx_start, uint32_t variant_idx_end, uint32_t info_pr_flag_present, uint32_t write_qual, uint32_t write_filter, uint32_t write_info, uint32_t all_nonref, uint32_t write_cm, uint32_t info_keys_htable_size, char output_missing_geno_char, char** pvar_info_strs, CompressStreamState* cssp, char** cswritepp, uint32_t* chr_fo_idxp, uint32_t* chr_endp, uint32_t* chr_buf_blenp, char* chr_buf, const char** info_allele_val_starts, uint32_t* info_allele_val_slens) {
+PglErr WritePvarResortedInterval(const ChrInfo* write_cip, const uint32_t* variant_bps, const char* const* variant_ids, const uintptr_t* allele_idx_offsets, const char* const* allele_storage, const uintptr_t* allele_presents, const AlleleCode* allele_permute, const uintptr_t* qual_present, const float* quals, const uintptr_t* filter_present, const uintptr_t* filter_npass, const char* const* filter_storage, const uintptr_t* nonref_flags, const double* variant_cms, const uint32_t* new_variant_idx_to_old, const char* const* info_keys, const uint32_t* info_keys_htable, const InfoFromCols* ifcp, uint32_t variant_idx_start, uint32_t variant_idx_end, uint32_t info_pr_flag_present, uint32_t write_qual, uint32_t write_filter, uint32_t write_info, uint32_t all_nonref, uint32_t write_cm, uint32_t info_keys_htable_size, char output_missing_geno_char, char** pvar_info_strs, CompressStreamState* cssp, char** cswritepp, uint32_t* chr_fo_idxp, uint32_t* chr_endp, uint32_t* chr_buf_blenp, char* chr_buf, const char** info_allele_val_starts, uint32_t* info_allele_val_slens) {
   char* cswritep = *cswritepp;
   uint32_t chr_fo_idx = *chr_fo_idxp;
   uint32_t chr_end = *chr_endp;
@@ -13736,6 +14546,7 @@ PglErr WritePvarResortedInterval(const ChrInfo* write_cip, const uint32_t* varia
 
       if (write_info) {
         *cswritep++ = '\t';
+        char* info_start = cswritep;
         const uint32_t is_pr = all_nonref || (nonref_flags && IsSet(nonref_flags, variant_uidx));
         if (pvar_info_strs) {
           if (cur_allele_permute) {
@@ -13761,6 +14572,9 @@ PglErr WritePvarResortedInterval(const ChrInfo* write_cip, const uint32_t* varia
           } else {
             *cswritep++ = '.';
           }
+        }
+        if (ifcp) {
+          InfoFromColsApply(ifcp, cur_allele_permute, variant_uidx, cur_allele_ct, info_start, &cswritep, info_allele_val_starts, info_allele_val_slens);
         }
       }
 
@@ -13796,7 +14610,7 @@ PglErr WritePvarResortedInterval(const ChrInfo* write_cip, const uint32_t* varia
 // allocation of buffers, and generating the header line occurs directly in
 // this function, while loading the next pvar_info_strs batch and writing the
 // next .pvar line batch are one level down.
-PglErr WritePvarResorted(const uintptr_t* variant_include, const ChrInfo* write_cip, const uint32_t* variant_bps, const char* const* variant_ids, const uintptr_t* allele_idx_offsets, const char* const* allele_storage, const uintptr_t* allele_presents, const AlleleCode* allele_permute, const uintptr_t* qual_present, const float* quals, const uintptr_t* filter_present, const uintptr_t* filter_npass, const char* const* filter_storage, const uintptr_t* nonref_flags, const char* pvar_info_reload, const double* variant_cms, const uint32_t* new_variant_idx_to_old, const char* const* info_keys, const uint32_t* info_keys_htable, const uint32_t* contig_lens, const uint32_t* chr_remap, uint32_t raw_variant_ct, uint32_t variant_ct, uint32_t max_allele_ct, uint32_t max_allele_slen, uintptr_t xheader_blen, InfoFlags info_flags, uint32_t nonref_flags_storage, uint32_t max_filter_slen, uint32_t info_reload_slen, uint32_t info_keys_htable_size, PvarPsamFlags pvar_psam_flags, char output_missing_geno_char, uint32_t write_info, uint32_t write_info_pr, uint32_t thread_ct, char* xheader, char* outname, char* outname_end) {
+PglErr WritePvarResorted(const uintptr_t* variant_include, const ChrInfo* write_cip, const uint32_t* variant_bps, const char* const* variant_ids, const uintptr_t* allele_idx_offsets, const char* const* allele_storage, const uintptr_t* allele_presents, const AlleleCode* allele_permute, const uintptr_t* qual_present, const float* quals, const uintptr_t* filter_present, const uintptr_t* filter_npass, const char* const* filter_storage, const uintptr_t* nonref_flags, const char* pvar_info_reload, const double* variant_cms, const uint32_t* new_variant_idx_to_old, const char* const* info_keys, const uint32_t* info_keys_htable, const InfoFromCols* ifcp, const uint32_t* contig_lens, const uint32_t* chr_remap, uint32_t raw_variant_ct, uint32_t variant_ct, uint32_t max_allele_ct, uint32_t max_allele_slen, uintptr_t xheader_blen, InfoFlags info_flags, uint32_t nonref_flags_storage, uint32_t max_filter_slen, uint32_t info_reload_slen, uint32_t info_keys_htable_size, PvarPsamFlags pvar_psam_flags, char output_missing_geno_char, uint32_t write_info, uint32_t write_info_pr, uint32_t thread_ct, char* xheader, char* outname, char* outname_end) {
   unsigned char* bigstack_mark = g_bigstack_base;
   char* cswritep = nullptr;
   PglErr reterr = kPglRetSuccess;
@@ -13821,6 +14635,9 @@ PglErr WritePvarResorted(const uintptr_t* variant_include, const ChrInfo* write_
       }
     }
     uintptr_t overflow_buf_size = kCompressStreamBlock + max_chr_blen + kMaxIdSlen + 512 + 2 * max_allele_slen + max_filter_slen + info_reload_slen;
+    if (ifcp) {
+      overflow_buf_size += ifcp->max_slen + 1;
+    }
     if (overflow_buf_size < 2 * kCompressStreamBlock) {
       overflow_buf_size = 2 * kCompressStreamBlock;
     }
@@ -14047,7 +14864,7 @@ PglErr WritePvarResorted(const uintptr_t* variant_include, const ChrInfo* write_
           goto WritePvarResorted_ret_WRITE_FAIL;
         }
       }
-      reterr = WritePvarResortedInterval(write_cip, variant_bps, variant_ids, allele_idx_offsets, allele_storage, allele_presents, allele_permute, qual_present, quals, filter_present, filter_npass, filter_storage, nonref_flags, variant_cms, new_variant_idx_to_old, info_keys, info_keys_htable, variant_idx_start, variant_idx_end, info_pr_flag_present, write_qual, write_filter, write_info, all_nonref, write_cm, info_keys_htable_size, output_missing_geno_char, pvar_info_strs, &css, &cswritep, &chr_fo_idx, &chr_end, &chr_buf_blen, chr_buf, info_allele_val_starts, info_allele_val_slens);
+      reterr = WritePvarResortedInterval(write_cip, variant_bps, variant_ids, allele_idx_offsets, allele_storage, allele_presents, allele_permute, qual_present, quals, filter_present, filter_npass, filter_storage, nonref_flags, variant_cms, new_variant_idx_to_old, info_keys, info_keys_htable, ifcp, variant_idx_start, variant_idx_end, info_pr_flag_present, write_qual, write_filter, write_info, all_nonref, write_cm, info_keys_htable_size, output_missing_geno_char, pvar_info_strs, &css, &cswritep, &chr_fo_idx, &chr_end, &chr_buf_blen, chr_buf, info_allele_val_starts, info_allele_val_slens);
       if (unlikely(reterr)) {
         goto WritePvarResorted_ret_1;
       }
@@ -14085,7 +14902,7 @@ PglErr WritePvarResorted(const uintptr_t* variant_include, const ChrInfo* write_
   return reterr;
 }
 
-PglErr MakePlink2Vsort(const uintptr_t* sample_include, const PedigreeIdInfo* piip, const uintptr_t* founder_info, const uintptr_t* sex_nm, const uintptr_t* sex_male, const PhenoCol* pheno_cols, const char* pheno_names, const uint32_t* new_sample_idx_to_old, const uintptr_t* variant_include, const uint32_t* variant_bps, const char* const* variant_ids, const uintptr_t* allele_idx_offsets, const char* const* allele_storage, const uintptr_t* allele_presents, const AlleleCode* allele_permute, const uintptr_t* pvar_qual_present, const float* pvar_quals, const uintptr_t* pvar_filter_present, const uintptr_t* pvar_filter_npass, const char* const* pvar_filter_storage, const char* pvar_info_reload, const double* variant_cms, const char* output_missing_pheno, const char* legacy_output_missing_pheno, const uint32_t* contig_lens, const char* rename_chrs_fname, const TwoColParams* update_chr_flag, const char* writer_ver, const char* zero_cluster_fname, const char* zero_cluster_phenoname, const FlipInfo* flip_info_ptr, uintptr_t xheader_blen, InfoFlags info_flags, uint32_t raw_sample_ct, uint32_t sample_ct, uint32_t male_ct, uint32_t nosex_ct, uint32_t pheno_ct, uintptr_t max_pheno_name_blen, uint32_t raw_variant_ct, uint32_t variant_ct, uint32_t max_allele_ct, uint32_t max_variant_id_slen, uint32_t max_allele_slen, uint32_t max_filter_slen, uint32_t info_reload_slen, char output_missing_geno_char, uint32_t max_thread_ct, uint32_t hard_call_thresh, uint32_t dosage_erase_thresh, MiscFlags misc_flags, MakePlink2Flags make_plink2_flags, uint32_t use_nsort, PvarPsamFlags pvar_psam_flags, uint32_t mendel_duos, ChrInfo* cip, char* xheader, ChrIdx* chr_idxs, PgenFileInfo* pgfip, PgenReader* simple_pgrp, char* outname, char* outname_end) {
+PglErr MakePlink2Vsort(const uintptr_t* sample_include, const PedigreeIdInfo* piip, const uintptr_t* founder_info, const uintptr_t* sex_nm, const uintptr_t* sex_male, const PhenoCol* pheno_cols, const char* pheno_names, const uint32_t* new_sample_idx_to_old, const uintptr_t* variant_include, const uint32_t* variant_bps, const char* const* variant_ids, const uintptr_t* allele_idx_offsets, const char* const* allele_storage, const uintptr_t* allele_presents, const AlleleCode* allele_permute, const uintptr_t* pvar_qual_present, const float* pvar_quals, const uintptr_t* pvar_filter_present, const uintptr_t* pvar_filter_npass, const char* const* pvar_filter_storage, const char* pvar_info_reload, const double* variant_cms, const char* output_missing_pheno, const char* legacy_output_missing_pheno, const uint32_t* contig_lens, const char* rename_chrs_fname, const TwoColParams* update_chr_flag, const char* writer_ver, const char* zero_cluster_fname, const char* zero_cluster_phenoname, const FlipInfo* flip_info_ptr, const InfoFromCols* ifcp, uintptr_t xheader_blen, InfoFlags info_flags, uint32_t raw_sample_ct, uint32_t sample_ct, uint32_t male_ct, uint32_t nosex_ct, uint32_t pheno_ct, uintptr_t max_pheno_name_blen, uint32_t raw_variant_ct, uint32_t variant_ct, uint32_t max_allele_ct, uint32_t max_variant_id_slen, uint32_t max_allele_slen, uint32_t max_filter_slen, uint32_t info_reload_slen, char output_missing_geno_char, uint32_t max_thread_ct, uint32_t hard_call_thresh, uint32_t dosage_erase_thresh, MiscFlags misc_flags, MakePlink2Flags make_plink2_flags, uint32_t use_nsort, PvarPsamFlags pvar_psam_flags, uint32_t mendel_duos, ChrInfo* cip, char* xheader, ChrIdx* chr_idxs, PgenFileInfo* pgfip, PgenReader* simple_pgrp, char* outname, char* outname_end) {
   unsigned char* bigstack_mark = g_bigstack_base;
   uint32_t* chr_remap = nullptr;
   unsigned char* bigstack_end_mark = g_bigstack_end;
@@ -14344,7 +15161,7 @@ PglErr MakePlink2Vsort(const uintptr_t* sample_include, const PedigreeIdInfo* pi
       }
       uint32_t write_info;
       uint32_t write_info_pr;
-      if (unlikely(PvarInfoWriteStatus(variant_include, nonref_flags, raw_variant_ct, info_flags, nonref_flags_storage, pvar_psam_flags, &pvar_info_reload, &write_info, &write_info_pr))) {
+      if (unlikely(PvarInfoWriteStatus(variant_include, nonref_flags, raw_variant_ct, info_flags, nonref_flags_storage, pvar_psam_flags, ifcp != nullptr, &pvar_info_reload, &write_info, &write_info_pr))) {
         logerrputs("Error: Conflicting INFO/PR definitions.  Either fix all REF alleles so that the\n\"provisional reference\" flag is no longer needed, or remove/rename the other\nuse of the INFO/PR key.\n");
         goto MakePlink2Vsort_ret_INCONSISTENT_INPUT;
       }
@@ -14366,7 +15183,7 @@ PglErr MakePlink2Vsort(const uintptr_t* sample_include, const PedigreeIdInfo* pi
       OutnameZstSet(".pvar", pvar_psam_flags & kfPvarZs, outname_end);
       logprintfww5("Writing %s ... ", outname);
       fflush(stdout);
-      reterr = WritePvarResorted(variant_include, &write_chr_info, variant_bps, variant_ids, allele_idx_offsets, allele_storage, allele_presents, allele_permute, pvar_qual_present, pvar_quals, pvar_filter_present, pvar_filter_npass, pvar_filter_storage, PgrGetNonrefFlags(simple_pgrp), pvar_info_reload, variant_cms, new_variant_idx_to_old, info_keys, info_keys_htable, contig_lens, chr_remap, raw_variant_ct, variant_ct, max_allele_ct, max_allele_slen, xheader_blen, info_flags, nonref_flags_storage, max_filter_slen, info_reload_slen, info_keys_htable_size, pvar_psam_flags, output_missing_geno_char, write_info, write_info_pr, max_thread_ct, xheader, outname, outname_end);
+      reterr = WritePvarResorted(variant_include, &write_chr_info, variant_bps, variant_ids, allele_idx_offsets, allele_storage, allele_presents, allele_permute, pvar_qual_present, pvar_quals, pvar_filter_present, pvar_filter_npass, pvar_filter_storage, PgrGetNonrefFlags(simple_pgrp), pvar_info_reload, variant_cms, new_variant_idx_to_old, info_keys, info_keys_htable, ifcp, contig_lens, chr_remap, raw_variant_ct, variant_ct, max_allele_ct, max_allele_slen, xheader_blen, info_flags, nonref_flags_storage, max_filter_slen, info_reload_slen, info_keys_htable_size, pvar_psam_flags, output_missing_geno_char, write_info, write_info_pr, max_thread_ct, xheader, outname, outname_end);
       if (unlikely(reterr)) {
         goto MakePlink2Vsort_ret_1;
       }

@@ -1,0 +1,155 @@
+#!/bin/bash
+
+# --info-from-cols: importing table columns as INFO entries while writing a
+# .pvar.
+
+set -exo pipefail
+
+cat > tmp_in.vcf <<'VCFEOF'
+##fileformat=VCFv4.2
+##contig=<ID=1>
+##INFO=<ID=DP,Number=1,Type=Integer,Description="Depth">
+##INFO=<ID=AF,Number=A,Type=Float,Description="Allele frequency">
+##INFO=<ID=DB,Number=0,Type=Flag,Description="dbSNP membership">
+#CHROM	POS	ID	REF	ALT	QUAL	FILTER	INFO	FORMAT	S1	S2	S3
+1	100	rs1	A	G	.	.	DP=30;AF=0.25;DB	GT	0/0	0/1	1/1
+1	200	rs2	C	T	.	.	DP=12	GT	0/1	0/1	0/0
+1	300	rs3	G	A,C	.	.	AF=0.1,0.2;DB	GT	0/1	1/2	0/0
+1	400	rs4	T	A	.	.	.	GT	0/0	0/0	0/1
+VCFEOF
+
+$1/plink2 $2 $3 --vcf tmp_in.vcf --make-pgen --out tmp_data
+
+# 1. --freq counts output, imported under new names.  ALT_CTS is per-ALT;
+#    rs3 being triallelic shows that, so it's declared Number=A.
+$1/plink2 $2 $3 --pfile tmp_data --freq counts --out tmp_freq
+$1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_freq.acount ALT_CTS=AC OBS_CT=AN --make-pgen --out plink2_freq
+grep -qx '##INFO=<ID=AC,Number=A,Type=Integer,Description="Imported from column ALT_CTS by --info-from-cols">' plink2_freq.pvar
+grep -qx '##INFO=<ID=AN,Number=1,Type=Integer,Description="Imported from column OBS_CT by --info-from-cols">' plink2_freq.pvar
+cat > tmp_expected.txt <<'EOF'
+rs1	DP=30;AF=0.25;DB;AC=3;AN=6
+rs2	DP=12;AC=2;AN=6
+rs3	AF=0.1,0.2;DB;AC=2,1;AN=6
+rs4	AC=1;AN=6
+EOF
+grep -v '^#' plink2_freq.pvar | cut -f 3,6 > tmp_got.txt
+diff tmp_expected.txt tmp_got.txt
+# Genotypes are untouched.
+$1/plink2 $2 $3 --pfile plink2_freq --pgen-diff tmp_data --out plink2_freq_diff
+test "$(grep -vc '^#' plink2_freq_diff.pdiff)" = "0"
+
+# 2. Round trip through --info-to-cols reproduces the .pvar, keeping the
+#    original header declarations.
+$1/plink2 $2 $3 --pfile tmp_data --info-to-cols all --out tmp_vinfo
+$1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_vinfo.vinfo --make-just-pvar --out plink2_rt
+diff tmp_data.pvar plink2_rt.pvar
+
+# 3. Edited values replace existing ones; NA removes a key, and a Flag column
+#    is 0/1.  Variants without a row keep their INFO.
+cat > tmp_edit.txt <<'EOF'
+ID	DP	DB
+rs1	99	0
+rs3	NA	1
+EOF
+$1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_edit.txt --make-just-pvar --out plink2_edit
+cat > tmp_expected.txt <<'EOF'
+rs1	AF=0.25;DP=99
+rs2	DP=12
+rs3	AF=0.1,0.2;DB
+rs4	.
+EOF
+grep -v '^#' plink2_edit.pvar | cut -f 3,6 > tmp_got.txt
+diff tmp_expected.txt tmp_got.txt
+test "$(grep -c '^##INFO' plink2_edit.pvar)" = "3"
+
+# 4. Number=A values follow a REF change made in the same run, both for the
+#    existing AF key and the imported AC key.
+printf 'rs3\tC\n' > tmp_ref.txt
+$1/plink2 $2 $3 --pfile tmp_data --ref-allele force tmp_ref.txt 2 1 --info-from-cols tmp_freq.acount ALT_CTS=AC --make-just-pvar --out plink2_permute
+test "$(awk '$3 == "rs3" {print $4 "|" $5 "|" $6}' plink2_permute.pvar)" = "C|G,A|AF=.,0.1;DB;AC=.,2"
+
+# 5. Rows out of dataset order use the hash-table path, and produce the same
+#    result.  Rows for unloaded variants are skipped and counted.
+(head -n 1 tmp_freq.acount; tail -n +2 tmp_freq.acount | sort -r; printf '1\trs99\tA\tC\t5\t6\n') > tmp_shuf.acount
+$1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_shuf.acount ALT_CTS=AC OBS_CT=AN --make-pgen --out plink2_shuf
+diff plink2_freq.pvar plink2_shuf.pvar
+grep -q 'loaded for 4 variants; 1 row did not match a loaded variant' plink2_shuf.log
+# Same with a variant filtered out.
+$1/plink2 $2 $3 --pfile tmp_data --exclude-snp rs2 --info-from-cols tmp_freq.acount ALT_CTS=AC OBS_CT=AN --make-just-pvar --out plink2_filtered
+grep -q 'loaded for 3 variants; 1 row did not match a loaded variant' plink2_filtered.log
+grep -v 'rs2' plink2_freq.pvar | diff - plink2_filtered.pvar
+
+# 6. --sort-vars path.
+cat > tmp_unsorted.vcf <<'VCFEOF'
+##fileformat=VCFv4.2
+##contig=<ID=1>
+#CHROM	POS	ID	REF	ALT	QUAL	FILTER	INFO	FORMAT	S1
+1	300	rs3	G	A,C	.	.	.	GT	0/1
+1	100	rs1	A	G	.	.	.	GT	0/1
+1	200	rs2	C	T	.	.	.	GT	0/0
+VCFEOF
+printf 'ID\tSCORE\tTAG\nrs3\t1.5\tx\nrs1\t2\ty\nrs2\t-3\tNA\n' > tmp_score.txt
+$1/plink2 $2 $3 --vcf tmp_unsorted.vcf --sort-vars --info-from-cols tmp_score.txt --make-pgen --out plink2_sorted
+grep -qx '##INFO=<ID=SCORE,Number=1,Type=Float,Description="Imported from column SCORE by --info-from-cols">' plink2_sorted.pvar
+grep -qx '##INFO=<ID=TAG,Number=1,Type=String,Description="Imported from column TAG by --info-from-cols">' plink2_sorted.pvar
+cat > tmp_expected.txt <<'EOF'
+rs1	SCORE=2;TAG=y
+rs2	SCORE=-3
+rs3	SCORE=1.5;TAG=x
+EOF
+grep -v '^#' plink2_sorted.pvar | cut -f 3,6 > tmp_got.txt
+diff tmp_expected.txt tmp_got.txt
+
+# 7. Input without an INFO column gains one.  With only biallelic variants,
+#    ALT_FREQS can't be told apart from Number=1 by its values; the ALT_
+#    prefix decides.
+$1/plink2 $2 $3 --pfile tmp_data --max-alleles 2 --make-bed --out tmp_bed
+$1/plink2 $2 $3 --bfile tmp_bed --freq --out tmp_bfreq
+$1/plink2 $2 $3 --bfile tmp_bed --info-from-cols tmp_bfreq.afreq ALT_FREQS OBS_CT --make-just-pvar zs --out plink2_bed
+$1/plink2 $2 $3 --zst-decompress plink2_bed.pvar.zst > plink2_bed.pvar
+grep -q '^##INFO=<ID=ALT_FREQS,Number=A,Type=Float,' plink2_bed.pvar
+grep -q '^##INFO=<ID=OBS_CT,Number=1,Type=Integer,' plink2_bed.pvar
+cat > tmp_expected.txt <<'EOF'
+rs1	PR;ALT_FREQS=0.5;OBS_CT=6
+rs2	PR;ALT_FREQS=0.333333;OBS_CT=6
+rs4	PR;ALT_FREQS=0.166667;OBS_CT=6
+EOF
+grep -v '^#' plink2_bed.pvar | cut -f 3,6 > tmp_got.txt
+diff tmp_expected.txt tmp_got.txt
+
+# 8. Errors.
+expect_error() {
+  local msg="$1"
+  shift
+  if "$@" > tmp_err.txt 2>&1; then
+    echo "Expected failure: $*"
+    exit 1
+  fi
+  grep -q "$msg" tmp_err.txt
+}
+printf '#CHROM\tID\tREF\tALT\tV\n1\trs1\tG\tA\t1\n' > tmp_e.txt
+expect_error 'different REF/ALT alleles' $1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_e.txt --make-just-pvar --out plink2_err
+printf '#CHROM\tPOS\tID\tV\n1\t101\trs1\t1\n' > tmp_e.txt
+expect_error 'different position' $1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_e.txt --make-just-pvar --out plink2_err
+printf 'ID\tV\nrs1\t1\nrs1\t2\n' > tmp_e.txt
+expect_error 'appears multiple times in tmp_e.txt' $1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_e.txt --make-just-pvar --out plink2_err
+printf 'ID\tPR\nrs1\t1\n' > tmp_e.txt
+expect_error 'cannot write INFO/PR' $1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_e.txt --make-just-pvar --out plink2_err
+printf 'ID\t1X\nrs1\t1\n' > tmp_e.txt
+expect_error 'is not a valid INFO key' $1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_e.txt --make-just-pvar --out plink2_err
+printf 'ID\tDB\nrs1\t2\n' > tmp_e.txt
+expect_error 'invalid value for Flag' $1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_e.txt --make-just-pvar --out plink2_err
+printf 'ID\tAF\nrs3\t0.5\n' > tmp_e.txt
+expect_error 'wrong number of values' $1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_e.txt --make-just-pvar --out plink2_err
+printf 'ID\tV\nrs1\ta;b\n' > tmp_e.txt
+expect_error 'which INFO values cannot' $1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_e.txt --make-just-pvar --out plink2_err
+printf 'ID\tV\tV\nrs1\t1\t2\n' > tmp_e.txt
+expect_error 'would be imported more than once' $1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_e.txt --make-just-pvar --out plink2_err
+printf 'CHROM\tV\n1\t1\n' > tmp_e.txt
+expect_error 'No ID column' $1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_e.txt --make-just-pvar --out plink2_err
+expect_error "No column named 'NOPE'" $1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_freq.acount NOPE --make-just-pvar --out plink2_err
+expect_error 'cannot import the REF column' $1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_freq.acount REF --make-just-pvar --out plink2_err
+expect_error 'must be used with' $1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_freq.acount --freq --out plink2_err
+expect_error 'requires the .pvar INFO column' $1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_freq.acount --make-pgen pvar-cols=-info --out plink2_err
+expect_error 'multiallelic variant splitting' $1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_freq.acount --make-pgen multiallelics=- --out plink2_err
+expect_error 'named more than once' $1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_freq.acount OBS_CT=A1 OBS_CT=A2 --make-just-pvar --out plink2_err

@@ -2018,6 +2018,27 @@ PglErr DispHelp(const char* const* argvk, uint32_t param_ct) {
 "      out when duplicate variant ID(s) remain, like --write-snplist.  Add the\n"
 "      'allow-dups' modifier to suppress that.\n\n"
                );
+    HelpPrint("info-from-cols\0", &help_ctrl, 1,
+"  --info-from-cols <filename> [<column>[=<key>]...]\n"
+"    When writing a .pvar, add INFO entries from the columns of a\n"
+"    whitespace-delimited table with a header line, such as --info-to-cols or\n"
+"    --freq output.  Rows are matched to variants by the ID column; if #CHROM,\n"
+"    POS, REF, or ALT columns are present, they must agree with the variant.\n"
+"    * By default, every other column (except PROVISIONAL_REF?) is imported\n"
+"      under its own name.  Otherwise, only the named columns are imported,\n"
+"      optionally under a different key (e.g. ALT_FREQS=AF).\n"
+"    * NA and . cells mean 'no value'.  For a variant with a row, the row's\n"
+"      keys replace any existing values; variants without one are unchanged.\n"
+"    * Keys already declared in the ##INFO header keep their declaration, so\n"
+"      a Flag key's column must be 0/1/NA, and Number=A/R values must have the\n"
+"      right count.  New keys get a header line with Number and Type inferred\n"
+"      from the values (Number=A is chosen for an ALT_-prefixed column when\n"
+"      the values can't tell it apart from Number=1).\n"
+"    * Number=A/R values follow REF/ALT changes made in the same run.\n"
+"    * Rows in dataset order are matched fastest; duplicate variant IDs are\n"
+"      only an error when such a row can't be matched in order.\n"
+"    * Not yet supported with multiallelic splitting/joining.\n\n"
+               );
     HelpPrint("info-to-cols\0", &help_ctrl, 1,
 "  --info-to-cols {<key>[,<key>...] | 'all'} ['zs']\n"
 "                 ['cols='<column set descriptor>]\n"
