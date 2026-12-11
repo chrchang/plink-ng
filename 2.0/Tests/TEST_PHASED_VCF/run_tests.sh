@@ -71,8 +71,6 @@ diff -q plink2_sparse.pvar plink2_sparse2.pvar
 diff -q plink2_sparse.psam plink2_sparse2.psam
 
 # test GRM/PCA, with tolerance for floating point errors and sign differences
-# reduce to 3 PCs since that's the most that --pca approx can handle with 29
-# variants
 plink --bfile plink1_data --maf 0.02 --pca 3 header tabs var-wts --out plink1_pca
 $1/plink2 $2 $3 --bfile plink1_data --maf 0.02 --pca 3 biallelic-var-wts --out plink2_pca
 python3 pca_compare.py -1 plink1_pca -2 plink2_pca -t 0.000002
