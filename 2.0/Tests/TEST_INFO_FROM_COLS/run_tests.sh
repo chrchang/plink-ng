@@ -23,7 +23,7 @@ $1/plink2 $2 $3 --vcf tmp_in.vcf --make-pgen --out tmp_data
 # 1. --freq counts output, imported under new names.  ALT_CTS is per-ALT;
 #    rs3 being triallelic shows that, so it's declared Number=A.
 $1/plink2 $2 $3 --pfile tmp_data --freq counts --out tmp_freq
-$1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_freq.acount ALT_CTS=AC OBS_CT=AN --make-pgen --out plink2_freq
+$1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_freq.acount ALT_CTS,ID=AC OBS_CT,ID=AN --make-pgen --out plink2_freq
 grep -qx '##INFO=<ID=AC,Number=A,Type=Integer,Description="Imported from column ALT_CTS by --info-from-cols">' plink2_freq.pvar
 grep -qx '##INFO=<ID=AN,Number=1,Type=Integer,Description="Imported from column OBS_CT by --info-from-cols">' plink2_freq.pvar
 cat > tmp_expected.txt <<'EOF'
@@ -65,17 +65,17 @@ test "$(grep -c '^##INFO' plink2_edit.pvar)" = "3"
 # 4. Number=A values follow a REF change made in the same run, both for the
 #    existing AF key and the imported AC key.
 printf 'rs3\tC\n' > tmp_ref.txt
-$1/plink2 $2 $3 --pfile tmp_data --ref-allele force tmp_ref.txt 2 1 --info-from-cols tmp_freq.acount ALT_CTS=AC --make-just-pvar --out plink2_permute
+$1/plink2 $2 $3 --pfile tmp_data --ref-allele force tmp_ref.txt 2 1 --info-from-cols tmp_freq.acount ALT_CTS,ID=AC --make-just-pvar --out plink2_permute
 test "$(awk '$3 == "rs3" {print $4 "|" $5 "|" $6}' plink2_permute.pvar)" = "C|G,A|AF=.,0.1;DB;AC=.,2"
 
 # 5. Rows out of dataset order use the hash-table path, and produce the same
 #    result.  Rows for unloaded variants are skipped and counted.
 (head -n 1 tmp_freq.acount; tail -n +2 tmp_freq.acount | sort -r; printf '1\trs99\tA\tC\t5\t6\n') > tmp_shuf.acount
-$1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_shuf.acount ALT_CTS=AC OBS_CT=AN --make-pgen --out plink2_shuf
+$1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_shuf.acount ALT_CTS,ID=AC OBS_CT,ID=AN --make-pgen --out plink2_shuf
 diff plink2_freq.pvar plink2_shuf.pvar
 grep -q 'loaded for 4 variants; 1 row did not match a loaded variant' plink2_shuf.log
 # Same with a variant filtered out.
-$1/plink2 $2 $3 --pfile tmp_data --exclude-snp rs2 --info-from-cols tmp_freq.acount ALT_CTS=AC OBS_CT=AN --make-just-pvar --out plink2_filtered
+$1/plink2 $2 $3 --pfile tmp_data --exclude-snp rs2 --info-from-cols tmp_freq.acount ALT_CTS,ID=AC OBS_CT,ID=AN --make-just-pvar --out plink2_filtered
 grep -q 'loaded for 3 variants; 1 row did not match a loaded variant' plink2_filtered.log
 grep -v 'rs2' plink2_freq.pvar | diff - plink2_filtered.pvar
 
@@ -101,11 +101,12 @@ grep -v '^#' plink2_sorted.pvar | cut -f 3,6 > tmp_got.txt
 diff tmp_expected.txt tmp_got.txt
 
 # 7. Input without an INFO column gains one.  With only biallelic variants,
-#    ALT_FREQS can't be told apart from Number=1 by its values; the ALT_
-#    prefix decides.
+#    an inferred ALT_FREQS is Number=1; Number=A has to be given.
 $1/plink2 $2 $3 --pfile tmp_data --max-alleles 2 --make-bed --out tmp_bed
 $1/plink2 $2 $3 --bfile tmp_bed --freq --out tmp_bfreq
-$1/plink2 $2 $3 --bfile tmp_bed --info-from-cols tmp_bfreq.afreq ALT_FREQS OBS_CT --make-just-pvar zs --out plink2_bed
+$1/plink2 $2 $3 --bfile tmp_bed --info-from-cols tmp_bfreq.afreq ALT_FREQS OBS_CT --make-just-pvar --out plink2_bed_inferred
+grep -q '^##INFO=<ID=ALT_FREQS,Number=1,Type=Float,' plink2_bed_inferred.pvar
+$1/plink2 $2 $3 --bfile tmp_bed --info-from-cols tmp_bfreq.afreq ALT_FREQS,Number=A OBS_CT --make-just-pvar zs --out plink2_bed
 $1/plink2 $2 $3 --zst-decompress plink2_bed.pvar.zst > plink2_bed.pvar
 grep -q '^##INFO=<ID=ALT_FREQS,Number=A,Type=Float,' plink2_bed.pvar
 grep -q '^##INFO=<ID=OBS_CT,Number=1,Type=Integer,' plink2_bed.pvar
@@ -117,7 +118,26 @@ EOF
 grep -v '^#' plink2_bed.pvar | cut -f 3,6 > tmp_got.txt
 diff tmp_expected.txt tmp_got.txt
 
-# 8. Errors.
+# 8. Number/Type given in column specs.  Type=String keeps numbers from being
+#    declared numeric; Type=Flag implies Number=0, and Number=2 is checked.
+printf 'ID\tN\tF\tP\nrs1\t5\t1\t1,2\nrs2\t7\t0\tNA\nrs4\t8\tNA\t3,4\n' > tmp_types.txt
+$1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_types.txt N,ID=NS,Type=String F,ID=FL,Type=Flag P,ID=PAIR,Number=2,Type=Float --make-just-pvar --out plink2_types
+grep -qx '##INFO=<ID=NS,Number=1,Type=String,Description="Imported from column N by --info-from-cols">' plink2_types.pvar
+grep -qx '##INFO=<ID=FL,Number=0,Type=Flag,Description="Imported from column F by --info-from-cols">' plink2_types.pvar
+grep -qx '##INFO=<ID=PAIR,Number=2,Type=Float,Description="Imported from column P by --info-from-cols">' plink2_types.pvar
+cat > tmp_expected.txt <<'EOF'
+rs1	DP=30;AF=0.25;DB;NS=5;FL;PAIR=1,2
+rs2	DP=12;NS=7
+rs3	AF=0.1,0.2;DB
+rs4	NS=8;PAIR=3,4
+EOF
+grep -v '^#' plink2_types.pvar | cut -f 3,6 > tmp_got.txt
+diff tmp_expected.txt tmp_got.txt
+# Matching an existing declaration is fine.
+$1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_vinfo.vinfo DP,Number=1,Type=Integer AF,Number=A DB,Type=Flag --make-just-pvar --out plink2_declared
+diff tmp_data.pvar plink2_declared.pvar
+
+# 9. Errors.
 expect_error() {
   local msg="$1"
   shift
@@ -135,6 +155,20 @@ printf 'ID\tV\nrs1\t1\nrs1\t2\n' > tmp_e.txt
 expect_error 'appears multiple times in tmp_e.txt' $1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_e.txt --make-just-pvar --out plink2_err
 printf 'ID\tPR\nrs1\t1\n' > tmp_e.txt
 expect_error 'cannot write INFO/PR' $1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_e.txt --make-just-pvar --out plink2_err
+printf 'ID\tN\nrs1\t1\nrs2\tx\n' > tmp_e.txt
+expect_error "isn't a valid Integer" $1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_e.txt N,Type=Integer --make-just-pvar --out plink2_err
+printf 'ID\tN\nrs1\t3000000000\n' > tmp_e.txt
+expect_error "isn't a valid Integer" $1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_e.txt N,Type=Integer --make-just-pvar --out plink2_err
+$1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_e.txt --make-just-pvar --out plink2_bigint
+grep -q '^##INFO=<ID=N,Number=1,Type=Float,' plink2_bigint.pvar
+printf 'ID\tN\nrs1\t1,2,3\n' > tmp_e.txt
+expect_error 'wrong number of values' $1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_e.txt N,Number=2 --make-just-pvar --out plink2_err
+expect_error 'Number/Type for INFO key .DP. conflicts' $1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_vinfo.vinfo DP,Type=Float --make-just-pvar --out plink2_err
+expect_error 'must go together' $1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_e.txt N,Number=0,Type=String --make-just-pvar --out plink2_err
+expect_error 'Invalid Type' $1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_e.txt N,Type=Str --make-just-pvar --out plink2_err
+expect_error 'Invalid Number' $1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_e.txt N,Number=B --make-just-pvar --out plink2_err
+expect_error 'repeated field' $1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_e.txt N,ID=A,ID=B --make-just-pvar --out plink2_err
+expect_error 'only ID=' $1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_e.txt N,Description=x --make-just-pvar --out plink2_err
 printf 'ID\t1X\nrs1\t1\n' > tmp_e.txt
 expect_error 'is not a valid INFO key' $1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_e.txt --make-just-pvar --out plink2_err
 printf 'ID\tDB\nrs1\t2\n' > tmp_e.txt
@@ -152,4 +186,4 @@ expect_error 'cannot import the REF column' $1/plink2 $2 $3 --pfile tmp_data --i
 expect_error 'must be used with' $1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_freq.acount --freq --out plink2_err
 expect_error 'requires the .pvar INFO column' $1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_freq.acount --make-pgen pvar-cols=-info --out plink2_err
 expect_error 'multiallelic variant splitting' $1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_freq.acount --make-pgen multiallelics=- --out plink2_err
-expect_error 'named more than once' $1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_freq.acount OBS_CT=A1 OBS_CT=A2 --make-just-pvar --out plink2_err
+expect_error 'named more than once' $1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_freq.acount OBS_CT,ID=A1 OBS_CT,ID=A2 --make-just-pvar --out plink2_err

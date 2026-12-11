@@ -393,12 +393,137 @@ PglErr PvarInfoPermuteReloadAndWrite(const AlleleCode* cur_allele_permute, const
 
 void InitInfoFromCols(InfoFromColsParams* ifc_params_ptr) {
   ifc_params_ptr->fname = nullptr;
-  ifc_params_ptr->colkeys_flattened = nullptr;
+  ifc_params_ptr->colspecs_flattened = nullptr;
 }
 
 void CleanupInfoFromCols(InfoFromColsParams* ifc_params_ptr) {
   free_cond(ifc_params_ptr->fname);
-  free_cond(ifc_params_ptr->colkeys_flattened);
+  free_cond(ifc_params_ptr->colspecs_flattened);
+}
+
+// Index = InfoFromCols type code; 0 = not specified.
+static const char* const kInfoTypeStrs[] = {"", "Integer", "Float", "Flag", "Character", "String"};
+CONSTI32(kIfcTypeNone, 0);
+CONSTI32(kIfcTypeInteger, 1);
+CONSTI32(kIfcTypeFloat, 2);
+CONSTI32(kIfcTypeFlag, 3);
+CONSTI32(kIfcTypeCharacter, 4);
+CONSTI32(kIfcTypeString, 5);
+CONSTI32(kIfcTypeCt, 6);
+
+static uint32_t InfoTypeCode(const char* type_str, uint32_t slen) {
+  for (uint32_t type_code = 1; type_code != kIfcTypeCt; ++type_code) {
+    if ((strlen(kInfoTypeStrs[type_code]) == slen) && memequal(kInfoTypeStrs[type_code], type_str, slen)) {
+      return type_code;
+    }
+  }
+  return kIfcTypeNone;
+}
+
+PglErr InfoFromColsParseSpecs(const char* const* specs, uint32_t spec_ct, char** colspecs_flattened_ptr) {
+  uintptr_t tot_blen = 1;
+  for (uint32_t spec_idx = 0; spec_idx != spec_ct; ++spec_idx) {
+    // column, key <= 2 * slen; Number <= slen; Type <= 9 chars; 4 nulls
+    tot_blen += 3 * strlen(specs[spec_idx]) + 16;
+  }
+  char* write_iter;
+  if (unlikely(pgl_malloc(tot_blen, &write_iter))) {
+    return kPglRetNomem;
+  }
+  *colspecs_flattened_ptr = write_iter;
+  const char* spec = nullptr;
+  for (uint32_t spec_idx = 0; spec_idx != spec_ct; ++spec_idx) {
+    spec = specs[spec_idx];
+    const char* spec_end = &(spec[strlen(spec)]);
+    const char* col_end = AdvToDelimOrEnd(spec, spec_end, ',');
+    if (unlikely(col_end == spec)) {
+      snprintf(g_logbuf, kLogbufSize, "Error: Invalid --info-from-cols argument '%s' (empty column name).\n", spec);
+      goto InfoFromColsParseSpecs_ret_INVALID_CMDLINE_WW;
+    }
+    const char* key = spec;
+    uint32_t key_slen = col_end - spec;
+    const char* numstr = nullptr;
+    uint32_t num_slen = 0;
+    int32_t num = 0;
+    uint32_t type_code = kIfcTypeNone;
+    uint32_t id_seen = 0;
+    for (const char* field_iter = col_end; field_iter != spec_end; ) {
+      ++field_iter;
+      const char* field_end = AdvToDelimOrEnd(field_iter, spec_end, ',');
+      const char* eq_ptr = AdvToDelimOrEnd(field_iter, field_end, '=');
+      const char* val = &(eq_ptr[1]);
+      const uint32_t name_slen = eq_ptr - field_iter;
+      const uint32_t val_slen = (eq_ptr == field_end)? 0 : (field_end - val);
+      if (unlikely(!val_slen)) {
+        snprintf(g_logbuf, kLogbufSize, "Error: Invalid --info-from-cols argument '%s' (expected <name>=<value> after each comma).\n", spec);
+        goto InfoFromColsParseSpecs_ret_INVALID_CMDLINE_WW;
+      }
+      if (strequal_k(field_iter, "ID", name_slen)) {
+        if (unlikely(id_seen)) {
+          goto InfoFromColsParseSpecs_ret_DUPLICATE_FIELD;
+        }
+        id_seen = 1;
+        key = val;
+        key_slen = val_slen;
+      } else if (strequal_k(field_iter, "Number", name_slen)) {
+        if (unlikely(numstr)) {
+          goto InfoFromColsParseSpecs_ret_DUPLICATE_FIELD;
+        }
+        uint32_t dummy = 0;
+        if (unlikely(FillInfoVtypeNum(val, val_slen, &dummy, &num))) {
+          snprintf(g_logbuf, kLogbufSize, "Error: Invalid Number in --info-from-cols argument '%s' (a nonnegative integer, A, R, G, or . expected).\n", spec);
+          goto InfoFromColsParseSpecs_ret_INVALID_CMDLINE_WW;
+        }
+        numstr = val;
+        num_slen = val_slen;
+      } else if (strequal_k(field_iter, "Type", name_slen)) {
+        if (unlikely(type_code)) {
+          goto InfoFromColsParseSpecs_ret_DUPLICATE_FIELD;
+        }
+        type_code = InfoTypeCode(val, val_slen);
+        if (unlikely(!type_code)) {
+          snprintf(g_logbuf, kLogbufSize, "Error: Invalid Type in --info-from-cols argument '%s' (Integer, Float, Flag, Character, or String expected).\n", spec);
+          goto InfoFromColsParseSpecs_ret_INVALID_CMDLINE_WW;
+        }
+      } else {
+        snprintf(g_logbuf, kLogbufSize, "Error: Invalid --info-from-cols argument '%s' (only ID=, Number=, and Type= may follow the column name).\n", spec);
+        goto InfoFromColsParseSpecs_ret_INVALID_CMDLINE_WW;
+      }
+      field_iter = field_end;
+    }
+    // As in VCF, Number=0 and Type=Flag go together.
+    if (type_code == kIfcTypeFlag) {
+      if (!numstr) {
+        numstr = "0";
+        num_slen = 1;
+      } else if (unlikely(num != 0)) {
+        goto InfoFromColsParseSpecs_ret_FLAG_MISMATCH;
+      }
+    } else if (numstr && (num == 0)) {
+      if (unlikely(type_code)) {
+        goto InfoFromColsParseSpecs_ret_FLAG_MISMATCH;
+      }
+      type_code = kIfcTypeFlag;
+    }
+    write_iter = memcpyax(write_iter, spec, col_end - spec, '\0');
+    write_iter = memcpyax(write_iter, key, key_slen, '\0');
+    if (numstr) {
+      write_iter = memcpya(write_iter, numstr, num_slen);
+    }
+    *write_iter++ = '\0';
+    write_iter = strcpyax(write_iter, kInfoTypeStrs[type_code], '\0');
+  }
+  *write_iter = '\0';
+  return kPglRetSuccess;
+ InfoFromColsParseSpecs_ret_DUPLICATE_FIELD:
+  snprintf(g_logbuf, kLogbufSize, "Error: Invalid --info-from-cols argument '%s' (repeated field).\n", spec);
+  goto InfoFromColsParseSpecs_ret_INVALID_CMDLINE_WW;
+ InfoFromColsParseSpecs_ret_FLAG_MISMATCH:
+  snprintf(g_logbuf, kLogbufSize, "Error: Invalid --info-from-cols argument '%s' (Number=0 and Type=Flag must go together).\n", spec);
+ InfoFromColsParseSpecs_ret_INVALID_CMDLINE_WW:
+  WordWrapB(0);
+  logerrputsb();
+  return kPglRetInvalidCmdline;
 }
 
 // VCF 4.3+: ^([A-Za-z_][0-9A-Za-z_.]*|1000G)$
@@ -536,8 +661,9 @@ void InfoFromColsApply(const InfoFromCols* ifcp, const AlleleCode* cur_allele_pe
 }
 
 // Sets *num_ptr to the header-declared Number of key, or kInfoVtypeSkip when
-// the header does not declare it.
-static BoolErr InfoHeaderKeyNum(const char* xheader, uintptr_t xheader_blen, const char* key, uint32_t key_slen, int32_t* num_ptr) {
+// the header does not declare it; in the former case, also returns the
+// declared Number and Type strings (Type may be absent).
+static BoolErr InfoHeaderKeyNum(const char* xheader, uintptr_t xheader_blen, const char* key, uint32_t key_slen, int32_t* num_ptr, const char** numstr_ptr, uint32_t* num_slen_ptr, const char** typestr_ptr, uint32_t* type_slen_ptr) {
   *num_ptr = kInfoVtypeSkip;
   const char* xheader_end = &(xheader[xheader_blen]);
   for (const char* line_end = xheader; line_end != xheader_end; ) {
@@ -555,10 +681,15 @@ static BoolErr InfoHeaderKeyNum(const char* xheader, uintptr_t xheader_blen, con
     if ((id_slen != key_slen) || (!memequal(idval, key, key_slen))) {
       continue;
     }
-    const char* numstr;
-    uint32_t num_slen;
     uint32_t dummy;
-    return HkvlineFindK(xheader_iter, "Number", &numstr, &num_slen) || FillInfoVtypeNum(numstr, num_slen, &dummy, num_ptr);
+    if (HkvlineFindK(xheader_iter, "Number", numstr_ptr, num_slen_ptr) || FillInfoVtypeNum(*numstr_ptr, *num_slen_ptr, &dummy, num_ptr)) {
+      return 1;
+    }
+    if (HkvlineFindK(xheader_iter, "Type", typestr_ptr, type_slen_ptr)) {
+      *typestr_ptr = nullptr;
+      *type_slen_ptr = 0;
+    }
+    return 0;
   }
   return 0;
 }
@@ -570,6 +701,27 @@ CONSTI32(kfIfcNotFloat, 4);
 CONSTI32(kfIfcNotSingle, 8);
 CONSTI32(kfIfcNotA, 16);
 CONSTI32(kfIfcNotR, 32);
+
+// VCF Integer: 32-bit, with the bottom 8 values reserved.
+static uint32_t IsVcfInt(const char* str, const char* str_end) {
+  const uint32_t is_neg = (*str == '-');
+  if (is_neg || (*str == '+')) {
+    ++str;
+  }
+  const uint32_t digit_ct = str_end - str;
+  if ((!digit_ct) || (digit_ct > 10)) {
+    return 0;
+  }
+  int64_t val = 0;
+  for (; str != str_end; ++str) {
+    const uint32_t cur_digit = ctou32(*str) - 48;
+    if (cur_digit >= 10) {
+      return 0;
+    }
+    val = val * 10 + cur_digit;
+  }
+  return (val <= 2147483647) && ((!is_neg) || (val <= 2147483640));
+}
 
 // Token types when lexing an --info-from-cols line; imported key k is
 // kIfcColFirstKey + k.
@@ -688,9 +840,12 @@ PglErr LoadInfoFromCols(const InfoFromColsParams* ifc_params_ptr, const uintptr_
     // Imported columns.  Key and column-name strings are copied to the end of
     // bigstack, since the header line won't survive the next TextGet().
     uint32_t key_ct = 0;
-    const char* colkeys_iter = ifc_params_ptr->colkeys_flattened;
-    if (colkeys_iter) {
-      for (const char* iter = colkeys_iter; *iter; iter = strnul(strnul(iter) + 1) + 1) {
+    const char* colspecs_iter = ifc_params_ptr->colspecs_flattened;
+    if (colspecs_iter) {
+      for (const char* iter = colspecs_iter; *iter; ) {
+        for (uint32_t uii = 0; uii != 4; ++uii) {
+          iter = &(strnul(iter)[1]);
+        }
         ++key_ct;
       }
     } else {
@@ -706,12 +861,17 @@ PglErr LoadInfoFromCols(const InfoFromColsParams* ifc_params_ptr, const uintptr_
     const char** key_col_names;
     uint32_t* key_slens;
     int32_t* key_nums;
+    // Number strings for new keys' header lines; nullptr = infer.
+    const char** key_numstrs;
+    uint32_t* key_types;
     uint32_t* key_seen_flags;
     uintptr_t* replaced_keys;
     if (unlikely(bigstack_end_alloc_kcp(key_ct, &keys) ||
                  bigstack_end_alloc_kcp(key_ct, &key_col_names) ||
                  bigstack_end_alloc_u32(key_ct, &key_slens) ||
                  bigstack_end_alloc_i32(key_ct, &key_nums) ||
+                 bigstack_end_calloc_kcp(key_ct, &key_numstrs) ||
+                 bigstack_end_calloc_u32(key_ct, &key_types) ||
                  bigstack_end_calloc_u32(key_ct, &key_seen_flags) ||
                  bigstack_end_calloc_w(BitCtToWordCt(key_ct), &replaced_keys))) {
       goto LoadInfoFromCols_ret_NOMEM;
@@ -723,12 +883,16 @@ PglErr LoadInfoFromCols(const InfoFromColsParams* ifc_params_ptr, const uintptr_
         uint32_t col_slen;
         const char* key;
         uint32_t key_slen;
-        if (colkeys_iter) {
-          col_name = colkeys_iter;
+        const char* spec_numstr = "";
+        const char* spec_typestr = "";
+        if (colspecs_iter) {
+          col_name = colspecs_iter;
           col_slen = strlen(col_name);
-          key = &(colkeys_iter[col_slen + 1]);
+          key = &(colspecs_iter[col_slen + 1]);
           key_slen = strlen(key);
-          colkeys_iter = &(key[key_slen + 1]);
+          spec_numstr = &(key[key_slen + 1]);
+          spec_typestr = &(strnul(spec_numstr)[1]);
+          colspecs_iter = &(strnul(spec_typestr)[1]);
           uint32_t found_col_idx = UINT32_MAX;
           for (uint32_t cur_col_idx = 0; cur_col_idx != col_ct; ++cur_col_idx) {
             if ((col_slens[cur_col_idx] == col_slen) && memequal(col_names[cur_col_idx], col_name, col_slen)) {
@@ -767,7 +931,7 @@ PglErr LoadInfoFromCols(const InfoFromColsParams* ifc_params_ptr, const uintptr_
         if (unlikely(!IsValidInfoKey(key, key_slen))) {
           char* write_iter = strcpya_k(g_logbuf, "Error: '");
           write_iter = memcpya(write_iter, key, MINV(key_slen, 80));
-          strcpy_k(write_iter, "' is not a valid INFO key. (Use --info-from-cols's <column>=<key> syntax to import the column under a different name.)\n");
+          strcpy_k(write_iter, "' is not a valid INFO key. (Use --info-from-cols's <column>,ID=<key> syntax to import the column under a different name.)\n");
           goto LoadInfoFromCols_ret_INCONSISTENT_INPUT_WW;
         }
         if (unlikely(strequal_k(key, "PR", key_slen))) {
@@ -791,16 +955,38 @@ PglErr LoadInfoFromCols(const InfoFromColsParams* ifc_params_ptr, const uintptr_
         keys[key_idx] = key_copy;
         key_col_names[key_idx] = col_name_copy;
         key_slens[key_idx] = key_slen;
+        key_nums[key_idx] = kInfoVtypeSkip;
+        const char* hdr_numstr = nullptr;
+        uint32_t hdr_num_slen = 0;
+        const char* hdr_typestr = nullptr;
+        uint32_t hdr_type_slen = 0;
         if (xheader) {
-          if (unlikely(InfoHeaderKeyNum(xheader, xheader_blen, key_copy, key_slen, &key_nums[key_idx]))) {
+          if (unlikely(InfoHeaderKeyNum(xheader, xheader_blen, key_copy, key_slen, &key_nums[key_idx], &hdr_numstr, &hdr_num_slen, &hdr_typestr, &hdr_type_slen))) {
             logerrputs("Error: Malformed ##INFO header line in variant file.\n");
             goto LoadInfoFromCols_ret_MALFORMED_INPUT;
           }
-        } else {
-          key_nums[key_idx] = kInfoVtypeSkip;
         }
         if (key_nums[key_idx] != kInfoVtypeSkip) {
+          // Already declared: the declaration stays, and any Number/Type
+          // given on the command line must agree with it.
           SetBit(key_idx, replaced_keys);
+          if (unlikely((spec_numstr[0] && ((strlen(spec_numstr) != hdr_num_slen) || (!memequal(spec_numstr, hdr_numstr, hdr_num_slen)))) ||
+                       (spec_typestr[0] && ((!hdr_typestr) || (strlen(spec_typestr) != hdr_type_slen) || (!memequal(spec_typestr, hdr_typestr, hdr_type_slen)))))) {
+            snprintf(g_logbuf, kLogbufSize, "Error: --info-from-cols Number/Type for INFO key '%s' conflicts with its existing ##INFO header line.\n", key_copy);
+            goto LoadInfoFromCols_ret_INCONSISTENT_INPUT_WW;
+          }
+          // Unrecognized declared types are treated as String.
+          key_types[key_idx] = hdr_typestr? InfoTypeCode(hdr_typestr, hdr_type_slen) : kIfcTypeNone;
+          if (!key_types[key_idx]) {
+            key_types[key_idx] = kIfcTypeString;
+          }
+        } else {
+          if (spec_numstr[0]) {
+            uint32_t dummy;
+            FillInfoVtypeNum(spec_numstr, strlen(spec_numstr), &dummy, &key_nums[key_idx]);
+            key_numstrs[key_idx] = spec_numstr;
+          }
+          key_types[key_idx] = InfoTypeCode(spec_typestr, strlen(spec_typestr));
         }
       }
     }
@@ -956,8 +1142,9 @@ PglErr LoadInfoFromCols(const InfoFromColsParams* ifc_params_ptr, const uintptr_
           continue;
         }
         const int32_t knum = key_nums[key_idx];
+        const uint32_t key_type = key_types[key_idx];
         if (!knum) {
-          // declared Flag
+          // Flag
           if (val_slen == 1) {
             if (val[0] == '0') {
               continue;
@@ -989,24 +1176,19 @@ PglErr LoadInfoFromCols(const InfoFromColsParams* ifc_params_ptr, const uintptr_
               }
             }
             write_iter = memcpya(write_iter, elem_iter, elem_slen);
-            if (!strequal_k(elem_iter, ".", elem_slen)) {
-              // Integer: optional sign and at most 9 digits, so it fits in a
-              // VCF int32.
-              const char* digit_iter = elem_iter;
-              if ((*digit_iter == '-') || (*digit_iter == '+')) {
-                ++digit_iter;
-              }
-              const uint32_t digit_ct = elem_end - digit_iter;
-              uint32_t is_int = (digit_ct != 0) && (digit_ct < 10);
-              for (uint32_t pos = 0; is_int && (pos != digit_ct); ++pos) {
-                is_int = IsDigit(digit_iter[pos]);
-              }
-              if (!is_int) {
+            if ((key_type != kIfcTypeString) && (!strequal_k(elem_iter, ".", elem_slen))) {
+              if (!IsVcfInt(elem_iter, elem_end)) {
                 seen_flags |= kfIfcNotInt;
                 double dxx;
                 if (ScanadvDouble(elem_iter, &dxx) != elem_end) {
                   seen_flags |= kfIfcNotFloat;
                 }
+              }
+              if (unlikely(((key_type == kIfcTypeInteger) && (seen_flags & kfIfcNotInt)) ||
+                           ((key_type == kIfcTypeFloat) && (seen_flags & kfIfcNotFloat)) ||
+                           ((key_type == kIfcTypeCharacter) && (elem_slen != 1)))) {
+                snprintf(g_logbuf, kLogbufSize, "Error: Line %" PRIuPTR " of %s has a value that isn't a valid %s, for INFO key '%s'.\n", line_idx, fname, kInfoTypeStrs[key_type], keys[key_idx]);
+                goto LoadInfoFromCols_ret_MALFORMED_INPUT_WW;
               }
             }
           }
@@ -1026,8 +1208,8 @@ PglErr LoadInfoFromCols(const InfoFromColsParams* ifc_params_ptr, const uintptr_
         if (elem_ct != allele_ct) {
           seen_flags |= kfIfcNotR;
         }
-        if (unlikely(((knum == kInfoVtypeA) && (seen_flags & kfIfcNotA)) || ((knum == kInfoVtypeR) && (seen_flags & kfIfcNotR)))) {
-          snprintf(g_logbuf, kLogbufSize, "Error: Line %" PRIuPTR " of %s has the wrong number of values for INFO key '%s' (declared Number=%c).\n", line_idx, fname, keys[key_idx], (knum == kInfoVtypeA)? 'A' : 'R');
+        if (unlikely(((knum == kInfoVtypeA) && (seen_flags & kfIfcNotA)) || ((knum == kInfoVtypeR) && (seen_flags & kfIfcNotR)) || ((knum > 0) && (S_CAST(uint32_t, knum) != elem_ct)))) {
+          snprintf(g_logbuf, kLogbufSize, "Error: Line %" PRIuPTR " of %s has the wrong number of values for INFO key '%s'.\n", line_idx, fname, keys[key_idx]);
           goto LoadInfoFromCols_ret_MALFORMED_INPUT_WW;
         }
         key_seen_flags[key_idx] |= seen_flags;
@@ -1046,15 +1228,17 @@ PglErr LoadInfoFromCols(const InfoFromColsParams* ifc_params_ptr, const uintptr_
     }
     BigstackEndSet(alloc_end);
 
-    // Header lines for new keys.  A Number=A key and a Number=1 key look the
-    // same when every covered variant is biallelic; an ALT_ column-name
-    // prefix (--freq's ALT_FREQS, ALT_CTS, etc.) breaks the tie.
+    // Header lines for new keys.  Number and Type not given on the command
+    // line are inferred from the values: Number=1 if no cell has a comma,
+    // else A or R if every cell has that many values, else '.'; Type=Integer
+    // if every value is one, else Float if every value is numeric, else
+    // String.
     uintptr_t new_xheader_blen = xheader_blen;
     uint32_t new_key_ct = 0;
     for (uint32_t key_idx = 0; key_idx != key_ct; ++key_idx) {
       if (!IsSet(replaced_keys, key_idx)) {
         ++new_key_ct;
-        new_xheader_blen += key_slens[key_idx] + 2 * strlen(key_col_names[key_idx]) + 128;
+        new_xheader_blen += key_slens[key_idx] + 2 * strlen(key_col_names[key_idx]) + (key_numstrs[key_idx]? strlen(key_numstrs[key_idx]) : 0) + 128;
       }
     }
     char* new_xheader;
@@ -1069,16 +1253,12 @@ PglErr LoadInfoFromCols(const InfoFromColsParams* ifc_params_ptr, const uintptr_
     for (uint32_t key_idx = 0; key_idx != key_ct; ++key_idx) {
       if (!IsSet(replaced_keys, key_idx)) {
         const uint32_t seen_flags = key_seen_flags[key_idx];
-        int32_t knum;
-        const char* numstr;
-        if (!(seen_flags & kfIfcNotSingle)) {
-          if ((seen_flags & kfIfcSeenValue) && (!(seen_flags & kfIfcNotA)) && StrStartsWithUnsafe(key_col_names[key_idx], "ALT_")) {
-            knum = kInfoVtypeA;
-            numstr = "A";
-          } else {
-            knum = 1;
-            numstr = "1";
-          }
+        int32_t knum = key_nums[key_idx];
+        const char* numstr = key_numstrs[key_idx];
+        if (numstr) {
+        } else if (!(seen_flags & kfIfcNotSingle)) {
+          knum = 1;
+          numstr = "1";
         } else if (!(seen_flags & kfIfcNotA)) {
           knum = kInfoVtypeA;
           numstr = "A";
@@ -1091,7 +1271,9 @@ PglErr LoadInfoFromCols(const InfoFromColsParams* ifc_params_ptr, const uintptr_
         }
         key_nums[key_idx] = knum;
         const char* typestr = "String";
-        if (seen_flags & kfIfcSeenValue) {
+        if (key_types[key_idx]) {
+          typestr = kInfoTypeStrs[key_types[key_idx]];
+        } else if (seen_flags & kfIfcSeenValue) {
           if (!(seen_flags & kfIfcNotInt)) {
             typestr = "Integer";
           } else if (!(seen_flags & kfIfcNotFloat)) {

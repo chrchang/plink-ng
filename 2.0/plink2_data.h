@@ -184,13 +184,19 @@ BoolErr FillInfoVtypeNum(const char* numstr, uint32_t num_slen, uint32_t* info_h
 typedef struct InfoFromColsParamsStruct {
   NONCOPYABLE(InfoFromColsParamsStruct);
   char* fname;
-  // Sequence of null-terminated (column name, INFO key) pairs, followed by an
-  // extra null.  nullptr = import every column other than the variant-matching
-  // ones (#CHROM, POS, ID, REF, ALT, PROVISIONAL_REF?), under its own name.
-  char* colkeys_flattened;
+  // Sequence of null-terminated (column name, INFO key, Number, Type)
+  // quadruples, followed by an extra null.  Number and Type are empty strings
+  // when they should be inferred.  nullptr = import every column other than
+  // the variant-matching ones (#CHROM, POS, ID, REF, ALT, PROVISIONAL_REF?),
+  // under its own name, with inferred Number and Type.
+  char* colspecs_flattened;
 } InfoFromColsParams;
 
 void InitInfoFromCols(InfoFromColsParams* ifc_params_ptr);
+
+// Parses --info-from-cols <column>[,ID=<key>][,Number=<n>][,Type=<t>]
+// arguments.
+PglErr InfoFromColsParseSpecs(const char* const* specs, uint32_t spec_ct, char** colspecs_flattened_ptr);
 
 void CleanupInfoFromCols(InfoFromColsParams* ifc_params_ptr);
 

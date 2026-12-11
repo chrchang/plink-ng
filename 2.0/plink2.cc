@@ -9304,37 +9304,10 @@ int main(int argc, char** argv) {
             goto main_ret_1;
           }
           if (param_ct > 1) {
-            // Each further argument is <column> or <column>=<key>; flatten to
-            // (column, key) pairs.
-            uintptr_t tot_blen = 1;
-            for (uint32_t param_idx = 2; param_idx <= param_ct; ++param_idx) {
-              const char* cur_arg = argvk[arg_idx + param_idx];
-              const uint32_t cur_slen = strlen(cur_arg);
-              const char* eq_ptr = S_CAST(const char*, memchr(cur_arg, '=', cur_slen));
-              if (unlikely((!cur_slen) || (eq_ptr == cur_arg) || (eq_ptr == &(cur_arg[cur_slen - 1])))) {
-                snprintf(g_logbuf, kLogbufSize, "Error: Invalid --info-from-cols argument '%s'.\n", cur_arg);
-                goto main_ret_INVALID_CMDLINE_WWA;
-              }
-              tot_blen += eq_ptr? (cur_slen + 1) : (2 * cur_slen + 2);
+            reterr = InfoFromColsParseSpecs(&(argvk[arg_idx + 2]), param_ct - 1, &pc.info_from_cols_params.colspecs_flattened);
+            if (unlikely(reterr)) {
+              goto main_ret_1;
             }
-            char* colkeys_iter;
-            if (unlikely(pgl_malloc(tot_blen, &colkeys_iter))) {
-              goto main_ret_NOMEM;
-            }
-            pc.info_from_cols_params.colkeys_flattened = colkeys_iter;
-            for (uint32_t param_idx = 2; param_idx <= param_ct; ++param_idx) {
-              const char* cur_arg = argvk[arg_idx + param_idx];
-              const uint32_t cur_slen = strlen(cur_arg);
-              const char* eq_ptr = S_CAST(const char*, memchr(cur_arg, '=', cur_slen));
-              if (eq_ptr) {
-                colkeys_iter = memcpyax(colkeys_iter, cur_arg, eq_ptr - cur_arg, '\0');
-                colkeys_iter = strcpyax(colkeys_iter, &(eq_ptr[1]), '\0');
-              } else {
-                colkeys_iter = memcpyax(colkeys_iter, cur_arg, cur_slen, '\0');
-                colkeys_iter = memcpyax(colkeys_iter, cur_arg, cur_slen, '\0');
-              }
-            }
-            *colkeys_iter = '\0';
           }
         } else if (strequal_k_unsafe(flagname_p2, "nfo-to-cols")) {
           if (unlikely(EnforceParamCtRange(argvk[arg_idx], param_ct, 1, 3))) {
