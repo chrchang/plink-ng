@@ -92,7 +92,7 @@ static PREFER_CONSTEXPR char ver_str[] = "PLINK v2.0.0-b.2-dev"
 #elif defined(USE_AOCL)
   " AMD"
 #endif
-  " (10 Dec 2026)";
+  " (11 Dec 2026)";
 static PREFER_CONSTEXPR char ver_str2[] =
   // include leading space if day < 10, so character length stays the same
   ""
