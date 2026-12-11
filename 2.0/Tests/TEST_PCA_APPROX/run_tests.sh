@@ -9,8 +9,13 @@
 # and would not have noticed.
 #
 # Checks, against exact --pca on the same data:
-# - well-separated PCs: eigenvalues and |corr(eigenvectors)| match to output
-#   precision, with --threads 1, 3 and the default;
+# - well-separated PCs: eigenvalues match to output precision, and
+#   1 - |corr(eigenvectors)| <= 1e-6, with --threads 1, 3 and the default.
+#   (The convergence test stops once each residual is <= 1e-3 times the
+#   eigenvalue gap, which bounds the eigenvector angle by ~1e-3, i.e.
+#   1 - |corr| by ~5e-7; exactly where it stops varies with floating-point
+#   rounding across platforms.  A broken pass yields errors many orders of
+#   magnitude larger.)
 # - PCs inside the noise bulk: eigenvalues match to 1e-3 relative;
 # - small sample count (the Krylov space is exhausted) and
 #   rank-deficient genotype matrices (fewer variants than requested Krylov
@@ -96,8 +101,7 @@ for threads in 1 3 0; do
   $plink2 --bfile tmp_data --pca 10 approx $targ --seed 7 --out tmp_approx > /dev/null
   # more than one pass must have happened for this test to mean anything
   test "$(grep -o '[0-9]* passes over the data' tmp_approx.log | cut -d ' ' -f 1)" -ge 3
-  # 6 significant digits are printed
-  compare_pcs tmp_exact tmp_approx 4 1e-7 4 2e-6
+  compare_pcs tmp_exact tmp_approx 4 1e-6 4 2e-6
   compare_pcs tmp_exact tmp_approx 0 0 10 1e-3
 done
 
@@ -107,13 +111,13 @@ awk -F '\t' -v OFS='\t' '!/^#/ && ($3 == "v10") { $5 = $5 ",G"; for (i = 10; i <
 $plink2 --vcf tmp_multi.vcf --make-pgen --out tmp_multi > /dev/null
 $plink2 --pfile tmp_multi --pca 10 --out tmp_exact_multi > /dev/null
 $plink2 --pfile tmp_multi --pca 10 approx --seed 7 --out tmp_approx > /dev/null
-compare_pcs tmp_exact_multi tmp_approx 4 1e-7 4 2e-6
+compare_pcs tmp_exact_multi tmp_approx 4 1e-6 4 2e-6
 compare_pcs tmp_exact_multi tmp_approx 0 0 10 1e-3
 
 # 2. Different seeds agree with each other on the separated PCs.
 $plink2 --bfile tmp_data --pca 4 approx --seed 11 --out tmp_approx2 > /dev/null
 $plink2 --bfile tmp_data --pca 10 --out tmp_exact > /dev/null
-compare_pcs tmp_exact tmp_approx2 4 1e-7 4 2e-6
+compare_pcs tmp_exact tmp_approx2 4 1e-6 4 2e-6
 
 # 3. Small sample count: with 5 PCs the block width is 15, so the 4th block
 # exhausts the 55-dimensional sample space and is partly zero-padded.  (Exact
@@ -123,7 +127,7 @@ gen_data 55 400 2
 $plink2 --bfile tmp_data --maf 0.05 --pca 5 --out tmp_exact > /dev/null
 $plink2 --bfile tmp_data --maf 0.05 --pca 5 approx --out tmp_approx > /dev/null
 test "$(grep -o '[0-9]* passes over the data (block size 15)' tmp_approx.log | cut -d ' ' -f 1)" -le 4
-compare_pcs tmp_exact tmp_approx 3 1e-7 5 2e-6
+compare_pcs tmp_exact tmp_approx 3 1e-6 5 2e-6
 
 # 4. Rank-deficient genotype matrix: 300 samples, 14 variants; 10 PCs
 # requested, so the Krylov space runs out of new directions and is padded.
@@ -139,7 +143,7 @@ gen_data 300 13001 5 0.02
 $plink2 --bfile tmp_data --pca 6 meanimpute --out tmp_exact > /dev/null
 for threads in 1 3; do
   $plink2 --bfile tmp_data --pca 6 approx --threads $threads --out tmp_approx > /dev/null
-  compare_pcs tmp_exact tmp_approx 4 1e-7 4 2e-6
+  compare_pcs tmp_exact tmp_approx 4 1e-6 4 2e-6
   compare_pcs tmp_exact tmp_approx 0 0 6 1e-3
 done
 
