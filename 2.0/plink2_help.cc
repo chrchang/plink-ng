@@ -1845,9 +1845,6 @@ PglErr DispHelp(const char* const* argvk, uint32_t param_ct) {
                );
 #ifndef NOLAPACK
     // GRM, PCA, etc. based on major vs. nonmajor alleles
-    // possible todo: have an 'approx2' mode which implements the flashpca 2.0
-    //   algorithm, which does not require memory quadratic in the # of PCs.
-    //   but probably not, don't see any real application for that many PCs?
     HelpPrint("pca\0", &help_ctrl, 1,
 "  --pca [count] [{approx | meanimpute}] ['scols='<col set descriptor>]\n"
 "  --pca [{allele-wts | biallelic-var-wts}] [count] [{approx | meanimpute}]\n"
@@ -1860,14 +1857,14 @@ PglErr DispHelp(const char* const* argvk, uint32_t param_ct) {
 "      unit per variant, regardless of allele count.\n"
 "    * By default, 10 PCs are extracted; you can adjust this by passing a\n"
 "      numeric argument.  (Note that 10 is lower than the PLINK 1.9 default of\n"
-"      20; this is due to the randomized algorithm's memory footprint growing\n"
-"      quadratically w.r.t. the PC count.)\n"
+"      20.)\n"
 "    * The 'approx' modifier causes the standard deterministic computation to be\n"
-"      replaced with the randomized algorithm originally implemented for\n"
-"      Galinsky KJ, Bhatia G, Loh PR, Georgiev S, Mukherjee S, Patterson NJ,\n"
-"      Price AL (2016) Fast Principal-Component Analysis Reveals Convergent\n"
-"      Evolution of ADH1B in Europe and East Asia.  This can be a good idea when\n"
-"      you have >5k samples, and is almost required with >50k.\n"
+"      replaced with a randomized block Krylov method (block Lanczos with full\n"
+"      reorthogonalization; see Musco C, Musco C (2015) Randomized Block Krylov\n"
+"      Methods for Stronger and Faster Approximate Singular Value\n"
+"      Decomposition), which makes repeated passes over the genotype data until\n"
+"      the requested PCs have converged.  This can be a good idea when you have\n"
+"      >5k samples, and is almost required with >50k.\n"
 "    * The randomized algorithm always uses mean imputation for missing genotype\n"
 "      calls.  For comparison purposes, you can use the 'meanimpute' modifier to\n"
 "      request this behavior for the standard computation.\n"

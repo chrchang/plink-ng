@@ -323,6 +323,11 @@ cd TEST_PCA_ALLELE_WTS_PROJECT
 cd ..
 echo "TEST_PCA_ALLELE_WTS_PROJECT passed."
 
+cd TEST_PCA_APPROX
+./run_tests.sh $d $2 $3 > TEST_PCA_APPROX.log
+cd ..
+echo "TEST_PCA_APPROX passed."
+
 cd TEST_KING_TABLE_IBS1
 ./run_tests.sh $d $2 $3 > TEST_KING_TABLE_IBS1.log
 cd ..

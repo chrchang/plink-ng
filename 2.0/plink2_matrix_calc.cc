@@ -7317,31 +7317,92 @@ PglErr CalcGrm(const uintptr_t* orig_sample_include, const SampleIdInfo* siip, c
 // performance.
 CONSTI32(kPcaVariantBlockSize, 240);
 
+// "--pca approx" runs block Lanczos (a block Krylov method with full
+// reorthogonalization) on A = X^T X / M, where X is the M x N standardized
+// genotype matrix: the sample-space Krylov basis Q_0, Q_1, ... (N x b blocks)
+// is orthonormalized as it is built, and the projected matrix T = K^T A K,
+// which is block tridiagonal, falls out of the orthogonalization
+// coefficients.  Each pass over the genotype data computes A * Q_j and adds a
+// block; after each pass, Rayleigh-Ritz on T gives the current top-K
+// eigenpair estimates and their residual norms, and the iteration stops once
+// every requested PC has converged.
+//
+// This replaces a port of EIGENSOFT 6's kjg_fpca (Galinsky KJ et al. (2016)
+// Fast Principal-Component Analysis Reveals Convergent Evolution of ADH1B in
+// Europe and East Asia), which always made K+2 passes with a 2K(K+1)-column
+// unorthonormalized Krylov matrix stored in variant space.  See
+//   Musco C, Musco C (2015) Randomized Block Krylov Methods for Stronger and
+//   Faster Approximate Singular Value Decomposition.
+// for the convergence theory; in particular, Ritz value errors are bounded
+// relative to the (K+1)th eigenvalue without any dependence on eigenvalue
+// gaps, which matters here since the trailing requested PCs are frequently
+// inside the Marchenko-Pastur bulk.
+//
+// Extra block columns beyond pc_ct.  Larger blocks need fewer passes but more
+// arithmetic per pass.
+#ifndef PCA_APPROX_BLOCK_EXTRA
+#  define PCA_APPROX_BLOCK_EXTRA 10
+#endif
+CONSTI32(kPcaApproxBlockExtra, PCA_APPROX_BLOCK_EXTRA);
+
+// Upper limit on passes over the genotype data.  (Memory may impose a lower
+// limit.)
+#ifndef PCA_APPROX_MAX_PASSES
+#  define PCA_APPROX_MAX_PASSES 40
+#endif
+CONSTI32(kPcaApproxMaxPasses, PCA_APPROX_MAX_PASSES);
+
+// Convergence test for Ritz pair i (theta_i, u_i), with gap_i = distance from
+// theta_i to the nearest other Ritz value (one more Ritz value than requested
+// is tracked for this):
+// - ||A u_i - theta_i u_i|| <= vec_tol * gap_i.  This bounds the sine of the
+//   angle between u_i and the true eigenvector by roughly vec_tol, and the
+//   eigenvalue error by vec_tol^2 * gap_i.
+// - Or, for a PC inside a cluster (gap_i < bulk_gap * theta_i: typically one
+//   inside the Marchenko-Pastur bulk, where eigenvectors are not well
+//   determined, but eigenvalues and explained variances still converge):
+//   theta_i increased by at most val_tol * theta_i in the last pass.  (Ritz
+//   values increase monotonically toward the true eigenvalues.)
+#ifndef PCA_APPROX_VEC_TOL
+#  define PCA_APPROX_VEC_TOL 1e-3
+#endif
+static const double kPcaApproxVecTol = PCA_APPROX_VEC_TOL;
+#ifndef PCA_APPROX_BULK_GAP
+#  define PCA_APPROX_BULK_GAP 0.02
+#endif
+static const double kPcaApproxBulkGap = PCA_APPROX_BULK_GAP;
+#ifndef PCA_APPROX_VAL_TOL
+#  define PCA_APPROX_VAL_TOL 3e-3
+#endif
+static const double kPcaApproxValTol = PCA_APPROX_VAL_TOL;
+
 typedef struct CalcPcaCtxStruct {
   uint32_t sample_ct;
-  uint32_t pc_ct;
+  uint32_t block_width;
 
   double* yy_bufs[2];
 
   uint32_t cur_batch_size;
 
-  double* g1;
-  double* qq;
-  double** g2_bb_part_bufs;
+  // current Krylov block, sample-major (sample_ct x block_width)
+  const double* qq_cur;
+  // per-thread variant-block x block_width scratch
+  double** hh_bufs;
+  // per-thread partial sums of X^T X qq_cur
+  double** ww_part_bufs;
 } CalcPcaCtx;
 
-THREAD_FUNC_DECL CalcPcaXtxaThread(void* raw_arg) {
+THREAD_FUNC_DECL CalcPcaApproxThread(void* raw_arg) {
   ThreadGroupFuncArg* arg = S_CAST(ThreadGroupFuncArg*, raw_arg);
   const uintptr_t tidx = arg->tidx;
   CalcPcaCtx* ctx = S_CAST(CalcPcaCtx*, arg->sharedp->context);
 
   const uint32_t sample_ct = ctx->sample_ct;
-  const uint32_t pc_ct_x2 = ctx->pc_ct * 2;
-  const uintptr_t qq_col_ct = (ctx->pc_ct + 1) * pc_ct_x2;
+  const uint32_t block_width = ctx->block_width;
   const uint32_t vidx_offset = tidx * kPcaVariantBlockSize;
-  const double* g1 = ctx->g1;
-  double* qq_iter = ctx->qq;
-  double* g2_part_buf = ctx->g2_bb_part_bufs[tidx];
+  const double* qq_cur = ctx->qq_cur;
+  double* hh = ctx->hh_bufs[tidx];
+  double* ww_part = ctx->ww_part_bufs[tidx];
   uint32_t parity = 0;
   do {
     const uint32_t cur_batch_size = ctx->cur_batch_size;
@@ -7351,73 +7412,152 @@ THREAD_FUNC_DECL CalcPcaXtxaThread(void* raw_arg) {
         cur_thread_batch_size = kPcaVariantBlockSize;
       }
       const double* yy_buf = &(ctx->yy_bufs[parity][S_CAST(uintptr_t, vidx_offset) * sample_ct]);
-      double* cur_qq = &(qq_iter[vidx_offset * qq_col_ct]);
-      RowMajorMatrixMultiplyStrided(yy_buf, g1, cur_thread_batch_size, sample_ct, pc_ct_x2, pc_ct_x2, sample_ct, qq_col_ct, cur_qq);
-      // g2_part += yy^T * cur_qq; dgemm reads yy_buf transposed in place.
-      ColMajorMatrixMultiplyTrans2StridedAddassign(cur_qq, yy_buf, pc_ct_x2, qq_col_ct, sample_ct, sample_ct, cur_thread_batch_size, pc_ct_x2, 1.0, g2_part_buf);
-      qq_iter = &(qq_iter[cur_batch_size * qq_col_ct]);
+      // hh := yy * qq_cur
+      RowMajorMatrixMultiply(yy_buf, qq_cur, cur_thread_batch_size, block_width, sample_ct, hh);
+      // ww_part += yy^T * hh; dgemm reads yy_buf transposed in place.
+      ColMajorMatrixMultiplyTrans2StridedAddassign(hh, yy_buf, block_width, block_width, sample_ct, sample_ct, cur_thread_batch_size, block_width, 1.0, ww_part);
     }
     parity = 1 - parity;
   } while (!THREAD_BLOCK_FINISH(arg));
   THREAD_RETURN;
 }
 
-THREAD_FUNC_DECL CalcPcaXaThread(void* raw_arg) {
-  ThreadGroupFuncArg* arg = S_CAST(ThreadGroupFuncArg*, raw_arg);
-  const uintptr_t tidx = arg->tidx;
-  CalcPcaCtx* ctx = S_CAST(CalcPcaCtx*, arg->sharedp->context);
-
-  const uint32_t sample_ct = ctx->sample_ct;
-  const uint32_t pc_ct_x2 = ctx->pc_ct * 2;
-  const uintptr_t qq_col_ct = (ctx->pc_ct + 1) * pc_ct_x2;
-  const uint32_t vidx_offset = tidx * kPcaVariantBlockSize;
-  const double* g1 = ctx->g1;
-  double* qq_iter = ctx->qq;
-  uint32_t parity = 0;
-  do {
-    const uint32_t cur_batch_size = ctx->cur_batch_size;
-    if (vidx_offset < cur_batch_size) {
-      uint32_t cur_thread_batch_size = cur_batch_size - vidx_offset;
-      if (cur_thread_batch_size > kPcaVariantBlockSize) {
-        cur_thread_batch_size = kPcaVariantBlockSize;
-      }
-      const double* yy_buf = &(ctx->yy_bufs[parity][S_CAST(uintptr_t, vidx_offset) * sample_ct]);
-      double* cur_qq = &(qq_iter[vidx_offset * qq_col_ct]);
-      RowMajorMatrixMultiplyStrided(yy_buf, g1, cur_thread_batch_size, sample_ct, pc_ct_x2, pc_ct_x2, sample_ct, qq_col_ct, cur_qq);
-      qq_iter = &(qq_iter[cur_batch_size * qq_col_ct]);
-    }
-    parity = 1 - parity;
-  } while (!THREAD_BLOCK_FINISH(arg));
-  THREAD_RETURN;
+// cc := aa^T * bb, where aa and bb are row-major row_ct x bw, and cc is
+// row-major bw x bw.
+static void PcaBlockGram(const double* aa, const double* bb, uint32_t row_ct, uint32_t bw, double* cc) {
+  ColMajorMatrixMultiplyTrans2StridedAddassign(bb, aa, bw, bw, bw, bw, row_ct, bw, 0.0, cc);
 }
 
-THREAD_FUNC_DECL CalcPcaXtbThread(void* raw_arg) {
-  ThreadGroupFuncArg* arg = S_CAST(ThreadGroupFuncArg*, raw_arg);
-  const uintptr_t tidx = arg->tidx;
-  CalcPcaCtx* ctx = S_CAST(CalcPcaCtx*, arg->sharedp->context);
+typedef struct PcaOrthoWkspaceStruct {
+  uint32_t row_ct;
+  uint32_t bw;
+  lapack_int lwork;
+  lapack_int liwork;
+  unsigned char* eig_wkspace;
+  double* gram;  // bw x bw
+  double* eigvals;  // bw
+  double* eigvecs;  // bw x bw
+  double* xform;  // bw x bw
+  double* rr1;  // bw x bw
+  double* rand_col;  // row_ct, rounded up to even
+  unsigned char* dropped;  // bw
+} PcaOrthoWkspace;
 
-  const uint32_t sample_ct = ctx->sample_ct;
-  const uint32_t pc_ct_x2 = ctx->pc_ct * 2;
-  const uintptr_t qq_col_ct = (ctx->pc_ct + 1) * pc_ct_x2;
-  const uint32_t vidx_offset = tidx * kPcaVariantBlockSize;
-  const double* qq_iter = &(ctx->qq[vidx_offset * qq_col_ct]);
-  double* bb_part_buf = ctx->g2_bb_part_bufs[tidx];
-  uint32_t parity = 0;
-  do {
-    const uint32_t cur_batch_size = ctx->cur_batch_size;
-    if (vidx_offset < cur_batch_size) {
-      uint32_t cur_thread_batch_size = cur_batch_size - vidx_offset;
-      if (cur_thread_batch_size > kPcaVariantBlockSize) {
-        cur_thread_batch_size = kPcaVariantBlockSize;
+// ww -= Q_i * (Q_i^T * ww) for each basis block, twice.
+static void PcaProjectOut(const double* basis, uint32_t block_ct, const PcaOrthoWkspace* wsp, double* ww) {
+  const uint32_t row_ct = wsp->row_ct;
+  const uint32_t bw = wsp->bw;
+  const uintptr_t block_size = S_CAST(uintptr_t, row_ct) * bw;
+  const uint32_t bw_sq = bw * bw;
+  double* coefs = wsp->gram;
+  for (uint32_t round_idx = 0; round_idx != 2; ++round_idx) {
+    for (uint32_t block_idx = 0; block_idx != block_ct; ++block_idx) {
+      const double* qq = &(basis[block_idx * block_size]);
+      PcaBlockGram(qq, ww, row_ct, bw, coefs);
+      for (uint32_t uii = 0; uii != bw_sq; ++uii) {
+        coefs[uii] = -coefs[uii];
       }
-      const double* yy_buf = &(ctx->yy_bufs[parity][S_CAST(uintptr_t, vidx_offset) * sample_ct]);
-      // bb_part += yy^T * qq_iter
-      ColMajorMatrixMultiplyTrans2StridedAddassign(qq_iter, yy_buf, qq_col_ct, qq_col_ct, sample_ct, sample_ct, cur_thread_batch_size, qq_col_ct, 1.0, bb_part_buf);
-      qq_iter = &(qq_iter[cur_batch_size * qq_col_ct]);
+      RowMajorMatrixMultiplyIncr(qq, coefs, row_ct, bw, bw, ww);
     }
-    parity = 1 - parity;
-  } while (!THREAD_BLOCK_FINISH(arg));
-  THREAD_RETURN;
+  }
+}
+
+// Sets qq_out to an orthonormal basis for the columns of ww, and rr (row-major
+// bw x bw) such that ww ~= qq_out * rr, via an eigendecomposition of
+// ww^T * ww.  Directions with squared singular value <= min_sq are dropped:
+// the corresponding columns of qq_out and rows of rr are zeroed, and
+// wsp->dropped[] entries are set.  Returns the number of dropped directions,
+// or UINT32_MAX on eigendecomposition failure.
+static uint32_t PcaEigOrtho(const double* ww, double min_sq, PcaOrthoWkspace* wsp, double* qq_out, double* rr) {
+  const uint32_t row_ct = wsp->row_ct;
+  const uint32_t bw = wsp->bw;
+  double* gram = wsp->gram;
+  double* eigvals = wsp->eigvals;
+  double* eigvecs = wsp->eigvecs;
+  double* xform = wsp->xform;
+  PcaBlockGram(ww, ww, row_ct, bw, gram);
+  if (ExtractEigvecs(bw, bw, wsp->lwork, wsp->liwork, gram, eigvals, eigvecs, wsp->eig_wkspace)) {
+    return UINT32_MAX;
+  }
+  uint32_t dropped_ct = 0;
+  for (uint32_t col_idx = 0; col_idx != bw; ++col_idx) {
+    // eigenvector col_idx is eigvecs[col_idx * bw, (col_idx + 1) * bw)
+    const double* evec = &(eigvecs[col_idx * bw]);
+    const double lambda = eigvals[col_idx];
+    double* rr_row = &(rr[col_idx * bw]);
+    if (lambda > min_sq) {
+      const double sv = sqrt(lambda);
+      const double sv_recip = 1.0 / sv;
+      for (uint32_t uii = 0; uii != bw; ++uii) {
+        xform[uii * bw + col_idx] = evec[uii] * sv_recip;
+        rr_row[uii] = evec[uii] * sv;
+      }
+      wsp->dropped[col_idx] = 0;
+    } else {
+      for (uint32_t uii = 0; uii != bw; ++uii) {
+        xform[uii * bw + col_idx] = 0.0;
+      }
+      ZeroDArr(bw, rr_row);
+      wsp->dropped[col_idx] = 1;
+      ++dropped_ct;
+    }
+  }
+  RowMajorMatrixMultiply(ww, xform, row_ct, bw, bw, qq_out);
+  return dropped_ct;
+}
+
+// Orthonormalizes ww (destroyed) against the first prior_ct basis blocks and
+// itself, writing the result to qq_out and setting rr such that the
+// projected-out ww ~= qq_out * rr.  When ww is numerically rank-deficient,
+// the missing directions are filled with random vectors (with zero rr rows),
+// or with zero vectors if the space is exhausted.
+static BoolErr PcaNextBlock(const double* basis, uint32_t prior_ct, uint32_t thread_ct, sfmt_t* sfmtp, PcaOrthoWkspace* wsp, double* ww, double* qq_out, double* rr) {
+  const uint32_t row_ct = wsp->row_ct;
+  const uint32_t bw = wsp->bw;
+  const uintptr_t block_size = S_CAST(uintptr_t, row_ct) * bw;
+  // Reference magnitude for deciding which directions are numerical noise.
+  double ref_sq = 0.0;
+  for (uintptr_t ulii = 0; ulii != block_size; ++ulii) {
+    ref_sq += ww[ulii] * ww[ulii];
+  }
+  ref_sq /= u31tod(bw);
+  PcaProjectOut(basis, prior_ct, wsp, ww);
+  uint32_t dropped_ct = PcaEigOrtho(ww, ref_sq * 1e-24, wsp, qq_out, wsp->rr1);
+  if (unlikely(dropped_ct == UINT32_MAX)) {
+    return 1;
+  }
+  if (dropped_ct) {
+    double* rand_col = wsp->rand_col;
+    for (uint32_t col_idx = 0; col_idx != bw; ++col_idx) {
+      if (!wsp->dropped[col_idx]) {
+        continue;
+      }
+      if (unlikely(FillGaussianDArr((row_ct + 1) / 2, thread_ct, sfmtp, rand_col))) {
+        return 1;
+      }
+      double sumsq = 0.0;
+      for (uint32_t row_idx = 0; row_idx != row_ct; ++row_idx) {
+        sumsq += rand_col[row_idx] * rand_col[row_idx];
+      }
+      const double mult = 1.0 / sqrt(sumsq);
+      for (uint32_t row_idx = 0; row_idx != row_ct; ++row_idx) {
+        qq_out[S_CAST(uintptr_t, row_idx) * bw + col_idx] = rand_col[row_idx] * mult;
+      }
+    }
+  }
+  // Second round restores orthogonality lost to 1/sigma amplification, and
+  // orthonormalizes any random fill vectors.
+  PcaProjectOut(basis, prior_ct, wsp, qq_out);
+  // ww is now scratch.
+  dropped_ct = PcaEigOrtho(qq_out, 1e-10, wsp, ww, rr);
+  if (unlikely(dropped_ct == UINT32_MAX)) {
+    return 1;
+  }
+  memcpy(qq_out, ww, block_size * sizeof(double));
+  // rr := rr2 * rr1
+  memcpy(wsp->xform, rr, bw * bw * sizeof(double));
+  RowMajorMatrixMultiply(wsp->xform, wsp->rr1, bw, bw, bw, rr);
+  return 0;
 }
 
 typedef struct CalcPcaVarWtsCtxStruct {
@@ -8345,6 +8485,8 @@ PglErr CalcPca(const uintptr_t* sample_include, const SampleIdInfo* siip, const 
   ld.pgfip = nullptr;
   PglErr reterr = kPglRetSuccess;
   PreinitCstream(&css);
+  // number of completed --pca approx passes
+  uint32_t pass_ct = 0;
   {
     const uint32_t write_fid = FidColIsRequired(siip, pca_flags / kfPcaScolMaybefid);
     const char* sample_ids = siip->sample_ids;
@@ -8438,7 +8580,6 @@ PglErr CalcPca(const uintptr_t* sample_include, const SampleIdInfo* siip, const 
     PgrSampleSubsetIndex pssi;
     PgrSetSampleSubsetIndex(pca_sample_include_cumulative_popcounts, simple_pgrp, &pssi);
     ctx.sample_ct = pca_sample_ct;
-    ctx.pc_ct = pc_ct;
     const uintptr_t pca_row_ct = CountAlleles(variant_include, allele_idx_offsets, raw_variant_ct, variant_ct) - biallelic_variant_ct;
     const uint32_t is_haploid = cip->haploid_mask[0] & 1;
     if (is_approx || wts_requested) {
@@ -8450,7 +8591,7 @@ PglErr CalcPca(const uintptr_t* sample_include, const SampleIdInfo* siip, const 
         goto CalcPca_ret_1;
       }
     }
-    double* qq = nullptr;
+    double* approx_var_wts = nullptr;
     double* eigvecs_smaj;
     char* writebuf;
     if (is_approx) {
@@ -8460,96 +8601,146 @@ PglErr CalcPca(const uintptr_t* sample_include, const SampleIdInfo* siip, const 
       if (pca_row_ct > 5000000) {
         logerrputs("Warning: Use of \"--pca approx\" on >5m rows is not advisable.  Apply a MAF\nfilter if you haven't done so yet, and consider LD-pruning your variant set as\nwell.\n");
       }
-      // This is ported from EIGENSOFT 6 src/ksrc/kjg_fpca.c , which is in turn
-      // primarily based on Halko N, Martinsson P, Shkolnisky Y, Tygert M
-      // (2011) An Algorithm for the Principal Component Analysis of Large Data
-      // Sets.
-      const uintptr_t pc_ct_x2 = pc_ct * 2;
-      const uintptr_t qq_col_ct = (pc_ct + 1) * pc_ct_x2;
-      // bugfix (30 Jan 2019): First SvdRectFused() call returns
-      // min(variant_ct, qq_col_ct) singular vectors; this was previously
-      // assumed to always be qq_col_ct, and very inaccurate results were
-      // produced when the assumption wasn't true.
-      // Simplest solution is to force the user to request fewer PCs, since the
-      // final PCs wouldn't be accurate anyway.
-      if (qq_col_ct > variant_ct) {
-        logerrprintfww("Error: Too few variants to compute %u PCs with \"--pca approx\" (%" PRIuPTR " required).\n", pc_ct, qq_col_ct);
+      if (unlikely(pca_row_ct < pc_ct)) {
+        logerrprintfww("Error: Too few variants to compute %u PCs with \"--pca approx\".\n", pc_ct);
         goto CalcPca_ret_DEGENERATE_DATA;
       }
-#ifndef LAPACK_ILP64
-      if (unlikely((pca_row_ct * S_CAST(uint64_t, qq_col_ct)) > 0x7effffff)) {
-        logerrputs("Error: \"--pca approx\" problem instance too large for this " PROG_NAME_STR " build.  If\nthis is really the computation you want, use a " PROG_NAME_STR " build with large-matrix\nsupport.\n");
-        goto CalcPca_ret_INCONSISTENT_INPUT;
-      }
-#endif
+      // See the comments above CalcPcaApproxThread().
+      const uint32_t bw = MINV(pc_ct + kPcaApproxBlockExtra, pca_sample_ct);
+      const uintptr_t block_size = pca_sample_ct * S_CAST(uintptr_t, bw);
       const double variant_ct_recip = 1.0 / u31tod(variant_ct);
-
-      const uintptr_t gg_size = pca_sample_ct * pc_ct_x2;
-      lapack_int svd_rect_lwork;
-#ifdef LAPACK_ILP64
-      GetSvdRectLwork(MAXV(pca_sample_ct, pca_row_ct), qq_col_ct, &svd_rect_lwork);
-#else
-      if (unlikely(GetSvdRectLwork(MAXV(pca_sample_ct, pca_row_ct), qq_col_ct, &svd_rect_lwork))) {
-        logerrputs("Error: \"--pca approx\" problem instance too large for this " PROG_NAME_STR " build.  If\nthis is really the computation you want, use a " PROG_NAME_STR " build with large-matrix\nsupport.\n");
-        goto CalcPca_ret_INCONSISTENT_INPUT;
-      }
-#endif
-      uintptr_t svd_rect_wkspace_size = (svd_rect_lwork + qq_col_ct * qq_col_ct) * sizeof(double);
-      if (svd_rect_wkspace_size < writebuf_alloc) {
-        // used as writebuf later
-        svd_rect_wkspace_size = writebuf_alloc;
-      }
-
-      unsigned char* svd_rect_wkspace;
-      double* ss;
-      double* g1;
-      if (unlikely(bigstack_alloc_d(qq_col_ct, &ss) ||
-                   bigstack_alloc_d(pca_row_ct * qq_col_ct, &qq) ||
-                   bigstack_alloc_dp(calc_thread_ct, &ctx.g2_bb_part_bufs) ||
-                   bigstack_alloc_uc(svd_rect_wkspace_size, &svd_rect_wkspace) ||
-                   bigstack_alloc_d(gg_size, &g1))) {
+      if (unlikely(bigstack_alloc_d(pca_sample_ct * S_CAST(uintptr_t, pc_ct), &eigvecs_smaj) ||
+                   bigstack_alloc_c(writebuf_alloc, &writebuf) ||
+                   bigstack_alloc_dp(calc_thread_ct, &ctx.hh_bufs) ||
+                   bigstack_alloc_dp(calc_thread_ct, &ctx.ww_part_bufs))) {
         goto CalcPca_ret_NOMEM;
       }
-      const uintptr_t yy_alloc_incr = RoundUpPow2(kPcaVariantBlockSize * pca_sample_ct * sizeof(double), kCacheline);
-      const uintptr_t b_size = pca_sample_ct * qq_col_ct;
-      const uintptr_t g2_bb_part_alloc = RoundUpPow2(b_size * sizeof(double), kCacheline);
-      // bugfix (16 Jan 2020)
-      const uintptr_t per_thread_alloc = 2 * yy_alloc_incr + g2_bb_part_alloc;
-
-      const uintptr_t bigstack_avail = bigstack_left();
-      if (per_thread_alloc * calc_thread_ct > bigstack_avail) {
-        if (unlikely(bigstack_avail < per_thread_alloc)) {
+      if (wts_requested) {
+        if (unlikely(bigstack_alloc_d(2 * MINV(pca_row_ct, calc_thread_ct * kPcaVariantBlockSize) * S_CAST(uintptr_t, pc_ct), &approx_var_wts))) {
           goto CalcPca_ret_NOMEM;
         }
-        calc_thread_ct = bigstack_avail / per_thread_alloc;
+      }
+      // Passes beyond ceil(sample_ct / bw) cannot add anything.
+      uint32_t max_pass_ct = MINV(kPcaApproxMaxPasses, (pca_sample_ct + bw - 1) / bw);
+      // Memory needed for a given pass limit p:
+      //   (p+1) basis blocks, the ww block, T (p*bw x p*bw), its working copy,
+      //   Ritz vector coefficients, and eigendecomposition workspace.
+      // Reduce the pass limit (to a minimum of 2) until this fits alongside
+      // one compute thread's buffers; then reduce the thread count to fit.
+      lapack_int t_lwork;
+      lapack_int t_liwork;
+      uintptr_t t_wkspace_byte_ct;
+      const uintptr_t yy_alloc_incr = RoundUpPow2(kPcaVariantBlockSize * pca_sample_ct * sizeof(double), kCacheline);
+      const uintptr_t ww_part_alloc = RoundUpPow2(block_size * sizeof(double), kCacheline);
+      const uintptr_t hh_alloc = RoundUpPow2(kPcaVariantBlockSize * bw * sizeof(double), kCacheline);
+      const uintptr_t per_thread_alloc = 2 * yy_alloc_incr + ww_part_alloc + hh_alloc;
+      uintptr_t fixed_alloc;
+      // Ritz values tracked: one more than requested, for the last PC's gap,
+      // when available.
+      const uint32_t max_ritz_ct = MINV(pc_ct + 1, max_pass_ct * bw);
+      while (1) {
+        const uint32_t dim = max_pass_ct * bw;
+        if (unlikely(GetExtractEigvecsLworks(dim, MINV(max_ritz_ct, dim), &t_lwork, &t_liwork, &t_wkspace_byte_ct))) {
+          goto CalcPca_ret_NOMEM;
+        }
+        // + 16 cachelines of slack for the small buffers below
+        fixed_alloc = (max_pass_ct + 2) * ww_part_alloc + 2 * RoundUpPow2(S_CAST(uintptr_t, dim) * dim * sizeof(double), kCacheline) + RoundUpPow2(S_CAST(uintptr_t, dim) * max_ritz_ct * sizeof(double), kCacheline) + t_wkspace_byte_ct + 6 * RoundUpPow2(bw * bw * sizeof(double), kCacheline) + RoundUpPow2((pca_sample_ct + 1) * sizeof(double), kCacheline) + 16 * kCacheline;
+        if ((max_pass_ct <= 2) || (fixed_alloc + per_thread_alloc <= bigstack_left())) {
+          break;
+        }
+        --max_pass_ct;
+      }
+      {
+        const uintptr_t bigstack_avail = bigstack_left();
+        if (unlikely(fixed_alloc + per_thread_alloc > bigstack_avail)) {
+          goto CalcPca_ret_NOMEM;
+        }
+        if (fixed_alloc + per_thread_alloc * calc_thread_ct > bigstack_avail) {
+          calc_thread_ct = (bigstack_avail - fixed_alloc) / per_thread_alloc;
+        }
       }
       const uintptr_t yy_main_alloc = RoundUpPow2(kPcaVariantBlockSize * calc_thread_ct * pca_sample_ct * sizeof(double), kCacheline);
       ctx.yy_bufs[0] = S_CAST(double*, bigstack_alloc_raw(yy_main_alloc));
       ctx.yy_bufs[1] = S_CAST(double*, bigstack_alloc_raw(yy_main_alloc));
       for (uint32_t tidx = 0; tidx != calc_thread_ct; ++tidx) {
-        ctx.g2_bb_part_bufs[tidx] = S_CAST(double*, bigstack_alloc_raw(g2_bb_part_alloc));
+        ctx.ww_part_bufs[tidx] = S_CAST(double*, bigstack_alloc_raw(ww_part_alloc));
+        ctx.hh_bufs[tidx] = S_CAST(double*, bigstack_alloc_raw(hh_alloc));
       }
-      FillGaussianDArr(gg_size / 2, max_thread_ct, sfmtp, g1);
-      ctx.g1 = g1;
+      // Now allocate the max_pass_ct-dependent buffers; max_pass_ct may be
+      // increased again if fewer threads freed up memory, but don't bother.
+      const uint32_t max_dim = max_pass_ct * bw;
+      PcaOrthoWkspace wsp;
+      wsp.row_ct = pca_sample_ct;
+      wsp.bw = bw;
+      {
+        lapack_int b_lwork;
+        lapack_int b_liwork;
+        uintptr_t b_wkspace_byte_ct;
+        if (unlikely(GetExtractEigvecsLworks(bw, bw, &b_lwork, &b_liwork, &b_wkspace_byte_ct))) {
+          goto CalcPca_ret_NOMEM;
+        }
+        wsp.lwork = MAXV(b_lwork, t_lwork);
+        wsp.liwork = MAXV(b_liwork, t_liwork);
+      }
+      const uintptr_t eig_wkspace_byte_ct = wsp.lwork * sizeof(double) + wsp.liwork * sizeof(lapack_int) + RoundUpPow2(2 * max_dim * sizeof(lapack_int), kCacheline);
+      double* basis;
+      double* ww;
+      double* tt;
+      double* tt_work;
+      double* ritz_coefs;
+      double* tt_eigvals;
+      double* rr;
+      double* prev_thetas;
+      if (unlikely(bigstack_alloc_d((max_pass_ct + 1) * block_size, &basis) ||
+                   bigstack_alloc_d(block_size, &ww) ||
+                   bigstack_calloc_d(S_CAST(uintptr_t, max_dim) * max_dim, &tt) ||
+                   bigstack_alloc_d(S_CAST(uintptr_t, max_dim) * max_dim, &tt_work) ||
+                   bigstack_alloc_d(S_CAST(uintptr_t, max_dim) * max_ritz_ct, &ritz_coefs) ||
+                   bigstack_alloc_d(max_ritz_ct, &tt_eigvals) ||
+                   bigstack_alloc_d(pc_ct, &prev_thetas) ||
+                   bigstack_alloc_d(bw * bw, &rr) ||
+                   bigstack_alloc_d(bw * bw, &wsp.gram) ||
+                   bigstack_alloc_d(bw, &wsp.eigvals) ||
+                   bigstack_alloc_d(bw * bw, &wsp.eigvecs) ||
+                   bigstack_alloc_d(bw * bw, &wsp.xform) ||
+                   bigstack_alloc_d(bw * bw, &wsp.rr1) ||
+                   bigstack_alloc_d(pca_sample_ct + 1, &wsp.rand_col) ||
+                   bigstack_alloc_uc(bw, &wsp.dropped) ||
+                   bigstack_alloc_uc(eig_wkspace_byte_ct, &wsp.eig_wkspace))) {
+        goto CalcPca_ret_NOMEM;
+      }
+      if (unlikely(SetThreadCt(calc_thread_ct, &tg))) {
+        goto CalcPca_ret_NOMEM;
+      }
+      ctx.block_width = bw;
+      SetThreadFuncAndData(CalcPcaApproxThread, &ctx, &tg);
+
+      // Q_0: orthonormalized Gaussian block.
+      if (unlikely(FillGaussianDArr((block_size + 1) / 2, max_thread_ct, sfmtp, ww))) {
+        goto CalcPca_ret_THREAD_CREATE_FAIL;
+      }
+      BLAS_SET_NUM_THREADS(max_thread_ct);
+      if (unlikely(PcaNextBlock(basis, 0, max_thread_ct, sfmtp, &wsp, ww, basis, rr))) {
+        goto CalcPca_ret_PCA_APPROX_FAIL;
+      }
+      BLAS_SET_NUM_THREADS(1);
       if (blas_is_accelerate) {
-        fputs("Projecting random vectors... ", stdout);
+        fputs("Running block Krylov iteration... ", stdout);
       } else {
-        printf("Projecting random vectors (%u compute thread%s)... ", calc_thread_ct, (calc_thread_ct == 1)? "" : "s");
+        printf("Running block Krylov iteration (%u compute thread%s)... ", calc_thread_ct, (calc_thread_ct == 1)? "" : "s");
       }
       fflush(stdout);
-      for (uint32_t iter_idx = 0; iter_idx <= pc_ct; ++iter_idx) {
-        // kjg_fpca_XTXA(), kjg_fpca_XA()
-        if (iter_idx < pc_ct) {
-          SetThreadFuncAndData(CalcPcaXtxaThread, &ctx, &tg);
-        } else {
-          SetThreadFuncAndData(CalcPcaXaThread, &ctx, &tg);
-        }
+      uint32_t converged = 0;
+      uint32_t ritz_dim = 0;
+      uint32_t ritz_ct = 0;
+      while (1) {
+        const double* qq_cur = &(basis[pass_ct * block_size]);
+        ctx.qq_cur = qq_cur;
+        // the previous pass ended with DeclareLastThreadBlock()
+        ReinitThreads(&tg);
         for (uint32_t tidx = 0; tidx != calc_thread_ct; ++tidx) {
-          ZeroDArr(gg_size, ctx.g2_bb_part_bufs[tidx]);
+          ZeroDArr(block_size, ctx.ww_part_bufs[tidx]);
         }
-        double* qq_iter = &(qq[iter_idx * pc_ct_x2]);  // offset on first row
-        ctx.qq = qq_iter;
-
         // Main workflow:
         // 1. Load batch 0.
         // 2. Spawn compute threads processing batch n.  Meanwhile, the main
@@ -8558,12 +8749,11 @@ PglErr CalcPca(const uintptr_t* sample_include, const SampleIdInfo* siip, const 
         // 3. Join compute threads; stop if batch n was the last one.
         // 4. Decode batch n+1 with the decode threads (parallel mode); goto
         //    step 2 with n incremented.
-        // 5. Assemble next g1 by summing g2_parts.
         const uint32_t std_batch_size = calc_thread_ct * kPcaVariantBlockSize;
         uint32_t cur_batch_size;
         reterr = VarmajLoaderFirst(std_batch_size, ctx.yy_bufs[0], &ld, &cur_batch_size);
         if (unlikely(reterr)) {
-          goto CalcPca_ret_1;
+          goto CalcPca_ret_PASS_LOAD_FAIL;
         }
         uint32_t parity = 0;
         while (1) {
@@ -8579,7 +8769,7 @@ PglErr CalcPca(const uintptr_t* sample_include, const SampleIdInfo* siip, const 
           if (!is_last) {
             reterr = VarmajLoaderAhead(std_batch_size, ctx.yy_bufs[1 - parity], &ld, &next_batch_size);
             if (unlikely(reterr)) {
-              goto CalcPca_ret_1;
+              goto CalcPca_ret_PASS_LOAD_FAIL;
             }
           }
           JoinThreads(&tg);
@@ -8588,116 +8778,115 @@ PglErr CalcPca(const uintptr_t* sample_include, const SampleIdInfo* siip, const 
           }
           reterr = VarmajLoaderFinish(ctx.yy_bufs[1 - parity], &ld);
           if (unlikely(reterr)) {
-            goto CalcPca_ret_1;
+            goto CalcPca_ret_PASS_LOAD_FAIL;
           }
           cur_batch_size = next_batch_size;
           parity = 1 - parity;
         }
-        if (iter_idx < pc_ct) {
-          memcpy(g1, ctx.g2_bb_part_bufs[0], gg_size * sizeof(double));
-          for (uint32_t tidx = 1; tidx != calc_thread_ct; ++tidx) {
-            const double* cur_g2_part = ctx.g2_bb_part_bufs[tidx];
-            for (uintptr_t ulii = 0; ulii != gg_size; ++ulii) {
-              g1[ulii] += cur_g2_part[ulii];
+        // ww := A * qq_cur
+        memcpy(ww, ctx.ww_part_bufs[0], block_size * sizeof(double));
+        for (uint32_t tidx = 1; tidx != calc_thread_ct; ++tidx) {
+          const double* cur_ww_part = ctx.ww_part_bufs[tidx];
+          for (uintptr_t ulii = 0; ulii != block_size; ++ulii) {
+            ww[ulii] += cur_ww_part[ulii];
+          }
+        }
+        for (uintptr_t ulii = 0; ulii != block_size; ++ulii) {
+          ww[ulii] *= variant_ct_recip;
+        }
+        // Diagonal block of T: Q_j^T A Q_j, symmetrized.
+        const uintptr_t diag_offset = pass_ct * S_CAST(uintptr_t, bw);
+        PcaBlockGram(qq_cur, ww, pca_sample_ct, bw, rr);
+        for (uint32_t row_idx = 0; row_idx != bw; ++row_idx) {
+          double* tt_row = &(tt[(diag_offset + row_idx) * max_dim + diag_offset]);
+          for (uint32_t col_idx = 0; col_idx != bw; ++col_idx) {
+            tt_row[col_idx] = 0.5 * (rr[row_idx * bw + col_idx] + rr[col_idx * bw + row_idx]);
+          }
+        }
+        // Q_{j+1} and R_j, where A Q_j = sum_i Q_i T_ij + Q_{j+1} R_j.
+        double* qq_next = &(basis[(pass_ct + 1) * block_size]);
+        if (unlikely(PcaNextBlock(basis, pass_ct + 1, max_thread_ct, sfmtp, &wsp, ww, qq_next, rr))) {
+          goto CalcPca_ret_PCA_APPROX_FAIL;
+        }
+        ++pass_ct;
+        ritz_dim = pass_ct * bw;
+        if (pass_ct < max_pass_ct) {
+          const uintptr_t sub_offset = pass_ct * S_CAST(uintptr_t, bw);
+          for (uint32_t row_idx = 0; row_idx != bw; ++row_idx) {
+            for (uint32_t col_idx = 0; col_idx != bw; ++col_idx) {
+              const double val = rr[row_idx * bw + col_idx];
+              tt[(sub_offset + row_idx) * max_dim + diag_offset + col_idx] = val;
+              tt[(diag_offset + col_idx) * max_dim + sub_offset + row_idx] = val;
             }
           }
-          for (uintptr_t ulii = 0; ulii != gg_size; ++ulii) {
-            g1[ulii] *= variant_ct_recip;
+        }
+        // Rayleigh-Ritz on the leading ritz_dim x ritz_dim part of T.
+        for (uint32_t row_idx = 0; row_idx != ritz_dim; ++row_idx) {
+          memcpy(&(tt_work[row_idx * S_CAST(uintptr_t, ritz_dim)]), &(tt[row_idx * S_CAST(uintptr_t, max_dim)]), ritz_dim * sizeof(double));
+        }
+        ritz_ct = MINV(max_ritz_ct, ritz_dim);
+        if (unlikely(ExtractEigvecs(ritz_dim, ritz_ct, wsp.lwork, wsp.liwork, tt_work, tt_eigvals, ritz_coefs, wsp.eig_wkspace))) {
+          goto CalcPca_ret_PCA_APPROX_FAIL;
+        }
+        BLAS_SET_NUM_THREADS(1);
+        // tt_eigvals[] and ritz_coefs[] are in increasing-eigenvalue order.
+        converged = 1;
+        for (uint32_t pc_idx = 0; pc_idx != pc_ct; ++pc_idx) {
+          const uint32_t rev_idx = ritz_ct - 1 - pc_idx;
+          const double theta = tt_eigvals[rev_idx];
+          // If there's no next Ritz value, the Krylov space has been
+          // exhausted (the residual is zero), so any positive gap works.
+          double gap = rev_idx? (theta - tt_eigvals[rev_idx - 1]) : theta;
+          if (pc_idx) {
+            const double upper_gap = tt_eigvals[rev_idx + 1] - theta;
+            if (upper_gap < gap) {
+              gap = upper_gap;
+            }
           }
+          // residual norm = ||R_j * (last block of Ritz coefficient vector)||
+          const double* last_coefs = &(ritz_coefs[rev_idx * S_CAST(uintptr_t, ritz_dim) + ritz_dim - bw]);
+          double res_sq = 0.0;
+          for (uint32_t row_idx = 0; row_idx != bw; ++row_idx) {
+            const double dxx = DotprodD(&(rr[row_idx * bw]), last_coefs, bw);
+            res_sq += dxx * dxx;
+          }
+          const uint32_t pc_converged = (sqrt(res_sq) <= kPcaApproxVecTol * gap) || ((pass_ct > 1) && (gap < kPcaApproxBulkGap * theta) && (theta - prev_thetas[pc_idx] <= kPcaApproxValTol * theta));
+          converged = converged && pc_converged;
+          prev_thetas[pc_idx] = theta;
         }
         if (blas_is_accelerate) {
-          printf("\rProjecting random vectors... %u/%u", iter_idx + 1, pc_ct + 1);
+          printf("\rRunning block Krylov iteration... pass %u", pass_ct);
         } else {
-          printf("\rProjecting random vectors (%u compute thread%s)... %u/%u", calc_thread_ct, (calc_thread_ct == 1)? "" : "s", iter_idx + 1, pc_ct + 1);
+          printf("\rRunning block Krylov iteration (%u compute thread%s)... pass %u", calc_thread_ct, (calc_thread_ct == 1)? "" : "s", pass_ct);
         }
         fflush(stdout);
-      }
-      fputs(".\n", stdout);
-      logputs("Computing SVD of Krylov matrix... ");
-      fflush(stdout);
-      BLAS_SET_NUM_THREADS(max_thread_ct);
-      IntErr svd_rect_err = SvdRectFused(pca_row_ct, qq_col_ct, svd_rect_lwork, qq, ss, svd_rect_wkspace);
-      if (unlikely(svd_rect_err)) {
-        logputs("\n");
-        snprintf(g_logbuf, kLogbufSize, "Error: Failed to compute SVD of Krylov matrix (DGESVD info=%d).\n", S_CAST(int32_t, svd_rect_err));
-        goto CalcPca_ret_DEGENERATE_DATA_2;
-      }
-      BLAS_SET_NUM_THREADS(1);
-      logputs("done.\nRecovering top PCs from range approximation... ");
-      fflush(stdout);
-
-      // kjg_fpca_XTB()
-      for (uint32_t tidx = 0; tidx != calc_thread_ct; ++tidx) {
-        ZeroDArr(b_size, ctx.g2_bb_part_bufs[tidx]);
-      }
-      SetThreadFuncAndData(CalcPcaXtbThread, &ctx, &tg);
-      ctx.qq = qq;
-      {
-        // See the kjg_fpca_XTXA() loop above.  Load errors here didn't
-        // happen on an earlier pass, so blame is assigned to I/O.  (This may
-        // be additive with the error message printed by the loader.)
-        const uint32_t std_batch_size = calc_thread_ct * kPcaVariantBlockSize;
-        uint32_t cur_batch_size;
-        reterr = VarmajLoaderFirst(std_batch_size, ctx.yy_bufs[0], &ld, &cur_batch_size);
-        if (unlikely(reterr)) {
-          goto CalcPca_ret_REWIND_FAIL;
-        }
-        uint32_t parity = 0;
-        while (1) {
-          ctx.cur_batch_size = cur_batch_size;
-          const uint32_t is_last = VarmajLoaderDone(&ld);
-          if (is_last) {
-            DeclareLastThreadBlock(&tg);
-          }
-          if (unlikely(SpawnThreads(&tg))) {
-            goto CalcPca_ret_THREAD_CREATE_FAIL;
-          }
-          uint32_t next_batch_size = 0;
-          if (!is_last) {
-            reterr = VarmajLoaderAhead(std_batch_size, ctx.yy_bufs[1 - parity], &ld, &next_batch_size);
-            if (unlikely(reterr)) {
-              goto CalcPca_ret_REWIND_FAIL;
-            }
-          }
-          JoinThreads(&tg);
-          if (is_last) {
-            break;
-          }
-          reterr = VarmajLoaderFinish(ctx.yy_bufs[1 - parity], &ld);
-          if (unlikely(reterr)) {
-            goto CalcPca_ret_REWIND_FAIL;
-          }
-          cur_batch_size = next_batch_size;
-          parity = 1 - parity;
+        if (converged || (pass_ct == max_pass_ct)) {
+          break;
         }
       }
-      double* bb = ctx.g2_bb_part_bufs[0];
-      for (uint32_t tidx = 1; tidx != calc_thread_ct; ++tidx) {
-        const double* cur_bb_part = ctx.g2_bb_part_bufs[tidx];
-        for (uintptr_t ulii = 0; ulii != b_size; ++ulii) {
-          bb[ulii] += cur_bb_part[ulii];
+      fputs("\r", stdout);
+      logprintfww("--pca approx: %u pass%s over the data (block size %u).\n", pass_ct, (pass_ct == 1)? "" : "es", bw);
+      if (!converged) {
+        logerrprintfww("Warning: --pca approx did not fully converge within %u passes%s; trailing PCs may be inaccurate.\n", pass_ct, (max_pass_ct < kPcaApproxMaxPasses)? " (pass limit reduced due to memory constraints)" : "");
+      }
+      // Ritz vectors: eigvecs_smaj := sum_i Q_i * S_i, where S_i is the
+      // corresponding bw x pc_ct block of Ritz coefficients (in decreasing-
+      // eigenvalue order).  Reuse tt_work for the transposed coefficients.
+      for (uint32_t row_idx = 0; row_idx != ritz_dim; ++row_idx) {
+        double* dst_row = &(tt_work[row_idx * S_CAST(uintptr_t, pc_ct)]);
+        for (uint32_t pc_idx = 0; pc_idx != pc_ct; ++pc_idx) {
+          dst_row[pc_idx] = ritz_coefs[(ritz_ct - 1 - pc_idx) * S_CAST(uintptr_t, ritz_dim) + row_idx];
         }
-      }
-      BLAS_SET_NUM_THREADS(max_thread_ct);
-      svd_rect_err = SvdRectFused(pca_sample_ct, qq_col_ct, svd_rect_lwork, bb, ss, svd_rect_wkspace);
-      if (unlikely(svd_rect_err)) {
-        logputs("\n");
-        snprintf(g_logbuf, kLogbufSize, "Error: Failed to compute SVD of final matrix (DGESVD info=%d).\n", S_CAST(int32_t, svd_rect_err));
-        goto CalcPca_ret_DEGENERATE_DATA_2;
-      }
-      BLAS_SET_NUM_THREADS(1);
-      logputs("done.\n");
-      eigvecs_smaj = g1;
-      for (uint32_t sample_idx = 0; sample_idx != pca_sample_ct; ++sample_idx) {
-        memcpy(&(eigvecs_smaj[sample_idx * S_CAST(uintptr_t, pc_ct)]), &(bb[sample_idx * qq_col_ct]), pc_ct * sizeof(double));
       }
       for (uint32_t pc_idx = 0; pc_idx != pc_ct; ++pc_idx) {
-        eigvals[pc_idx] = ss[pc_idx] * ss[pc_idx] * variant_ct_recip;
+        eigvals[pc_idx] = tt_eigvals[ritz_ct - 1 - pc_idx];
       }
-      writebuf = R_CAST(char*, svd_rect_wkspace);
-      // bugfix (25 Jun 2018): eigvals[] computation was missing a divide-by-2
-      // somewhere, in both diploid and haploid cases.
-      // update (30 Jan 2019): er, actually, no.
+      ZeroDArr(pca_sample_ct * S_CAST(uintptr_t, pc_ct), eigvecs_smaj);
+      BLAS_SET_NUM_THREADS(max_thread_ct);
+      for (uint32_t block_idx = 0; block_idx != pass_ct; ++block_idx) {
+        RowMajorMatrixMultiplyStridedIncr(&(basis[block_idx * block_size]), &(tt_work[block_idx * S_CAST(uintptr_t, bw) * pc_ct]), pca_sample_ct, bw, pc_ct, pc_ct, bw, pc_ct, eigvecs_smaj);
+      }
+      BLAS_SET_NUM_THREADS(1);
       if (is_haploid) {
         for (uint32_t pc_idx = 0; pc_idx != pc_ct; ++pc_idx) {
           eigvals[pc_idx] *= 0.5;
@@ -8885,12 +9074,12 @@ PglErr CalcPca(const uintptr_t* sample_include, const SampleIdInfo* siip, const 
         calc_thread_ct = 1;
       }
       uintptr_t var_wts_part_size;
-      double* var_wts = qq;
+      double* var_wts = approx_var_wts;
       if (var_wts) {
         var_wts_part_size = (MINV(pca_row_ct, calc_thread_ct * kPcaVariantBlockSize)) * S_CAST(uintptr_t, pc_ct);
         vwctx.yy_bufs[0] = ctx.yy_bufs[0];
         vwctx.yy_bufs[1] = ctx.yy_bufs[1];
-        vwctx.var_wts = ctx.qq;
+        vwctx.var_wts = var_wts;
       } else {
         // non-approximate PCA, some buffers have not been allocated yet
 
@@ -8939,7 +9128,7 @@ PglErr CalcPca(const uintptr_t* sample_include, const SampleIdInfo* siip, const 
       uint32_t chr_end = 0;
       uint32_t chr_buf_blen = 0;
 
-      // See the kjg_fpca_XTXA() loop above; in addition, each batch's
+      // See the --pca approx pass loop above; in addition, each batch's
       // results are written while the next batch is being processed.
       const uint32_t std_batch_size = calc_thread_ct * kPcaVariantBlockSize;
       uint32_t cur_batch_size;
@@ -9078,8 +9267,18 @@ PglErr CalcPca(const uintptr_t* sample_include, const SampleIdInfo* siip, const 
   CalcPca_ret_OPEN_FAIL:
     reterr = kPglRetOpenFail;
     break;
-  CalcPca_ret_REWIND_FAIL:
-    logerrprintfww(kErrprintfRewind, ".pgen file");
+  CalcPca_ret_PASS_LOAD_FAIL:
+    // Load errors after the first --pca approx pass didn't happen on an
+    // earlier pass, so blame is assigned to I/O.  (This may be additive with
+    // the error message printed by the loader.)
+    if (pass_ct) {
+      logerrprintfww(kErrprintfRewind, ".pgen file");
+    }
+    break;
+  CalcPca_ret_PCA_APPROX_FAIL:
+    logputs("\n");
+    logerrputs("Error: Eigendecomposition failed during \"--pca approx\" block Krylov iteration.\n");
+    reterr = kPglRetDegenerateData;
     break;
   CalcPca_ret_WRITE_FAIL:
     reterr = kPglRetWriteFail;
@@ -9090,8 +9289,6 @@ PglErr CalcPca(const uintptr_t* sample_include, const SampleIdInfo* siip, const 
   CalcPca_ret_THREAD_CREATE_FAIL:
     reterr = kPglRetThreadCreateFail;
     break;
-  CalcPca_ret_DEGENERATE_DATA_2:
-    logerrputsb();
   CalcPca_ret_DEGENERATE_DATA:
     reterr = kPglRetDegenerateData;
     break;

@@ -1,0 +1,6 @@
+gen_pca_data
+plink2_fullprec*
+p2_*
+work/
+work_large/
+__pycache__/
