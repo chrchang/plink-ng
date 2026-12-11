@@ -2022,8 +2022,12 @@ PglErr DispHelp(const char* const* argvk, uint32_t param_ct) {
 "  --info-from-cols <filename> [<column spec>...]\n"
 "    When writing a .pvar, add INFO entries from the columns of a\n"
 "    whitespace-delimited table with a header line, such as --info-to-cols or\n"
-"    --freq output.  Rows are matched to variants by the ID column; if #CHROM,\n"
-"    POS, REF, or ALT columns are present, they must agree with the variant.\n"
+"    --freq output.  Each row is matched to a loaded variant by its key, which\n"
+"    is either just the ID column, or #CHROM + POS + ID with REF and/or ALT\n"
+"    included when those columns are present.  Keys must be unique, both in\n"
+"    the table and among loaded variants (so with ID-only keys, duplicate\n"
+"    variant IDs are an error); rows whose key matches no loaded variant are\n"
+"    skipped, with a warning.\n"
 "    * By default, every other column (except PROVISIONAL_REF?) is imported\n"
 "      under its own name.  Otherwise, only the columns named by the column\n"
 "      specs are imported.  A column spec has the form\n"
@@ -2043,8 +2047,7 @@ PglErr DispHelp(const char* const* argvk, uint32_t param_ct) {
 "    * Values are checked against the Number and Type.  A Flag (Number=0)\n"
 "      column must be 0, 1, or NA.\n"
 "    * Number=A/R values follow REF/ALT changes made in the same run.\n"
-"    * Rows in dataset order are matched fastest; duplicate variant IDs are\n"
-"      only an error when such a row can't be matched in order.\n"
+
 "    * Not yet supported with multiallelic splitting/joining.\n\n"
                );
     HelpPrint("info-to-cols\0", &help_ctrl, 1,

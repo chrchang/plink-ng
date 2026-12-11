@@ -3411,7 +3411,7 @@ PglErr Plink2Core(const Plink2Cmdline* pcp, MakePlink2Flags make_plink2_flags, c
           char* make_xheader = xheader;
           uintptr_t make_xheader_blen = xheader_blen;
           if (pcp->info_from_cols_params.fname) {
-            reterr = LoadInfoFromCols(&(pcp->info_from_cols_params), variant_include, cip, variant_bps, variant_ids, allele_idx_offsets, allele_storage, xheader, xheader_blen, raw_variant_ct, variant_ct, max_variant_id_slen, pcp->max_thread_ct, &ifc, &make_xheader, &make_xheader_blen);
+            reterr = LoadInfoFromCols(&(pcp->info_from_cols_params), variant_include, cip, variant_bps, variant_ids, allele_idx_offsets, allele_storage, xheader, xheader_blen, raw_variant_ct, variant_ct, pcp->max_thread_ct, &ifc, &make_xheader, &make_xheader_blen);
             if (unlikely(reterr)) {
               goto Plink2Core_ret_1;
             }

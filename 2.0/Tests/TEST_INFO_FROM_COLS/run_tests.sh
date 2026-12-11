@@ -5,6 +5,16 @@
 
 set -exo pipefail
 
+expect_error() {
+  local msg="$1"
+  shift
+  if "$@" > tmp_err.txt 2>&1; then
+    echo "Expected failure: $*"
+    exit 1
+  fi
+  grep -q "$msg" tmp_err.txt
+}
+
 cat > tmp_in.vcf <<'VCFEOF'
 ##fileformat=VCFv4.2
 ##contig=<ID=1>
@@ -20,9 +30,10 @@ VCFEOF
 
 $1/plink2 $2 $3 --vcf tmp_in.vcf --make-pgen --out tmp_data
 
-# 1. --freq counts output, imported under new names.  ALT_CTS is per-ALT;
+# 1. --freq counts output (with POS, so the row key is #CHROM+POS+ID+REF+ALT),
+#    imported under new names.  ALT_CTS is per-ALT;
 #    rs3 being triallelic shows that, so it's declared Number=A.
-$1/plink2 $2 $3 --pfile tmp_data --freq counts --out tmp_freq
+$1/plink2 $2 $3 --pfile tmp_data --freq counts cols=+pos --out tmp_freq
 $1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_freq.acount ALT_CTS,ID=AC OBS_CT,ID=AN --make-pgen --out plink2_freq
 grep -qx '##INFO=<ID=AC,Number=A,Type=Integer,Description="Imported from column ALT_CTS by --info-from-cols">' plink2_freq.pvar
 grep -qx '##INFO=<ID=AN,Number=1,Type=Integer,Description="Imported from column OBS_CT by --info-from-cols">' plink2_freq.pvar
@@ -68,15 +79,17 @@ printf 'rs3\tC\n' > tmp_ref.txt
 $1/plink2 $2 $3 --pfile tmp_data --ref-allele force tmp_ref.txt 2 1 --info-from-cols tmp_freq.acount ALT_CTS,ID=AC --make-just-pvar --out plink2_permute
 test "$(awk '$3 == "rs3" {print $4 "|" $5 "|" $6}' plink2_permute.pvar)" = "C|G,A|AF=.,0.1;DB;AC=.,2"
 
-# 5. Rows out of dataset order use the hash-table path, and produce the same
-#    result.  Rows for unloaded variants are skipped and counted.
-(head -n 1 tmp_freq.acount; tail -n +2 tmp_freq.acount | sort -r; printf '1\trs99\tA\tC\t5\t6\n') > tmp_shuf.acount
+# 5. Row order doesn't matter.  A row whose key matches no loaded variant
+#    (here an unknown ID, an unloaded chromosome, and a REF mismatch) is
+#    skipped with a warning.
+(head -n 1 tmp_freq.acount; tail -n +2 tmp_freq.acount | sort -r; printf '1\t500\trs99\tA\tC\t5\t6\n2\t100\trs1\tA\tG\t5\t6\n1\t100\trs1\tC\tG\t5\t6\n') > tmp_shuf.acount
 $1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_shuf.acount ALT_CTS,ID=AC OBS_CT,ID=AN --make-pgen --out plink2_shuf
 diff plink2_freq.pvar plink2_shuf.pvar
-grep -q 'loaded for 4 variants; 1 row did not match a loaded variant' plink2_shuf.log
+grep -q 'loaded for 4 variants\.' plink2_shuf.log
+grep -q '^Warning: 3 --info-from-cols row keys did not match any loaded variant' plink2_shuf.log
 # Same with a variant filtered out.
 $1/plink2 $2 $3 --pfile tmp_data --exclude-snp rs2 --info-from-cols tmp_freq.acount ALT_CTS,ID=AC OBS_CT,ID=AN --make-just-pvar --out plink2_filtered
-grep -q 'loaded for 3 variants; 1 row did not match a loaded variant' plink2_filtered.log
+grep -q '^Warning: 1 --info-from-cols row key did not match any loaded variant' plink2_filtered.log
 grep -v 'rs2' plink2_freq.pvar | diff - plink2_filtered.pvar
 
 # 6. --sort-vars path.
@@ -103,7 +116,7 @@ diff tmp_expected.txt tmp_got.txt
 # 7. Input without an INFO column gains one.  With only biallelic variants,
 #    an inferred ALT_FREQS is Number=1; Number=A has to be given.
 $1/plink2 $2 $3 --pfile tmp_data --max-alleles 2 --make-bed --out tmp_bed
-$1/plink2 $2 $3 --bfile tmp_bed --freq --out tmp_bfreq
+$1/plink2 $2 $3 --bfile tmp_bed --freq cols=+pos --out tmp_bfreq
 $1/plink2 $2 $3 --bfile tmp_bed --info-from-cols tmp_bfreq.afreq ALT_FREQS OBS_CT --make-just-pvar --out plink2_bed_inferred
 grep -q '^##INFO=<ID=ALT_FREQS,Number=1,Type=Float,' plink2_bed_inferred.pvar
 $1/plink2 $2 $3 --bfile tmp_bed --info-from-cols tmp_bfreq.afreq ALT_FREQS,Number=A OBS_CT --make-just-pvar zs --out plink2_bed
@@ -137,22 +150,35 @@ diff tmp_expected.txt tmp_got.txt
 $1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_vinfo.vinfo DP,Number=1,Type=Integer AF,Number=A DB,Type=Flag --make-just-pvar --out plink2_declared
 diff tmp_data.pvar plink2_declared.pvar
 
-# 9. Errors.
-expect_error() {
-  local msg="$1"
-  shift
-  if "$@" > tmp_err.txt 2>&1; then
-    echo "Expected failure: $*"
-    exit 1
-  fi
-  grep -q "$msg" tmp_err.txt
-}
-printf '#CHROM\tID\tREF\tALT\tV\n1\trs1\tG\tA\t1\n' > tmp_e.txt
-expect_error 'different REF/ALT alleles' $1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_e.txt --make-just-pvar --out plink2_err
-printf '#CHROM\tPOS\tID\tV\n1\t101\trs1\t1\n' > tmp_e.txt
-expect_error 'different position' $1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_e.txt --make-just-pvar --out plink2_err
+# 9. Duplicate IDs in the dataset: an error for ID-only keys, fine when the
+#    rest of the key tells the variants apart, and an error again when it
+#    doesn't.
+cat > tmp_dup.vcf <<'VCFEOF'
+##fileformat=VCFv4.2
+##contig=<ID=1>
+#CHROM	POS	ID	REF	ALT	QUAL	FILTER	INFO	FORMAT	S1
+1	100	dup	A	G	.	.	.	GT	0/1
+1	200	dup	C	T	.	.	.	GT	0/1
+1	200	dup	C	A	.	.	.	GT	0/1
+VCFEOF
+$1/plink2 $2 $3 --vcf tmp_dup.vcf --make-pgen --out tmp_dup
+printf 'ID\tV\ndup\t1\n' > tmp_e.txt
+expect_error 'appears multiple times in the loaded dataset' $1/plink2 $2 $3 --pfile tmp_dup --info-from-cols tmp_e.txt --make-just-pvar --out plink2_err
+printf '#CHROM\tPOS\tID\tV\n1\t100\tdup\t1\n' > tmp_e.txt
+expect_error 'same --info-from-cols row key' $1/plink2 $2 $3 --pfile tmp_dup --info-from-cols tmp_e.txt --make-just-pvar --out plink2_err
+printf '#CHROM\tPOS\tID\tALT\tV\n1\t200\tdup\tA\t3\n1\t100\tdup\tG\t1\n1\t200\tdup\tT\t2\n' > tmp_dupkeys.txt
+$1/plink2 $2 $3 --pfile tmp_dup --info-from-cols tmp_dupkeys.txt --make-just-pvar --out plink2_dup
+test "$(grep -v '^#' plink2_dup.pvar | cut -f 6 | tr '\n' ' ')" = "V=1 V=2 V=3 "
+
+# 10. Errors.
+printf '#CHROM\tID\tREF\tALT\tV\n1\trs1\tA\tG\t1\n' > tmp_e.txt
+expect_error 'either an ID column' $1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_e.txt --make-just-pvar --out plink2_err
+printf 'ID\tREF\tV\nrs1\tA\t1\n' > tmp_e.txt
+expect_error 'either an ID column' $1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_e.txt --make-just-pvar --out plink2_err
+printf '#CHROM\tPOS\tID\tV\n1\tx\trs1\t1\n' > tmp_e.txt
+expect_error 'Invalid POS' $1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_e.txt --make-just-pvar --out plink2_err
 printf 'ID\tV\nrs1\t1\nrs1\t2\n' > tmp_e.txt
-expect_error 'appears multiple times in tmp_e.txt' $1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_e.txt --make-just-pvar --out plink2_err
+expect_error 'same row key as an earlier line' $1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_e.txt --make-just-pvar --out plink2_err
 printf 'ID\tPR\nrs1\t1\n' > tmp_e.txt
 expect_error 'cannot write INFO/PR' $1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_e.txt --make-just-pvar --out plink2_err
 printf 'ID\tN\nrs1\t1\nrs2\tx\n' > tmp_e.txt
