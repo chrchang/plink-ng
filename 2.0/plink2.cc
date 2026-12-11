@@ -3113,9 +3113,9 @@ PglErr Plink2Core(const Plink2Cmdline* pcp, MakePlink2Flags make_plink2_flags, c
         //      d. compute PCs on the unrelated subset, project to related
         //         subset in the usual way.  (since overall algorithm has a
         //         random component anyway, there's no longer much of a point
-        //         to defaulting to nonrandom PCA for >5k samples; instead,
+        //         to defaulting to nonrandom PCA for >3k samples; instead,
         //         have 'random-pca'/'nonrandom-pca' modifiers to force, and
-        //         default to switching over at 5k)
+        //         default to switching over at 3k)
         //         allow these PCs to be saved to disk, and later steps to
         //         load them as input.
         //         extra MAF cutoff should be applied here.
