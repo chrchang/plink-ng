@@ -960,8 +960,20 @@ PglErr LoadInfoFromCols(const InfoFromColsParams* ifc_params_ptr, const uintptr_
     {
       const uint32_t has_chrom = (special_cols_present >> kIfcColChrom) & 1;
       const uint32_t has_pos = (special_cols_present >> kIfcColPos) & 1;
-      if (unlikely((has_chrom != has_pos) || ((!has_chrom) && (special_cols_present & ((1 << kIfcColRef) | (1 << kIfcColAlt)))))) {
-        snprintf(g_logbuf, kLogbufSize, "Error: %s must have either an ID column without #CHROM/POS/REF/ALT, or #CHROM, POS, and ID columns (optionally with REF and/or ALT).\n", fname);
+      const uint32_t has_ref_or_alt = (special_cols_present & ((1 << kIfcColRef) | (1 << kIfcColAlt)))? 1 : 0;
+      if (has_chrom && (!has_pos)) {
+        // e.g. default --freq output: fall back to ID-only keys, ignoring
+        // #CHROM (and REF/ALT, which only extend #CHROM + POS + ID keys).
+        for (uint32_t col_idx = 0; col_idx != col_ct; ++col_idx) {
+          const uint32_t col_type = col_to_type[col_idx];
+          if ((col_type == kIfcColChrom) || (col_type == kIfcColRef) || (col_type == kIfcColAlt)) {
+            col_to_type[col_idx] = UINT32_MAXM1;
+          }
+        }
+        special_cols_present &= ~((1 << kIfcColChrom) | (1 << kIfcColRef) | (1 << kIfcColAlt));
+        logprintfww("--info-from-cols: %s has no POS column, so rows are matched by ID alone.\n", fname);
+      } else if (unlikely((has_pos && (!has_chrom)) || (has_ref_or_alt && (!has_chrom)))) {
+        snprintf(g_logbuf, kLogbufSize, "Error: %s has %s without #CHROM. (Row keys are ID alone, or #CHROM + POS + ID, optionally with REF and/or ALT.)\n", fname, has_pos? "POS" : "REF/ALT");
         goto LoadInfoFromCols_ret_MALFORMED_INPUT_WW;
       }
     }

@@ -49,6 +49,15 @@ diff tmp_expected.txt tmp_got.txt
 $1/plink2 $2 $3 --pfile plink2_freq --pgen-diff tmp_data --out plink2_freq_diff
 test "$(grep -vc '^#' plink2_freq_diff.pdiff)" = "0"
 
+# 1b. Default --freq output has #CHROM but no POS, so rows are matched by ID
+#     alone, and REF/ALT are ignored: rs1's REF is wrong here, yet it still
+#     matches.
+$1/plink2 $2 $3 --pfile tmp_data --freq counts --out tmp_freq_nopos
+sed 's/^1\trs1\tA\t/1\trs1\tT\t/' tmp_freq_nopos.acount > tmp_freq_nopos_badref.acount
+$1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_freq_nopos_badref.acount ALT_CTS,ID=AC OBS_CT,ID=AN --make-pgen --out plink2_freq_nopos
+grep -q 'has no POS column' plink2_freq_nopos.log
+diff plink2_freq.pvar plink2_freq_nopos.pvar
+
 # 2. Round trip through --info-to-cols reproduces the .pvar, keeping the
 #    original header declarations.
 $1/plink2 $2 $3 --pfile tmp_data --info-to-cols all --out tmp_vinfo
@@ -177,10 +186,10 @@ $1/plink2 $2 $3 --pfile tmp_dup --info-from-cols tmp_dupkeys.txt --make-just-pva
 test "$(grep -v '^#' plink2_dup.pvar | cut -f 6 | tr '\n' ' ')" = "V=1 V=2 V=3 "
 
 # 10. Errors.
-printf '#CHROM\tID\tREF\tALT\tV\n1\trs1\tA\tG\t1\n' > tmp_e.txt
-expect_error 'either an ID column' $1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_e.txt --make-just-pvar --out plink2_err
+printf 'POS\tID\tV\n100\trs1\t1\n' > tmp_e.txt
+expect_error 'has POS without #CHROM' $1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_e.txt --make-just-pvar --out plink2_err
 printf 'ID\tREF\tV\nrs1\tA\t1\n' > tmp_e.txt
-expect_error 'either an ID column' $1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_e.txt --make-just-pvar --out plink2_err
+expect_error 'has REF/ALT without #CHROM' $1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_e.txt --make-just-pvar --out plink2_err
 printf '#CHROM\tPOS\tID\tV\n1\tx\trs1\t1\n' > tmp_e.txt
 expect_error 'Invalid POS' $1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_e.txt --make-just-pvar --out plink2_err
 printf 'ID\tV\nrs1\t1\nrs1\t2\n' > tmp_e.txt
