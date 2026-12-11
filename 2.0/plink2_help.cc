@@ -1864,7 +1864,7 @@ PglErr DispHelp(const char* const* argvk, uint32_t param_ct) {
 "      Methods for Stronger and Faster Approximate Singular Value\n"
 "      Decomposition), which makes repeated passes over the genotype data until\n"
 "      the requested PCs have converged.  This can be a good idea when you have\n"
-"      >5k samples, and is almost required with >50k.\n"
+"      >3k samples, and is almost required with >50k.\n"
 "      Well-separated PCs (e.g. those reflecting population structure) are\n"
 "      computed to near-full precision, but eigenvalues of PCs inside the noise\n"
 "      bulk (i.e. nearly tied with their neighbors) are only accurate to ~1%,\n"

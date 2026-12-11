@@ -8984,8 +8984,8 @@ PglErr CalcPca(const uintptr_t* sample_include, const SampleIdInfo* siip, const 
     double* eigvecs_smaj;
     char* writebuf;
     if (is_approx) {
-      if (pca_sample_ct <= 5000) {
-        logerrputs("Warning: \"--pca approx\" is only recommended for analysis of >5000 samples.\n");
+      if (pca_sample_ct <= 3000) {
+        logerrputs("Warning: \"--pca approx\" is only recommended for analysis of >3000 samples.\n");
       }
       if (pca_row_ct > 5000000) {
         logerrputs("Warning: Use of \"--pca approx\" on >5m rows is not advisable.  Apply a MAF\nfilter if you haven't done so yet, and consider LD-pruning your variant set as\nwell.\n");
