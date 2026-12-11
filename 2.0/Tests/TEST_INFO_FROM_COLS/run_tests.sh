@@ -232,3 +232,47 @@ expect_error 'must be used with' $1/plink2 $2 $3 --pfile tmp_data --info-from-co
 expect_error 'requires the .pvar INFO column' $1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_freq.acount --make-pgen pvar-cols=-info --out plink2_err
 expect_error 'multiallelic variant splitting' $1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_freq.acount --make-pgen multiallelics=- --out plink2_err
 expect_error 'named more than once' $1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_freq.acount OBS_CT,ID=A1 OBS_CT,ID=A2 --make-just-pvar --out plink2_err
+
+# 11. Multiple row blocks and a multithreaded hash-table build.  200000
+#     variants on 2 chromosomes, where IDs ending in 0 appear twice (once per
+#     chromosome); the table lists every other variant, in a different order,
+#     plus some unmatched rows.  Output must not depend on the thread count.
+awk 'BEGIN {
+  OFS = "\t";
+  print "##fileformat=VCFv4.2";
+  print "#CHROM", "POS", "ID", "REF", "ALT";
+  for (i = 1; i <= 200000; i++) {
+    chr = (i <= 100000)? 1 : 2;
+    id = (i % 10 == 0)? ("d" (i % 100000)) : ("v" i);
+    print chr, i, id, "A", "G";
+  }
+}' > tmp_many.pvar
+awk 'BEGIN {
+  OFS = "\t";
+  print "#CHROM", "POS", "ID", "V", "W";
+  for (i = 199999; i >= 1; i -= 2) {
+    chr = (i <= 100000)? 1 : 2;
+    id = (i % 10 == 0)? ("d" (i % 100000)) : ("v" i);
+    print chr, i, id, i, "w" (i % 7);
+  }
+  print 1, 5, "v6", 1, "x";
+  print 3, 5, "v5", 1, "x";
+}' > tmp_many.tsv
+$1/plink2 $2 $3 --pvar tmp_many.pvar --info-from-cols tmp_many.tsv --make-just-pvar --threads 1 --out plink2_many1
+$1/plink2 $2 $3 --pvar tmp_many.pvar --info-from-cols tmp_many.tsv --make-just-pvar --threads 4 --out plink2_many4
+diff plink2_many1.pvar plink2_many4.pvar
+grep -q 'loaded for 100000 variants\.' plink2_many4.log
+grep -q '^Warning: 2 --info-from-cols row keys did not match' plink2_many4.log
+awk -F '\t' '!/^#/ && ($2 % 2 == 1) && ($6 != "V=" $2 ";W=w" ($2 % 7)) {bad = 1} !/^#/ && ($2 % 2 == 0) && ($6 != ".") {bad = 1} END {exit bad}' plink2_many4.pvar
+# ID-only keys: the duplicated IDs are fine until a row names one.
+# (The table only lists odd positions, so no row names a duplicated ID.)
+head -n 100001 tmp_many.tsv | cut -f 3- > tmp_many_id.tsv
+$1/plink2 $2 $3 --pvar tmp_many.pvar --info-from-cols tmp_many_id.tsv --make-just-pvar --threads 4 --out plink2_many_id
+grep -q 'loaded for 100000 variants\.' plink2_many_id.log
+(cat tmp_many_id.tsv; printf 'd50\t1\tx\n') > tmp_e.txt
+expect_error "Line $(wc -l < tmp_e.txt | tr -d ' ') of tmp_e.txt matches multiple" $1/plink2 $2 $3 --pvar tmp_many.pvar --info-from-cols tmp_e.txt --make-just-pvar --threads 4 --out plink2_err
+# The earliest bad line is reported, even when a later block also has one.
+awk -F '\t' 'BEGIN {OFS = "\t"} NR == 90000 {$4 = "a;b"} NR == 3 {$4 = "c=d"} 1' tmp_many.tsv > tmp_e.txt
+expect_error "Line 3 of tmp_e.txt has a value containing '='" $1/plink2 $2 $3 --pvar tmp_many.pvar --info-from-cols tmp_e.txt --make-just-pvar --threads 4 --out plink2_err
+awk -F '\t' 'BEGIN {OFS = "\t"} NR == 90000 {$4 = "a;b"} 1' tmp_many.tsv > tmp_e.txt
+expect_error "Line 90000 of tmp_e.txt has a value containing ';'" $1/plink2 $2 $3 --pvar tmp_many.pvar --info-from-cols tmp_e.txt --make-just-pvar --threads 4 --out plink2_err

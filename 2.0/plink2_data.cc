@@ -853,6 +853,418 @@ static uint32_t IfcRowMatchesVariant(const ChrInfo* cip, const uint32_t* variant
   return 1;
 }
 
+// Hash table entries are (high 32 bits of hash) << 32 | variant_uidx, with
+// bit 31 set when multiple loaded variants share the key (only the first
+// copy to be inserted is in the table).  That's only an error if a row
+// references the key, as with other plink2 ID lookups.  UINT64_MAX = empty.
+static const uint64_t kIfcHtableDupBit = 0x80000000LLU;
+
+typedef struct IfcHtableCtxStruct {
+  const uintptr_t* variant_include;
+  const ChrInfo* cip;
+  const uint32_t* variant_bps;
+  const char* const* variant_ids;
+  const uintptr_t* allele_idx_offsets;
+  const char* const* allele_storage;
+  const uint32_t* variant_uidx_starts;
+  uintptr_t key_htable_size;
+  uint32_t variant_ct;
+  uint32_t key_cols;
+
+  uint64_t* key_htable;
+} IfcHtableCtx;
+
+static void IfcHtableFillMain(uint32_t tidx, uint32_t thread_ct, IfcHtableCtx* ctx) {
+  const uint32_t variant_ct = ctx->variant_ct;
+  const uint32_t variant_idx_start = (variant_ct * S_CAST(uint64_t, tidx)) / thread_ct;
+  const uint32_t variant_idx_end = (variant_ct * (S_CAST(uint64_t, tidx) + 1)) / thread_ct;
+  if (variant_idx_start == variant_idx_end) {
+    return;
+  }
+  const uintptr_t* variant_include = ctx->variant_include;
+  const ChrInfo* cip = ctx->cip;
+  const uint32_t* variant_bps = ctx->variant_bps;
+  const char* const* variant_ids = ctx->variant_ids;
+  const uintptr_t* allele_idx_offsets = ctx->allele_idx_offsets;
+  const char* const* allele_storage = ctx->allele_storage;
+  const uintptr_t key_htable_mask = ctx->key_htable_size - 1;
+  const uint32_t key_cols = ctx->key_cols;
+  uint64_t* key_htable = ctx->key_htable;
+  uintptr_t variant_uidx_base;
+  uintptr_t cur_bits;
+  BitIter1Start(variant_include, ctx->variant_uidx_starts[tidx], &variant_uidx_base, &cur_bits);
+  uint32_t chr_fo_idx = GetVariantChrFoIdx(cip, ctx->variant_uidx_starts[tidx]);
+  uint32_t chr_end = cip->chr_fo_vidx_start[chr_fo_idx + 1];
+  uint32_t chr_code = cip->chr_file_order[chr_fo_idx];
+  for (uint32_t variant_idx = variant_idx_start; variant_idx != variant_idx_end; ++variant_idx) {
+    const uint32_t variant_uidx = BitIter1(variant_include, &variant_uidx_base, &cur_bits);
+    if (variant_uidx >= chr_end) {
+      do {
+        ++chr_fo_idx;
+        chr_end = cip->chr_fo_vidx_start[chr_fo_idx + 1];
+      } while (variant_uidx >= chr_end);
+      chr_code = cip->chr_file_order[chr_fo_idx];
+    }
+    uint32_t allele_ct;
+    const char* const* cur_alleles = IfcVariantAlleles(allele_idx_offsets, allele_storage, variant_uidx, &allele_ct);
+    const uint64_t hh = IfcVariantKeyHash(cur_alleles, variant_ids[variant_uidx], allele_ct, chr_code, variant_bps[variant_uidx], key_cols);
+    const uint64_t new_entry = (hh & 0xffffffff00000000LLU) | variant_uidx;
+    for (uintptr_t hidx = hh & key_htable_mask; ; hidx = (hidx + 1) & key_htable_mask) {
+      // Atomic loads, since a plain 64-bit load can tear in 32-bit builds.
+      uint64_t entry = __atomic_load_n(&(key_htable[hidx]), __ATOMIC_ACQUIRE);
+      if (entry == UINT64_MAX) {
+        if (ATOMIC_COMPARE_EXCHANGE_N_U64(&(key_htable[hidx]), &entry, new_entry, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+          break;
+        }
+        // entry now holds what another thread inserted.
+      }
+      if (((entry ^ hh) < (1LLU << 32)) && IfcVariantKeysEqual(cip, variant_bps, variant_ids, allele_idx_offsets, allele_storage, S_CAST(uint32_t, entry & (~kIfcHtableDupBit)), variant_uidx, key_cols)) {
+        if (!(entry & kIfcHtableDupBit)) {
+          // Only the duplicate bit can change once a slot is filled, so
+          // concurrent writers all store the same value.
+          __atomic_store_n(&(key_htable[hidx]), entry | kIfcHtableDupBit, __ATOMIC_RELAXED);
+        }
+        break;
+      }
+    }
+  }
+}
+
+THREAD_FUNC_DECL IfcHtableThread(void* raw_arg) {
+  ThreadGroupFuncArg* arg = S_CAST(ThreadGroupFuncArg*, raw_arg);
+  const uint32_t tidx = arg->tidx;
+  IfcHtableCtx* ctx = S_CAST(IfcHtableCtx*, arg->sharedp->context);
+  // Main thread is the last fill thread.
+  const uint32_t thread_ct = GetThreadCt(arg->sharedp) + 1;
+  const uintptr_t key_htable_size = ctx->key_htable_size;
+  const uintptr_t fill_start = RoundDownPow2((key_htable_size * S_CAST(uint64_t, tidx)) / thread_ct, kInt64PerCacheline);
+  const uintptr_t fill_end = RoundDownPow2((key_htable_size * (S_CAST(uint64_t, tidx) + 1)) / thread_ct, kInt64PerCacheline);
+  SetAllU64Arr(fill_end - fill_start, &(ctx->key_htable[fill_start]));
+  if (THREAD_BLOCK_FINISH(arg)) {
+    THREAD_RETURN;
+  }
+  IfcHtableFillMain(tidx, thread_ct, ctx);
+  THREAD_RETURN;
+}
+
+// Errors found by row-processing threads, in the order the checks happen
+// within a line.  Codes >= kIfcErrFlagValue are found after the row-key
+// repeat check, which the main thread does.
+CONSTI32(kIfcErrNone, 0);
+CONSTI32(kIfcErrMissingTokens, 1);
+CONSTI32(kIfcErrInvalidPos, 2);
+CONSTI32(kIfcErrMultiMatch, 3);
+CONSTI32(kIfcErrFlagValue, 4);
+CONSTI32(kIfcErrBadChar, 5);
+CONSTI32(kIfcErrType, 6);
+CONSTI32(kIfcErrValueCt, 7);
+
+CONSTI32(kIfcBlockLineCt, 65536);
+CONSTI32(kIfcMaxLineBlen, 1 << 26);
+
+// Blocks are split into chunks of kIfcChunkLineCt lines, which threads claim
+// one at a time (the cores may run at different speeds).
+CONSTI32(kIfcChunkLineCt, 1024);
+CONSTI32(kIfcBlockChunkCt, kIfcBlockLineCt / kIfcChunkLineCt);
+
+typedef struct IfcRowCtxStruct {
+  const ChrInfo* cip;
+  const uint32_t* variant_bps;
+  const char* const* variant_ids;
+  const uintptr_t* allele_idx_offsets;
+  const char* const* allele_storage;
+  const uint64_t* key_htable;
+  uintptr_t key_htable_mask;
+  uint32_t key_cols;
+  const uint32_t* col_types;
+  const uint32_t* col_skips;
+  uint32_t relevant_col_ct;
+  uint32_t type_ct;
+  const char* const* keys;
+  const uint32_t* key_slens;
+  const int32_t* key_nums;
+  const uint32_t* key_types;
+  uint32_t key_ct;
+  uintptr_t key_slen_sum;
+
+  // Double-buffered blocks: the main thread fills one while the workers
+  // process the other.  Each line's composed string is written to
+  // scratch_bufs[] at a position bounded by (line offset) +
+  // (line idx) * key_slen_sum, and copied to its final location while the
+  // workers process the next block.  (The main thread refills line_offsets[]
+  // during the copy, so that step only uses the per-chunk arrays.)
+  char* line_bufs[2];
+  uint32_t* line_offsets[2];
+  char* scratch_bufs[2];
+  uint32_t* match_uidxs[2];
+  uint32_t* str_slens[2];
+  const char** chunk_scratch_starts[2];
+  uintptr_t* chunk_bytes_needed[2];
+  char** chunk_dests[2];
+  uint32_t line_cts[2];
+  uint32_t cur_parity;
+  uint32_t copy_pending;
+  uint32_t next_compose_chunk;
+  uint32_t next_copy_chunk;
+
+  // Per chunk of the current block.  err_lines[] entries are block line
+  // indexes, UINT32_MAX if none.
+  uint32_t* err_lines;
+  uint32_t* err_codes;
+  uint32_t* err_key_idxs;
+  uint32_t* err_chars;
+
+  // per-thread
+  const char** token_ptrs;
+  uint32_t* token_slens;
+  uint32_t* key_seen_flags;
+  uint32_t* max_slens;
+
+  const char** variant_strs;
+} IfcRowCtx;
+
+// Composes the INFO string for one matched row at *write_iter_ptr.  Returns
+// an error code (and sets *err_key_idx_ptr/*err_char_ptr) on bad input.
+static uint32_t IfcComposeLine(const IfcRowCtx* ctx, const char* const* token_ptrs, const uint32_t* token_slens, uint32_t allele_ct, char** write_iter_ptr, uint32_t* key_seen_flags, uint32_t* err_key_idx_ptr, uint32_t* err_char_ptr) {
+  const char* const* keys = ctx->keys;
+  const uint32_t* key_slens = ctx->key_slens;
+  const int32_t* key_nums = ctx->key_nums;
+  const uint32_t* key_types = ctx->key_types;
+  const uint32_t key_ct = ctx->key_ct;
+  char* write_iter = *write_iter_ptr;
+  for (uint32_t key_idx = 0; key_idx != key_ct; ++key_idx) {
+    const char* val = token_ptrs[kIfcColFirstKey + key_idx];
+    const uint32_t val_slen = token_slens[kIfcColFirstKey + key_idx];
+    if (strequal_k(val, "NA", val_slen) || strequal_k(val, ".", val_slen)) {
+      continue;
+    }
+    const int32_t knum = key_nums[key_idx];
+    const uint32_t key_type = key_types[key_idx];
+    *err_key_idx_ptr = key_idx;
+    if (!knum) {
+      // Flag
+      if (val_slen == 1) {
+        if (val[0] == '0') {
+          continue;
+        }
+        if (val[0] == '1') {
+          write_iter = memcpyax(write_iter, keys[key_idx], key_slens[key_idx], ';');
+          continue;
+        }
+      }
+      return kIfcErrFlagValue;
+    }
+    write_iter = memcpyax(write_iter, keys[key_idx], key_slens[key_idx], '=');
+    const char* val_end = &(val[val_slen]);
+    uint32_t elem_ct = 0;
+    uint32_t seen_flags = kfIfcSeenValue;
+    for (const char* elem_iter = val; ; ) {
+      const char* elem_end = AdvToDelimOrEnd(elem_iter, val_end, ',');
+      const uint32_t elem_slen = elem_end - elem_iter;
+      ++elem_ct;
+      if (strequal_k(elem_iter, "NA", elem_slen)) {
+        *write_iter++ = '.';
+      } else {
+        for (uint32_t pos = 0; pos != elem_slen; ++pos) {
+          const char cc = elem_iter[pos];
+          if (unlikely((cc == ';') || (cc == '='))) {
+            *err_char_ptr = ctou32(cc);
+            return kIfcErrBadChar;
+          }
+        }
+        write_iter = memcpya(write_iter, elem_iter, elem_slen);
+        if ((key_type != kIfcTypeString) && (!strequal_k(elem_iter, ".", elem_slen))) {
+          if (!IsVcfInt(elem_iter, elem_end)) {
+            seen_flags |= kfIfcNotInt;
+            double dxx;
+            if (ScanadvDouble(elem_iter, &dxx) != elem_end) {
+              seen_flags |= kfIfcNotFloat;
+            }
+          }
+          if (unlikely(((key_type == kIfcTypeInteger) && (seen_flags & kfIfcNotInt)) ||
+                       ((key_type == kIfcTypeFloat) && (seen_flags & kfIfcNotFloat)) ||
+                       ((key_type == kIfcTypeCharacter) && (elem_slen != 1)))) {
+            return kIfcErrType;
+          }
+        }
+      }
+      *write_iter++ = ',';
+      if (elem_end == val_end) {
+        break;
+      }
+      elem_iter = &(elem_end[1]);
+    }
+    write_iter[-1] = ';';
+    if (elem_ct != 1) {
+      seen_flags |= kfIfcNotSingle;
+    }
+    if (elem_ct + 1 != allele_ct) {
+      seen_flags |= kfIfcNotA;
+    }
+    if (elem_ct != allele_ct) {
+      seen_flags |= kfIfcNotR;
+    }
+    if (unlikely(((knum == kInfoVtypeA) && (seen_flags & kfIfcNotA)) || ((knum == kInfoVtypeR) && (seen_flags & kfIfcNotR)) || ((knum > 0) && (S_CAST(uint32_t, knum) != elem_ct)))) {
+      return kIfcErrValueCt;
+    }
+    key_seen_flags[key_idx] |= seen_flags;
+  }
+  *write_iter_ptr = write_iter;
+  return kIfcErrNone;
+}
+
+static inline uintptr_t IfcScratchOffset(const uint32_t* line_offsets, uint32_t line_idx, uintptr_t key_slen_sum) {
+  return line_offsets[line_idx] + S_CAST(uintptr_t, line_idx) * key_slen_sum;
+}
+
+static void IfcCopyChunkStrs(uint32_t parity, uint32_t chunk_idx, IfcRowCtx* ctx) {
+  const uint32_t line_idx_start = chunk_idx * kIfcChunkLineCt;
+  const uint32_t line_idx_end = MINV(line_idx_start + kIfcChunkLineCt, ctx->line_cts[parity]);
+  const uint32_t* match_uidxs = ctx->match_uidxs[parity];
+  const uint32_t* str_slens = ctx->str_slens[parity];
+  const char** variant_strs = ctx->variant_strs;
+  const char* read_iter = ctx->chunk_scratch_starts[parity][chunk_idx];
+  char* write_iter = ctx->chunk_dests[parity][chunk_idx];
+  for (uint32_t line_idx = line_idx_start; line_idx != line_idx_end; ++line_idx) {
+    const uint32_t variant_uidx = match_uidxs[line_idx];
+    if (variant_uidx == UINT32_MAX) {
+      continue;
+    }
+    const uint32_t slen = str_slens[line_idx];
+    memcpyx(write_iter, read_iter, slen, '\0');
+    variant_strs[variant_uidx] = write_iter;
+    write_iter = &(write_iter[slen + 1]);
+    read_iter = &(read_iter[slen]);
+  }
+}
+
+THREAD_FUNC_DECL IfcRowThread(void* raw_arg) {
+  ThreadGroupFuncArg* arg = S_CAST(ThreadGroupFuncArg*, raw_arg);
+  const uint32_t tidx = arg->tidx;
+  IfcRowCtx* ctx = S_CAST(IfcRowCtx*, arg->sharedp->context);
+  const ChrInfo* cip = ctx->cip;
+  const uint32_t* variant_bps = ctx->variant_bps;
+  const char* const* variant_ids = ctx->variant_ids;
+  const uintptr_t* allele_idx_offsets = ctx->allele_idx_offsets;
+  const char* const* allele_storage = ctx->allele_storage;
+  const uint64_t* key_htable = ctx->key_htable;
+  const uintptr_t key_htable_mask = ctx->key_htable_mask;
+  const uint32_t key_cols = ctx->key_cols;
+  const uint32_t* col_types = ctx->col_types;
+  const uint32_t* col_skips = ctx->col_skips;
+  const uint32_t relevant_col_ct = ctx->relevant_col_ct;
+  const uintptr_t key_slen_sum = ctx->key_slen_sum;
+  const char** token_ptrs = &(ctx->token_ptrs[tidx * ctx->type_ct]);
+  uint32_t* token_slens = &(ctx->token_slens[tidx * ctx->type_ct]);
+  uint32_t* key_seen_flags = &(ctx->key_seen_flags[tidx * ctx->key_ct]);
+  uint32_t max_slen = 0;
+  do {
+    const uint32_t parity = ctx->cur_parity;
+    if (ctx->copy_pending) {
+      const uint32_t prev_parity = 1 - parity;
+      const uint32_t prev_chunk_ct = DivUp(ctx->line_cts[prev_parity], kIfcChunkLineCt);
+      while (1) {
+        const uint32_t chunk_idx = __atomic_fetch_add(&ctx->next_copy_chunk, 1, __ATOMIC_RELAXED);
+        if (chunk_idx >= prev_chunk_ct) {
+          break;
+        }
+        IfcCopyChunkStrs(prev_parity, chunk_idx, ctx);
+      }
+    }
+    const uint32_t line_ct = ctx->line_cts[parity];
+    const uint32_t chunk_ct = DivUp(line_ct, kIfcChunkLineCt);
+    const char* line_buf = ctx->line_bufs[parity];
+    const uint32_t* line_offsets = ctx->line_offsets[parity];
+    uint32_t* match_uidxs = ctx->match_uidxs[parity];
+    uint32_t* str_slens = ctx->str_slens[parity];
+    while (1) {
+      const uint32_t chunk_idx = __atomic_fetch_add(&ctx->next_compose_chunk, 1, __ATOMIC_RELAXED);
+      if (chunk_idx >= chunk_ct) {
+        break;
+      }
+      const uint32_t line_idx_start = chunk_idx * kIfcChunkLineCt;
+      const uint32_t line_idx_end = MINV(line_idx_start + kIfcChunkLineCt, line_ct);
+      char* write_iter = &(ctx->scratch_bufs[parity][IfcScratchOffset(line_offsets, line_idx_start, key_slen_sum)]);
+      ctx->chunk_scratch_starts[parity][chunk_idx] = write_iter;
+      uintptr_t bytes_needed = 0;
+      uint32_t err_line = UINT32_MAX;
+      uint32_t err_code = kIfcErrNone;
+      uint32_t err_key_idx = 0;
+      uint32_t err_char = 0;
+      for (uint32_t line_idx = line_idx_start; line_idx != line_idx_end; ++line_idx) {
+        match_uidxs[line_idx] = UINT32_MAX;
+        if (!TokenLexK0(&(line_buf[line_offsets[line_idx]]), col_types, col_skips, relevant_col_ct, token_ptrs, token_slens)) {
+          err_code = kIfcErrMissingTokens;
+        }
+        uint32_t chr_code = 0;
+        uint32_t bp = 0;
+        if ((!err_code) && (key_cols & (1 << kIfcColChrom))) {
+          if (unlikely(ScanUintDefcap(token_ptrs[kIfcColPos], &bp))) {
+            err_code = kIfcErrInvalidPos;
+          } else {
+            // An unrecognized or unloaded chromosome just fails to match.
+            chr_code = GetChrCodeCounted(cip, token_slens[kIfcColChrom], K_CAST(char*, token_ptrs[kIfcColChrom]));
+          }
+        }
+        if (err_code) {
+          err_line = line_idx;
+          break;
+        }
+        const uint64_t hh = IfcRowKeyHash(token_ptrs, token_slens, chr_code, bp, key_cols);
+        uint32_t variant_uidx = UINT32_MAX;
+        uint32_t is_dup = 0;
+        uint32_t allele_ct = 2;
+        for (uintptr_t hidx = hh & key_htable_mask; ; hidx = (hidx + 1) & key_htable_mask) {
+          const uint64_t entry = key_htable[hidx];
+          if (entry == UINT64_MAX) {
+            break;
+          }
+          if ((entry ^ hh) < (1LLU << 32)) {
+            const uint32_t cand_uidx = S_CAST(uint32_t, entry & (~kIfcHtableDupBit));
+            const char* const* cur_alleles = IfcVariantAlleles(allele_idx_offsets, allele_storage, cand_uidx, &allele_ct);
+            if (IfcRowMatchesVariant(cip, variant_bps, variant_ids, cur_alleles, token_ptrs, token_slens, cand_uidx, allele_ct, chr_code, bp, key_cols)) {
+              variant_uidx = cand_uidx;
+              is_dup = (entry & kIfcHtableDupBit)? 1 : 0;
+              break;
+            }
+          }
+        }
+        if (variant_uidx == UINT32_MAX) {
+          continue;
+        }
+        match_uidxs[line_idx] = variant_uidx;
+        if (unlikely(is_dup)) {
+          err_code = kIfcErrMultiMatch;
+          err_line = line_idx;
+          break;
+        }
+        char* str_start = write_iter;
+        err_code = IfcComposeLine(ctx, token_ptrs, token_slens, allele_ct, &write_iter, key_seen_flags, &err_key_idx, &err_char);
+        if (unlikely(err_code)) {
+          err_line = line_idx;
+          break;
+        }
+        if (write_iter != str_start) {
+          --write_iter;  // trailing ';'
+        }
+        const uint32_t slen = write_iter - str_start;
+        str_slens[line_idx] = slen;
+        bytes_needed += slen + 1;
+        if (slen > max_slen) {
+          max_slen = slen;
+        }
+      }
+      ctx->chunk_bytes_needed[parity][chunk_idx] = bytes_needed;
+      ctx->err_lines[chunk_idx] = err_line;
+      ctx->err_codes[chunk_idx] = err_code;
+      ctx->err_key_idxs[chunk_idx] = err_key_idx;
+      ctx->err_chars[chunk_idx] = err_char;
+    }
+    ctx->max_slens[tidx] = max_slen;
+  } while (!THREAD_BLOCK_FINISH(arg));
+  THREAD_RETURN;
+}
+
 PglErr LoadInfoFromCols(const InfoFromColsParams* ifc_params_ptr, const uintptr_t* variant_include, const ChrInfo* cip, const uint32_t* variant_bps, const char* const* variant_ids, const uintptr_t* allele_idx_offsets, const char* const* allele_storage, const char* xheader, uintptr_t xheader_blen, uint32_t raw_variant_ct, uint32_t variant_ct, uint32_t max_thread_ct, InfoFromCols* ifcp, char** new_xheader_ptr, uintptr_t* new_xheader_blen_ptr) {
   unsigned char* bigstack_mark = g_bigstack_base;
   unsigned char* bigstack_end_mark = g_bigstack_end;
@@ -861,21 +1273,27 @@ PglErr LoadInfoFromCols(const InfoFromColsParams* ifc_params_ptr, const uintptr_
   PglErr reterr = kPglRetSuccess;
   TextStream txs;
   PreinitTextStream(&txs);
+  ThreadGroup tg;
+  PreinitThreads(&tg);
   {
     uintptr_t* already_seen;
-    // Set for the first copy of each row key shared by multiple loaded
-    // variants (only the first copy is in the hash table).  That's only an
-    // error if the file references the key, as with other plink2 ID lookups.
-    uintptr_t* dup_keys;
     const char** variant_strs;
     if (unlikely(bigstack_calloc_w(BitCtToWordCt(raw_variant_ct), &already_seen) ||
-                 bigstack_calloc_w(BitCtToWordCt(raw_variant_ct), &dup_keys) ||
                  bigstack_end_calloc_kcp(raw_variant_ct, &variant_strs))) {
       goto LoadInfoFromCols_ret_NOMEM;
     }
-    // Imported values are stored off the end of bigstack, so don't let the
-    // text stream take most of the workspace.
-    reterr = SizeAndInitTextStream(fname, bigstack_left() / 4, MAXV(max_thread_ct - 1, 1), &txs);
+    // Imported values are stored off the end of bigstack, and rows are
+    // copied into two blocks (each with a line buffer and a similarly-sized
+    // output buffer) for the worker threads, so cap the line length well
+    // below the workspace size.
+    uint32_t max_line_blen;
+    if (unlikely(StandardizeMaxLineBlen(bigstack_left() / 32, &max_line_blen))) {
+      goto LoadInfoFromCols_ret_NOMEM;
+    }
+    if (max_line_blen > kIfcMaxLineBlen) {
+      max_line_blen = kIfcMaxLineBlen;
+    }
+    reterr = InitTextStream(fname, max_line_blen, MAXV(max_thread_ct - 1, 1), &txs);
     if (unlikely(reterr)) {
       goto LoadInfoFromCols_ret_TSTREAM_FAIL;
     }
@@ -1131,13 +1549,9 @@ PglErr LoadInfoFromCols(const InfoFromColsParams* ifc_params_ptr, const uintptr_
     // Lexing plan: relevant columns in file order.
     uint32_t* col_types;
     uint32_t* col_skips;
-    const char** token_ptrs;
-    uint32_t* token_slens;
     const uint32_t type_ct = kIfcColFirstKey + key_ct;
     if (unlikely(bigstack_alloc_u32(col_ct, &col_types) ||
-                 bigstack_alloc_u32(col_ct, &col_skips) ||
-                 bigstack_alloc_kcp(type_ct, &token_ptrs) ||
-                 bigstack_alloc_u32(type_ct, &token_slens))) {
+                 bigstack_alloc_u32(col_ct, &col_skips))) {
       goto LoadInfoFromCols_ret_NOMEM;
     }
     uint32_t relevant_col_ct = 0;
@@ -1160,8 +1574,7 @@ PglErr LoadInfoFromCols(const InfoFromColsParams* ifc_params_ptr, const uintptr_
     for (uint32_t key_idx = 0; key_idx != key_ct; ++key_idx) {
       key_slen_sum += key_slens[key_idx] + 2;
     }
-    // Hash table over loaded variants' row keys.  Each entry is
-    // (high 32 bits of hash) << 32 | variant_uidx; UINT64_MAX = empty.
+    // Hash table over loaded variants' row keys; see kIfcHtableDupBit.
     uint64_t* key_htable;
     uintptr_t key_htable_size = 2;
     while (key_htable_size < 2 * S_CAST(uintptr_t, variant_ct)) {
@@ -1170,203 +1583,275 @@ PglErr LoadInfoFromCols(const InfoFromColsParams* ifc_params_ptr, const uintptr_
     if (unlikely(bigstack_alloc_u64(key_htable_size, &key_htable))) {
       goto LoadInfoFromCols_ret_NOMEM;
     }
-    SetAllU64Arr(key_htable_size, key_htable);
-    const uintptr_t key_htable_mask = key_htable_size - 1;
     {
-      uintptr_t variant_uidx_base = 0;
-      uintptr_t cur_bits = variant_include[0];
-      uint32_t chr_fo_idx = UINT32_MAX;
-      uint32_t chr_end = 0;
-      uint32_t chr_code = 0;
-      for (uint32_t variant_idx = 0; variant_idx != variant_ct; ++variant_idx) {
-        const uint32_t variant_uidx = BitIter1(variant_include, &variant_uidx_base, &cur_bits);
-        if (variant_uidx >= chr_end) {
-          do {
-            ++chr_fo_idx;
-            chr_end = cip->chr_fo_vidx_start[chr_fo_idx + 1];
-          } while (variant_uidx >= chr_end);
-          chr_code = cip->chr_file_order[chr_fo_idx];
-        }
-        uint32_t allele_ct;
-        const char* const* cur_alleles = IfcVariantAlleles(allele_idx_offsets, allele_storage, variant_uidx, &allele_ct);
-        const uint64_t hh = IfcVariantKeyHash(cur_alleles, variant_ids[variant_uidx], allele_ct, chr_code, variant_bps[variant_uidx], key_cols);
-        const uint64_t hfrag = hh & 0xffffffff00000000LLU;
-        for (uintptr_t hidx = hh & key_htable_mask; ; hidx = (hidx + 1) & key_htable_mask) {
-          const uint64_t entry = key_htable[hidx];
-          if (entry == UINT64_MAX) {
-            key_htable[hidx] = hfrag | variant_uidx;
-            break;
-          }
-          if (((entry & 0xffffffff00000000LLU) == hfrag) && IfcVariantKeysEqual(cip, variant_bps, variant_ids, allele_idx_offsets, allele_storage, S_CAST(uint32_t, entry), variant_uidx, key_cols)) {
-            SetBit(S_CAST(uint32_t, entry), dup_keys);
-            break;
-          }
-        }
+      uint32_t htable_thread_ct = variant_ct / 65536;
+      if (!htable_thread_ct) {
+        htable_thread_ct = 1;
+      } else if (htable_thread_ct > max_thread_ct) {
+        htable_thread_ct = max_thread_ct;
       }
-    }
-    char* alloc_base = R_CAST(char*, g_bigstack_base);
-    char* alloc_end = R_CAST(char*, g_bigstack_end);
-    uint32_t max_slen = 0;
-    uintptr_t miss_ct = 0;
-    uint32_t hit_ct = 0;
-    while (1) {
-      ++line_idx;
-      line_start = TextGet(&txs);
-      if (!line_start) {
-        if (likely(!TextStreamErrcode2(&txs, &reterr))) {
-          break;
-        }
-        goto LoadInfoFromCols_ret_TSTREAM_FAIL;
-      }
-      const char* line_iter = TokenLexK0(line_start, col_types, col_skips, relevant_col_ct, token_ptrs, token_slens);
-      if (unlikely(!line_iter)) {
-        goto LoadInfoFromCols_ret_MISSING_TOKENS;
-      }
-      uint32_t chr_code = 0;
-      uint32_t bp = 0;
-      if (key_cols & (1 << kIfcColChrom)) {
-        if (unlikely(ScanUintDefcap(token_ptrs[kIfcColPos], &bp))) {
-          snprintf(g_logbuf, kLogbufSize, "Error: Invalid POS on line %" PRIuPTR " of %s.\n", line_idx, fname);
-          goto LoadInfoFromCols_ret_MALFORMED_INPUT_WW;
-        }
-        // An unrecognized or unloaded chromosome just fails to match.
-        chr_code = GetChrCodeCounted(cip, token_slens[kIfcColChrom], K_CAST(char*, token_ptrs[kIfcColChrom]));
-      }
-      const uint64_t hh = IfcRowKeyHash(token_ptrs, token_slens, chr_code, bp, key_cols);
-      const uint64_t hfrag = hh & 0xffffffff00000000LLU;
-      uint32_t variant_uidx = UINT32_MAX;
-      uint32_t allele_ct = 2;
-      const char* const* cur_alleles = nullptr;
-      for (uintptr_t hidx = hh & key_htable_mask; ; hidx = (hidx + 1) & key_htable_mask) {
-        const uint64_t entry = key_htable[hidx];
-        if (entry == UINT64_MAX) {
-          break;
-        }
-        if ((entry & 0xffffffff00000000LLU) == hfrag) {
-          const uint32_t cand_uidx = S_CAST(uint32_t, entry);
-          cur_alleles = IfcVariantAlleles(allele_idx_offsets, allele_storage, cand_uidx, &allele_ct);
-          if (IfcRowMatchesVariant(cip, variant_bps, variant_ids, cur_alleles, token_ptrs, token_slens, cand_uidx, allele_ct, chr_code, bp, key_cols)) {
-            variant_uidx = cand_uidx;
-            break;
-          }
-        }
-      }
-      if (variant_uidx == UINT32_MAX) {
-        ++miss_ct;
-        continue;
-      }
-      if (unlikely(IsSet(dup_keys, variant_uidx))) {
-        if (key_cols) {
-          snprintf(g_logbuf, kLogbufSize, "Error: Line %" PRIuPTR " of %s matches multiple loaded variants (ID '%s' at position %u).\n", line_idx, fname, variant_ids[variant_uidx], variant_bps[variant_uidx]);
-        } else {
-          snprintf(g_logbuf, kLogbufSize, "Error: Line %" PRIuPTR " of %s matches multiple loaded variants (ID '%s'). (Add #CHROM and POS columns, and optionally REF/ALT, to distinguish them.)\n", line_idx, fname, variant_ids[variant_uidx]);
-        }
-        goto LoadInfoFromCols_ret_INCONSISTENT_INPUT_WW;
-      }
-      if (unlikely(IsSet(already_seen, variant_uidx))) {
-        snprintf(g_logbuf, kLogbufSize, "Error: Line %" PRIuPTR " of %s has the same row key as an earlier line (variant ID '%s').\n", line_idx, fname, variant_ids[variant_uidx]);
-        goto LoadInfoFromCols_ret_INCONSISTENT_INPUT_WW;
-      }
-      SetBit(variant_uidx, already_seen);
-      // Upper bound on this variant's string length, then compose at
-      // alloc_base and copy to the end.
-      const uintptr_t slen_bound = S_CAST(uintptr_t, line_iter - line_start) + key_slen_sum;
-      if (unlikely(S_CAST(uintptr_t, alloc_end - alloc_base) < 2 * slen_bound + 1)) {
+      uint32_t* variant_uidx_starts;
+      if (unlikely(bigstack_alloc_u32(htable_thread_ct, &variant_uidx_starts))) {
         goto LoadInfoFromCols_ret_NOMEM;
       }
-      char* write_iter = alloc_base;
-      for (uint32_t key_idx = 0; key_idx != key_ct; ++key_idx) {
-        const char* val = token_ptrs[kIfcColFirstKey + key_idx];
-        const uint32_t val_slen = token_slens[kIfcColFirstKey + key_idx];
-        if (strequal_k(val, "NA", val_slen) || strequal_k(val, ".", val_slen)) {
-          continue;
+      if (variant_ct) {
+        FillU32SubsetStarts(variant_include, htable_thread_ct, 0, variant_ct, variant_uidx_starts);
+      }
+      IfcHtableCtx hctx;
+      hctx.variant_include = variant_include;
+      hctx.cip = cip;
+      hctx.variant_bps = variant_bps;
+      hctx.variant_ids = variant_ids;
+      hctx.allele_idx_offsets = allele_idx_offsets;
+      hctx.allele_storage = allele_storage;
+      hctx.variant_uidx_starts = variant_uidx_starts;
+      hctx.key_htable_size = key_htable_size;
+      hctx.variant_ct = variant_ct;
+      hctx.key_cols = key_cols;
+      hctx.key_htable = key_htable;
+      if (htable_thread_ct > 1) {
+        if (unlikely(SetThreadCt(htable_thread_ct - 1, &tg))) {
+          goto LoadInfoFromCols_ret_NOMEM;
         }
-        const int32_t knum = key_nums[key_idx];
-        const uint32_t key_type = key_types[key_idx];
-        if (!knum) {
-          // Flag
-          if (val_slen == 1) {
-            if (val[0] == '0') {
-              continue;
-            }
-            if (val[0] == '1') {
-              write_iter = memcpyax(write_iter, keys[key_idx], key_slens[key_idx], ';');
-              continue;
-            }
-          }
-          snprintf(g_logbuf, kLogbufSize, "Error: Line %" PRIuPTR " of %s has an invalid value for Flag INFO key '%s' (0, 1, or NA expected).\n", line_idx, fname, keys[key_idx]);
-          goto LoadInfoFromCols_ret_MALFORMED_INPUT_WW;
+        SetThreadFuncAndData(IfcHtableThread, &hctx, &tg);
+        if (unlikely(SpawnThreads(&tg))) {
+          goto LoadInfoFromCols_ret_THREAD_CREATE_FAIL;
         }
-        write_iter = memcpyax(write_iter, keys[key_idx], key_slens[key_idx], '=');
-        const char* val_end = &(val[val_slen]);
-        uint32_t elem_ct = 0;
-        uint32_t seen_flags = kfIfcSeenValue;
-        for (const char* elem_iter = val; ; ) {
-          const char* elem_end = AdvToDelimOrEnd(elem_iter, val_end, ',');
-          const uint32_t elem_slen = elem_end - elem_iter;
-          ++elem_ct;
-          if (strequal_k(elem_iter, "NA", elem_slen)) {
-            *write_iter++ = '.';
-          } else {
-            for (uint32_t pos = 0; pos != elem_slen; ++pos) {
-              const char cc = elem_iter[pos];
-              if (unlikely((cc == ';') || (cc == '='))) {
-                snprintf(g_logbuf, kLogbufSize, "Error: Line %" PRIuPTR " of %s has a value containing '%c', which INFO values cannot contain.\n", line_idx, fname, cc);
-                goto LoadInfoFromCols_ret_MALFORMED_INPUT_WW;
-              }
-            }
-            write_iter = memcpya(write_iter, elem_iter, elem_slen);
-            if ((key_type != kIfcTypeString) && (!strequal_k(elem_iter, ".", elem_slen))) {
-              if (!IsVcfInt(elem_iter, elem_end)) {
-                seen_flags |= kfIfcNotInt;
-                double dxx;
-                if (ScanadvDouble(elem_iter, &dxx) != elem_end) {
-                  seen_flags |= kfIfcNotFloat;
-                }
-              }
-              if (unlikely(((key_type == kIfcTypeInteger) && (seen_flags & kfIfcNotInt)) ||
-                           ((key_type == kIfcTypeFloat) && (seen_flags & kfIfcNotFloat)) ||
-                           ((key_type == kIfcTypeCharacter) && (elem_slen != 1)))) {
-                snprintf(g_logbuf, kLogbufSize, "Error: Line %" PRIuPTR " of %s has a value that isn't a valid %s, for INFO key '%s'.\n", line_idx, fname, kInfoTypeStrs[key_type], keys[key_idx]);
-                goto LoadInfoFromCols_ret_MALFORMED_INPUT_WW;
-              }
-            }
+      }
+      const uintptr_t fill_start = RoundDownPow2((key_htable_size * S_CAST(uint64_t, htable_thread_ct - 1)) / htable_thread_ct, kInt64PerCacheline);
+      SetAllU64Arr(key_htable_size - fill_start, &(key_htable[fill_start]));
+      if (htable_thread_ct > 1) {
+        JoinThreads(&tg);
+        DeclareLastThreadBlock(&tg);
+        if (unlikely(SpawnThreads(&tg))) {
+          goto LoadInfoFromCols_ret_THREAD_CREATE_FAIL;
+        }
+      }
+      IfcHtableFillMain(htable_thread_ct - 1, htable_thread_ct, &hctx);
+      if (htable_thread_ct > 1) {
+        JoinThreads(&tg);
+      }
+      BigstackReset(variant_uidx_starts);
+    }
+
+    // Rows: the main thread reads lines into blocks, and worker threads match
+    // and compose them.  The main thread then checks for repeated row keys
+    // and reports the first error in file order.
+    const uint32_t row_thread_ct = MAXV(max_thread_ct, 2) - 1;
+    const uintptr_t line_buf_cap = RoundUpPow2(max_line_blen + 1, kCacheline);
+    const uintptr_t scratch_cap = line_buf_cap + key_slen_sum;
+    IfcRowCtx ctx;
+    ctx.cip = cip;
+    ctx.variant_bps = variant_bps;
+    ctx.variant_ids = variant_ids;
+    ctx.allele_idx_offsets = allele_idx_offsets;
+    ctx.allele_storage = allele_storage;
+    ctx.key_htable = key_htable;
+    ctx.key_htable_mask = key_htable_size - 1;
+    ctx.key_cols = key_cols;
+    ctx.col_types = col_types;
+    ctx.col_skips = col_skips;
+    ctx.relevant_col_ct = relevant_col_ct;
+    ctx.type_ct = type_ct;
+    ctx.keys = keys;
+    ctx.key_slens = key_slens;
+    ctx.key_nums = key_nums;
+    ctx.key_types = key_types;
+    ctx.key_ct = key_ct;
+    ctx.key_slen_sum = key_slen_sum;
+    ctx.variant_strs = variant_strs;
+    ctx.copy_pending = 0;
+    for (uint32_t parity = 0; parity != 2; ++parity) {
+      // TokenLexK0() may read a vector past the last line.
+      if (unlikely(bigstack_alloc_c(line_buf_cap + kCacheline, &ctx.line_bufs[parity]) ||
+                   bigstack_alloc_u32(kIfcBlockLineCt + 1, &ctx.line_offsets[parity]) ||
+                   bigstack_alloc_c(scratch_cap, &ctx.scratch_bufs[parity]) ||
+                   bigstack_alloc_u32(kIfcBlockLineCt, &ctx.match_uidxs[parity]) ||
+                   bigstack_alloc_u32(kIfcBlockLineCt, &ctx.str_slens[parity]) ||
+                   bigstack_alloc_kcp(kIfcBlockChunkCt, &ctx.chunk_scratch_starts[parity]) ||
+                   bigstack_alloc_w(kIfcBlockChunkCt, &ctx.chunk_bytes_needed[parity]) ||
+                   bigstack_alloc_cp(kIfcBlockChunkCt, &ctx.chunk_dests[parity]))) {
+        goto LoadInfoFromCols_ret_NOMEM;
+      }
+      ctx.line_cts[parity] = 0;
+    }
+    if (unlikely(bigstack_alloc_kcp(row_thread_ct * type_ct, &ctx.token_ptrs) ||
+                 bigstack_alloc_u32(row_thread_ct * type_ct, &ctx.token_slens) ||
+                 bigstack_calloc_u32(row_thread_ct * key_ct, &ctx.key_seen_flags) ||
+                 bigstack_alloc_u32(row_thread_ct, &ctx.max_slens) ||
+                 bigstack_alloc_u32(kIfcBlockChunkCt, &ctx.err_lines) ||
+                 bigstack_alloc_u32(kIfcBlockChunkCt, &ctx.err_codes) ||
+                 bigstack_alloc_u32(kIfcBlockChunkCt, &ctx.err_key_idxs) ||
+                 bigstack_alloc_u32(kIfcBlockChunkCt, &ctx.err_chars))) {
+      goto LoadInfoFromCols_ret_NOMEM;
+    }
+    ZeroU32Arr(row_thread_ct, ctx.max_slens);
+    if (unlikely(SetThreadCt(row_thread_ct, &tg))) {
+      goto LoadInfoFromCols_ret_NOMEM;
+    }
+    SetThreadFuncAndData(IfcRowThread, &ctx, &tg);
+    char* alloc_base = R_CAST(char*, g_bigstack_base);
+    char* alloc_end = R_CAST(char*, g_bigstack_end);
+    uintptr_t miss_ct = 0;
+    uint32_t hit_ct = 0;
+    uintptr_t block_first_line_idxs[2];
+    uintptr_t lines_read = line_idx;
+    const char* pending_line = nullptr;
+    uint32_t pending_blen = 0;
+    uint32_t eof = 0;
+    uint32_t threads_running = 0;
+    for (uint32_t parity = 0; ; parity = 1 - parity) {
+      char* line_buf = ctx.line_bufs[parity];
+      uint32_t* line_offsets = ctx.line_offsets[parity];
+      uint32_t line_ct = 0;
+      uintptr_t line_buf_used = 0;
+      block_first_line_idxs[parity] = pending_line? lines_read : (lines_read + 1);
+      if (pending_line) {
+        line_offsets[0] = 0;
+        memcpy(line_buf, pending_line, pending_blen);
+        line_buf_used = pending_blen;
+        line_ct = 1;
+        pending_line = nullptr;
+      }
+      while ((line_ct != kIfcBlockLineCt) && (!eof)) {
+        char* cur_line = TextGet(&txs);
+        if (!cur_line) {
+          if (unlikely(TextStreamErrcode2(&txs, &reterr))) {
+            goto LoadInfoFromCols_ret_TSTREAM_FAIL;
           }
-          *write_iter++ = ',';
-          if (elem_end == val_end) {
+          eof = 1;
+          break;
+        }
+        ++lines_read;
+        const uint32_t blen = TextLineEnd(&txs) - cur_line;
+        if ((line_buf_used + blen > line_buf_cap) || (line_buf_used + blen + (line_ct + 1) * key_slen_sum > scratch_cap)) {
+          pending_line = cur_line;
+          pending_blen = blen;
+          break;
+        }
+        line_offsets[line_ct++] = line_buf_used;
+        memcpy(&(line_buf[line_buf_used]), cur_line, blen);
+        line_buf_used += blen;
+      }
+      line_offsets[line_ct] = line_buf_used;
+      if (threads_running) {
+        JoinThreads(&tg);
+        threads_running = 0;
+        // Check the block the workers just finished.
+        const uint32_t prev_parity = 1 - parity;
+        const uint32_t prev_line_ct = ctx.line_cts[prev_parity];
+        const uint32_t prev_chunk_ct = DivUp(prev_line_ct, kIfcChunkLineCt);
+        const uint32_t* match_uidxs = ctx.match_uidxs[prev_parity];
+        uint32_t err_line = UINT32_MAX;
+        uint32_t err_chunk_idx = 0;
+        for (uint32_t chunk_idx = 0; chunk_idx != prev_chunk_ct; ++chunk_idx) {
+          if (ctx.err_lines[chunk_idx] != UINT32_MAX) {
+            err_line = ctx.err_lines[chunk_idx];
+            err_chunk_idx = chunk_idx;
             break;
           }
-          elem_iter = &(elem_end[1]);
         }
-        write_iter[-1] = ';';
-        if (elem_ct != 1) {
-          seen_flags |= kfIfcNotSingle;
+        const uint32_t scan_end = MINV(prev_line_ct, err_line);
+        for (uint32_t block_line_idx = 0; block_line_idx != scan_end; ++block_line_idx) {
+          const uint32_t variant_uidx = match_uidxs[block_line_idx];
+          if (variant_uidx == UINT32_MAX) {
+            ++miss_ct;
+            continue;
+          }
+          if (unlikely(IsSet(already_seen, variant_uidx))) {
+            line_idx = block_first_line_idxs[prev_parity] + block_line_idx;
+            snprintf(g_logbuf, kLogbufSize, "Error: Line %" PRIuPTR " of %s has the same row key as an earlier line (variant ID '%s').\n", line_idx, fname, variant_ids[variant_uidx]);
+            goto LoadInfoFromCols_ret_INCONSISTENT_INPUT_WW;
+          }
+          SetBit(variant_uidx, already_seen);
+          ++hit_ct;
         }
-        if (elem_ct + 1 != allele_ct) {
-          seen_flags |= kfIfcNotA;
+        if (unlikely(err_line != UINT32_MAX)) {
+          line_idx = block_first_line_idxs[prev_parity] + err_line;
+          const uint32_t err_code = ctx.err_codes[err_chunk_idx];
+          const uint32_t variant_uidx = match_uidxs[err_line];
+          if ((err_code >= kIfcErrFlagValue) && IsSet(already_seen, variant_uidx)) {
+            snprintf(g_logbuf, kLogbufSize, "Error: Line %" PRIuPTR " of %s has the same row key as an earlier line (variant ID '%s').\n", line_idx, fname, variant_ids[variant_uidx]);
+            goto LoadInfoFromCols_ret_INCONSISTENT_INPUT_WW;
+          }
+          const char* err_key = keys[ctx.err_key_idxs[err_chunk_idx]];
+          switch (err_code) {
+          case kIfcErrMissingTokens:
+            goto LoadInfoFromCols_ret_MISSING_TOKENS;
+          case kIfcErrInvalidPos:
+            snprintf(g_logbuf, kLogbufSize, "Error: Invalid POS on line %" PRIuPTR " of %s.\n", line_idx, fname);
+            goto LoadInfoFromCols_ret_MALFORMED_INPUT_WW;
+          case kIfcErrMultiMatch:
+            if (key_cols) {
+              snprintf(g_logbuf, kLogbufSize, "Error: Line %" PRIuPTR " of %s matches multiple loaded variants (ID '%s' at position %u).\n", line_idx, fname, variant_ids[variant_uidx], variant_bps[variant_uidx]);
+            } else {
+              snprintf(g_logbuf, kLogbufSize, "Error: Line %" PRIuPTR " of %s matches multiple loaded variants (ID '%s'). (Add #CHROM and POS columns, and optionally REF/ALT, to distinguish them.)\n", line_idx, fname, variant_ids[variant_uidx]);
+            }
+            goto LoadInfoFromCols_ret_INCONSISTENT_INPUT_WW;
+          case kIfcErrFlagValue:
+            snprintf(g_logbuf, kLogbufSize, "Error: Line %" PRIuPTR " of %s has an invalid value for Flag INFO key '%s' (0, 1, or NA expected).\n", line_idx, fname, err_key);
+            goto LoadInfoFromCols_ret_MALFORMED_INPUT_WW;
+          case kIfcErrBadChar:
+            snprintf(g_logbuf, kLogbufSize, "Error: Line %" PRIuPTR " of %s has a value containing '%c', which INFO values cannot contain.\n", line_idx, fname, S_CAST(char, ctx.err_chars[err_chunk_idx]));
+            goto LoadInfoFromCols_ret_MALFORMED_INPUT_WW;
+          case kIfcErrType:
+            snprintf(g_logbuf, kLogbufSize, "Error: Line %" PRIuPTR " of %s has a value that isn't a valid %s, for INFO key '%s'.\n", line_idx, fname, kInfoTypeStrs[key_types[ctx.err_key_idxs[err_chunk_idx]]], err_key);
+            goto LoadInfoFromCols_ret_MALFORMED_INPUT_WW;
+          default:
+            snprintf(g_logbuf, kLogbufSize, "Error: Line %" PRIuPTR " of %s has the wrong number of values for INFO key '%s'.\n", line_idx, fname, err_key);
+            goto LoadInfoFromCols_ret_MALFORMED_INPUT_WW;
+          }
         }
-        if (elem_ct != allele_ct) {
-          seen_flags |= kfIfcNotR;
+        // Reserve final storage for the block's strings; the workers copy
+        // them there during their next round.
+        const uintptr_t* chunk_bytes_needed = ctx.chunk_bytes_needed[prev_parity];
+        uintptr_t total_bytes_needed = 0;
+        for (uint32_t chunk_idx = 0; chunk_idx != prev_chunk_ct; ++chunk_idx) {
+          total_bytes_needed += chunk_bytes_needed[chunk_idx];
         }
-        if (unlikely(((knum == kInfoVtypeA) && (seen_flags & kfIfcNotA)) || ((knum == kInfoVtypeR) && (seen_flags & kfIfcNotR)) || ((knum > 0) && (S_CAST(uint32_t, knum) != elem_ct)))) {
-          snprintf(g_logbuf, kLogbufSize, "Error: Line %" PRIuPTR " of %s has the wrong number of values for INFO key '%s'.\n", line_idx, fname, keys[key_idx]);
-          goto LoadInfoFromCols_ret_MALFORMED_INPUT_WW;
+        if (unlikely(S_CAST(uintptr_t, alloc_end - alloc_base) < total_bytes_needed)) {
+          goto LoadInfoFromCols_ret_NOMEM;
         }
-        key_seen_flags[key_idx] |= seen_flags;
+        alloc_end -= total_bytes_needed;
+        char* dest_iter = alloc_end;
+        char** chunk_dests = ctx.chunk_dests[prev_parity];
+        for (uint32_t chunk_idx = 0; chunk_idx != prev_chunk_ct; ++chunk_idx) {
+          chunk_dests[chunk_idx] = dest_iter;
+          dest_iter = &(dest_iter[chunk_bytes_needed[chunk_idx]]);
+        }
+        ctx.copy_pending = 1;
       }
-      if (write_iter != alloc_base) {
-        --write_iter;
+      ctx.line_cts[parity] = line_ct;
+      ctx.cur_parity = parity;
+      ctx.next_compose_chunk = 0;
+      ctx.next_copy_chunk = 0;
+      if (!line_ct) {
+        // Only the last block's strings remain to be copied.
+        if (ctx.copy_pending) {
+          DeclareLastThreadBlock(&tg);
+          if (unlikely(SpawnThreads(&tg))) {
+            goto LoadInfoFromCols_ret_THREAD_CREATE_FAIL;
+          }
+          JoinThreads(&tg);
+        }
+        break;
       }
-      const uint32_t slen = write_iter - alloc_base;
-      alloc_end -= slen + 1;
-      memcpyx(alloc_end, alloc_base, slen, '\0');
-      variant_strs[variant_uidx] = alloc_end;
-      if (slen > max_slen) {
-        max_slen = slen;
+      if (unlikely(SpawnThreads(&tg))) {
+        goto LoadInfoFromCols_ret_THREAD_CREATE_FAIL;
       }
-      ++hit_ct;
+      threads_running = 1;
     }
     BigstackEndSet(alloc_end);
+    uint32_t max_slen = 0;
+    for (uint32_t tidx = 0; tidx != row_thread_ct; ++tidx) {
+      if (ctx.max_slens[tidx] > max_slen) {
+        max_slen = ctx.max_slens[tidx];
+      }
+      const uint32_t* thread_key_seen_flags = &(ctx.key_seen_flags[tidx * key_ct]);
+      for (uint32_t key_idx = 0; key_idx != key_ct; ++key_idx) {
+        key_seen_flags[key_idx] |= thread_key_seen_flags[key_idx];
+      }
+    }
 
     // Header lines for new keys.  Number and Type not given on the command
     // line are inferred from the values: Number=1 if no cell has a comma,
@@ -1481,6 +1966,9 @@ PglErr LoadInfoFromCols(const InfoFromColsParams* ifc_params_ptr, const uintptr_
   LoadInfoFromCols_ret_TSTREAM_FAIL:
     TextStreamErrPrint(fname, &txs);
     break;
+  LoadInfoFromCols_ret_THREAD_CREATE_FAIL:
+    reterr = kPglRetThreadCreateFail;
+    break;
   LoadInfoFromCols_ret_MISSING_TOKENS:
     snprintf(g_logbuf, kLogbufSize, "Error: Line %" PRIuPTR " of %s has fewer tokens than expected.\n", line_idx, fname);
   LoadInfoFromCols_ret_MALFORMED_INPUT_WW:
@@ -1496,6 +1984,7 @@ PglErr LoadInfoFromCols(const InfoFromColsParams* ifc_params_ptr, const uintptr_
     reterr = kPglRetInconsistentInput;
     break;
   }
+  CleanupThreads(&tg);
   CleanupTextStream2(fname, &txs, &reterr);
   BigstackReset(bigstack_mark);
   BigstackEndReset(bigstack_end_mark);
