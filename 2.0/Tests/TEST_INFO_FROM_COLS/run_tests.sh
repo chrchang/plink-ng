@@ -276,3 +276,50 @@ awk -F '\t' 'BEGIN {OFS = "\t"} NR == 90000 {$4 = "a;b"} NR == 3 {$4 = "c=d"} 1'
 expect_error "Line 3 of tmp_e.txt has a value containing '='" $1/plink2 $2 $3 --pvar tmp_many.pvar --info-from-cols tmp_e.txt --make-just-pvar --threads 4 --out plink2_err
 awk -F '\t' 'BEGIN {OFS = "\t"} NR == 90000 {$4 = "a;b"} 1' tmp_many.tsv > tmp_e.txt
 expect_error "Line 90000 of tmp_e.txt has a value containing ';'" $1/plink2 $2 $3 --pvar tmp_many.pvar --info-from-cols tmp_e.txt --make-just-pvar --threads 4 --out plink2_err
+
+# 12. Lines too long for a row block (about 1/64 of the workspace; ~9 MiB
+#     with --memory 640) are processed by the main thread, in file order.
+#     Oversized rows come first, back to back, mid-file, and last; one
+#     doesn't match.
+awk 'BEGIN {
+  OFS = "\t";
+  s = "y";
+  while (length(s) < 12000000) {
+    s = s s;
+  }
+  print "#CHROM", "POS", "ID", "V";
+  for (i = 1; i <= 120000; i++) {
+    if ((i == 1) || (i == 2) || (i == 70000) || (i == 120000)) {
+      v = s i;
+    } else {
+      v = "v" i;
+    }
+    chr = (i <= 100000)? 1 : 2;
+    id = (i % 10 == 0)? ("d" (i % 100000)) : ("v" i);
+    print chr, i, id, v;
+    if (i == 70000) {
+      print 1, 5, "nomatch", s;
+    }
+  }
+}' > tmp_huge.tsv
+$1/plink2 $2 $3 --pvar tmp_many.pvar --info-from-cols tmp_huge.tsv --make-just-pvar --threads 4 --memory 640 --out plink2_huge
+grep -q 'loaded for 120000 variants\.' plink2_huge.log
+grep -q '^Warning: 1 --info-from-cols row key did not match' plink2_huge.log
+awk -F '\t' '!/^#/ && ($2 <= 120000) {
+  v = $6;
+  sub(/^V=y*/, "", v);
+  if ((v != $2) && (v != "v" $2)) {
+    bad = 1;
+  }
+}
+!/^#/ && ($2 > 120000) && ($6 != ".") {
+  bad = 1;
+}
+END {
+  exit bad;
+}' plink2_huge.pvar
+# An error on an oversized row, after a repeated key on an ordinary row.
+awk -F '\t' 'BEGIN {OFS = "\t"} NR == 3 {$2 = 1; $3 = "v1"} NR == 70001 {$4 = $4 ";"} 1' tmp_huge.tsv > tmp_e.txt
+expect_error 'Line 3 of tmp_e.txt has the same row key' $1/plink2 $2 $3 --pvar tmp_many.pvar --info-from-cols tmp_e.txt --make-just-pvar --threads 4 --memory 640 --out plink2_err
+awk -F '\t' 'BEGIN {OFS = "\t"} NR == 70001 {$4 = $4 ";"} 1' tmp_huge.tsv > tmp_e.txt
+expect_error "Line 70001 of tmp_e.txt has a value containing ';'" $1/plink2 $2 $3 --pvar tmp_many.pvar --info-from-cols tmp_e.txt --make-just-pvar --threads 4 --memory 640 --out plink2_err
