@@ -812,6 +812,12 @@ void LdPruneNextWindow(const uintptr_t* __restrict variant_include, const uint32
   *next_window_end_tvidx_ptr = next_window_end_tvidx;
 }
 
+// Raises x by the relative tolerance kSmallEpsilon, whatever its sign, so that
+// a > RaiseBySmallEpsilon(b) tests whether a exceeds b beyond that tolerance.
+static inline double RaiseBySmallEpsilon(double x) {
+  return x + fabs(x) * kSmallEpsilon;
+}
+
 typedef struct VariantAggsStruct {
   uint32_t nm_ct;
   int32_t sum;
@@ -1131,7 +1137,7 @@ THREAD_FUNC_DECL IndepPairwiseThread(void* raw_arg) {
                   // this has a surprisingly large ~3% speed penalty on my
                   // main test scenario, but that's an acceptable price to
                   // pay for reproducibility.
-                  if (cur_maj_freqs[first_slot_idx] > cur_maj_freqs[second_slot_idx] * (1 + kSmallEpsilon)) {
+                  if (cur_maj_freqs[first_slot_idx] > RaiseBySmallEpsilon(cur_maj_freqs[second_slot_idx])) {
                     SetBit(first_winpos, cur_window_removed);
                     SetBit(tvidxs[first_slot_idx], removed_variants_write);
                   } else {
@@ -1212,7 +1218,7 @@ THREAD_FUNC_DECL IndepPairwiseThread(void* raw_arg) {
             // > instead of >=, so we don't prune from a pair of
             // variants with zero common observations
             if (cov12 * cov12 > prune_ld_thresh * variance1 * variance2) {
-              if (cur_maj_freqs[first_slot_idx] <= cur_maj_freqs[second_slot_idx] * (1 + kSmallEpsilon)) {
+              if (cur_maj_freqs[first_slot_idx] <= RaiseBySmallEpsilon(cur_maj_freqs[second_slot_idx])) {
                 SetBit(second_winpos, cur_window_removed);
                 SetBit(tvidxs[second_slot_idx], removed_variants_write);
                 break;
@@ -1835,7 +1841,7 @@ THREAD_FUNC_DECL IndepPairphaseThread(void* raw_arg) {
                 // > instead of >=, so we don't prune from a pair of
                 // variants with zero common observations
                 if (cov12 * cov12 > prune_ld_thresh * variance1 * variance2) {
-                  if (cur_maj_freqs[first_slot_idx] > cur_maj_freqs[second_slot_idx] * (1 + kSmallEpsilon)) {
+                  if (cur_maj_freqs[first_slot_idx] > RaiseBySmallEpsilon(cur_maj_freqs[second_slot_idx])) {
                     SetBit(first_winpos, cur_window_removed);
                     SetBit(tvidxs[first_slot_idx], removed_variants_write);
                   } else {
@@ -1898,7 +1904,7 @@ THREAD_FUNC_DECL IndepPairphaseThread(void* raw_arg) {
             // printf("cur_dotprod: %u  cur_nm_ct: %u  first_sum: %u  cur_second_sum: %u\n", cur_dotprod, cur_nm_ct, first_sum, cur_second_sum);
             // printf("vidx1: %u  vidx2: %u  r^2: %g\n", tvidxs[first_slot_idx], tvidxs[second_slot_idx], cov12 * cov12 / (variance1 * variance2));
             if (cov12 * cov12 > prune_ld_thresh * variance1 * variance2) {
-              if (cur_maj_freqs[first_slot_idx] <= cur_maj_freqs[second_slot_idx] * (1 + kSmallEpsilon)) {
+              if (cur_maj_freqs[first_slot_idx] <= RaiseBySmallEpsilon(cur_maj_freqs[second_slot_idx])) {
                 SetBit(second_winpos, cur_window_removed);
                 SetBit(tvidxs[second_slot_idx], removed_variants_write);
                 break;

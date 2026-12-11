@@ -50,6 +50,17 @@ done
 { cat tmp_pref.txt; echo nosuch; } > tmp_pref_extra.txt
 $plink2 --pfile tmp_data --indep-pairwise 30 3 0.2 --indep-preferred tmp_pref_extra.txt --out tmp_pref_extra > /dev/null
 diff -q tmp_pref2.prune.in tmp_pref_extra.prune.in
+# Two preferred variants with identical genotypes tie, and a tie removes the
+# later one, under both pruning orders and both pruning commands.
+$plink2 --vcf tmp_dup.vcf --make-pgen --out tmp_dup > /dev/null
+printf 'v5\nv5dup\n' > tmp_dup_pref.txt
+for cmd in pairwise pairphase; do
+    for order in 1 2; do
+        $plink2 --pfile tmp_dup --indep-$cmd 30 3 0.2 --indep-order $order --indep-preferred tmp_dup_pref.txt --out tmp_dup_$cmd$order > /dev/null
+        grep -qx v5 tmp_dup_$cmd$order.prune.in
+        grep -qx v5dup tmp_dup_$cmd$order.prune.out
+    done
+done
 
 # --- --indep-pairphase ---
 # v5swap has the same genotypes as v5 (genotype r^2 = 1), but opposite phase
