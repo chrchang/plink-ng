@@ -4219,51 +4219,69 @@ PglErr CalcKingTableSubset(const uintptr_t* orig_sample_include, const PedigreeI
 }
 
 // assumes trailing bits of genovec are zeroed out
-PglErr ExpandCenteredVarmaj(const uintptr_t* genovec, const uintptr_t* dosage_present, const Dosage* dosage_main, uint32_t variance_standardize, uint32_t is_haploid, uint32_t sample_ct, uint32_t dosage_ct, double ref_freq, double* normed_dosages) {
+// Sets *inv_stdev_ptr to the multiplier applied to (ALT dosage - 2 * ALT freq)
+// for a biallelic variant, or to 0.0 when the variant's row is all-zero
+// (monomorphic; returns kPglRetDegenerateData if the genotypes contradict
+// that).  Missing calls are 0 either way.
+static PglErr BiallelicCenteringMult(const uintptr_t* genovec, uint32_t variance_standardize, uint32_t is_haploid, uint32_t sample_ct, uint32_t dosage_ct, double ref_freq, double* inv_stdev_ptr) {
+  if (!variance_standardize) {
+    // Extra factor of 2 removed from haploid 'cov' formula in alpha 3.
+    *inv_stdev_ptr = is_haploid? 0.5 : 1.0;
+    return kPglRetSuccess;
+  }
   const double alt_freq = 1.0 - ref_freq;
-  double inv_stdev;
-  if (variance_standardize) {
-    const double variance = 2 * ref_freq * alt_freq;
-    if (!(variance > kSmallEpsilon)) {
-      // See LoadMultiallelicCenteredVarmaj().  This check was tightened up in
-      // alpha 3 to reject all-het and monomorphic-wrong-allele variants.
-      STD_ARRAY_DECL(uint32_t, 4, genocounts);
-      GenoarrCountFreqsUnsafe(genovec, sample_ct, genocounts);
-      if (unlikely(dosage_ct || genocounts[1])) {
+  const double variance = 2 * ref_freq * alt_freq;
+  if (!(variance > kSmallEpsilon)) {
+    // See LoadMultiallelicCenteredVarmaj().  This check was tightened up in
+    // alpha 3 to reject all-het and monomorphic-wrong-allele variants.
+    STD_ARRAY_DECL(uint32_t, 4, genocounts);
+    GenoarrCountFreqsUnsafe(genovec, sample_ct, genocounts);
+    if (unlikely(dosage_ct || genocounts[1])) {
+      return kPglRetDegenerateData;
+    }
+    if (variance != variance) {
+      if (unlikely(genocounts[0] || genocounts[2])) {
         return kPglRetDegenerateData;
       }
-      if (variance != variance) {
-        if (unlikely(genocounts[0] || genocounts[2])) {
+    } else {
+      if (ref_freq > 0.5) {
+        if (unlikely(genocounts[2])) {
           return kPglRetDegenerateData;
         }
       } else {
-        if (ref_freq > 0.5) {
-          if (unlikely(genocounts[2])) {
-            return kPglRetDegenerateData;
-          }
-        } else {
-          if (unlikely(genocounts[0])) {
-            return kPglRetDegenerateData;
-          }
+        if (unlikely(genocounts[0])) {
+          return kPglRetDegenerateData;
         }
       }
-      ZeroDArr(sample_ct, normed_dosages);
-      return kPglRetSuccess;
     }
-    inv_stdev = 1.0 / sqrt(variance);
-    if (is_haploid) {
-      // For our purposes, variance is doubled in haploid case.
-      inv_stdev *= (1.0 / kSqrt2);
-    }
-    // possible todo:
-    // * Could use one inv_stdev for males and one for nonmales for chrX
-    //   --score (while still leaving that out of GRM... or just leave males
-    //   out there?).  This depends on dosage compensation model; discussed in
-    //   e.g. GCTA paper.
-  } else {
-    // Extra factor of 2 removed from haploid 'cov' formula in alpha 3.
-    inv_stdev = is_haploid? 0.5 : 1.0;
+    *inv_stdev_ptr = 0.0;
+    return kPglRetSuccess;
   }
+  double inv_stdev = 1.0 / sqrt(variance);
+  if (is_haploid) {
+    // For our purposes, variance is doubled in haploid case.
+    inv_stdev *= (1.0 / kSqrt2);
+  }
+  // possible todo:
+  // * Could use one inv_stdev for males and one for nonmales for chrX
+  //   --score (while still leaving that out of GRM... or just leave males
+  //   out there?).  This depends on dosage compensation model; discussed in
+  //   e.g. GCTA paper.
+  *inv_stdev_ptr = inv_stdev;
+  return kPglRetSuccess;
+}
+
+PglErr ExpandCenteredVarmaj(const uintptr_t* genovec, const uintptr_t* dosage_present, const Dosage* dosage_main, uint32_t variance_standardize, uint32_t is_haploid, uint32_t sample_ct, uint32_t dosage_ct, double ref_freq, double* normed_dosages) {
+  double inv_stdev;
+  const PglErr reterr = BiallelicCenteringMult(genovec, variance_standardize, is_haploid, sample_ct, dosage_ct, ref_freq, &inv_stdev);
+  if (unlikely(reterr)) {
+    return reterr;
+  }
+  if (variance_standardize && (inv_stdev == 0.0)) {
+    ZeroDArr(sample_ct, normed_dosages);
+    return kPglRetSuccess;
+  }
+  const double alt_freq = 1.0 - ref_freq;
   PopulateRescaledDosage(genovec, dosage_present, dosage_main, inv_stdev, -2 * alt_freq * inv_stdev, 0.0, sample_ct, dosage_ct, normed_dosages);
   return kPglRetSuccess;
 }
@@ -7560,6 +7578,367 @@ static BoolErr PcaNextBlock(const double* basis, uint32_t prior_ct, uint32_t thr
   return 0;
 }
 
+// Genotype-native "--pca approx" kernel, used when every variant is biallelic
+// and there are no dosages: X * Q and X^T * H are computed directly from
+// 2-bit genotype arrays instead of from rows expanded to doubles.
+//
+// For variant v with ALT frequency q_v and multiplier m_v (see
+// BiallelicCenteringMult()), x_vs = m_v * (g_vs - 2q_v) for nonmissing calls
+// and 0 for missing ones, so
+//   (X Q)_v   = m_v * (sum_s g_vs Q_s - 2q_v * (sum_s Q_s - sum_{s missing} Q_s))
+//   (X^T H)_s = sum_v g_vs H'_v - sum_v 2q_v H'_v + sum_{v missing at s} 2q_v H'_v
+// where H'_v = m_v * H_v.  The g-weighted sums use 256-entry tables indexed by
+// a byte of four 2-bit genotypes (missing contributes 0); missing calls are
+// handled as sparse corrections.
+//
+// Each byte of a genotype array covers 4 samples, so for X * Q the table for
+// sample group j (samples 4j..4j+3) is the sum of the corresponding Q rows
+// weighted by {0, 1, 2, 0}[code]; for X^T * H, the table for 4 consecutive
+// variants is built from their H' rows, and each sample's four codes are
+// gathered into an index.  Compute threads own disjoint sample ranges.  One
+// thread launch computes X * Q partial sums for batch k and X^T * H' for batch
+// k-1; between launches, the main thread reduces the partial sums, and it
+// loads batch k+1 while the compute threads run.
+
+// Maximum variants per batch.  Larger batches amortize X * Q table
+// construction (256 table rows per sample group per batch) better.
+CONSTI32(kPcaKernelMaxBatchSize, 4096);
+// Sample groups per X * Q table tile.
+CONSTI32(kPcaKernelXqGroupsPerTile, 8);
+// Variant quads per X^T * H sweep over a thread's samples.
+CONSTI32(kPcaKernelXthQuadsPerSweep, 4);
+// Columns processed at a time (a multiple of 4); accumulators are kept in
+// registers.
+CONSTI32(kPcaKernelMaxChunk, 24);
+
+// wp (a multiple of 4) is split into the fewest chunks of width <=
+// kPcaKernelMaxChunk, with widths multiples of 4 as equal as possible; this
+// returns chunk chunk_idx's width.
+static inline uint32_t PcaKernelChunkWidth(uint32_t wp, uint32_t chunk_idx) {
+  const uint32_t quad_ct = wp / 4;
+  const uint32_t chunk_ct = DivUp(wp, kPcaKernelMaxChunk);
+  return 4 * ((quad_ct / chunk_ct) + (chunk_idx < (quad_ct % chunk_ct)));
+}
+
+// tab[c] = sum_t {0, 1, 2, 0}[(c >> 2t) & 3] * rows[t], for c in 0..255.
+static void PcaKernelBuildTable(const double* const* rows, uint32_t wp, double* tab) {
+  ZeroDArr(wp, tab);
+  uint32_t ct = 1;
+  for (uint32_t row_idx = 0; row_idx != 4; ++row_idx) {
+    const double* cur_row = rows[row_idx];
+    double* dst = &(tab[ct * wp]);
+    // digit 1
+    for (uint32_t uii = 0; uii != ct; ++uii) {
+      const double* src = &(tab[uii * wp]);
+      for (uint32_t col_idx = 0; col_idx != wp; ++col_idx) {
+        dst[col_idx] = src[col_idx] + cur_row[col_idx];
+      }
+      dst = &(dst[wp]);
+    }
+    // digit 2
+    for (uint32_t uii = 0; uii != ct; ++uii) {
+      const double* src = &(tab[uii * wp]);
+      for (uint32_t col_idx = 0; col_idx != wp; ++col_idx) {
+        dst[col_idx] = src[col_idx] + 2 * cur_row[col_idx];
+      }
+      dst = &(dst[wp]);
+    }
+    // digit 3 (missing)
+    memcpy(dst, tab, ct * wp * sizeof(double));
+    ct *= 4;
+  }
+}
+
+// acc[v][c0, c0+CW) += sum_{j in [jb, je)} tabs[j - jb][geno[v][j]][c0, ...)
+template <uint32_t CW> static void PcaKernelXqLookup(const unsigned char* geno, uintptr_t geno_stride, uint32_t var_ct, const double* tabs, uint32_t jb, uint32_t je, uint32_t wp, uint32_t c0, double* acc) {
+  const uintptr_t tab_size = 256 * S_CAST(uintptr_t, wp);
+  for (uint32_t vidx = 0; vidx != var_ct; ++vidx) {
+    double* acc_row = &(acc[vidx * S_CAST(uintptr_t, wp) + c0]);
+    double sums[CW];
+    for (uint32_t col_idx = 0; col_idx != CW; ++col_idx) {
+      sums[col_idx] = acc_row[col_idx];
+    }
+    const unsigned char* geno_row = &(geno[vidx * geno_stride]);
+    const double* cur_tab = &(tabs[c0]);
+    for (uint32_t gidx = jb; gidx != je; ++gidx) {
+      const double* tab_row = &(cur_tab[geno_row[gidx] * S_CAST(uintptr_t, wp)]);
+      for (uint32_t col_idx = 0; col_idx != CW; ++col_idx) {
+        sums[col_idx] += tab_row[col_idx];
+      }
+      cur_tab = &(cur_tab[tab_size]);
+    }
+    for (uint32_t col_idx = 0; col_idx != CW; ++col_idx) {
+      acc_row[col_idx] = sums[col_idx];
+    }
+  }
+}
+
+// ww[4j + i][c0, c0+CW) += sum_q tabs[q][idxs[i][q]][c0, ...)
+template <uint32_t CW> static void PcaKernelXthLookup(const double* tabs, const uint32_t* idxs, uint32_t quad_ct, uint32_t wp, uint32_t c0, double* ww_group) {
+  const uintptr_t tab_size = 256 * S_CAST(uintptr_t, wp);
+  for (uint32_t sample_offset = 0; sample_offset != 4; ++sample_offset) {
+    double* ww_row = &(ww_group[sample_offset * S_CAST(uintptr_t, wp) + c0]);
+    double sums[CW];
+    for (uint32_t col_idx = 0; col_idx != CW; ++col_idx) {
+      sums[col_idx] = ww_row[col_idx];
+    }
+    const uint32_t* cur_idxs = &(idxs[sample_offset * kPcaKernelXthQuadsPerSweep]);
+    const double* cur_tab = &(tabs[c0]);
+    for (uint32_t quad_idx = 0; quad_idx != quad_ct; ++quad_idx) {
+      const double* tab_row = &(cur_tab[cur_idxs[quad_idx] * S_CAST(uintptr_t, wp)]);
+      for (uint32_t col_idx = 0; col_idx != CW; ++col_idx) {
+        sums[col_idx] += tab_row[col_idx];
+      }
+      cur_tab = &(cur_tab[tab_size]);
+    }
+    for (uint32_t col_idx = 0; col_idx != CW; ++col_idx) {
+      ww_row[col_idx] = sums[col_idx];
+    }
+  }
+}
+
+typedef struct PcaKernelBatchStruct {
+  unsigned char* geno;  // var_ct rows, geno_stride bytes each
+  double* mults;  // m_v
+  double* twice_alt_freqs;  // 2q_v
+  unsigned char* has_missing;
+  uint32_t var_ct;
+} PcaKernelBatch;
+
+typedef struct CalcPcaKernelCtxStruct {
+  uint32_t wp;  // block width rounded up to a multiple of 4
+  uint32_t group_ct;  // ceil(sample_ct / 4)
+  uintptr_t geno_stride;
+  uint32_t batch_size;
+  // Thread tidx owns sample groups [group_starts[tidx], group_starts[tidx+1]);
+  // boundaries are word-aligned.
+  uint32_t* group_starts;
+
+  const double* qq;  // current Krylov block, group_ct * 4 rows of wp
+
+  // X * Q for this batch (var_ct == 0: none)
+  const PcaKernelBatch* xq_batch;
+  double** xq_part_bufs;  // per thread, batch_size x wp
+  double** xq_tab_bufs;  // per thread, kPcaKernelXqGroupsPerTile tables
+
+  // X^T * H' for this batch (var_ct == 0: none)
+  const PcaKernelBatch* xth_batch;
+  const double* hh;  // H' rows (batch_size x wp), then a zero row
+  double** xth_tab_bufs;  // per thread, kPcaKernelXthQuadsPerSweep tables
+  double* ww;  // group_ct * 4 rows of wp
+} CalcPcaKernelCtx;
+
+static void PcaKernelXq(const CalcPcaKernelCtx* ctx, uint32_t tidx) {
+  const PcaKernelBatch* batch = ctx->xq_batch;
+  const uint32_t var_ct = batch->var_ct;
+  const uint32_t wp = ctx->wp;
+  const uintptr_t geno_stride = ctx->geno_stride;
+  const uint32_t group_start = ctx->group_starts[tidx];
+  const uint32_t group_end = ctx->group_starts[tidx + 1];
+  const double* qq = ctx->qq;
+  double* acc = ctx->xq_part_bufs[tidx];
+  double* tabs = ctx->xq_tab_bufs[tidx];
+  ZeroDArr(var_ct * S_CAST(uintptr_t, wp), acc);
+  const uintptr_t tab_size = 256 * S_CAST(uintptr_t, wp);
+  for (uint32_t jb = group_start; jb < group_end; jb += kPcaKernelXqGroupsPerTile) {
+    const uint32_t je = MINV(jb + kPcaKernelXqGroupsPerTile, group_end);
+    for (uint32_t gidx = jb; gidx != je; ++gidx) {
+      const double* rows[4];
+      for (uint32_t uii = 0; uii != 4; ++uii) {
+        rows[uii] = &(qq[(4 * gidx + uii) * S_CAST(uintptr_t, wp)]);
+      }
+      PcaKernelBuildTable(rows, wp, &(tabs[(gidx - jb) * tab_size]));
+    }
+    for (uint32_t chunk_idx = 0, c0 = 0; c0 != wp; c0 += PcaKernelChunkWidth(wp, chunk_idx++)) {
+      switch (PcaKernelChunkWidth(wp, chunk_idx)) {
+      case 4:
+        PcaKernelXqLookup<4>(batch->geno, geno_stride, var_ct, tabs, jb, je, wp, c0, acc);
+        break;
+      case 8:
+        PcaKernelXqLookup<8>(batch->geno, geno_stride, var_ct, tabs, jb, je, wp, c0, acc);
+        break;
+      case 12:
+        PcaKernelXqLookup<12>(batch->geno, geno_stride, var_ct, tabs, jb, je, wp, c0, acc);
+        break;
+      case 16:
+        PcaKernelXqLookup<16>(batch->geno, geno_stride, var_ct, tabs, jb, je, wp, c0, acc);
+        break;
+      case 20:
+        PcaKernelXqLookup<20>(batch->geno, geno_stride, var_ct, tabs, jb, je, wp, c0, acc);
+        break;
+      default:
+        PcaKernelXqLookup<24>(batch->geno, geno_stride, var_ct, tabs, jb, je, wp, c0, acc);
+      }
+    }
+  }
+  // Missing calls: acc_v += 2q_v * Q_s, so that the main thread's
+  // m_v * (acc_v - 2q_v * colsum) excludes them from the centering term.
+  const uint32_t word_start = group_start / (kBitsPerWordD2 / 4);
+  const uint32_t word_end = DivUp(group_end, kBitsPerWordD2 / 4);
+  for (uint32_t vidx = 0; vidx != var_ct; ++vidx) {
+    if (!batch->has_missing[vidx]) {
+      continue;
+    }
+    const uintptr_t* genovec = R_CAST(const uintptr_t*, &(batch->geno[vidx * geno_stride]));
+    const double twice_alt_freq = batch->twice_alt_freqs[vidx];
+    double* acc_row = &(acc[vidx * S_CAST(uintptr_t, wp)]);
+    for (uint32_t widx = word_start; widx < word_end; ++widx) {
+      uintptr_t detect_11 = Word11(genovec[widx]);
+      while (detect_11) {
+        const uint32_t sample_idx = widx * kBitsPerWordD2 + (ctzw(detect_11) / 2);
+        const double* q_row = &(qq[sample_idx * S_CAST(uintptr_t, wp)]);
+        for (uint32_t col_idx = 0; col_idx != wp; ++col_idx) {
+          acc_row[col_idx] += twice_alt_freq * q_row[col_idx];
+        }
+        detect_11 &= detect_11 - 1;
+      }
+    }
+  }
+}
+
+static void PcaKernelXth(const CalcPcaKernelCtx* ctx, uint32_t tidx) {
+  const PcaKernelBatch* batch = ctx->xth_batch;
+  const uint32_t var_ct = batch->var_ct;
+  const uint32_t wp = ctx->wp;
+  const uintptr_t geno_stride = ctx->geno_stride;
+  const uint32_t group_start = ctx->group_starts[tidx];
+  const uint32_t group_end = ctx->group_starts[tidx + 1];
+  const double* hh = ctx->hh;
+  double* tabs = ctx->xth_tab_bufs[tidx];
+  double* ww = ctx->ww;
+  const uintptr_t tab_size = 256 * S_CAST(uintptr_t, wp);
+  const double* zero_row = &(hh[ctx->batch_size * S_CAST(uintptr_t, wp)]);
+  // var_ct is padded to a multiple of 4 with all-zero genotype rows.
+  const uint32_t quad_ct_total = DivUp(var_ct, 4);
+  for (uint32_t quad_base = 0; quad_base < quad_ct_total; quad_base += kPcaKernelXthQuadsPerSweep) {
+    const uint32_t quad_ct = MINV(kPcaKernelXthQuadsPerSweep, quad_ct_total - quad_base);
+    const unsigned char* geno_rows[4 * kPcaKernelXthQuadsPerSweep];
+    for (uint32_t quad_idx = 0; quad_idx != quad_ct; ++quad_idx) {
+      const double* rows[4];
+      for (uint32_t uii = 0; uii != 4; ++uii) {
+        const uint32_t vidx = 4 * (quad_base + quad_idx) + uii;
+        rows[uii] = (vidx < var_ct)? (&(hh[vidx * S_CAST(uintptr_t, wp)])) : zero_row;
+        geno_rows[4 * quad_idx + uii] = &(batch->geno[vidx * geno_stride]);
+      }
+      PcaKernelBuildTable(rows, wp, &(tabs[quad_idx * tab_size]));
+    }
+    for (uint32_t gidx = group_start; gidx != group_end; ++gidx) {
+      // idxs[i][q]: sample (4 * gidx + i)'s codes for quad q's 4 variants
+      uint32_t idxs[4 * kPcaKernelXthQuadsPerSweep];
+      for (uint32_t quad_idx = 0; quad_idx != quad_ct; ++quad_idx) {
+        const unsigned char* const* cur_geno_rows = &(geno_rows[4 * quad_idx]);
+        const uint32_t packed = cur_geno_rows[0][gidx] | (S_CAST(uint32_t, cur_geno_rows[1][gidx]) << 8) | (S_CAST(uint32_t, cur_geno_rows[2][gidx]) << 16) | (S_CAST(uint32_t, cur_geno_rows[3][gidx]) << 24);
+        for (uint32_t sample_offset = 0; sample_offset != 4; ++sample_offset) {
+          const uint32_t codes = (packed >> (2 * sample_offset)) & 0x03030303U;
+          idxs[sample_offset * kPcaKernelXthQuadsPerSweep + quad_idx] = (codes | (codes >> 6) | (codes >> 12) | (codes >> 18)) & 255;
+        }
+      }
+      double* ww_group = &(ww[4 * gidx * S_CAST(uintptr_t, wp)]);
+      for (uint32_t chunk_idx = 0, c0 = 0; c0 != wp; c0 += PcaKernelChunkWidth(wp, chunk_idx++)) {
+        switch (PcaKernelChunkWidth(wp, chunk_idx)) {
+        case 4:
+          PcaKernelXthLookup<4>(tabs, idxs, quad_ct, wp, c0, ww_group);
+          break;
+        case 8:
+          PcaKernelXthLookup<8>(tabs, idxs, quad_ct, wp, c0, ww_group);
+          break;
+        case 12:
+          PcaKernelXthLookup<12>(tabs, idxs, quad_ct, wp, c0, ww_group);
+          break;
+        case 16:
+          PcaKernelXthLookup<16>(tabs, idxs, quad_ct, wp, c0, ww_group);
+          break;
+        case 20:
+          PcaKernelXthLookup<20>(tabs, idxs, quad_ct, wp, c0, ww_group);
+          break;
+        default:
+          PcaKernelXthLookup<24>(tabs, idxs, quad_ct, wp, c0, ww_group);
+        }
+      }
+    }
+  }
+  // Missing calls: ww_s += 2q_v * H'_v.
+  const uint32_t word_start = group_start / (kBitsPerWordD2 / 4);
+  const uint32_t word_end = DivUp(group_end, kBitsPerWordD2 / 4);
+  for (uint32_t vidx = 0; vidx != var_ct; ++vidx) {
+    if (!batch->has_missing[vidx]) {
+      continue;
+    }
+    const uintptr_t* genovec = R_CAST(const uintptr_t*, &(batch->geno[vidx * geno_stride]));
+    const double twice_alt_freq = batch->twice_alt_freqs[vidx];
+    const double* h_row = &(hh[vidx * S_CAST(uintptr_t, wp)]);
+    for (uint32_t widx = word_start; widx < word_end; ++widx) {
+      uintptr_t detect_11 = Word11(genovec[widx]);
+      while (detect_11) {
+        const uint32_t sample_idx = widx * kBitsPerWordD2 + (ctzw(detect_11) / 2);
+        double* ww_row = &(ww[sample_idx * S_CAST(uintptr_t, wp)]);
+        for (uint32_t col_idx = 0; col_idx != wp; ++col_idx) {
+          ww_row[col_idx] += twice_alt_freq * h_row[col_idx];
+        }
+        detect_11 &= detect_11 - 1;
+      }
+    }
+  }
+}
+
+THREAD_FUNC_DECL CalcPcaKernelThread(void* raw_arg) {
+  ThreadGroupFuncArg* arg = S_CAST(ThreadGroupFuncArg*, raw_arg);
+  const uint32_t tidx = arg->tidx;
+  CalcPcaKernelCtx* ctx = S_CAST(CalcPcaKernelCtx*, arg->sharedp->context);
+  do {
+    if (ctx->xq_batch->var_ct) {
+      PcaKernelXq(ctx, tidx);
+    }
+    if (ctx->xth_batch->var_ct) {
+      PcaKernelXth(ctx, tidx);
+    }
+  } while (!THREAD_BLOCK_FINISH(arg));
+  THREAD_RETURN;
+}
+
+// Loads var_ct variants (from *variant_uidxp, in
+// variant_include order) into *batch: genotype arrays, multipliers, 2q, and
+// missingness flags.  The genotype row count is padded to a multiple of 4 with
+// zero rows.  Errors are logged here.
+static PglErr PcaKernelLoadBatch(const uintptr_t* sample_include, PgrSampleSubsetIndex pssi, const uintptr_t* variant_include, const uintptr_t* allele_idx_offsets, const double* allele_freqs, uint32_t is_haploid, uint32_t sample_ct, uint32_t var_ct, uintptr_t geno_stride, PgenReader* simple_pgrp, uintptr_t* variant_uidxp, PcaKernelBatch* batch) {
+  uintptr_t variant_uidx = *variant_uidxp;
+  const uint32_t sample_ctl2 = NypCtToWordCt(sample_ct);
+  for (uint32_t vidx = 0; vidx != var_ct; ++vidx, ++variant_uidx) {
+    variant_uidx = AdvTo1Bit(variant_include, variant_uidx);
+    uintptr_t* genovec = R_CAST(uintptr_t*, &(batch->geno[vidx * geno_stride]));
+    PglErr reterr = PgrGet(sample_include, pssi, sample_ct, variant_uidx, simple_pgrp, genovec);
+    if (unlikely(reterr)) {
+      PrintCenteredVarmajErr(reterr, variant_uidx);
+      return reterr;
+    }
+    ZeroTrailingNyps(sample_ct, genovec);
+    const uintptr_t allele_idx_base = allele_idx_offsets? (allele_idx_offsets[variant_uidx] - variant_uidx) : variant_uidx;
+    const double ref_freq = allele_freqs[allele_idx_base];
+    reterr = BiallelicCenteringMult(genovec, 1, is_haploid, sample_ct, 0, ref_freq, &(batch->mults[vidx]));
+    if (unlikely(reterr)) {
+      PrintCenteredVarmajErr(reterr, variant_uidx);
+      return reterr;
+    }
+    batch->twice_alt_freqs[vidx] = 2 * (1.0 - ref_freq);
+    uint32_t has_missing = 0;
+    for (uint32_t widx = 0; widx != sample_ctl2; ++widx) {
+      if (Word11(genovec[widx])) {
+        has_missing = 1;
+        break;
+      }
+    }
+    batch->has_missing[vidx] = has_missing;
+  }
+  // zero padding rows
+  const uint32_t padded_var_ct = RoundUpPow2(var_ct, 4);
+  if (padded_var_ct != var_ct) {
+    ZeroWArr((padded_var_ct - var_ct) * geno_stride / kBytesPerWord, R_CAST(uintptr_t*, &(batch->geno[var_ct * geno_stride])));
+  }
+  batch->var_ct = var_ct;
+  *variant_uidxp = variant_uidx;
+  return kPglRetSuccess;
+}
+
 typedef struct CalcPcaVarWtsCtxStruct {
   uint32_t sample_ct;
   uint32_t pc_ct;
@@ -8582,7 +8961,17 @@ PglErr CalcPca(const uintptr_t* sample_include, const SampleIdInfo* siip, const 
     ctx.sample_ct = pca_sample_ct;
     const uintptr_t pca_row_ct = CountAlleles(variant_include, allele_idx_offsets, raw_variant_ct, variant_ct) - biallelic_variant_ct;
     const uint32_t is_haploid = cip->haploid_mask[0] & 1;
-    if (is_approx || wts_requested) {
+    // Genotype-native kernel (see CalcPcaKernelThread()) requires biallelic
+    // hardcalls.
+#ifdef PCA_APPROX_DENSE_ONLY
+    const uint32_t use_kernel = 0;
+#else
+    const uint32_t use_kernel = is_approx && (biallelic_variant_ct == variant_ct) && (!(PgrGetGflags(simple_pgrp) & kfPgenGlobalDosagePresent));
+#endif
+    // The kernel picks its own thread count; the variant-weight pass below
+    // reverts to this one, which bounds VarmajLoader batch sizes.
+    const uint32_t dense_calc_thread_ct = calc_thread_ct;
+    if ((is_approx && (!use_kernel)) || wts_requested) {
       // calc_thread_ct only decreases from here, so this bounds every batch
       // size used below.  Parallel loading gets at most a quarter of the
       // remaining workspace.
@@ -8610,12 +8999,70 @@ PglErr CalcPca(const uintptr_t* sample_include, const SampleIdInfo* siip, const 
       const uintptr_t block_size = pca_sample_ct * S_CAST(uintptr_t, bw);
       const double variant_ct_recip = 1.0 / u31tod(variant_ct);
       if (unlikely(bigstack_alloc_d(pca_sample_ct * S_CAST(uintptr_t, pc_ct), &eigvecs_smaj) ||
-                   bigstack_alloc_c(writebuf_alloc, &writebuf) ||
-                   bigstack_alloc_dp(calc_thread_ct, &ctx.hh_bufs) ||
-                   bigstack_alloc_dp(calc_thread_ct, &ctx.ww_part_bufs))) {
+                   bigstack_alloc_c(writebuf_alloc, &writebuf))) {
         goto CalcPca_ret_NOMEM;
       }
-      if (wts_requested) {
+      CalcPcaKernelCtx kctx;
+      PcaKernelBatch kbatches[3];
+      PcaKernelBatch kbatch_empty;
+      kbatch_empty.var_ct = 0;
+      double* kqq = nullptr;
+      double* kww = nullptr;
+      double* khh = nullptr;
+      double* kcolsums = nullptr;
+      double* kcconsts = nullptr;
+      if (use_kernel) {
+        calc_thread_ct = (max_thread_ct > 8)? (max_thread_ct - 1) : max_thread_ct;
+        kctx.wp = RoundUpPow2(bw, 4);
+        kctx.group_ct = DivUp(pca_sample_ct, 4);
+        kctx.geno_stride = NypCtToVecCt(pca_sample_ct) * kBytesPerVec;
+        // each thread gets at least one word of sample groups
+        const uint32_t group_word_ct = DivUp(kctx.group_ct, kBitsPerWordD2 / 4);
+        if (calc_thread_ct > group_word_ct) {
+          calc_thread_ct = group_word_ct;
+        }
+        const uintptr_t padded_row_ct = 4 * S_CAST(uintptr_t, kctx.group_ct);
+        // Three batches of genotypes are live at a time; give them at most a
+        // quarter of the remaining workspace.
+        uint32_t batch_size = MINV(kPcaKernelMaxBatchSize, RoundUpPow2(pca_row_ct, 4));
+        while (1) {
+          const uintptr_t batch_alloc = RoundUpPow2(batch_size * kctx.geno_stride, kCacheline) + RoundUpPow2(batch_size * 2 * sizeof(double) + batch_size, kCacheline) + 2 * kCacheline;
+          if ((batch_size <= 64) || (3 * batch_alloc <= bigstack_left() / 4)) {
+            break;
+          }
+          batch_size = RoundUpPow2(batch_size / 2, 4);
+        }
+        kctx.batch_size = batch_size;
+        const uint32_t wp = kctx.wp;
+        if (unlikely(bigstack_alloc_u32(calc_thread_ct + 1, &kctx.group_starts) ||
+                     bigstack_alloc_dp(calc_thread_ct, &kctx.xq_part_bufs) ||
+                     bigstack_alloc_dp(calc_thread_ct, &kctx.xq_tab_bufs) ||
+                     bigstack_alloc_dp(calc_thread_ct, &kctx.xth_tab_bufs) ||
+                     bigstack_calloc_d(padded_row_ct * wp, &kqq) ||
+                     bigstack_alloc_d(padded_row_ct * wp, &kww) ||
+                     bigstack_calloc_d((batch_size + 1) * S_CAST(uintptr_t, wp), &khh) ||
+                     bigstack_alloc_d(wp, &kcolsums) ||
+                     bigstack_alloc_d(wp, &kcconsts))) {
+          goto CalcPca_ret_NOMEM;
+        }
+        for (uint32_t uii = 0; uii != 3; ++uii) {
+          if (unlikely(bigstack_alloc_uc(batch_size * kctx.geno_stride, &kbatches[uii].geno) ||
+                       bigstack_alloc_d(batch_size, &kbatches[uii].mults) ||
+                       bigstack_alloc_d(batch_size, &kbatches[uii].twice_alt_freqs) ||
+                       bigstack_alloc_uc(batch_size, &kbatches[uii].has_missing))) {
+            goto CalcPca_ret_NOMEM;
+          }
+        }
+        kctx.qq = kqq;
+        kctx.hh = khh;
+        kctx.ww = kww;
+      } else {
+        if (unlikely(bigstack_alloc_dp(calc_thread_ct, &ctx.hh_bufs) ||
+                     bigstack_alloc_dp(calc_thread_ct, &ctx.ww_part_bufs))) {
+          goto CalcPca_ret_NOMEM;
+        }
+      }
+      if (wts_requested && (!use_kernel)) {
         if (unlikely(bigstack_alloc_d(2 * MINV(pca_row_ct, calc_thread_ct * kPcaVariantBlockSize) * S_CAST(uintptr_t, pc_ct), &approx_var_wts))) {
           goto CalcPca_ret_NOMEM;
         }
@@ -8633,7 +9080,7 @@ PglErr CalcPca(const uintptr_t* sample_include, const SampleIdInfo* siip, const 
       const uintptr_t yy_alloc_incr = RoundUpPow2(kPcaVariantBlockSize * pca_sample_ct * sizeof(double), kCacheline);
       const uintptr_t ww_part_alloc = RoundUpPow2(block_size * sizeof(double), kCacheline);
       const uintptr_t hh_alloc = RoundUpPow2(kPcaVariantBlockSize * bw * sizeof(double), kCacheline);
-      const uintptr_t per_thread_alloc = 2 * yy_alloc_incr + ww_part_alloc + hh_alloc;
+      const uintptr_t per_thread_alloc = use_kernel? (RoundUpPow2(kctx.batch_size * kctx.wp * sizeof(double), kCacheline) + RoundUpPow2((kPcaKernelXqGroupsPerTile + kPcaKernelXthQuadsPerSweep) * 256 * kctx.wp * sizeof(double), kCacheline)) : (2 * yy_alloc_incr + ww_part_alloc + hh_alloc);
       uintptr_t fixed_alloc;
       // Ritz values tracked: one more than requested, for the last PC's gap,
       // when available.
@@ -8659,12 +9106,23 @@ PglErr CalcPca(const uintptr_t* sample_include, const SampleIdInfo* siip, const 
           calc_thread_ct = (bigstack_avail - fixed_alloc) / per_thread_alloc;
         }
       }
-      const uintptr_t yy_main_alloc = RoundUpPow2(kPcaVariantBlockSize * calc_thread_ct * pca_sample_ct * sizeof(double), kCacheline);
-      ctx.yy_bufs[0] = S_CAST(double*, bigstack_alloc_raw(yy_main_alloc));
-      ctx.yy_bufs[1] = S_CAST(double*, bigstack_alloc_raw(yy_main_alloc));
-      for (uint32_t tidx = 0; tidx != calc_thread_ct; ++tidx) {
-        ctx.ww_part_bufs[tidx] = S_CAST(double*, bigstack_alloc_raw(ww_part_alloc));
-        ctx.hh_bufs[tidx] = S_CAST(double*, bigstack_alloc_raw(hh_alloc));
+      if (use_kernel) {
+        const uint32_t group_word_ct = DivUp(kctx.group_ct, kBitsPerWordD2 / 4);
+        for (uint32_t tidx = 0; tidx != calc_thread_ct; ++tidx) {
+          kctx.group_starts[tidx] = (S_CAST(uint64_t, group_word_ct) * tidx / calc_thread_ct) * (kBitsPerWordD2 / 4);
+          kctx.xq_part_bufs[tidx] = S_CAST(double*, bigstack_alloc_raw(RoundUpPow2(kctx.batch_size * kctx.wp * sizeof(double), kCacheline)));
+          kctx.xq_tab_bufs[tidx] = S_CAST(double*, bigstack_alloc_raw(RoundUpPow2((kPcaKernelXqGroupsPerTile + kPcaKernelXthQuadsPerSweep) * 256 * kctx.wp * sizeof(double), kCacheline)));
+          kctx.xth_tab_bufs[tidx] = &(kctx.xq_tab_bufs[tidx][kPcaKernelXqGroupsPerTile * 256 * kctx.wp]);
+        }
+        kctx.group_starts[calc_thread_ct] = kctx.group_ct;
+      } else {
+        const uintptr_t yy_main_alloc = RoundUpPow2(kPcaVariantBlockSize * calc_thread_ct * pca_sample_ct * sizeof(double), kCacheline);
+        ctx.yy_bufs[0] = S_CAST(double*, bigstack_alloc_raw(yy_main_alloc));
+        ctx.yy_bufs[1] = S_CAST(double*, bigstack_alloc_raw(yy_main_alloc));
+        for (uint32_t tidx = 0; tidx != calc_thread_ct; ++tidx) {
+          ctx.ww_part_bufs[tidx] = S_CAST(double*, bigstack_alloc_raw(ww_part_alloc));
+          ctx.hh_bufs[tidx] = S_CAST(double*, bigstack_alloc_raw(hh_alloc));
+        }
       }
       // Now allocate the max_pass_ct-dependent buffers; max_pass_ct may be
       // increased again if fewer threads freed up memory, but don't bother.
@@ -8713,7 +9171,11 @@ PglErr CalcPca(const uintptr_t* sample_include, const SampleIdInfo* siip, const 
         goto CalcPca_ret_NOMEM;
       }
       ctx.block_width = bw;
-      SetThreadFuncAndData(CalcPcaApproxThread, &ctx, &tg);
+      if (use_kernel) {
+        SetThreadFuncAndData(CalcPcaKernelThread, &kctx, &tg);
+      } else {
+        SetThreadFuncAndData(CalcPcaApproxThread, &ctx, &tg);
+      }
 
       // Q_0: orthonormalized Gaussian block.
       if (unlikely(FillGaussianDArr((block_size + 1) / 2, max_thread_ct, sfmtp, ww))) {
@@ -8724,7 +9186,7 @@ PglErr CalcPca(const uintptr_t* sample_include, const SampleIdInfo* siip, const 
         goto CalcPca_ret_PCA_APPROX_FAIL;
       }
       BLAS_SET_NUM_THREADS(1);
-      if (blas_is_accelerate) {
+      if (blas_is_accelerate && (!use_kernel)) {
         fputs("Running block Krylov iteration... ", stdout);
       } else {
         printf("Running block Krylov iteration (%u compute thread%s)... ", calc_thread_ct, (calc_thread_ct == 1)? "" : "s");
@@ -8738,61 +9200,140 @@ PglErr CalcPca(const uintptr_t* sample_include, const SampleIdInfo* siip, const 
         ctx.qq_cur = qq_cur;
         // the previous pass ended with DeclareLastThreadBlock()
         ReinitThreads(&tg);
-        for (uint32_t tidx = 0; tidx != calc_thread_ct; ++tidx) {
-          ZeroDArr(block_size, ctx.ww_part_bufs[tidx]);
-        }
-        // Main workflow:
-        // 1. Load batch 0.
-        // 2. Spawn compute threads processing batch n.  Meanwhile, the main
-        //    thread reads batch n+1's raw records (or, in serial mode, loads
-        //    batch n+1).
-        // 3. Join compute threads; stop if batch n was the last one.
-        // 4. Decode batch n+1 with the decode threads (parallel mode); goto
-        //    step 2 with n incremented.
-        const uint32_t std_batch_size = calc_thread_ct * kPcaVariantBlockSize;
-        uint32_t cur_batch_size;
-        reterr = VarmajLoaderFirst(std_batch_size, ctx.yy_bufs[0], &ld, &cur_batch_size);
-        if (unlikely(reterr)) {
-          goto CalcPca_ret_PASS_LOAD_FAIL;
-        }
-        uint32_t parity = 0;
-        while (1) {
-          ctx.cur_batch_size = cur_batch_size;
-          const uint32_t is_last = VarmajLoaderDone(&ld);
-          if (is_last) {
-            DeclareLastThreadBlock(&tg);
-          }
-          if (unlikely(SpawnThreads(&tg))) {
-            goto CalcPca_ret_THREAD_CREATE_FAIL;
-          }
-          uint32_t next_batch_size = 0;
-          if (!is_last) {
-            reterr = VarmajLoaderAhead(std_batch_size, ctx.yy_bufs[1 - parity], &ld, &next_batch_size);
-            if (unlikely(reterr)) {
-              goto CalcPca_ret_PASS_LOAD_FAIL;
+        if (use_kernel) {
+          const uint32_t wp = kctx.wp;
+          ZeroDArr(wp, kcolsums);
+          ZeroDArr(wp, kcconsts);
+          for (uint32_t sample_idx = 0; sample_idx != pca_sample_ct; ++sample_idx) {
+            const double* src_row = &(qq_cur[sample_idx * S_CAST(uintptr_t, bw)]);
+            memcpy(&(kqq[sample_idx * S_CAST(uintptr_t, wp)]), src_row, bw * sizeof(double));
+            for (uint32_t col_idx = 0; col_idx != bw; ++col_idx) {
+              kcolsums[col_idx] += src_row[col_idx];
             }
           }
-          JoinThreads(&tg);
-          if (is_last) {
-            break;
-          }
-          reterr = VarmajLoaderFinish(ctx.yy_bufs[1 - parity], &ld);
+          ZeroDArr(4 * S_CAST(uintptr_t, kctx.group_ct) * wp, kww);
+          // Launch i computes X * Q for batch i and X^T * H' for batch i-1,
+          // while the main thread loads batch i+1.
+          uintptr_t variant_uidx = 0;
+          uint32_t variants_left = variant_ct;
+          uint32_t cur_var_ct = MINV(variants_left, kctx.batch_size);
+          reterr = PcaKernelLoadBatch(pca_sample_include, pssi, variant_include, allele_idx_offsets, allele_freqs, is_haploid, pca_sample_ct, cur_var_ct, kctx.geno_stride, simple_pgrp, &variant_uidx, &(kbatches[0]));
           if (unlikely(reterr)) {
             goto CalcPca_ret_PASS_LOAD_FAIL;
           }
-          cur_batch_size = next_batch_size;
-          parity = 1 - parity;
-        }
-        // ww := A * qq_cur
-        memcpy(ww, ctx.ww_part_bufs[0], block_size * sizeof(double));
-        for (uint32_t tidx = 1; tidx != calc_thread_ct; ++tidx) {
-          const double* cur_ww_part = ctx.ww_part_bufs[tidx];
-          for (uintptr_t ulii = 0; ulii != block_size; ++ulii) {
-            ww[ulii] += cur_ww_part[ulii];
+          variants_left -= cur_var_ct;
+          kctx.xth_batch = &kbatch_empty;
+          for (uint32_t launch_idx = 0; ; ++launch_idx) {
+            PcaKernelBatch* cur_batch = cur_var_ct? (&(kbatches[launch_idx % 3])) : (&kbatch_empty);
+            kctx.xq_batch = cur_batch;
+            if (!cur_var_ct) {
+              DeclareLastThreadBlock(&tg);
+            }
+            if (unlikely(SpawnThreads(&tg))) {
+              goto CalcPca_ret_THREAD_CREATE_FAIL;
+            }
+            const uint32_t next_var_ct = MINV(variants_left, kctx.batch_size);
+            if (next_var_ct) {
+              reterr = PcaKernelLoadBatch(pca_sample_include, pssi, variant_include, allele_idx_offsets, allele_freqs, is_haploid, pca_sample_ct, next_var_ct, kctx.geno_stride, simple_pgrp, &variant_uidx, &(kbatches[(launch_idx + 1) % 3]));
+              if (unlikely(reterr)) {
+                goto CalcPca_ret_PASS_LOAD_FAIL;
+              }
+              variants_left -= next_var_ct;
+            }
+            JoinThreads(&tg);
+            if (!cur_var_ct) {
+              break;
+            }
+            // H'_v = m_v^2 * (acc_v - 2q_v * colsum), and accumulate the
+            // X^T * H' centering term sum_v 2q_v H'_v.
+            for (uint32_t vidx = 0; vidx != cur_var_ct; ++vidx) {
+              const double mult = cur_batch->mults[vidx];
+              const double mult_sq = mult * mult;
+              const double twice_alt_freq = cur_batch->twice_alt_freqs[vidx];
+              double* h_row = &(khh[vidx * S_CAST(uintptr_t, wp)]);
+              const uintptr_t offset = vidx * S_CAST(uintptr_t, wp);
+              for (uint32_t col_idx = 0; col_idx != wp; ++col_idx) {
+                h_row[col_idx] = -twice_alt_freq * kcolsums[col_idx];
+              }
+              for (uint32_t tidx = 0; tidx != calc_thread_ct; ++tidx) {
+                const double* acc_row = &(kctx.xq_part_bufs[tidx][offset]);
+                for (uint32_t col_idx = 0; col_idx != wp; ++col_idx) {
+                  h_row[col_idx] += acc_row[col_idx];
+                }
+              }
+              for (uint32_t col_idx = 0; col_idx != wp; ++col_idx) {
+                h_row[col_idx] *= mult_sq;
+                kcconsts[col_idx] += twice_alt_freq * h_row[col_idx];
+              }
+            }
+            kctx.xth_batch = cur_batch;
+            cur_var_ct = next_var_ct;
           }
-        }
-        for (uintptr_t ulii = 0; ulii != block_size; ++ulii) {
-          ww[ulii] *= variant_ct_recip;
+          // ww := A * qq_cur
+          for (uint32_t sample_idx = 0; sample_idx != pca_sample_ct; ++sample_idx) {
+            const double* src_row = &(kww[sample_idx * S_CAST(uintptr_t, wp)]);
+            double* dst_row = &(ww[sample_idx * S_CAST(uintptr_t, bw)]);
+            for (uint32_t col_idx = 0; col_idx != bw; ++col_idx) {
+              dst_row[col_idx] = (src_row[col_idx] - kcconsts[col_idx]) * variant_ct_recip;
+            }
+          }
+        } else {
+                  for (uint32_t tidx = 0; tidx != calc_thread_ct; ++tidx) {
+            ZeroDArr(block_size, ctx.ww_part_bufs[tidx]);
+          }
+          // Main workflow:
+          // 1. Load batch 0.
+          // 2. Spawn compute threads processing batch n.  Meanwhile, the main
+          //    thread reads batch n+1's raw records (or, in serial mode, loads
+          //    batch n+1).
+          // 3. Join compute threads; stop if batch n was the last one.
+          // 4. Decode batch n+1 with the decode threads (parallel mode); goto
+          //    step 2 with n incremented.
+          const uint32_t std_batch_size = calc_thread_ct * kPcaVariantBlockSize;
+          uint32_t cur_batch_size;
+          reterr = VarmajLoaderFirst(std_batch_size, ctx.yy_bufs[0], &ld, &cur_batch_size);
+          if (unlikely(reterr)) {
+            goto CalcPca_ret_PASS_LOAD_FAIL;
+          }
+          uint32_t parity = 0;
+          while (1) {
+            ctx.cur_batch_size = cur_batch_size;
+            const uint32_t is_last = VarmajLoaderDone(&ld);
+            if (is_last) {
+              DeclareLastThreadBlock(&tg);
+            }
+            if (unlikely(SpawnThreads(&tg))) {
+              goto CalcPca_ret_THREAD_CREATE_FAIL;
+            }
+            uint32_t next_batch_size = 0;
+            if (!is_last) {
+              reterr = VarmajLoaderAhead(std_batch_size, ctx.yy_bufs[1 - parity], &ld, &next_batch_size);
+              if (unlikely(reterr)) {
+                goto CalcPca_ret_PASS_LOAD_FAIL;
+              }
+            }
+            JoinThreads(&tg);
+            if (is_last) {
+              break;
+            }
+            reterr = VarmajLoaderFinish(ctx.yy_bufs[1 - parity], &ld);
+            if (unlikely(reterr)) {
+              goto CalcPca_ret_PASS_LOAD_FAIL;
+            }
+            cur_batch_size = next_batch_size;
+            parity = 1 - parity;
+          }
+          // ww := A * qq_cur
+          memcpy(ww, ctx.ww_part_bufs[0], block_size * sizeof(double));
+          for (uint32_t tidx = 1; tidx != calc_thread_ct; ++tidx) {
+            const double* cur_ww_part = ctx.ww_part_bufs[tidx];
+            for (uintptr_t ulii = 0; ulii != block_size; ++ulii) {
+              ww[ulii] += cur_ww_part[ulii];
+            }
+          }
+          for (uintptr_t ulii = 0; ulii != block_size; ++ulii) {
+            ww[ulii] *= variant_ct_recip;
+          }
         }
         // Diagonal block of T: Q_j^T A Q_j, symmetrized.
         const uintptr_t diag_offset = pass_ct * S_CAST(uintptr_t, bw);
@@ -8854,7 +9395,7 @@ PglErr CalcPca(const uintptr_t* sample_include, const SampleIdInfo* siip, const 
           converged = converged && pc_converged;
           prev_thetas[pc_idx] = theta;
         }
-        if (blas_is_accelerate) {
+        if (blas_is_accelerate && (!use_kernel)) {
           printf("\rRunning block Krylov iteration... pass %u", pass_ct);
         } else {
           printf("\rRunning block Krylov iteration (%u compute thread%s)... pass %u", calc_thread_ct, (calc_thread_ct == 1)? "" : "s", pass_ct);
@@ -8892,6 +9433,7 @@ PglErr CalcPca(const uintptr_t* sample_include, const SampleIdInfo* siip, const 
           eigvals[pc_idx] *= 0.5;
         }
       }
+      calc_thread_ct = dense_calc_thread_ct;
     } else {
 #ifndef LAPACK_ILP64
       if (unlikely(pca_sample_ct > 46340)) {
@@ -9081,14 +9623,15 @@ PglErr CalcPca(const uintptr_t* sample_include, const SampleIdInfo* siip, const 
         vwctx.yy_bufs[1] = ctx.yy_bufs[1];
         vwctx.var_wts = var_wts;
       } else {
-        // non-approximate PCA, some buffers have not been allocated yet
+        // non-approximate PCA or genotype-native --pca approx kernel, some
+        // buffers have not been allocated yet
 
         // if grm[] (which we no longer need) has at least as much remaining
         // space as bigstack, allocate from grm
         unsigned char* arena_bottom = R_CAST(unsigned char*, grm);
         unsigned char* arena_top = bigstack_mark;
         uintptr_t arena_avail = arena_top - arena_bottom;
-        if (arena_avail < bigstack_left()) {
+        if ((!grm) || (arena_avail < bigstack_left())) {
           arena_bottom = g_bigstack_base;
           arena_top = g_bigstack_end;
           arena_avail = bigstack_left();
