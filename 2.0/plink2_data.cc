@@ -863,8 +863,13 @@ PglErr LoadInfoFromCols(const InfoFromColsParams* ifc_params_ptr, const uintptr_
   PreinitTextStream(&txs);
   {
     uintptr_t* already_seen;
+    // Set for the first copy of each row key shared by multiple loaded
+    // variants (only the first copy is in the hash table).  That's only an
+    // error if the file references the key, as with other plink2 ID lookups.
+    uintptr_t* dup_keys;
     const char** variant_strs;
     if (unlikely(bigstack_calloc_w(BitCtToWordCt(raw_variant_ct), &already_seen) ||
+                 bigstack_calloc_w(BitCtToWordCt(raw_variant_ct), &dup_keys) ||
                  bigstack_end_calloc_kcp(raw_variant_ct, &variant_strs))) {
       goto LoadInfoFromCols_ret_NOMEM;
     }
@@ -1183,13 +1188,9 @@ PglErr LoadInfoFromCols(const InfoFromColsParams* ifc_params_ptr, const uintptr_
             key_htable[hidx] = hfrag | variant_uidx;
             break;
           }
-          if (unlikely(((entry & 0xffffffff00000000LLU) == hfrag) && IfcVariantKeysEqual(cip, variant_bps, variant_ids, allele_idx_offsets, allele_storage, S_CAST(uint32_t, entry), variant_uidx, key_cols))) {
-            if (key_cols) {
-              snprintf(g_logbuf, kLogbufSize, "Error: Multiple loaded variants have the same --info-from-cols row key (ID '%s' at position %u), so %s rows can't be matched to them unambiguously.\n", variant_ids[variant_uidx], variant_bps[variant_uidx], fname);
-            } else {
-              snprintf(g_logbuf, kLogbufSize, "Error: Variant ID '%s' appears multiple times in the loaded dataset, so %s rows can't be matched by ID alone. (Add #CHROM and POS columns, and optionally REF/ALT, to distinguish them.)\n", variant_ids[variant_uidx], fname);
-            }
-            goto LoadInfoFromCols_ret_INCONSISTENT_INPUT_WW;
+          if (((entry & 0xffffffff00000000LLU) == hfrag) && IfcVariantKeysEqual(cip, variant_bps, variant_ids, allele_idx_offsets, allele_storage, S_CAST(uint32_t, entry), variant_uidx, key_cols)) {
+            SetBit(S_CAST(uint32_t, entry), dup_keys);
+            break;
           }
         }
       }
@@ -1244,6 +1245,14 @@ PglErr LoadInfoFromCols(const InfoFromColsParams* ifc_params_ptr, const uintptr_
       if (variant_uidx == UINT32_MAX) {
         ++miss_ct;
         continue;
+      }
+      if (unlikely(IsSet(dup_keys, variant_uidx))) {
+        if (key_cols) {
+          snprintf(g_logbuf, kLogbufSize, "Error: Line %" PRIuPTR " of %s matches multiple loaded variants (ID '%s' at position %u).\n", line_idx, fname, variant_ids[variant_uidx], variant_bps[variant_uidx]);
+        } else {
+          snprintf(g_logbuf, kLogbufSize, "Error: Line %" PRIuPTR " of %s matches multiple loaded variants (ID '%s'). (Add #CHROM and POS columns, and optionally REF/ALT, to distinguish them.)\n", line_idx, fname, variant_ids[variant_uidx]);
+        }
+        goto LoadInfoFromCols_ret_INCONSISTENT_INPUT_WW;
       }
       if (unlikely(IsSet(already_seen, variant_uidx))) {
         snprintf(g_logbuf, kLogbufSize, "Error: Line %" PRIuPTR " of %s has the same row key as an earlier line (variant ID '%s').\n", line_idx, fname, variant_ids[variant_uidx]);

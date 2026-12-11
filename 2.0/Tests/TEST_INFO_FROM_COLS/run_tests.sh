@@ -150,9 +150,9 @@ diff tmp_expected.txt tmp_got.txt
 $1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_vinfo.vinfo DP,Number=1,Type=Integer AF,Number=A DB,Type=Flag --make-just-pvar --out plink2_declared
 diff tmp_data.pvar plink2_declared.pvar
 
-# 9. Duplicate IDs in the dataset: an error for ID-only keys, fine when the
-#    rest of the key tells the variants apart, and an error again when it
-#    doesn't.
+# 9. Duplicate keys in the dataset are only an error when a row references
+#    them.  With ID-only keys, any row naming a duplicated ID fails; with
+#    longer keys, only rows whose full key is shared do.
 cat > tmp_dup.vcf <<'VCFEOF'
 ##fileformat=VCFv4.2
 ##contig=<ID=1>
@@ -162,10 +162,16 @@ cat > tmp_dup.vcf <<'VCFEOF'
 1	200	dup	C	A	.	.	.	GT	0/1
 VCFEOF
 $1/plink2 $2 $3 --vcf tmp_dup.vcf --make-pgen --out tmp_dup
+printf 'ID\tV\nrs1\t1\n' > tmp_unref.txt
+$1/plink2 $2 $3 --pfile tmp_dup --info-from-cols tmp_unref.txt --make-just-pvar --out plink2_unref
+grep -q '^Warning: 1 --info-from-cols row key did not match' plink2_unref.log
 printf 'ID\tV\ndup\t1\n' > tmp_e.txt
-expect_error 'appears multiple times in the loaded dataset' $1/plink2 $2 $3 --pfile tmp_dup --info-from-cols tmp_e.txt --make-just-pvar --out plink2_err
-printf '#CHROM\tPOS\tID\tV\n1\t100\tdup\t1\n' > tmp_e.txt
-expect_error 'same --info-from-cols row key' $1/plink2 $2 $3 --pfile tmp_dup --info-from-cols tmp_e.txt --make-just-pvar --out plink2_err
+expect_error 'matches multiple loaded variants' $1/plink2 $2 $3 --pfile tmp_dup --info-from-cols tmp_e.txt --make-just-pvar --out plink2_err
+printf '#CHROM\tPOS\tID\tV\n1\t100\tdup\t1\n' > tmp_cpi.txt
+$1/plink2 $2 $3 --pfile tmp_dup --info-from-cols tmp_cpi.txt --make-just-pvar --out plink2_cpi
+test "$(grep -v '^#' plink2_cpi.pvar | cut -f 6 | tr '\n' ' ')" = "V=1 . . "
+printf '#CHROM\tPOS\tID\tV\n1\t200\tdup\t1\n' > tmp_e.txt
+expect_error 'matches multiple loaded variants' $1/plink2 $2 $3 --pfile tmp_dup --info-from-cols tmp_e.txt --make-just-pvar --out plink2_err
 printf '#CHROM\tPOS\tID\tALT\tV\n1\t200\tdup\tA\t3\n1\t100\tdup\tG\t1\n1\t200\tdup\tT\t2\n' > tmp_dupkeys.txt
 $1/plink2 $2 $3 --pfile tmp_dup --info-from-cols tmp_dupkeys.txt --make-just-pvar --out plink2_dup
 test "$(grep -v '^#' plink2_dup.pvar | cut -f 6 | tr '\n' ' ')" = "V=1 V=2 V=3 "
