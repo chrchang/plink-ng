@@ -5,7 +5,8 @@
 # nearby variant with 8% noise, so LD decays with distance.  Also writes
 # tmp_swap.vcf, which adds v5swap right after v5: the same genotypes, but
 # with every heterozygous call's phase flipped.  That pair has genotype r^2 1
-# but low haplotype r^2.
+# but low haplotype r^2.  tmp_dup.vcf instead adds v5dup, an exact copy of
+# v5.
 
 import random
 random.seed(11)
@@ -36,4 +37,12 @@ with open("tmp_swap.vcf", "w") as f:
             fields[1] = str(int(fields[1]) + 500)
             fields[2] = "v5swap"
             fields[9:] = [gt[::-1] for gt in fields[9:]]
+            f.write("\t".join(fields) + "\n")
+with open("tmp_dup.vcf", "w") as f:
+    for line in lines:
+        f.write(line + "\n")
+        fields = line.split("\t")
+        if 2 < len(fields) and fields[2] == "v5":
+            fields[1] = str(int(fields[1]) + 500)
+            fields[2] = "v5dup"
             f.write("\t".join(fields) + "\n")
