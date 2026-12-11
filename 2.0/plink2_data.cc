@@ -958,23 +958,20 @@ PglErr LoadInfoFromCols(const InfoFromColsParams* ifc_params_ptr, const uintptr_
       goto LoadInfoFromCols_ret_MALFORMED_INPUT_WW;
     }
     {
-      const uint32_t has_chrom = (special_cols_present >> kIfcColChrom) & 1;
-      const uint32_t has_pos = (special_cols_present >> kIfcColPos) & 1;
-      const uint32_t has_ref_or_alt = (special_cols_present & ((1 << kIfcColRef) | (1 << kIfcColAlt)))? 1 : 0;
-      if (has_chrom && (!has_pos)) {
-        // e.g. default --freq output: fall back to ID-only keys, ignoring
-        // #CHROM (and REF/ALT, which only extend #CHROM + POS + ID keys).
+      // Row keys are #CHROM + POS + ID (+ REF/ALT) when both #CHROM and POS
+      // are present, and ID alone otherwise (e.g. default --freq output),
+      // with any other variant-matching columns ignored.
+      const uint32_t chrom_pos_mask = (1 << kIfcColChrom) | (1 << kIfcColPos);
+      const uint32_t ignorable_mask = chrom_pos_mask | (1 << kIfcColRef) | (1 << kIfcColAlt);
+      if (((special_cols_present & chrom_pos_mask) != chrom_pos_mask) && (special_cols_present & ignorable_mask)) {
         for (uint32_t col_idx = 0; col_idx != col_ct; ++col_idx) {
           const uint32_t col_type = col_to_type[col_idx];
-          if ((col_type == kIfcColChrom) || (col_type == kIfcColRef) || (col_type == kIfcColAlt)) {
+          if ((col_type < kIfcColFirstKey) && (col_type != kIfcColId)) {
             col_to_type[col_idx] = UINT32_MAXM1;
           }
         }
-        special_cols_present &= ~((1 << kIfcColChrom) | (1 << kIfcColRef) | (1 << kIfcColAlt));
-        logprintfww("--info-from-cols: %s has no POS column, so rows are matched by ID alone.\n", fname);
-      } else if (unlikely((has_pos && (!has_chrom)) || (has_ref_or_alt && (!has_chrom)))) {
-        snprintf(g_logbuf, kLogbufSize, "Error: %s has %s without #CHROM. (Row keys are ID alone, or #CHROM + POS + ID, optionally with REF and/or ALT.)\n", fname, has_pos? "POS" : "REF/ALT");
-        goto LoadInfoFromCols_ret_MALFORMED_INPUT_WW;
+        special_cols_present &= ~ignorable_mask;
+        logprintfww("--info-from-cols: %s doesn't have both #CHROM and POS columns, so rows are matched by ID alone.\n", fname);
       }
     }
 
