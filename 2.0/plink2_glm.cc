@@ -2168,8 +2168,12 @@ uint32_t CollapseParamOrTestSubset(const uintptr_t* covar_include, const uintptr
   return PopcountWords(new_params_or_tests, write_idx_ctl);
 }
 
-void PrintMultinomialNullErrmsg(const char* domain_str, const char* pheno_name, uint32_t skip_invalid_pheno) {
-  snprintf(g_logbuf, kLogbufSize, "%s%s--glm regression on phenotype '%s', since the covariate-only multinomial logistic regression failed to converge, and Firth regression was disabled ('no-firth' or 'multinomial=score'). (A covariate may separate the phenotype categories; consider removing it, or merging rare categories.)\n", skip_invalid_pheno? "Note: Skipping " : "Error: Cannot proceed with ", domain_str, pheno_name);
+void PrintMultinomialNullErrmsg(const char* domain_str, const char* pheno_name, uint32_t is_ordinal, uint32_t skip_invalid_pheno) {
+  if (is_ordinal) {
+    snprintf(g_logbuf, kLogbufSize, "%s%s--glm regression on phenotype '%s', since the covariate-only ordinal logistic regression failed to converge. (A covariate may separate the phenotype levels; consider removing it, or merging rare levels.)\n", skip_invalid_pheno? "Note: Skipping " : "Error: Cannot proceed with ", domain_str, pheno_name);
+  } else {
+    snprintf(g_logbuf, kLogbufSize, "%s%s--glm regression on phenotype '%s', since the covariate-only multinomial logistic regression failed to converge, and Firth regression was disabled ('no-firth' or 'multinomial=score'). (A covariate may separate the phenotype categories; consider removing it, or merging rare categories.)\n", skip_invalid_pheno? "Note: Skipping " : "Error: Cannot proceed with ", domain_str, pheno_name);
+  }
   WordWrapB(0);
   if (skip_invalid_pheno) {
     logputsb();
@@ -2475,9 +2479,11 @@ PglErr GlmMain(const uintptr_t* orig_sample_include, const SampleIdInfo* siip, c
     const GlmPermFlags glm_perm_flags = glm_info_ptr->perm_flags;
     const uint32_t perm_adapt = (glm_perm_flags / kfGlmPermAdaptive) & 1;
     const uint32_t perms_total = perm_adapt? perm_config_ptr->aperm_max : glm_info_ptr->mperm_ct;
-    if (glm_flags & kfGlmMultinomial) {
-      // Only categorical phenotypes go through multinomial regression, so its
-      // restrictions only matter when one is loaded.
+    const uint32_t is_ordinal = (glm_flags / kfGlmOrdinal) & 1;
+    if (glm_flags & (kfGlmMultinomial | kfGlmOrdinal)) {
+      // Only categorical phenotypes go through multinomial/ordinal
+      // regression, so its restrictions only matter when one is loaded.
+      const char* cat_modif_str = is_ordinal? "ordinal" : "multinomial";
       uint32_t cat_pheno_present = 0;
       for (uint32_t pheno_uidx = 0; pheno_uidx != pheno_ct; ++pheno_uidx) {
         if (pheno_cols[pheno_uidx].type_code == kPhenoDtypeCat) {
@@ -2486,15 +2492,18 @@ PglErr GlmMain(const uintptr_t* orig_sample_include, const SampleIdInfo* siip, c
         }
       }
       if (!cat_pheno_present) {
-        logerrputs("Warning: --glm 'multinomial' modifier has no effect, since no categorical\nphenotype is loaded.\n");
+        logerrprintfww("Warning: --glm '%s' modifier has no effect, since no categorical phenotype is loaded.\n", cat_modif_str);
       } else {
         if (unlikely(perms_total)) {
-          logerrputs("Error: --glm 'multinomial' does not support permutation tests yet.\n");
+          logerrprintf("Error: --glm '%s' does not support permutation tests yet.\n", cat_modif_str);
           goto GlmMain_ret_INCONSISTENT_INPUT;
         }
         if (unlikely(glm_info_ptr->parameters_range_list.name_ct || glm_info_ptr->tests_range_list.name_ct || (glm_flags & kfGlmTestsAll))) {
-          logerrputs("Error: --glm 'multinomial' cannot be used with --parameters or --tests yet.\n");
+          logerrprintf("Error: --glm '%s' cannot be used with --parameters or --tests yet.\n", cat_modif_str);
           goto GlmMain_ret_INCONSISTENT_INPUT;
+        }
+        if (is_ordinal && (glm_flags & kfGlmFirth)) {
+          logerrprintfww("Warning: Firth regression is not available for --glm 'ordinal' yet, so categorical phenotypes are analyzed without it.\n");
         }
       }
     }
@@ -3672,12 +3681,12 @@ PglErr GlmMain(const uintptr_t* orig_sample_include, const SampleIdInfo* siip, c
       const PhenoDtype dtype_code = cur_pheno_col->type_code;
       const char* cur_pheno_name = &(pheno_names[pheno_uidx * max_pheno_name_blen]);
       const uint32_t is_multinomial = (dtype_code == kPhenoDtypeCat);
-      if (is_multinomial && (!(glm_flags & kfGlmMultinomial))) {
+      if (is_multinomial && (!(glm_flags & (kfGlmMultinomial | kfGlmOrdinal)))) {
         // todo: check if there are only two categories after linear-style
         // covariate QC, and automatically use ordinary logistic regression in
         // that case?  (need to indicate which category is treated as 'case'
         // and which is 'control'...)
-        logprintfww("--glm: Skipping categorical phenotype '%s' (add the 'multinomial' modifier to analyze it).\n", cur_pheno_name);
+        logprintfww("--glm: Skipping categorical phenotype '%s' (add the 'multinomial' or 'ordinal' modifier to analyze it).\n", cur_pheno_name);
         continue;
       }
       uint32_t level_ct = 0;
@@ -4117,7 +4126,8 @@ PglErr GlmMain(const uintptr_t* orig_sample_include, const SampleIdInfo* siip, c
         uint32_t* cat_to_level_w;
         uint32_t* level_cat_idxs;
         uint32_t ref_found;
-        if (unlikely(GlmMultinomialInitLevels(level_sample_include, cur_pheno_col, level_sample_ct, glm_info_ptr->multinomial_ref, &level_ct, &cat_to_level_w, &level_cat_idxs, &ref_found) ||
+        // With 'ordinal', the levels stay in natural-sort order.
+        if (unlikely(GlmMultinomialInitLevels(level_sample_include, cur_pheno_col, level_sample_ct, is_ordinal? nullptr : glm_info_ptr->multinomial_ref, &level_ct, &cat_to_level_w, &level_cat_idxs, &ref_found) ||
                      bigstack_alloc_kcp(level_ct, &level_names))) {
           goto GlmMain_ret_NOMEM;
         }
@@ -4134,14 +4144,18 @@ PglErr GlmMain(const uintptr_t* orig_sample_include, const SampleIdInfo* siip, c
         }
         cat_to_level = cat_to_level_w;
         multinomial_ctx.level_ct = level_ct;
+        multinomial_ctx.is_ordinal = is_ordinal;
         multinomial_ctx.test_type = glm_info_ptr->multinomial_test;
         // Firth regression isn't used with the score test, which needs no
-        // fit of the full model.
+        // fit of the full model, and isn't implemented for the
+        // proportional-odds model yet.
         multinomial_ctx.firth_mode = 0;
-        if (glm_info_ptr->multinomial_test != kGlmMultinomialTestScore) {
+        if ((!is_ordinal) && (glm_info_ptr->multinomial_test != kGlmMultinomialTestScore)) {
           multinomial_ctx.firth_mode = is_always_firth? 2 : (is_sometimes_firth? 1 : 0);
         }
-        multinomial_ctx.save_coefs = (glm_info_ptr->cols / kfGlmColBeta) & 1;
+        // With 'ordinal', there is one coefficient per tested column, which
+        // is reported like --glm logistic's (default 'orbeta' column set).
+        multinomial_ctx.save_coefs = (glm_info_ptr->cols & (is_ordinal? (kfGlmColBeta | kfGlmColOrbeta) : kfGlmColBeta)) != 0;
         linear_ctx.pheno_d = nullptr;
         linear_ctx.covars_cmaj_d = nullptr;
         logistic_ctx.pheno_f = nullptr;
@@ -4149,7 +4163,7 @@ PglErr GlmMain(const uintptr_t* orig_sample_include, const SampleIdInfo* siip, c
         logistic_ctx.pheno_d = nullptr;
         logistic_ctx.covars_cmaj_d = nullptr;
         common.nm_precomp = nullptr;
-        if (unlikely(GlmAllocFillAndTestPhenoCovarsMultinomial(cur_sample_include, cur_pheno_col, cat_to_level, covar_include, covar_cols, covar_names, sample_ct, level_ct, covar_ct, covar_max_nonnull_cat_ct, extra_cat_ct, max_covar_name_blen, common.max_corr, vif_thresh, multinomial_ctx.firth_mode, &(multinomial_ctx.sets[0]), &covar_beta_mults, &cur_covar_names, &glm_err))) {
+        if (unlikely(GlmAllocFillAndTestPhenoCovarsMultinomial(cur_sample_include, cur_pheno_col, cat_to_level, covar_include, covar_cols, covar_names, sample_ct, level_ct, covar_ct, covar_max_nonnull_cat_ct, extra_cat_ct, max_covar_name_blen, common.max_corr, vif_thresh, is_ordinal, multinomial_ctx.firth_mode, &(multinomial_ctx.sets[0]), &covar_beta_mults, &cur_covar_names, &glm_err))) {
           goto GlmMain_ret_NOMEM;
         }
       } else if (is_logistic) {
@@ -4182,7 +4196,7 @@ PglErr GlmMain(const uintptr_t* orig_sample_include, const SampleIdInfo* siip, c
       }
       if (glm_err) {
         if (is_multinomial && (GetGlmErrCode(glm_err) == kGlmErrcodeLogisticConvergeFail)) {
-          PrintMultinomialNullErrmsg("", cur_pheno_name, skip_invalid_pheno);
+          PrintMultinomialNullErrmsg("", cur_pheno_name, is_ordinal, skip_invalid_pheno);
         } else {
           PrintPrescanErrmsg("", cur_pheno_name, cur_covar_names, glm_err, local_covar_ct, skip_invalid_pheno, 0);
         }
@@ -4209,7 +4223,7 @@ PglErr GlmMain(const uintptr_t* orig_sample_include, const SampleIdInfo* siip, c
       if (sample_ct_x) {
         if (is_multinomial) {
           common.nm_precomp_x = nullptr;
-          if (unlikely(GlmAllocFillAndTestPhenoCovarsMultinomial(cur_sample_include_x, cur_pheno_col, cat_to_level, covar_include_x, covar_cols, covar_names, sample_ct_x, level_ct, covar_ct_x, covar_max_nonnull_cat_ct, extra_cat_ct_x, max_covar_name_blen, common.max_corr, vif_thresh, multinomial_ctx.firth_mode, &(multinomial_ctx.sets[1]), &covar_beta_mults_x, &cur_covar_names_x, &glm_err))) {
+          if (unlikely(GlmAllocFillAndTestPhenoCovarsMultinomial(cur_sample_include_x, cur_pheno_col, cat_to_level, covar_include_x, covar_cols, covar_names, sample_ct_x, level_ct, covar_ct_x, covar_max_nonnull_cat_ct, extra_cat_ct_x, max_covar_name_blen, common.max_corr, vif_thresh, is_ordinal, multinomial_ctx.firth_mode, &(multinomial_ctx.sets[1]), &covar_beta_mults_x, &cur_covar_names_x, &glm_err))) {
             goto GlmMain_ret_NOMEM;
           }
         } else if (is_logistic) {
@@ -4236,7 +4250,7 @@ PglErr GlmMain(const uintptr_t* orig_sample_include, const SampleIdInfo* siip, c
         }
         if (glm_err) {
           if (is_multinomial && (GetGlmErrCode(glm_err) == kGlmErrcodeLogisticConvergeFail)) {
-            PrintMultinomialNullErrmsg("chrX in ", cur_pheno_name, skip_invalid_pheno);
+            PrintMultinomialNullErrmsg("chrX in ", cur_pheno_name, is_ordinal, skip_invalid_pheno);
           } else {
             PrintPrescanErrmsg("chrX in ", cur_pheno_name, cur_covar_names_x, glm_err, local_covar_ct, skip_invalid_pheno, 0);
           }
@@ -4263,7 +4277,7 @@ PglErr GlmMain(const uintptr_t* orig_sample_include, const SampleIdInfo* siip, c
       if (sample_ct_y) {
         if (is_multinomial) {
           common.nm_precomp_y = nullptr;
-          if (unlikely(GlmAllocFillAndTestPhenoCovarsMultinomial(cur_sample_include_y, cur_pheno_col, cat_to_level, covar_include_y, covar_cols, covar_names, sample_ct_y, level_ct, covar_ct_y, covar_max_nonnull_cat_ct, extra_cat_ct_y, max_covar_name_blen, common.max_corr, vif_thresh, multinomial_ctx.firth_mode, &(multinomial_ctx.sets[2]), &covar_beta_mults_y, &cur_covar_names_y, &glm_err))) {
+          if (unlikely(GlmAllocFillAndTestPhenoCovarsMultinomial(cur_sample_include_y, cur_pheno_col, cat_to_level, covar_include_y, covar_cols, covar_names, sample_ct_y, level_ct, covar_ct_y, covar_max_nonnull_cat_ct, extra_cat_ct_y, max_covar_name_blen, common.max_corr, vif_thresh, is_ordinal, multinomial_ctx.firth_mode, &(multinomial_ctx.sets[2]), &covar_beta_mults_y, &cur_covar_names_y, &glm_err))) {
             goto GlmMain_ret_NOMEM;
           }
         } else if (is_logistic) {
@@ -4290,7 +4304,7 @@ PglErr GlmMain(const uintptr_t* orig_sample_include, const SampleIdInfo* siip, c
         }
         if (glm_err) {
           if (is_multinomial && (GetGlmErrCode(glm_err) == kGlmErrcodeLogisticConvergeFail)) {
-            PrintMultinomialNullErrmsg("chrY in ", cur_pheno_name, skip_invalid_pheno);
+            PrintMultinomialNullErrmsg("chrY in ", cur_pheno_name, is_ordinal, skip_invalid_pheno);
           } else {
             PrintPrescanErrmsg("chrY in ", cur_pheno_name, cur_covar_names_y, glm_err, local_covar_ct, skip_invalid_pheno, 0);
           }
@@ -4445,6 +4459,8 @@ PglErr GlmMain(const uintptr_t* orig_sample_include, const SampleIdInfo* siip, c
         } else {
           outname_end2 = strcpya_k(outname_end2, ".glm.logistic");
         }
+      } else if (is_multinomial && is_ordinal) {
+        outname_end2 = strcpya_k(outname_end2, ".glm.ordinal");
       } else if (is_multinomial) {
         outname_end2 = strcpya_k(outname_end2, ".glm.multinomial");
         if (multinomial_ctx.firth_mode == 2) {
@@ -4505,7 +4521,7 @@ PglErr GlmMain(const uintptr_t* orig_sample_include, const SampleIdInfo* siip, c
       }
       if (report_adjust) {
         // Genomic control assumes 1-df statistics, like the joint tests.
-        reterr = Multcomp(valid_variants, cip, nullptr, variant_bps, variant_ids, valid_alleles, allele_idx_offsets, allele_storage, pgfip->nonref_flags, nullptr, adjust_info_ptr, orig_ln_pvals, nullptr, raw_variant_ct, valid_allele_ct, max_allele_slen, pgfip->gflags, ln_pfilter, output_min_ln, joint_test || (level_ct > 2), max_thread_ct, outname, outname_end2);
+        reterr = Multcomp(valid_variants, cip, nullptr, variant_bps, variant_ids, valid_alleles, allele_idx_offsets, allele_storage, pgfip->nonref_flags, nullptr, adjust_info_ptr, orig_ln_pvals, nullptr, raw_variant_ct, valid_allele_ct, max_allele_slen, pgfip->gflags, ln_pfilter, output_min_ln, joint_test || ((level_ct > 2) && (!is_ordinal)), max_thread_ct, outname, outname_end2);
         if (unlikely(reterr)) {
           goto GlmMain_ret_1;
         }

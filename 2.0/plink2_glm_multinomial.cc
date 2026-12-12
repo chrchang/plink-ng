@@ -255,14 +255,208 @@ static void MultinomialEval(const double* const* pred_rows, const uint32_t* clas
   *ln_lik_ptr = ln_lik;
 }
 
-// Workspace needed by MultinomialFit(), in doubles, beyond chunk_buf and the
+// Proportional-odds ('ordinal') model.  With thresh_ct thresholds (one fewer
+// than the classes) and pred_ct predictors, pred_rows[0] being the intercept,
+// coefs[] holds the thresholds theta_0 < ... < theta_{thresh_ct-1}, then the
+// coefficients of pred_rows[1..pred_ct-1]; a sample in class k with linear
+// predictor eta has likelihood F(a) - F(b), where F is the logistic CDF,
+// a = theta_k - eta (+inf for the top class), and b = theta_{k-1} - eta
+// (-inf for class 0).
+static inline uintptr_t CatParamCt(uint32_t is_ordinal, uint32_t pred_ct, uint32_t nonref_class_ct) {
+  return is_ordinal? (nonref_class_ct + pred_ct - 1) : (nonref_class_ct * S_CAST(uintptr_t, pred_ct));
+}
+
+static inline uintptr_t OrdinalChunkBufDoubleCt(uint32_t pred_ct) {
+  return (pred_ct + 4) * S_CAST(uintptr_t, kMultinomialChunkSize);
+}
+
+static inline uintptr_t CatChunkBufDoubleCt(uint32_t is_ordinal, uint32_t pred_ct, uint32_t nonref_class_ct) {
+  return is_ordinal? OrdinalChunkBufDoubleCt(pred_ct) : MultinomialChunkBufDoubleCt(pred_ct, nonref_class_ct);
+}
+
+// F(z) = 1 / (1 + e^{-z}), without overflow.
+static inline double LogisticCdf(double zz) {
+  if (zz >= 0.0) {
+    return 1.0 / (1.0 + exp(-zz));
+  }
+  const double ee = exp(zz);
+  return ee / (1.0 + ee);
+}
+
+// log F(z), without underflow.
+static inline double LnLogisticCdf(double zz) {
+  if (zz >= 0.0) {
+    return -log1p(exp(-zz));
+  }
+  return zz - log1p(exp(zz));
+}
+
+// Proportional-odds counterpart of MultinomialEval().  thresh_ct is the
+// number of thresholds (non-reference classes), and info[] receives the
+// observed information, the negative Hessian of the log-likelihood (lower
+// triangle, row-major, stride param_ct).  The log-likelihood is concave in
+// (theta, beta), so the observed information is positive semidefinite.
+// Thresholds that are not strictly increasing give *ln_lik_ptr = -inf and
+// leave grad[] and info[] untouched.
+// chunk_buf needs OrdinalChunkBufDoubleCt(pred_ct) doubles.
+//
+// Per sample, with p = F(a) - F(b) and g = log p:
+//   g_a = f(a)/p, g_b = -f(b)/p,
+//   g_aa = g_a (1 - 2F(a)) - g_a^2, g_bb = -g_b (1 - 2F(b)) - g_b^2,
+//   g_ab = -g_a g_b,
+// and with a = theta_k - x'beta, b = theta_{k-1} - x'beta:
+//   dl/dtheta_k = g_a, dl/dtheta_{k-1} = g_b, dl/dbeta = -x (g_a + g_b),
+//   d2l/dtheta_k dbeta = -x (g_aa + g_ab),
+//   d2l/dtheta_{k-1} dbeta = -x (g_ab + g_bb),
+//   d2l/dbeta dbeta' = x x' (g_aa + 2 g_ab + g_bb).
+// p is computed as F(a) F(-b) (1 - e^{b-a}), which keeps its relative
+// precision when a and b are both far out in the same tail; then
+// g_a = F(-a) / (F(-b) (1 - e^{b-a})) and g_b = -F(b) / (F(a) (1 - e^{b-a})).
+static void OrdinalEval(const double* const* pred_rows, const uint32_t* classes, const double* coefs, uint32_t sample_ct, uint32_t pred_ct, uint32_t thresh_ct, double* ln_lik_ptr, double* grad, double* info, double* chunk_buf) {
+  const uint32_t beta_ct = pred_ct - 1;
+  const uintptr_t param_ct = thresh_ct + beta_ct;
+  const double* thresholds = coefs;
+  const double* betas = &(coefs[thresh_ct]);
+  for (uint32_t thresh_idx = 1; thresh_idx < thresh_ct; ++thresh_idx) {
+    // (NaN fails this comparison too)
+    if (!(thresholds[thresh_idx] > thresholds[thresh_idx - 1])) {
+      *ln_lik_ptr = -HUGE_VAL;
+      return;
+    }
+  }
+  double* eta = chunk_buf;
+  // -(g_a + g_b)
+  double* gsum = &(eta[kMultinomialChunkSize]);
+  // w_aa + w_ab and w_ab + w_bb, where w = -g
+  double* c_upper = &(gsum[kMultinomialChunkSize]);
+  double* c_lower = &(c_upper[kMultinomialChunkSize]);
+  // w_aa + 2 w_ab + w_bb
+  double* wtot = &(c_lower[kMultinomialChunkSize]);
+  // beta_ct rows: wtot * x_j
+  double* wx = &(wtot[kMultinomialChunkSize]);
+  if (grad) {
+    ZeroDArr(param_ct, grad);
+    ZeroDArr(param_ct * param_ct, info);
+  }
+  double ln_lik = 0.0;
+  for (uint32_t chunk_start = 0; chunk_start < sample_ct; chunk_start += kMultinomialChunkSize) {
+    const uint32_t cur_len = MINV(kMultinomialChunkSize, sample_ct - chunk_start);
+    const uint32_t* cur_classes = &(classes[chunk_start]);
+    if (!beta_ct) {
+      ZeroDArr(cur_len, eta);
+    } else {
+      const double* pred_row = &(pred_rows[1][chunk_start]);
+      const double beta0 = betas[0];
+      for (uint32_t uii = 0; uii != cur_len; ++uii) {
+        eta[uii] = beta0 * pred_row[uii];
+      }
+      for (uint32_t beta_idx = 1; beta_idx != beta_ct; ++beta_idx) {
+        pred_row = &(pred_rows[beta_idx + 1][chunk_start]);
+        const double cur_beta = betas[beta_idx];
+        for (uint32_t uii = 0; uii != cur_len; ++uii) {
+          eta[uii] += cur_beta * pred_row[uii];
+        }
+      }
+    }
+    for (uint32_t uii = 0; uii != cur_len; ++uii) {
+      const uint32_t cur_class = cur_classes[uii];
+      const double cur_eta = eta[uii];
+      double ga = 0.0;
+      double gb = 0.0;
+      double waa = 0.0;
+      double wbb = 0.0;
+      if (cur_class != thresh_ct) {
+        const double aa = thresholds[cur_class] - cur_eta;
+        const double fa = LogisticCdf(aa);
+        const double fma = LogisticCdf(-aa);
+        if (cur_class) {
+          const double bb = thresholds[cur_class - 1] - cur_eta;
+          const double fb = LogisticCdf(bb);
+          const double fmb = LogisticCdf(-bb);
+          const double diff = -expm1(bb - aa);
+          ln_lik += LnLogisticCdf(aa) + LnLogisticCdf(-bb) + log(diff);
+          ga = fma / (fmb * diff);
+          gb = -fb / (fa * diff);
+          wbb = gb * (gb - (fmb - fb));
+        } else {
+          ln_lik += LnLogisticCdf(aa);
+          ga = fma;
+        }
+        waa = ga * (ga - (fma - fa));
+      } else {
+        const double bb = thresholds[cur_class - 1] - cur_eta;
+        const double fb = LogisticCdf(bb);
+        const double fmb = LogisticCdf(-bb);
+        ln_lik += LnLogisticCdf(-bb);
+        gb = -fb;
+        wbb = gb * (gb - (fmb - fb));
+      }
+      if (!grad) {
+        continue;
+      }
+      const double wab = ga * gb;
+      gsum[uii] = -(ga + gb);
+      c_upper[uii] = waa + wab;
+      c_lower[uii] = wab + wbb;
+      wtot[uii] = waa + 2 * wab + wbb;
+      if (cur_class != thresh_ct) {
+        grad[cur_class] += ga;
+        info[cur_class * (param_ct + 1)] += waa;
+      }
+      if (cur_class) {
+        grad[cur_class - 1] += gb;
+        info[(cur_class - 1) * (param_ct + 1)] += wbb;
+        if (cur_class != thresh_ct) {
+          info[cur_class * param_ct + cur_class - 1] += wab;
+        }
+      }
+    }
+    if ((!grad) || (!beta_ct)) {
+      continue;
+    }
+    for (uint32_t beta_idx = 0; beta_idx != beta_ct; ++beta_idx) {
+      const double* pred_row = &(pred_rows[beta_idx + 1][chunk_start]);
+      const uintptr_t param_idx = thresh_ct + beta_idx;
+      grad[param_idx] += DotprodD(gsum, pred_row, cur_len);
+      double* info_row = &(info[param_idx * param_ct]);
+      double* wx_row = &(wx[beta_idx * kMultinomialChunkSize]);
+      for (uint32_t uii = 0; uii != cur_len; ++uii) {
+        const uint32_t cur_class = cur_classes[uii];
+        const double xx = pred_row[uii];
+        if (cur_class != thresh_ct) {
+          info_row[cur_class] -= xx * c_upper[uii];
+        }
+        if (cur_class) {
+          info_row[cur_class - 1] -= xx * c_lower[uii];
+        }
+        wx_row[uii] = wtot[uii] * xx;
+      }
+      for (uint32_t beta_idx2 = 0; beta_idx2 <= beta_idx; ++beta_idx2) {
+        info_row[thresh_ct + beta_idx2] += DotprodD(wx_row, &(pred_rows[beta_idx2 + 1][chunk_start]), cur_len);
+      }
+    }
+  }
+  *ln_lik_ptr = ln_lik;
+}
+
+static inline void CatEval(uint32_t is_ordinal, const double* const* pred_rows, const uint32_t* classes, const double* coefs, uint32_t sample_ct, uint32_t pred_ct, uint32_t class_ct, double* ln_lik_ptr, double* grad, double* info, double* chunk_buf, double* info_tmp) {
+  if (is_ordinal) {
+    OrdinalEval(pred_rows, classes, coefs, sample_ct, pred_ct, class_ct, ln_lik_ptr, grad, info, chunk_buf);
+  } else {
+    MultinomialEval(pred_rows, classes, coefs, sample_ct, pred_ct, class_ct, ln_lik_ptr, grad, info, chunk_buf, info_tmp);
+  }
+}
+
+// Workspace needed by CatFit(), in doubles, beyond chunk_buf and the
 // matrix-inversion buffers.
 static inline uintptr_t MultinomialFitWkspaceDoubleCt(uintptr_t param_ct) {
   // grad, step, trial, info, info_tmp
   return 3 * param_ct + 2 * param_ct * param_ct;
 }
 
-// Newton-Raphson with step halving, starting from coefs[].
+// Newton-Raphson with step halving, starting from coefs[], for the
+// multinomial model, or the proportional-odds model if is_ordinal is set
+// (class_ct is the number of non-reference classes either way).
 // * max_iter == 0: only computes *score_ptr, grad' I^{-1} grad at the
 //   starting point.  That is the score statistic when the starting point is
 //   the maximum-likelihood estimate under the null hypothesis.
@@ -272,10 +466,11 @@ static inline uintptr_t MultinomialFitWkspaceDoubleCt(uintptr_t param_ct) {
 //   Fisher information at the estimate (full param_ct x param_ct matrix); if
 //   that matrix is singular, cov[0] is set to -1 instead.
 // Returns nonzero if the information matrix was singular at an iterate.
-// wkspace needs MultinomialFitWkspaceDoubleCt(param_ct) doubles; mi_buf and
-// dbl_2d_buf are the usual InvertSymmdefMatrixChecked() buffers.
-static BoolErr MultinomialFit(const double* const* pred_rows, const uint32_t* classes, uint32_t sample_ct, uint32_t pred_ct, uint32_t class_ct, uint32_t max_iter, double* coefs, double* ln_lik_ptr, uint32_t* is_unfinished_ptr, double* score_ptr, double* cov, double* wkspace, double* chunk_buf, MatrixInvertBuf1* mi_buf, double* dbl_2d_buf) {
-  const uintptr_t param_ct = class_ct * pred_ct;
+// wkspace needs MultinomialFitWkspaceDoubleCt(param_ct) doubles, chunk_buf
+// CatChunkBufDoubleCt() doubles; mi_buf and dbl_2d_buf are the usual
+// InvertSymmdefMatrixChecked() buffers.
+static BoolErr CatFit(uint32_t is_ordinal, const double* const* pred_rows, const uint32_t* classes, uint32_t sample_ct, uint32_t pred_ct, uint32_t class_ct, uint32_t max_iter, double* coefs, double* ln_lik_ptr, uint32_t* is_unfinished_ptr, double* score_ptr, double* cov, double* wkspace, double* chunk_buf, MatrixInvertBuf1* mi_buf, double* dbl_2d_buf) {
+  const uintptr_t param_ct = CatParamCt(is_ordinal, pred_ct, class_ct);
   double* grad = wkspace;
   double* step = &(grad[param_ct]);
   double* trial = &(step[param_ct]);
@@ -283,7 +478,7 @@ static BoolErr MultinomialFit(const double* const* pred_rows, const uint32_t* cl
   double* info_tmp = &(info[param_ct * param_ct]);
   *is_unfinished_ptr = 0;
   double ln_lik;
-  MultinomialEval(pred_rows, classes, coefs, sample_ct, pred_ct, class_ct, &ln_lik, grad, info, chunk_buf, info_tmp);
+  CatEval(is_ordinal, pred_rows, classes, coefs, sample_ct, pred_ct, class_ct, &ln_lik, grad, info, chunk_buf, info_tmp);
   for (uint32_t iter_idx = 0; ; ++iter_idx) {
     if (unlikely(!isfinite(ln_lik))) {
       return 1;
@@ -308,7 +503,7 @@ static BoolErr MultinomialFit(const double* const* pred_rows, const uint32_t* cl
       for (uintptr_t param_idx = 0; param_idx != param_ct; ++param_idx) {
         trial[param_idx] = coefs[param_idx] + step_mult * step[param_idx];
       }
-      MultinomialEval(pred_rows, classes, trial, sample_ct, pred_ct, class_ct, &new_ln_lik, nullptr, nullptr, chunk_buf, nullptr);
+      CatEval(is_ordinal, pred_rows, classes, trial, sample_ct, pred_ct, class_ct, &new_ln_lik, nullptr, nullptr, chunk_buf, nullptr);
       // (NaN fails this comparison too)
       if (new_ln_lik >= ln_lik - rounding_allowance) {
         break;
@@ -341,12 +536,12 @@ static BoolErr MultinomialFit(const double* const* pred_rows, const uint32_t* cl
       *is_unfinished_ptr = 1;
       break;
     }
-    MultinomialEval(pred_rows, classes, coefs, sample_ct, pred_ct, class_ct, &ln_lik, grad, info, chunk_buf, info_tmp);
+    CatEval(is_ordinal, pred_rows, classes, coefs, sample_ct, pred_ct, class_ct, &ln_lik, grad, info, chunk_buf, info_tmp);
   }
   *ln_lik_ptr = ln_lik;
   if (cov && (!(*is_unfinished_ptr))) {
     double dummy_ln_lik;
-    MultinomialEval(pred_rows, classes, coefs, sample_ct, pred_ct, class_ct, &dummy_ln_lik, grad, cov, chunk_buf, info_tmp);
+    CatEval(is_ordinal, pred_rows, classes, coefs, sample_ct, pred_ct, class_ct, &dummy_ln_lik, grad, cov, chunk_buf, info_tmp);
     if (InvertSymmdefMatrixChecked(param_ct, cov, mi_buf, dbl_2d_buf)) {
       cov[0] = -1.0;
     } else {
@@ -379,6 +574,18 @@ static void RemapNullCoefs(const double* src_coefs, const uint32_t* src_level_to
       }
     }
   }
+}
+
+// Proportional-odds counterpart of RemapNullCoefs().  The subset's threshold
+// between its classes c and c+1 is P(y <= level of class c), whose threshold
+// in the full set's fit is that level's; the covariate coefficients carry
+// over unchanged.
+static void OrdinalRemapNullCoefs(const double* src_coefs, const uint32_t* src_level_to_class, uint32_t src_class_ct, const uint32_t* dst_class_levels, uint32_t dst_class_ct, uint32_t covar_ct, double* dst_coefs) {
+  const uint32_t dst_thresh_ct = dst_class_ct - 1;
+  for (uint32_t dst_class_idx = 0; dst_class_idx != dst_thresh_ct; ++dst_class_idx) {
+    dst_coefs[dst_class_idx] = src_coefs[src_level_to_class[dst_class_levels[dst_class_idx]]];
+  }
+  memcpy(&(dst_coefs[dst_thresh_ct]), &(src_coefs[src_class_ct - 1]), covar_ct * sizeof(double));
 }
 
 // Firth-penalized fit (Firth 1993; multinomial form of Bull, Mak and
@@ -1191,7 +1398,7 @@ static inline uintptr_t MultinomialInvertDbl2dCt(uintptr_t dim) {
   return dim * MAXV(dim, 7);
 }
 
-BoolErr GlmAllocFillAndTestPhenoCovarsMultinomial(const uintptr_t* sample_include, const PhenoCol* pheno_col, const uint32_t* cat_to_level, const uintptr_t* covar_include, const PhenoCol* covar_cols, const char* covar_names, uintptr_t sample_ct, uint32_t level_ct, uintptr_t covar_ct, uint32_t covar_max_nonnull_cat_ct, uintptr_t extra_cat_ct, uintptr_t max_covar_name_blen, double max_corr, double vif_thresh, uint32_t firth_mode, MultinomialSet* setp, double** covar_beta_mults_ptr, const char*** cur_covar_names_ptr, GlmErr* glm_err_ptr) {
+BoolErr GlmAllocFillAndTestPhenoCovarsMultinomial(const uintptr_t* sample_include, const PhenoCol* pheno_col, const uint32_t* cat_to_level, const uintptr_t* covar_include, const PhenoCol* covar_cols, const char* covar_names, uintptr_t sample_ct, uint32_t level_ct, uintptr_t covar_ct, uint32_t covar_max_nonnull_cat_ct, uintptr_t extra_cat_ct, uintptr_t max_covar_name_blen, double max_corr, double vif_thresh, uint32_t is_ordinal, uint32_t firth_mode, MultinomialSet* setp, double** covar_beta_mults_ptr, const char*** cur_covar_names_ptr, GlmErr* glm_err_ptr) {
   *glm_err_ptr = 0;
   *covar_beta_mults_ptr = nullptr;
   setp->firth_null = 0;
@@ -1297,25 +1504,34 @@ BoolErr GlmAllocFillAndTestPhenoCovarsMultinomial(const uintptr_t* sample_includ
   }
   const uint32_t nonref_class_ct = class_ct - 1;
   double* null_coefs = setp->null_coefs;
+  const uintptr_t param_ct = CatParamCt(is_ordinal, pred_ct, nonref_class_ct);
   // Start from the intercept-only estimate.
-  ZeroDArr(nonref_class_ct * S_CAST(uintptr_t, pred_ct), null_coefs);
+  ZeroDArr(param_ct, null_coefs);
   const double ref_ct_d = u31tod(class_sample_cts[0]);
-  for (uint32_t class_idx = 1; class_idx != class_ct; ++class_idx) {
-    null_coefs[(class_idx - 1) * pred_ct] = log(u31tod(class_sample_cts[class_idx]) / ref_ct_d);
+  if (is_ordinal) {
+    // theta_k = logit(P(y <= k))
+    uint32_t cum_ct = 0;
+    for (uint32_t class_idx = 0; class_idx != nonref_class_ct; ++class_idx) {
+      cum_ct += class_sample_cts[class_idx];
+      null_coefs[class_idx] = log(u31tod(cum_ct) / u31tod(sample_ct - cum_ct));
+    }
+  } else {
+    for (uint32_t class_idx = 1; class_idx != class_ct; ++class_idx) {
+      null_coefs[(class_idx - 1) * pred_ct] = log(u31tod(class_sample_cts[class_idx]) / ref_ct_d);
+    }
   }
-  const uintptr_t param_ct = nonref_class_ct * S_CAST(uintptr_t, pred_ct);
   double* fit_wkspace;
   double* chunk_buf;
   MatrixInvertBuf1* mi_buf;
   double* dbl_2d_buf;
   if (unlikely(bigstack_alloc_d(MultinomialFitWkspaceDoubleCt(param_ct), &fit_wkspace) ||
-               bigstack_alloc_d(MultinomialChunkBufDoubleCt(pred_ct, nonref_class_ct), &chunk_buf) ||
+               bigstack_alloc_d(CatChunkBufDoubleCt(is_ordinal, pred_ct, nonref_class_ct), &chunk_buf) ||
                BIGSTACK_ALLOC_X(MatrixInvertBuf1, param_ct * kMatrixInvertBuf1CheckedAlloc, &mi_buf) ||
                bigstack_alloc_d(MultinomialInvertDbl2dCt(param_ct), &dbl_2d_buf))) {
     return 1;
   }
   uint32_t is_unfinished;
-  if (MultinomialFit(pred_rows, classes, sample_ct, pred_ct, nonref_class_ct, kMultinomialNullMaxIter, null_coefs, &setp->null_ln_lik, &is_unfinished, nullptr, nullptr, fit_wkspace, chunk_buf, mi_buf, dbl_2d_buf) || is_unfinished) {
+  if (CatFit(is_ordinal, pred_rows, classes, sample_ct, pred_ct, nonref_class_ct, kMultinomialNullMaxIter, null_coefs, &setp->null_ln_lik, &is_unfinished, nullptr, nullptr, fit_wkspace, chunk_buf, mi_buf, dbl_2d_buf) || is_unfinished) {
     if (!firth_mode) {
       *glm_err_ptr = SetGlmErr0(kGlmErrcodeLogisticConvergeFail);
     } else {
@@ -1398,7 +1614,7 @@ typedef struct {
 } MultinomialWorkspace;
 
 // With workspace_buf == nullptr, only returns the size.
-static uintptr_t MultinomialWorkspaceLayout(uint32_t sample_ct, uint32_t covar_ct, uint32_t level_ct, uint32_t max_allele_ct, uint32_t geno_pred_max, uint32_t use_firth, unsigned char* workspace_buf, MultinomialWorkspace* wsp) {
+static uintptr_t MultinomialWorkspaceLayout(uint32_t sample_ct, uint32_t covar_ct, uint32_t level_ct, uint32_t max_allele_ct, uint32_t geno_pred_max, uint32_t is_ordinal, uint32_t use_firth, unsigned char* workspace_buf, MultinomialWorkspace* wsp) {
   MultinomialWorkspace size_only_ws;
   if (!workspace_buf) {
     wsp = &size_only_ws;
@@ -1406,7 +1622,7 @@ static uintptr_t MultinomialWorkspaceLayout(uint32_t sample_ct, uint32_t covar_c
   const uintptr_t sample_ctav = RoundUpPow2(sample_ct, kDoublePerDVec);
   const uint32_t max_pred_ct = covar_ct + 1 + geno_pred_max;
   const uint32_t nonref_level_ct = level_ct - 1;
-  const uintptr_t max_param_ct = nonref_level_ct * S_CAST(uintptr_t, max_pred_ct);
+  const uintptr_t max_param_ct = CatParamCt(is_ordinal, max_pred_ct, nonref_level_ct);
   const uint32_t nonintercept_ct = max_pred_ct - 1;
   const uintptr_t byte_cts[] = {
     BitCtToWordCt(sample_ct) * sizeof(intptr_t),
@@ -1429,7 +1645,7 @@ static uintptr_t MultinomialWorkspaceLayout(uint32_t sample_ct, uint32_t covar_c
     max_param_ct * max_param_ct * sizeof(double),
     geno_pred_max * sizeof(double),
     MultinomialFitWkspaceDoubleCt(max_param_ct) * sizeof(double),
-    MultinomialChunkBufDoubleCt(max_pred_ct, nonref_level_ct) * sizeof(double),
+    CatChunkBufDoubleCt(is_ordinal, max_pred_ct, nonref_level_ct) * sizeof(double),
     max_param_ct * kMatrixInvertBuf1CheckedAlloc,
     MultinomialInvertDbl2dCt(max_param_ct) * sizeof(double),
     nonintercept_ct * nonintercept_ct * sizeof(double),
@@ -1495,7 +1711,16 @@ static inline uint32_t MultinomialGenoPredMax(const GlmMultinomialCtx* ctx) {
 // In cases 2 and 3, moving that class's coefficient for the column (with an
 // offsetting intercept) never lowers any sample's likelihood, so the
 // maximum-likelihood estimate does not exist.
-static uint32_t ClassifyPredictor(const double* col, const uint32_t* classes, uint32_t sample_ct, uint32_t class_ct, double* class_min, double* class_max) {
+// With is_ordinal, the separation cases are instead
+//   2: the classes' value ranges are in increasing order (each class's
+//      maximum at or below the next class's minimum)
+//   3: they are in decreasing order
+// since only then does some direction (beta for the column, with thresholds
+// t_k between the ranges moving at the same rate) never lower any sample's
+// likelihood.  A single class set apart, which separates in the multinomial
+// model, does not by itself here, since the one coefficient must also order
+// the other classes.
+static uint32_t ClassifyPredictor(const double* col, const uint32_t* classes, uint32_t sample_ct, uint32_t class_ct, uint32_t is_ordinal, double* class_min, double* class_max) {
   for (uint32_t class_idx = 0; class_idx != class_ct; ++class_idx) {
     class_min[class_idx] = DBL_MAX;
     class_max[class_idx] = -DBL_MAX;
@@ -1518,6 +1743,18 @@ static uint32_t ClassifyPredictor(const double* col, const uint32_t* classes, ui
   }
   if (tot_min == tot_max) {
     return 1;
+  }
+  if (is_ordinal) {
+    uint32_t increasing = 1;
+    uint32_t decreasing = 1;
+    for (uint32_t class_idx = 1; class_idx != class_ct; ++class_idx) {
+      increasing = increasing && (class_max[class_idx - 1] <= class_min[class_idx]);
+      decreasing = decreasing && (class_min[class_idx - 1] >= class_max[class_idx]);
+    }
+    if (increasing) {
+      return 2;
+    }
+    return decreasing? 3 : 0;
   }
   for (uint32_t class_idx = 0; class_idx != class_ct; ++class_idx) {
     double rest_min = DBL_MAX;
@@ -1637,7 +1874,9 @@ THREAD_FUNC_DECL GlmMultinomialThread(void* raw_arg) {
   const uint32_t is_xchr_model_1 = common->is_xchr_model_1;
   const GlmFlags glm_flags = common->glm_flags;
   const uint32_t level_ct = ctx->level_ct;
-  const uint32_t nonref_level_ct = level_ct - 1;
+  const uint32_t is_ordinal = ctx->is_ordinal;
+  // levels with their own coefficients: 1 for the proportional-odds model
+  const uint32_t coef_level_ct = is_ordinal? 1 : (level_ct - 1);
   const GlmMultinomialTest test_type = ctx->test_type;
   const uint32_t is_score_test = (test_type == kGlmMultinomialTestScore);
   const uint32_t firth_mode = ctx->firth_mode;
@@ -1647,7 +1886,7 @@ THREAD_FUNC_DECL GlmMultinomialThread(void* raw_arg) {
   const uint32_t max_row_ct = ctx->max_row_ct;
   const uint32_t max_allele_ct = common->max_extra_allele_ct + 2;
   const uint32_t geno_pred_max = MultinomialGenoPredMax(ctx);
-  const uintptr_t row_beta_se_stride = 2 * S_CAST(uintptr_t, nonref_level_ct) * model_col_ct;
+  const uintptr_t row_beta_se_stride = 2 * S_CAST(uintptr_t, coef_level_ct) * model_col_ct;
   // the Wald test and the coefficient columns need the full fit's inverse
   // information matrix
   const uint32_t need_cov = save_coefs || (test_type == kGlmMultinomialTestWald);
@@ -1710,7 +1949,7 @@ THREAD_FUNC_DECL GlmMultinomialThread(void* raw_arg) {
       const uint32_t* set_levels = setp->levels;
       const uint32_t always_firth = (firth_mode == 2) || setp->firth_null;
       MultinomialWorkspace ws;
-      MultinomialWorkspaceLayout(cur_sample_ct, covar_ct, level_ct, max_allele_ct, geno_pred_max, firth_mode != 0, workspace_buf, &ws);
+      MultinomialWorkspaceLayout(cur_sample_ct, covar_ct, level_ct, max_allele_ct, geno_pred_max, is_ordinal, firth_mode != 0, workspace_buf, &ws);
       uintptr_t* sample_nm = ws.sample_nm;
       uint32_t* nm_levels = ws.nm_levels;
       uint32_t* nm_classes = ws.nm_classes;
@@ -2045,9 +2284,16 @@ THREAD_FUNC_DECL GlmMultinomialThread(void* raw_arg) {
               glm_err = fused_auxp->glm_err;
               goto GlmMultinomialThread_skip_regression;
             }
-            auxp->df = nonref_class_ct;
+            auxp->df = is_ordinal? 1 : nonref_class_ct;
             auxp->chisq = ws.fused_chisqs[geno_pred_idx];
-            if (save_coefs && (ws.cov[0] >= 0.0) && (!class_levels[0])) {
+            if (is_ordinal) {
+              if (save_coefs && (ws.cov[0] >= 0.0)) {
+                const uintptr_t fused_param_ct = CatParamCt(1, fused_alt_pred_ct, nonref_class_ct);
+                const uintptr_t param_idx = nonref_class_ct + base_pred_ct - 1 + geno_pred_idx;
+                row_beta_se[0] = alt_coefs[param_idx];
+                row_beta_se[1] = sqrt(ws.cov[param_idx * fused_param_ct + param_idx]);
+              }
+            } else if (save_coefs && (ws.cov[0] >= 0.0) && (!class_levels[0])) {
               const uintptr_t fused_param_ct = nonref_class_ct * S_CAST(uintptr_t, fused_alt_pred_ct);
               for (uint32_t class_idx = 1; class_idx != class_ct; ++class_idx) {
                 const uintptr_t param_idx = (class_idx - 1) * fused_alt_pred_ct + base_pred_ct + geno_pred_idx;
@@ -2065,7 +2311,7 @@ THREAD_FUNC_DECL GlmMultinomialThread(void* raw_arg) {
               continue;
             }
             const double* col = &(allele_cols[allele_idx * sample_ctav]);
-            if (ClassifyPredictor(col, nm_classes, nm_sample_ct, class_ct, ws.class_min, ws.class_max) == 1) {
+            if (ClassifyPredictor(col, nm_classes, nm_sample_ct, class_ct, is_ordinal, ws.class_min, ws.class_max) == 1) {
               continue;
             }
             CopyCentered(col, nm_sample_ct, &(ws.geno_preds[geno_pred_ct * sample_ctav]));
@@ -2101,7 +2347,7 @@ THREAD_FUNC_DECL GlmMultinomialThread(void* raw_arg) {
             }
             for (uint32_t col_idx = 0; col_idx != model_col_ct; ++col_idx) {
               double* col = &(main_col[col_idx * sample_ctav]);
-              if (ClassifyPredictor(col, nm_classes, nm_sample_ct, class_ct, ws.class_min, ws.class_max) == 1) {
+              if (ClassifyPredictor(col, nm_classes, nm_sample_ct, class_ct, is_ordinal, ws.class_min, ws.class_max) == 1) {
                 glm_err = SetGlmErr0(kGlmErrcodeConstAllele);
                 goto GlmMultinomialThread_skip_regression;
               }
@@ -2114,8 +2360,8 @@ THREAD_FUNC_DECL GlmMultinomialThread(void* raw_arg) {
           tested_ct = geno_pred_ct - nuisance_ct;
           null_pred_ct = base_pred_ct + nuisance_ct;
           alt_pred_ct = null_pred_ct + tested_ct;
-          alt_param_ct = nonref_class_ct * S_CAST(uintptr_t, alt_pred_ct);
-          auxp->df = nonref_class_ct * tested_ct;
+          alt_param_ct = CatParamCt(is_ordinal, alt_pred_ct, nonref_class_ct);
+          auxp->df = is_ordinal? tested_ct : (nonref_class_ct * tested_ct);
           if (fuse_rows) {
             fused_row_idx = row_idx;
             fused_alt_pred_ct = alt_pred_ct;
@@ -2151,7 +2397,7 @@ THREAD_FUNC_DECL GlmMultinomialThread(void* raw_arg) {
           if (!always_firth) {
             uint32_t sep_allele_idx = UINT32_MAX;
             for (uint32_t geno_pred_idx = 0; geno_pred_idx != geno_pred_ct; ++geno_pred_idx) {
-              const uint32_t classification = ClassifyPredictor(pred_rows[base_pred_ct + geno_pred_idx], nm_classes, nm_sample_ct, class_ct, ws.class_min, ws.class_max);
+              const uint32_t classification = ClassifyPredictor(pred_rows[base_pred_ct + geno_pred_idx], nm_classes, nm_sample_ct, class_ct, is_ordinal, ws.class_min, ws.class_max);
               if (classification < 2) {
                 continue;
               }
@@ -2166,7 +2412,7 @@ THREAD_FUNC_DECL GlmMultinomialThread(void* raw_arg) {
               // With an intercept, the omitted allele's count is in the span
               // of A1's and the nuisance alleles', so it can separate too:
               // e.g. a level whose samples all carry two non-omitted alleles.
-              const uint32_t classification = ClassifyPredictor(&(allele_cols[omitted_allele_idx * sample_ctav]), nm_classes, nm_sample_ct, class_ct, ws.class_min, ws.class_max);
+              const uint32_t classification = ClassifyPredictor(&(allele_cols[omitted_allele_idx * sample_ctav]), nm_classes, nm_sample_ct, class_ct, is_ordinal, ws.class_min, ws.class_max);
               if (classification >= 2) {
                 if (!is_score_test) {
                   sep_allele_idx = omitted_allele_idx;
@@ -2188,7 +2434,7 @@ THREAD_FUNC_DECL GlmMultinomialThread(void* raw_arg) {
                 const double cur_val = a1_col[nm_idx];
                 spare_col[nm_idx] = spare_is_hom? ((cur_val < 1.0)? 0.0 : (cur_val - 1.0)) : cur_val;
               }
-              const uint32_t classification = ClassifyPredictor(spare_col, nm_classes, nm_sample_ct, class_ct, ws.class_min, ws.class_max);
+              const uint32_t classification = ClassifyPredictor(spare_col, nm_classes, nm_sample_ct, class_ct, is_ordinal, ws.class_min, ws.class_max);
               if (classification >= 2) {
                 if (!is_score_test) {
                   sep_allele_idx = (classification == 2)? row_a1_allele_idx : omitted_allele_idx;
@@ -2209,16 +2455,23 @@ THREAD_FUNC_DECL GlmMultinomialThread(void* raw_arg) {
             // Null model, fitted to the samples with a call.
             if ((!missing_ct) && (!nuisance_ct)) {
               // same samples and predictors as the precomputed fit
-              memcpy(null_coefs, setp->null_coefs, nonref_class_ct * S_CAST(uintptr_t, base_pred_ct) * sizeof(double));
+              memcpy(null_coefs, setp->null_coefs, CatParamCt(is_ordinal, base_pred_ct, nonref_class_ct) * sizeof(double));
               null_ln_lik = setp->null_ln_lik;
             } else {
-              RemapNullCoefs(setp->null_coefs, setp->null_level_to_class, class_levels, class_ct, base_pred_ct, alt_coefs);
-              for (uint32_t class_idx = 0; class_idx != nonref_class_ct; ++class_idx) {
-                double* null_row = &(null_coefs[class_idx * null_pred_ct]);
-                memcpy(null_row, &(alt_coefs[class_idx * base_pred_ct]), base_pred_ct * sizeof(double));
-                ZeroDArr(nuisance_ct, &(null_row[base_pred_ct]));
+              if (is_ordinal) {
+                // thresholds and covariate coefficients, then zeroes for the
+                // nuisance alleles
+                OrdinalRemapNullCoefs(setp->null_coefs, setp->null_level_to_class, setp->null_class_ct, class_levels, class_ct, covar_ct, null_coefs);
+                ZeroDArr(nuisance_ct, &(null_coefs[nonref_class_ct + covar_ct]));
+              } else {
+                RemapNullCoefs(setp->null_coefs, setp->null_level_to_class, class_levels, class_ct, base_pred_ct, alt_coefs);
+                for (uint32_t class_idx = 0; class_idx != nonref_class_ct; ++class_idx) {
+                  double* null_row = &(null_coefs[class_idx * null_pred_ct]);
+                  memcpy(null_row, &(alt_coefs[class_idx * base_pred_ct]), base_pred_ct * sizeof(double));
+                  ZeroDArr(nuisance_ct, &(null_row[base_pred_ct]));
+                }
               }
-              if (MultinomialFit(pred_rows, nm_classes, nm_sample_ct, null_pred_ct, nonref_class_ct, kMultinomialMaxIter, null_coefs, &null_ln_lik, &is_unfinished, nullptr, nullptr, ws.fit_wkspace, ws.chunk_buf, ws.mi_buf, ws.dbl_2d_buf) || is_unfinished) {
+              if (CatFit(is_ordinal, pred_rows, nm_classes, nm_sample_ct, null_pred_ct, nonref_class_ct, kMultinomialMaxIter, null_coefs, &null_ln_lik, &is_unfinished, nullptr, nullptr, ws.fit_wkspace, ws.chunk_buf, ws.mi_buf, ws.dbl_2d_buf) || is_unfinished) {
                 if (firth_mode) {
                   goto GlmMultinomialThread_firth;
                 }
@@ -2228,23 +2481,29 @@ THREAD_FUNC_DECL GlmMultinomialThread(void* raw_arg) {
             }
             // Full model, starting from (null estimate, 0); its first Newton
             // step is the score step.
-            for (uint32_t class_idx = 0; class_idx != nonref_class_ct; ++class_idx) {
-              double* alt_row = &(alt_coefs[class_idx * alt_pred_ct]);
-              memcpy(alt_row, &(null_coefs[class_idx * null_pred_ct]), null_pred_ct * sizeof(double));
-              ZeroDArr(tested_ct, &(alt_row[null_pred_ct]));
+            if (is_ordinal) {
+              const uintptr_t null_param_ct = alt_param_ct - tested_ct;
+              memcpy(alt_coefs, null_coefs, null_param_ct * sizeof(double));
+              ZeroDArr(tested_ct, &(alt_coefs[null_param_ct]));
+            } else {
+              for (uint32_t class_idx = 0; class_idx != nonref_class_ct; ++class_idx) {
+                double* alt_row = &(alt_coefs[class_idx * alt_pred_ct]);
+                memcpy(alt_row, &(null_coefs[class_idx * null_pred_ct]), null_pred_ct * sizeof(double));
+                ZeroDArr(tested_ct, &(alt_row[null_pred_ct]));
+              }
             }
             double alt_ln_lik;
             double chisq = 0.0;
             if (is_score_test) {
               double dummy_ln_lik;
-              if (MultinomialFit(pred_rows, nm_classes, nm_sample_ct, alt_pred_ct, nonref_class_ct, 0, alt_coefs, &dummy_ln_lik, &is_unfinished, &chisq, nullptr, ws.fit_wkspace, ws.chunk_buf, ws.mi_buf, ws.dbl_2d_buf)) {
+              if (CatFit(is_ordinal, pred_rows, nm_classes, nm_sample_ct, alt_pred_ct, nonref_class_ct, 0, alt_coefs, &dummy_ln_lik, &is_unfinished, &chisq, nullptr, ws.fit_wkspace, ws.chunk_buf, ws.mi_buf, ws.dbl_2d_buf)) {
                 glm_err = SetGlmErr0(kGlmErrcodeLogisticConvergeFail);
                 goto GlmMultinomialThread_skip_regression;
               }
               if (!save_coefs) {
                 coefs_unavailable = 1;
               } else if (!coefs_unavailable) {
-                if (MultinomialFit(pred_rows, nm_classes, nm_sample_ct, alt_pred_ct, nonref_class_ct, kMultinomialMaxIter, alt_coefs, &alt_ln_lik, &is_unfinished, nullptr, ws.cov, ws.fit_wkspace, ws.chunk_buf, ws.mi_buf, ws.dbl_2d_buf) || is_unfinished) {
+                if (CatFit(is_ordinal, pred_rows, nm_classes, nm_sample_ct, alt_pred_ct, nonref_class_ct, kMultinomialMaxIter, alt_coefs, &alt_ln_lik, &is_unfinished, nullptr, ws.cov, ws.fit_wkspace, ws.chunk_buf, ws.mi_buf, ws.dbl_2d_buf) || is_unfinished) {
                   coefs_unavailable = 1;
                   auxp->is_unfinished = 1;
                 } else if (ws.cov[0] < 0.0) {
@@ -2252,7 +2511,7 @@ THREAD_FUNC_DECL GlmMultinomialThread(void* raw_arg) {
                 }
               }
             } else {
-              if (MultinomialFit(pred_rows, nm_classes, nm_sample_ct, alt_pred_ct, nonref_class_ct, kMultinomialMaxIter, alt_coefs, &alt_ln_lik, &is_unfinished, nullptr, need_cov? ws.cov : nullptr, ws.fit_wkspace, ws.chunk_buf, ws.mi_buf, ws.dbl_2d_buf)) {
+              if (CatFit(is_ordinal, pred_rows, nm_classes, nm_sample_ct, alt_pred_ct, nonref_class_ct, kMultinomialMaxIter, alt_coefs, &alt_ln_lik, &is_unfinished, nullptr, need_cov? ws.cov : nullptr, ws.fit_wkspace, ws.chunk_buf, ws.mi_buf, ws.dbl_2d_buf)) {
                 if (firth_mode) {
                   goto GlmMultinomialThread_firth;
                 }
@@ -2275,7 +2534,9 @@ THREAD_FUNC_DECL GlmMultinomialThread(void* raw_arg) {
                   // rounding
                   chisq = 0.0;
                 }
-              } else if ((ws.cov[0] < 0.0) || MultinomialRowWaldChisq(alt_coefs, ws.cov, nonref_class_ct, alt_pred_ct, tested_ct, base_pred_ct, ws.fit_wkspace, ws.mi_buf, ws.dbl_2d_buf, fuse_rows? ws.fused_chisqs : nullptr, &chisq)) {
+              } else if ((ws.cov[0] < 0.0) || (is_ordinal? MultinomialRowWaldChisq(alt_coefs, ws.cov, 1, alt_param_ct, tested_ct, nonref_class_ct + base_pred_ct - 1, ws.fit_wkspace, ws.mi_buf, ws.dbl_2d_buf, fuse_rows? ws.fused_chisqs : nullptr, &chisq) : MultinomialRowWaldChisq(alt_coefs, ws.cov, nonref_class_ct, alt_pred_ct, tested_ct, base_pred_ct, ws.fit_wkspace, ws.mi_buf, ws.dbl_2d_buf, fuse_rows? ws.fused_chisqs : nullptr, &chisq))) {
+                // (the proportional-odds parameters are laid out like a
+                // single class whose predictors are all the parameters)
                 if (firth_mode) {
                   goto GlmMultinomialThread_firth;
                 }
@@ -2357,7 +2618,16 @@ THREAD_FUNC_DECL GlmMultinomialThread(void* raw_arg) {
             }
             auxp->chisq = chisq;
           }
-          if (save_coefs && (!coefs_unavailable) && (ws.cov[0] >= 0.0) && (!class_levels[0])) {
+          if (is_ordinal) {
+            if (save_coefs && (!coefs_unavailable) && (ws.cov[0] >= 0.0)) {
+              for (uint32_t tested_idx = 0; tested_idx != tested_ct; ++tested_idx) {
+                const uintptr_t param_idx = alt_param_ct - tested_ct + tested_idx;
+                double* dst = &(row_beta_se[2 * geno_pred_slots[nuisance_ct + tested_idx]]);
+                dst[0] = alt_coefs[param_idx];
+                dst[1] = sqrt(ws.cov[param_idx * alt_param_ct + param_idx]);
+              }
+            }
+          } else if (save_coefs && (!coefs_unavailable) && (ws.cov[0] >= 0.0) && (!class_levels[0])) {
             // Coefficients are only comparable across variants when they are
             // relative to the requested reference level.
             const double* cov = ws.cov;
@@ -2411,7 +2681,9 @@ PglErr GlmMultinomial(const char* cur_pheno_name, const char* const* level_names
     const uint32_t sample_ct_x = common->sample_ct_x;
     const uint32_t sample_ct_y = common->sample_ct_y;
     const uint32_t level_ct = ctx->level_ct;
-    const uint32_t nonref_level_ct = level_ct - 1;
+    const uint32_t is_ordinal = ctx->is_ordinal;
+    // levels with their own coefficients: 1 for the proportional-odds model
+    const uint32_t coef_level_ct = is_ordinal? 1 : (level_ct - 1);
 
     uint32_t max_sample_ct = MAXV(sample_ct, sample_ct_x);
     if (max_sample_ct < sample_ct_y) {
@@ -2424,7 +2696,7 @@ PglErr GlmMultinomial(const char* cur_pheno_name, const char* const* level_names
     const uint32_t is_additive = !(glm_flags & (kfGlmDominant | kfGlmRecessive | kfGlmHetonly | kfGlmGenotypic | kfGlmHethom));
     const uint32_t model_col_ct = 1 + ((glm_flags & (kfGlmGenotypic | kfGlmHethom)) != 0);
     const uint32_t max_row_ct = max_extra_allele_ct + 1;
-    const uintptr_t row_beta_se_stride = 2 * S_CAST(uintptr_t, nonref_level_ct) * model_col_ct;
+    const uintptr_t row_beta_se_stride = 2 * S_CAST(uintptr_t, coef_level_ct) * model_col_ct;
     ctx->is_additive = is_additive;
     ctx->model_col_ct = model_col_ct;
     ctx->max_row_ct = max_row_ct;
@@ -2463,15 +2735,15 @@ PglErr GlmMultinomial(const char* cur_pheno_name, const char* const* level_names
     }
     const uint32_t max_allele_ct = max_extra_allele_ct + 2;
     const uint32_t geno_pred_max = MultinomialGenoPredMax(ctx);
-    uintptr_t workspace_alloc = MultinomialWorkspaceLayout(sample_ct, ctx->sets[0].covar_ct, level_ct, max_allele_ct, geno_pred_max, ctx->firth_mode != 0, nullptr, nullptr);
+    uintptr_t workspace_alloc = MultinomialWorkspaceLayout(sample_ct, ctx->sets[0].covar_ct, level_ct, max_allele_ct, geno_pred_max, is_ordinal, ctx->firth_mode != 0, nullptr, nullptr);
     if (sample_ct_x) {
-      const uintptr_t workspace_alloc_x = MultinomialWorkspaceLayout(sample_ct_x, ctx->sets[1].covar_ct, level_ct, max_allele_ct, geno_pred_max, ctx->firth_mode != 0, nullptr, nullptr);
+      const uintptr_t workspace_alloc_x = MultinomialWorkspaceLayout(sample_ct_x, ctx->sets[1].covar_ct, level_ct, max_allele_ct, geno_pred_max, is_ordinal, ctx->firth_mode != 0, nullptr, nullptr);
       if (workspace_alloc_x > workspace_alloc) {
         workspace_alloc = workspace_alloc_x;
       }
     }
     if (sample_ct_y) {
-      const uintptr_t workspace_alloc_y = MultinomialWorkspaceLayout(sample_ct_y, ctx->sets[2].covar_ct, level_ct, max_allele_ct, geno_pred_max, ctx->firth_mode != 0, nullptr, nullptr);
+      const uintptr_t workspace_alloc_y = MultinomialWorkspaceLayout(sample_ct_y, ctx->sets[2].covar_ct, level_ct, max_allele_ct, geno_pred_max, is_ordinal, ctx->firth_mode != 0, nullptr, nullptr);
       if (workspace_alloc_y > workspace_alloc) {
         workspace_alloc = workspace_alloc_y;
       }
@@ -2533,6 +2805,9 @@ PglErr GlmMultinomial(const char* cur_pheno_name, const char* const* level_names
     const uint32_t test_col = glm_cols & kfGlmColTest;
     const uint32_t nobs_col = glm_cols & kfGlmColNobs;
     const uint32_t beta_col = ctx->save_coefs;
+    // proportional-odds coefficients are reported like --glm logistic's:
+    // cumulative odds ratios unless the 'beta' column set is requested
+    const uint32_t report_or = is_ordinal && (!(glm_cols & kfGlmColBeta));
     const uint32_t se_col = beta_col && (glm_cols & kfGlmColSe);
     const uint32_t ci_col = beta_col && (ci_size != 0.0) && (glm_cols & kfGlmColCi);
     const uint32_t chisq_col = glm_cols & kfGlmColTz;
@@ -2615,7 +2890,26 @@ PglErr GlmMultinomial(const char* cur_pheno_name, const char* const* level_names
     if (ci_col) {
       ci_zt = QuantileToZscore((ci_size + 1.0) * 0.5);
     }
-    if (beta_col) {
+    if (beta_col && is_ordinal) {
+      if (report_or) {
+        cswritep = strcpya_k(cswritep, "\tOR");
+      } else {
+        cswritep = strcpya_k(cswritep, "\tBETA");
+      }
+      if (se_col) {
+        if (report_or) {
+          cswritep = strcpya_k(cswritep, "\tLOG(OR)_SE");
+        } else {
+          cswritep = strcpya_k(cswritep, "\tSE");
+        }
+      }
+      if (ci_col) {
+        cswritep = strcpya_k(cswritep, "\tL");
+        cswritep = dtoa_g(ci_size * 100, cswritep);
+        cswritep = strcpya_k(cswritep, "\tU");
+        cswritep = dtoa_g(ci_size * 100, cswritep);
+      }
+    } else if (beta_col) {
       for (uint32_t level_idx = 1; level_idx != level_ct; ++level_idx) {
         const char* level_name = level_names[level_idx];
         // Level names can be kMaxIdSlen long, so flush after each one.
@@ -2683,13 +2977,27 @@ PglErr GlmMultinomial(const char* cur_pheno_name, const char* const* level_names
     } else if (ctx->test_type == kGlmMultinomialTestWald) {
       test_type_str = "Wald test";
     }
-    const char* regression_str = "logistic";
-    if (ctx->firth_mode == 1) {
-      regression_str = "logistic/Firth";
-    } else if (ctx->firth_mode == 2) {
-      regression_str = "Firth";
+    if (is_ordinal) {
+      // Level names can be kMaxIdSlen long, so they don't go through
+      // logprintf().
+      logprintf("--glm ordinal: Phenotype '%s' level order (lowest first): ", cur_pheno_name);
+      for (uint32_t level_idx = 0; level_idx != level_ct; ++level_idx) {
+        if (level_idx) {
+          logputs(", ");
+        }
+        logputs(level_names[level_idx]);
+      }
+      logputs(".\n");
+      logprintfww5("--glm ordinal logistic regression (%s, %u levels) on phenotype '%s': ", test_type_str, level_ct, cur_pheno_name);
+    } else {
+      const char* regression_str = "logistic";
+      if (ctx->firth_mode == 1) {
+        regression_str = "logistic/Firth";
+      } else if (ctx->firth_mode == 2) {
+        regression_str = "Firth";
+      }
+      logprintfww5("--glm multinomial %s regression (%s, %u levels) on phenotype '%s': ", regression_str, test_type_str, level_ct, cur_pheno_name);
     }
-    logprintfww5("--glm multinomial %s regression (%s, %u levels) on phenotype '%s': ", regression_str, test_type_str, level_ct, cur_pheno_name);
     fputs("0%", stdout);
     fflush(stdout);
     for (uint32_t variant_idx = 0; ; ) {
@@ -2904,7 +3212,7 @@ PglErr GlmMultinomial(const char* cur_pheno_name, const char* const* level_names
             if (beta_col) {
               // one entry per tested column: (ADD, DOMDEV) or (HOM, HET) for
               // genotypic/hethom
-              for (uint32_t nonref_level_idx = 0; nonref_level_idx != nonref_level_ct; ++nonref_level_idx) {
+              for (uint32_t nonref_level_idx = 0; nonref_level_idx != coef_level_ct; ++nonref_level_idx) {
                 const double* level_beta_se = &(beta_se[nonref_level_idx * 2 * S_CAST(uintptr_t, model_col_ct)]);
                 for (uint32_t col_type = 0; col_type != 4; ++col_type) {
                   if (((col_type == 1) && (!se_col)) || ((col_type >= 2) && (!ci_col))) {
@@ -2917,12 +3225,13 @@ PglErr GlmMultinomial(const char* cur_pheno_name, const char* const* level_names
                     if (se == -9.0) {
                       cswritep = strcpya_k(cswritep, "NA");
                     } else if (col_type == 0) {
-                      cswritep = dtoa_g(beta, cswritep);
+                      cswritep = dtoa_g(report_or? exp(beta) : beta, cswritep);
                     } else if (col_type == 1) {
                       cswritep = dtoa_g(se, cswritep);
                     } else {
                       const double ci_radius = ci_zt * se;
-                      cswritep = dtoa_g((col_type == 2)? (beta - ci_radius) : (beta + ci_radius), cswritep);
+                      const double bound = (col_type == 2)? (beta - ci_radius) : (beta + ci_radius);
+                      cswritep = dtoa_g(report_or? exp(bound) : bound, cswritep);
                     }
                     *cswritep++ = ',';
                   }

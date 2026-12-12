@@ -42,6 +42,15 @@ namespace plink2 {
 // indices are the compacted level indices of a single regression, with class
 // 0 the lowest-indexed level present, which serves as that regression's
 // reference.
+//
+// With 'ordinal', the same machinery fits the proportional-odds
+// (cumulative logit) model instead, with the levels in natural-sort order:
+//   log(P(y <= k) / P(y > k)) = theta_k - (Z beta + G gamma),
+//   k = 0, ..., K-2,  H0: gamma = 0,
+// on m degrees of freedom.  The thresholds theta take the place of the
+// intercept, so a regression with c classes and p predictors (intercept
+// included) has (c - 1) + (p - 1) parameters: the thresholds, then one
+// coefficient per non-intercept predictor.
 
 typedef struct MultinomialSetStruct {
   // Per-sample level index.
@@ -50,7 +59,8 @@ typedef struct MultinomialSetStruct {
   // variance, which leaves the likelihood unchanged); stride is sample_ctav.
   double* covars_pmaj;
   // Covariate-only model fitted to the whole sample set: class-major
-  // (null_class_ct - 1) x (covar_ct + 1) coefficients.
+  // (null_class_ct - 1) x (covar_ct + 1) coefficients, or with 'ordinal',
+  // (null_class_ct - 1) thresholds followed by covar_ct coefficients.
   double* null_coefs;
   // level -> class index in the covariate-only fit, UINT32_MAX if absent.
   uint32_t* null_level_to_class;
@@ -89,6 +99,8 @@ typedef struct GlmMultinomialCtxStruct {
   // (resp. sample_ct_y) is nonzero
   MultinomialSet sets[3];
   uint32_t level_ct;
+  // proportional-odds model instead of multinomial
+  uint32_t is_ordinal;
   GlmMultinomialTest test_type;
   // 0: 'no-firth' (and always with the score test), 1: 'firth-fallback', 2:
   // 'firth'
@@ -110,8 +122,8 @@ typedef struct GlmMultinomialCtxStruct {
   double* block_level_a1;
   // level_ct entries per variant
   uint32_t* block_level_allele_obs;
-  // max_row_ct * (level_ct - 1) * model_col_ct (beta, se) pairs per variant,
-  // se -9.0 if unavailable
+  // max_row_ct * (level_ct - 1) * model_col_ct (beta, se) pairs per variant
+  // (max_row_ct * model_col_ct with 'ordinal'), se -9.0 if unavailable
   double* block_beta_se;
 } GlmMultinomialCtx;
 
@@ -130,8 +142,9 @@ uint32_t CountPhenoCats(const uintptr_t* sample_include, const PhenoCol* pheno_c
 // covariate-only model.  If that fit fails, it is refitted with Firth
 // regression when firth_mode is nonzero (setting setp->firth_null), and
 // *glm_err_ptr is set to kGlmErrcodeLogisticConvergeFail (firth_mode zero) or
-// kGlmErrcodeFirthConvergeFail if no fit succeeds.
-BoolErr GlmAllocFillAndTestPhenoCovarsMultinomial(const uintptr_t* sample_include, const PhenoCol* pheno_col, const uint32_t* cat_to_level, const uintptr_t* covar_include, const PhenoCol* covar_cols, const char* covar_names, uintptr_t sample_ct, uint32_t level_ct, uintptr_t covar_ct, uint32_t covar_max_nonnull_cat_ct, uintptr_t extra_cat_ct, uintptr_t max_covar_name_blen, double max_corr, double vif_thresh, uint32_t firth_mode, MultinomialSet* setp, double** covar_beta_mults_ptr, const char*** cur_covar_names_ptr, GlmErr* glm_err_ptr);
+// kGlmErrcodeFirthConvergeFail if no fit succeeds.  (Firth regression is not
+// available with is_ordinal.)
+BoolErr GlmAllocFillAndTestPhenoCovarsMultinomial(const uintptr_t* sample_include, const PhenoCol* pheno_col, const uint32_t* cat_to_level, const uintptr_t* covar_include, const PhenoCol* covar_cols, const char* covar_names, uintptr_t sample_ct, uint32_t level_ct, uintptr_t covar_ct, uint32_t covar_max_nonnull_cat_ct, uintptr_t extra_cat_ct, uintptr_t max_covar_name_blen, double max_corr, double vif_thresh, uint32_t is_ordinal, uint32_t firth_mode, MultinomialSet* setp, double** covar_beta_mults_ptr, const char*** cur_covar_names_ptr, GlmErr* glm_err_ptr);
 
 PglErr GlmMultinomial(const char* cur_pheno_name, const char* const* level_names, const uint32_t* variant_bps, const char* const* variant_ids, const char* const* allele_storage, const GlmInfo* glm_info_ptr, const char* outname, uint32_t raw_variant_ct, uint32_t variant_ct, uint32_t max_chr_blen, double ci_size, double ln_pfilter, double output_min_ln, uint32_t max_thread_ct, uintptr_t pgr_alloc_cacheline_ct, uintptr_t overflow_buf_size, PgenFileInfo* pgfip, GlmMultinomialCtx* ctx, uintptr_t* valid_variants, uintptr_t* valid_alleles, double* orig_ln_pvals, uintptr_t* valid_allele_ct_ptr);
 
