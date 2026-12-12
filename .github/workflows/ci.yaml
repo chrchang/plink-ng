@@ -21,6 +21,9 @@ on:
       - 2.0/zstd/**
       - .github/workflows/ci.yaml
 
+permissions:
+  contents: read
+
 jobs:
   wheel:
     runs-on: ${{ matrix.os }}
