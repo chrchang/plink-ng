@@ -8496,14 +8496,19 @@ int main(int argc, char** argv) {
               pc.glm_info.flags |= kfGlmAllowNoCovars;
             } else if (strequal_k(cur_modif, "multinomial", cur_modif_slen)) {
               pc.glm_info.flags |= kfGlmMultinomial;
-            } else if (StrStartsWith(cur_modif, "multinomial=", cur_modif_slen)) {
+            } else if (strequal_k(cur_modif, "ordinal", cur_modif_slen)) {
+              pc.glm_info.flags |= kfGlmOrdinal;
+            } else if (StrStartsWith(cur_modif, "multinomial=", cur_modif_slen) ||
+                       StrStartsWith(cur_modif, "ordinal=", cur_modif_slen)) {
+              const uint32_t is_ordinal_modif = (cur_modif[0] == 'o');
               if (unlikely(explicit_multinomial_test)) {
-                logerrputs("Error: Multiple --glm multinomial= modifiers.\n");
+                logerrputs("Error: Multiple --glm multinomial=/ordinal= modifiers.\n");
                 goto main_ret_INVALID_CMDLINE;
               }
               explicit_multinomial_test = 1;
-              const char* test_name = &(cur_modif[strlen("multinomial=")]);
-              const uint32_t test_name_slen = cur_modif_slen - strlen("multinomial=");
+              const uint32_t prefix_slen = is_ordinal_modif? strlen("ordinal=") : strlen("multinomial=");
+              const char* test_name = &(cur_modif[prefix_slen]);
+              const uint32_t test_name_slen = cur_modif_slen - prefix_slen;
               if (strequal_k(test_name, "lrt", test_name_slen)) {
                 pc.glm_info.multinomial_test = kGlmMultinomialTestLrt;
               } else if (strequal_k(test_name, "score", test_name_slen)) {
@@ -8511,10 +8516,10 @@ int main(int argc, char** argv) {
               } else if (likely(strequal_k(test_name, "wald", test_name_slen))) {
                 pc.glm_info.multinomial_test = kGlmMultinomialTestWald;
               } else {
-                snprintf(g_logbuf, kLogbufSize, "Error: Invalid --glm multinomial= test '%s' (must be 'lrt', 'score', or 'wald').\n", test_name);
+                snprintf(g_logbuf, kLogbufSize, "Error: Invalid --glm %s= test '%s' (must be 'lrt', 'score', or 'wald').\n", is_ordinal_modif? "ordinal" : "multinomial", test_name);
                 goto main_ret_INVALID_CMDLINE_WWA;
               }
-              pc.glm_info.flags |= kfGlmMultinomial;
+              pc.glm_info.flags |= is_ordinal_modif? kfGlmOrdinal : kfGlmMultinomial;
             } else if (StrStartsWith(cur_modif, "multinomial-ref=", cur_modif_slen)) {
               if (unlikely(pc.glm_info.multinomial_ref)) {
                 logerrputs("Error: Multiple --glm multinomial-ref= modifiers.\n");
@@ -8546,7 +8551,24 @@ int main(int argc, char** argv) {
             logerrputs("Error: Conflicting --glm arguments.\n");
             goto main_ret_INVALID_CMDLINE_A;
           }
-          if (pc.glm_info.flags & kfGlmMultinomial) {
+          if (unlikely((pc.glm_info.flags & (kfGlmMultinomial | kfGlmOrdinal)) == (kfGlmMultinomial | kfGlmOrdinal))) {
+            logerrputs("Error: --glm 'multinomial' and 'ordinal' cannot be used together.\n");
+            goto main_ret_INVALID_CMDLINE_A;
+          }
+          if (pc.glm_info.flags & kfGlmOrdinal) {
+            if (unlikely(pc.glm_info.flags & kfGlmInteraction)) {
+              logerrputs("Error: --glm 'ordinal' cannot be used with 'interaction' yet.\n");
+              goto main_ret_INVALID_CMDLINE_A;
+            }
+            if (unlikely(pc.glm_local_covar_fname)) {
+              logerrputs("Error: --glm 'ordinal' cannot be used with local covariates yet.\n");
+              goto main_ret_INVALID_CMDLINE_A;
+            }
+            if (unlikely(pc.glm_info.multinomial_ref)) {
+              logerrputs("Error: --glm 'multinomial-ref=' cannot be used with 'ordinal'.\n");
+              goto main_ret_INVALID_CMDLINE_A;
+            }
+          } else if (pc.glm_info.flags & kfGlmMultinomial) {
             if (unlikely(pc.glm_info.flags & kfGlmInteraction)) {
               logerrputs("Error: --glm 'multinomial' cannot be used with 'interaction' yet.\n");
               goto main_ret_INVALID_CMDLINE_A;

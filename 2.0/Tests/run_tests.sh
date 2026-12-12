@@ -253,6 +253,11 @@ cd TEST_GLM_MULTINOMIAL
 cd ..
 echo "TEST_GLM_MULTINOMIAL passed."
 
+cd TEST_GLM_ORDINAL
+./run_tests.sh $d $2 $3 > TEST_GLM_ORDINAL.log
+cd ..
+echo "TEST_GLM_ORDINAL passed."
+
 cd TEST_GLM_LINEAR_BATCH
 ./run_tests.sh $d $2 $3 > TEST_GLM_LINEAR_BATCH.log
 cd ..

@@ -68,7 +68,10 @@ FLAGSET_DEF_START()
   kfGlmResidualizeMask = (kfGlmFirthResidualize | kfGlmCcResidualize | kfGlmQtResidualize),
   kfGlmSinglePrecCc = (1 << 27),
   kfGlmAllowNoCovars = (1 << 28),
-  kfGlmMultinomial = (1 << 29)
+  kfGlmMultinomial = (1 << 29),
+  // proportional-odds regression of categorical phenotypes; mutually
+  // exclusive with kfGlmMultinomial
+  kfGlmOrdinal = (1 << 30)
 FLAGSET_DEF_END(GlmFlags);
 
 ENUM_U31_DEF_START()
@@ -125,6 +128,7 @@ typedef struct GlmInfoStruct {
   GlmFlags flags;
   GlmColFlags cols;
   GlmPermFlags perm_flags;
+  // also used by 'ordinal'
   GlmMultinomialTest multinomial_test;
   uint32_t mperm_ct;
   uint32_t local_cat_ct;
