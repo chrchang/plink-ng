@@ -749,6 +749,7 @@ typedef struct Plink2CmdlineStruct {
   uint32_t perm_pheno_ct;
   uint32_t write_var_range_ct;
   InfoColsInfo info_cols_info;
+  InfoFromColsParams info_from_cols_params;
 } Plink2Cmdline;
 
 // er, probably time to just always initialize this...
@@ -3404,8 +3405,20 @@ PglErr Plink2Core(const Plink2Cmdline* pcp, MakePlink2Flags make_plink2_flags, c
         }
 
         if (pcp->command_flags1 & kfCommand1MakePlink2) {
+          unsigned char* bigstack_end_mark_ifc = g_bigstack_end;
+          InfoFromCols ifc;
+          const InfoFromCols* ifcp = nullptr;
+          char* make_xheader = xheader;
+          uintptr_t make_xheader_blen = xheader_blen;
+          if (pcp->info_from_cols_params.fname) {
+            reterr = LoadInfoFromCols(&(pcp->info_from_cols_params), variant_include, cip, variant_bps, variant_ids, allele_idx_offsets, allele_storage, xheader, xheader_blen, raw_variant_ct, variant_ct, pcp->max_thread_ct, &ifc, &make_xheader, &make_xheader_blen);
+            if (unlikely(reterr)) {
+              goto Plink2Core_ret_1;
+            }
+            ifcp = &ifc;
+          }
           if (pcp->sort_vars_mode > kSortNone) {
-            reterr = MakePlink2Vsort(sample_include, &pii, founder_info, sex_nm, sex_male, pheno_cols, pheno_names, new_sample_idx_to_old, variant_include, variant_bps, variant_ids, allele_idx_offsets, allele_storage, allele_presents, allele_permute, pvar_qual_present, pvar_quals, pvar_filter_present, pvar_filter_npass, pvar_filter_storage, info_reload_slen? pvarname : nullptr, variant_cms, pcp->output_missing_pheno, pcp->legacy_output_missing_pheno, contig_lens, pcp->rename_chrs_fname, pcp->update_chr_flag, (make_plink2_flags & kfMakePgenWriterVer)? ver_str : nullptr, pcp->zero_cluster_fname, pcp->zero_cluster_phenoname, &(pcp->flip_info), xheader_blen, info_flags, raw_sample_ct, sample_ct, male_ct, nosex_ct, pheno_ct, max_pheno_name_blen, raw_variant_ct, variant_ct, max_allele_ct, max_variant_id_slen, max_allele_slen, max_filter_slen, info_reload_slen, pcp->output_missing_geno_char, pcp->max_thread_ct, pcp->hard_call_thresh, pcp->dosage_erase_thresh, pcp->misc_flags, make_plink2_flags, (pcp->sort_vars_mode == kSortNatural), pcp->pvar_psam_flags, (pcp->mendel_info.flags / kfMendelDuos) & 1, cip, xheader, chr_idxs, &pgfi, &simple_pgr, outname, outname_end);
+            reterr = MakePlink2Vsort(sample_include, &pii, founder_info, sex_nm, sex_male, pheno_cols, pheno_names, new_sample_idx_to_old, variant_include, variant_bps, variant_ids, allele_idx_offsets, allele_storage, allele_presents, allele_permute, pvar_qual_present, pvar_quals, pvar_filter_present, pvar_filter_npass, pvar_filter_storage, info_reload_slen? pvarname : nullptr, variant_cms, pcp->output_missing_pheno, pcp->legacy_output_missing_pheno, contig_lens, pcp->rename_chrs_fname, pcp->update_chr_flag, (make_plink2_flags & kfMakePgenWriterVer)? ver_str : nullptr, pcp->zero_cluster_fname, pcp->zero_cluster_phenoname, &(pcp->flip_info), ifcp, make_xheader_blen, info_flags, raw_sample_ct, sample_ct, male_ct, nosex_ct, pheno_ct, max_pheno_name_blen, raw_variant_ct, variant_ct, max_allele_ct, max_variant_id_slen, max_allele_slen, max_filter_slen, info_reload_slen, pcp->output_missing_geno_char, pcp->max_thread_ct, pcp->hard_call_thresh, pcp->dosage_erase_thresh, pcp->misc_flags, make_plink2_flags, (pcp->sort_vars_mode == kSortNatural), pcp->pvar_psam_flags, (pcp->mendel_info.flags / kfMendelDuos) & 1, cip, make_xheader, chr_idxs, &pgfi, &simple_pgr, outname, outname_end);
           } else {
             if (vpos_sortstatus & (kfUnsortedVarBp | kfUnsortedVarSplitChr)) {
               if (unlikely(make_plink2_flags & kfMakePlink2MJoin)) {
@@ -3420,10 +3433,13 @@ PglErr Plink2Core(const Plink2Cmdline* pcp, MakePlink2Flags make_plink2_flags, c
                 logerrputs("Warning: Variants are not sorted by position.  Consider rerunning with the\n--sort-vars flag added to remedy this.\n");
               }
             }
-            reterr = MakePlink2NoVsort(sample_include, &pii, founder_info, sex_nm, sex_male, pheno_cols, pheno_names, new_sample_idx_to_old, variant_include, cip, variant_bps, variant_ids, allele_idx_offsets, allele_storage, allele_permute, allele_freqs, pvar_qual_present, pvar_quals, pvar_filter_present, pvar_filter_npass, pvar_filter_storage, info_reload_slen? pvarname : nullptr, variant_cms, pcp->varid_template_str, pcp->varid_multi_template_str, pcp->varid_multi_nonsnp_template_str, pcp->missing_varid_match, pcp->output_missing_pheno, pcp->legacy_output_missing_pheno, contig_lens, (make_plink2_flags & kfMakePgenWriterVer)? ver_str : nullptr, pcp->zero_cluster_fname, pcp->zero_cluster_phenoname, &(pcp->flip_info), xheader_blen, info_flags, raw_sample_ct, sample_ct, male_ct, nosex_ct, pheno_ct, max_pheno_name_blen, raw_variant_ct, variant_ct, max_allele_ct, max_variant_id_slen, max_allele_slen, max_filter_slen, info_reload_slen, pcp->output_missing_geno_char, pcp->max_thread_ct, pcp->hard_call_thresh, pcp->dosage_erase_thresh, pcp->new_variant_id_max_allele_slen, pcp->misc_flags, make_plink2_flags, pcp->pvar_psam_flags, pmip->merge_qual_mode, pmip->merge_filter_mode, pmip->merge_info_mode, pmip->merge_cm_mode, (pcp->mendel_info.flags / kfMendelDuos) & 1, pgr_alloc_cacheline_ct, xheader, &pgfi, &simple_pgr, outname, outname_end);
+            reterr = MakePlink2NoVsort(sample_include, &pii, founder_info, sex_nm, sex_male, pheno_cols, pheno_names, new_sample_idx_to_old, variant_include, cip, variant_bps, variant_ids, allele_idx_offsets, allele_storage, allele_permute, allele_freqs, pvar_qual_present, pvar_quals, pvar_filter_present, pvar_filter_npass, pvar_filter_storage, info_reload_slen? pvarname : nullptr, variant_cms, pcp->varid_template_str, pcp->varid_multi_template_str, pcp->varid_multi_nonsnp_template_str, pcp->missing_varid_match, pcp->output_missing_pheno, pcp->legacy_output_missing_pheno, contig_lens, (make_plink2_flags & kfMakePgenWriterVer)? ver_str : nullptr, pcp->zero_cluster_fname, pcp->zero_cluster_phenoname, &(pcp->flip_info), ifcp, make_xheader_blen, info_flags, raw_sample_ct, sample_ct, male_ct, nosex_ct, pheno_ct, max_pheno_name_blen, raw_variant_ct, variant_ct, max_allele_ct, max_variant_id_slen, max_allele_slen, max_filter_slen, info_reload_slen, pcp->output_missing_geno_char, pcp->max_thread_ct, pcp->hard_call_thresh, pcp->dosage_erase_thresh, pcp->new_variant_id_max_allele_slen, pcp->misc_flags, make_plink2_flags, pcp->pvar_psam_flags, pmip->merge_qual_mode, pmip->merge_filter_mode, pmip->merge_info_mode, pmip->merge_cm_mode, (pcp->mendel_info.flags / kfMendelDuos) & 1, pgr_alloc_cacheline_ct, make_xheader, &pgfi, &simple_pgr, outname, outname_end);
           }
           if (unlikely(reterr)) {
             goto Plink2Core_ret_1;
+          }
+          if (ifcp) {
+            BigstackEndReset(bigstack_end_mark_ifc);
           }
           // no BigstackReset needed here, since allele_presents only needed
           // if 'trim-alts', and later operations are prohibited in that case
@@ -4560,6 +4576,7 @@ int main(int argc, char** argv) {
   GeneReportInfo gene_report_info;
   InitGeneReport(&gene_report_info);
   InitInfoCols(&pc.info_cols_info);
+  InitInfoFromCols(&pc.info_from_cols_params);
   ChrInfo chr_info;
   if (unlikely(InitChrInfo(&chr_info))) {
     goto main_ret_NOMEM_NOLOG;
@@ -9278,6 +9295,45 @@ int main(int argc, char** argv) {
           pc.command_flags1 |= kfCommand1Distance;
           pc.dependency_flags |= kfFilterAllReq;
           goto main_param_zero;
+        } else if (strequal_k_unsafe(flagname_p2, "nfo-from-cols")) {
+          if (unlikely(EnforceParamCtRange(argvk[arg_idx], param_ct, 1, 0x7fffffff))) {
+            goto main_ret_INVALID_CMDLINE_2A;
+          }
+          reterr = AllocFname(argvk[arg_idx + 1], flagname_p, &pc.info_from_cols_params.fname);
+          if (unlikely(reterr)) {
+            goto main_ret_1;
+          }
+          // 'id-only' may appear anywhere among the column specs; move it to
+          // the end.
+          uint32_t spec_ct = param_ct - 1;
+          for (uint32_t param_idx = 2; param_idx <= param_ct; ++param_idx) {
+            if (strequal_k_unsafe(argvk[arg_idx + param_idx], "id-only")) {
+              if (unlikely(pc.info_from_cols_params.id_only)) {
+                logerrputs("Error: Multiple --info-from-cols 'id-only' modifiers.\n");
+                goto main_ret_INVALID_CMDLINE_A;
+              }
+              pc.info_from_cols_params.id_only = 1;
+              --spec_ct;
+            }
+          }
+          if (spec_ct) {
+            const char** specs;
+            if (unlikely(pgl_malloc(spec_ct * sizeof(intptr_t), &specs))) {
+              goto main_ret_NOMEM;
+            }
+            uint32_t spec_idx = 0;
+            for (uint32_t param_idx = 2; param_idx <= param_ct; ++param_idx) {
+              const char* cur_param = argvk[arg_idx + param_idx];
+              if (!strequal_k_unsafe(cur_param, "id-only")) {
+                specs[spec_idx++] = cur_param;
+              }
+            }
+            reterr = InfoFromColsParseSpecs(specs, spec_ct, &pc.info_from_cols_params.colspecs_flattened);
+            free(specs);
+            if (unlikely(reterr)) {
+              goto main_ret_1;
+            }
+          }
         } else if (strequal_k_unsafe(flagname_p2, "nfo-to-cols")) {
           if (unlikely(EnforceParamCtRange(argvk[arg_idx], param_ct, 1, 3))) {
             goto main_ret_INVALID_CMDLINE_2A;
@@ -15940,6 +15996,20 @@ int main(int argc, char** argv) {
         goto main_ret_INVALID_CMDLINE_A;
       }
     }
+    if (pc.info_from_cols_params.fname) {
+      if (unlikely((!(pc.command_flags1 & kfCommand1MakePlink2)) || (!(make_plink2_flags & kfMakePvar)))) {
+        logerrputs("Error: --info-from-cols must be used with --make-[b]pgen or --make-just-pvar.\n");
+        goto main_ret_INVALID_CMDLINE_A;
+      }
+      if (unlikely(!(pc.pvar_psam_flags & kfPvarColXinfo))) {
+        logerrputs("Error: --info-from-cols requires the .pvar INFO column.\n");
+        goto main_ret_INVALID_CMDLINE_A;
+      }
+      if (unlikely(make_plink2_flags & kfMakePlink2MMask)) {
+        logerrputs("Error: --info-from-cols cannot be used with multiallelic variant splitting or\njoining yet.\n");
+        goto main_ret_INVALID_CMDLINE_A;
+      }
+    }
     if (pc.fa_fname && (((make_plink2_flags & kfMakePvar) && (pc.pvar_psam_flags & (kfPvarColXheader | kfPvarColVcfheader))) || (pc.exportf_info.flags & (kfExportfVcf | kfExportfBcf)))) {
       pc.fa_flags |= kfFaScrapeLengths;
     }
@@ -16600,6 +16670,7 @@ int main(int argc, char** argv) {
   CleanupMeta(&meta_info);
   CleanupGeneReport(&gene_report_info);
   CleanupInfoCols(&pc.info_cols_info);
+  CleanupInfoFromCols(&pc.info_from_cols_params);
   CleanupHomozyg(&pc.homozyg_info);
   free_cond(king_cutoff_fprefix);
   free_cond(mgf_pheno_fname);
