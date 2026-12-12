@@ -394,6 +394,7 @@ PglErr PvarInfoPermuteReloadAndWrite(const AlleleCode* cur_allele_permute, const
 void InitInfoFromCols(InfoFromColsParams* ifc_params_ptr) {
   ifc_params_ptr->fname = nullptr;
   ifc_params_ptr->colspecs_flattened = nullptr;
+  ifc_params_ptr->id_only = 0;
 }
 
 void CleanupInfoFromCols(InfoFromColsParams* ifc_params_ptr) {
@@ -1409,7 +1410,8 @@ PglErr LoadInfoFromCols(const InfoFromColsParams* ifc_params_ptr, const uintptr_
       // with any other variant-matching columns ignored.
       const uint32_t chrom_pos_mask = (1 << kIfcColChrom) | (1 << kIfcColPos);
       const uint32_t ignorable_mask = chrom_pos_mask | (1 << kIfcColRef) | (1 << kIfcColAlt);
-      if (((special_cols_present & chrom_pos_mask) != chrom_pos_mask) && (special_cols_present & ignorable_mask)) {
+      const uint32_t id_only = ifc_params_ptr->id_only;
+      if ((id_only || ((special_cols_present & chrom_pos_mask) != chrom_pos_mask)) && (special_cols_present & ignorable_mask)) {
         for (uint32_t col_idx = 0; col_idx != col_ct; ++col_idx) {
           const uint32_t col_type = col_to_type[col_idx];
           if ((col_type < kIfcColFirstKey) && (col_type != kIfcColId)) {
@@ -1417,7 +1419,9 @@ PglErr LoadInfoFromCols(const InfoFromColsParams* ifc_params_ptr, const uintptr_
           }
         }
         special_cols_present &= ~ignorable_mask;
-        logprintfww("--info-from-cols: %s doesn't have both #CHROM and POS columns, so rows are matched by ID alone.\n", fname);
+        if (!id_only) {
+          logprintfww("--info-from-cols: %s doesn't have both #CHROM and POS columns, so rows are matched by ID alone.\n", fname);
+        }
       }
     }
 

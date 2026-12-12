@@ -9303,8 +9303,33 @@ int main(int argc, char** argv) {
           if (unlikely(reterr)) {
             goto main_ret_1;
           }
-          if (param_ct > 1) {
-            reterr = InfoFromColsParseSpecs(&(argvk[arg_idx + 2]), param_ct - 1, &pc.info_from_cols_params.colspecs_flattened);
+          // 'id-only' may appear anywhere among the column specs; move it to
+          // the end.
+          uint32_t spec_ct = param_ct - 1;
+          for (uint32_t param_idx = 2; param_idx <= param_ct; ++param_idx) {
+            if (strequal_k_unsafe(argvk[arg_idx + param_idx], "id-only")) {
+              if (unlikely(pc.info_from_cols_params.id_only)) {
+                logerrputs("Error: Multiple --info-from-cols 'id-only' modifiers.\n");
+                goto main_ret_INVALID_CMDLINE_A;
+              }
+              pc.info_from_cols_params.id_only = 1;
+              --spec_ct;
+            }
+          }
+          if (spec_ct) {
+            const char** specs;
+            if (unlikely(pgl_malloc(spec_ct * sizeof(intptr_t), &specs))) {
+              goto main_ret_NOMEM;
+            }
+            uint32_t spec_idx = 0;
+            for (uint32_t param_idx = 2; param_idx <= param_ct; ++param_idx) {
+              const char* cur_param = argvk[arg_idx + param_idx];
+              if (!strequal_k_unsafe(cur_param, "id-only")) {
+                specs[spec_idx++] = cur_param;
+              }
+            }
+            reterr = InfoFromColsParseSpecs(specs, spec_ct, &pc.info_from_cols_params.colspecs_flattened);
+            free(specs);
             if (unlikely(reterr)) {
               goto main_ret_1;
             }

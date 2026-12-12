@@ -66,6 +66,20 @@ $1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_idref.txt --make-just-pvar
 grep -q 'rows are matched by ID' plink2_idref.log
 test "$(awk '$3 == "rs2" {print $6}' plink2_idref.pvar)" = "DP=12;V=2"
 
+# 1c. 'id-only' matches by ID even when #CHROM and POS are present (here
+#     with a wrong POS and REF for rs1); without it, rs1 doesn't match.  The
+#     modifier can appear anywhere among the column specs.
+sed 's/^1\t100\trs1\tA\t/1\t999\trs1\tT\t/' tmp_freq.acount > tmp_freq_badpos.acount
+$1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_freq_badpos.acount ALT_CTS,ID=AC id-only OBS_CT,ID=AN --make-pgen --out plink2_idonly
+diff plink2_freq.pvar plink2_idonly.pvar
+$1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_freq_badpos.acount id-only --make-just-pvar --out plink2_idonly_all
+grep -q 'ALT_CTS=' plink2_idonly_all.pvar
+if grep -q 'POS=\|REF=' plink2_idonly_all.pvar; then
+  exit 1
+fi
+$1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_freq_badpos.acount ALT_CTS,ID=AC --make-just-pvar --out plink2_noidonly
+grep -q '^Warning: 1 --info-from-cols row key did not match' plink2_noidonly.log
+
 # 2. Round trip through --info-to-cols reproduces the .pvar, keeping the
 #    original header declarations.
 $1/plink2 $2 $3 --pfile tmp_data --info-to-cols all --out tmp_vinfo
@@ -231,6 +245,7 @@ expect_error 'cannot import the REF column' $1/plink2 $2 $3 --pfile tmp_data --i
 expect_error 'must be used with' $1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_freq.acount --freq --out plink2_err
 expect_error 'requires the .pvar INFO column' $1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_freq.acount --make-pgen pvar-cols=-info --out plink2_err
 expect_error 'multiallelic variant splitting' $1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_freq.acount --make-pgen multiallelics=- --out plink2_err
+expect_error "Multiple --info-from-cols 'id-only'" $1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_freq.acount id-only id-only --make-just-pvar --out plink2_err
 expect_error 'named more than once' $1/plink2 $2 $3 --pfile tmp_data --info-from-cols tmp_freq.acount OBS_CT,ID=A1 OBS_CT,ID=A2 --make-just-pvar --out plink2_err
 
 # 11. Multiple row blocks and a multithreaded hash-table build.  200000

@@ -190,6 +190,9 @@ typedef struct InfoFromColsParamsStruct {
   // the variant-matching ones (#CHROM, POS, ID, REF, ALT, PROVISIONAL_REF?),
   // under its own name, with inferred Number and Type.
   char* colspecs_flattened;
+  // 'id-only' modifier: match rows by ID alone, ignoring any #CHROM, POS,
+  // REF, and ALT columns.
+  uint32_t id_only;
 } InfoFromColsParams;
 
 void InitInfoFromCols(InfoFromColsParams* ifc_params_ptr);
