@@ -698,6 +698,159 @@ def test_phased_dosages_hds(tmp_path):
     check_phased_dosage_fixture(tmp_path, "ds", DS_PGEN_B64, DS_WANT)
 
 
+# Multiallelic dosage fixtures, generated with
+#   plink2 --vcf md_hds.vcf dosage=HDS --make-pgen
+#   plink2 --vcf md_ds.vcf dosage=DS --make-pgen
+# from GT-less VCFs whose per-sample values are MD_HDS_VALS / MD_DS_VALS
+# below (FORMAT:HDS lists the first haplotype's ALT dosages, then the
+# second's; "." where a sample is missing).  Alleles: m1 A/C,G; b1 A/C;
+# m2 A/C,G,T.
+MD_HDS_PGEN_B64 = "bBsQAwAAAAUAAABEGgAAAAAAAAD48OgoEDP7Aw8BAAAZM0O4fj5KAwADAQAQuF4fJQcz40gBPgoDAAMBmglI4R8FVQIHAhmaOZo5FH4GAOAU/vsDDwEKFQBgADAAQAUAAQMBAwAgACAAEAAQmhkHzOwAMADABQABAwEDmvlmBgAQABBm5g=="
+MD_DS_PGEN_B64 = "bBsQAwAAAAUAAABEGgAAAAAAAABoYGgWCRk7Aw8BABmaeR8FAGADAAMBzWzsAWYm5wMVzQyFe2Ym6wMPAQUNAGDNfJk5BAABBQEAIAAgMxMzEw=="
+# One row per haplotype (HDS) or sample (DS), one column per ALT allele;
+# -9/NaN = missing.  Biallelic rows are flattened, as append_dosages() and
+# append_phased_dosages() also accept for biallelic variants.
+MD_HDS_VALS = [
+    [[0.1, 0.2], [0.7, 0.05], [1, 0], [0, 1], [-9, -9], [-9, -9], [0.5, 0.5], [0, 0.98], [0.33, 0.33], [0.25, 0.25]],
+    [0, 0.9, 1, 0, 0.5, 0.5, 0.2, 0.7, 0.97, 1],
+    [[0.1, 0.2, 0.3], [0.4, 0.3, 0.2], [0, 0, 1], [0, 0, 1], [0.25, 0.25, 0.25], [0, 0, 0], [float("nan")] * 3, [float("nan")] * 3, [0, 0, 0], [0.6, 0.4, 0]]]
+MD_DS_VALS = [
+    [[0.2, 1.7], [1, 1], [-9, -9], [0.05, 0.03], [0.9, 0.6]],
+    [0.2, 1, 1.93, -9, 0.6],
+    [[0.5, 0.5, 0.5], [0, 2, 0], [1.95, 0, 0], [0.3, 0.3, 0.3], [-9, -9, -9]]]
+MD_ALLELE_IDX_OFFSETS = [0, 3, 5, 9]
+
+
+def md_allele_dosage_cols(vals, allele_ct, row_max):
+    # vals rows as above -> (row count, allele_ct) array including REF, with
+    # NaN for missing rows.
+    vals = np.asarray(vals, np.float64)
+    if vals.ndim == 1:
+        vals = vals.reshape([-1, 1])
+    vals = np.where((vals < 0) | np.isnan(vals), np.nan, vals)
+    ref = row_max - vals.sum(axis=1, keepdims=True)
+    out = np.concatenate([ref, vals], axis=1)
+    assert out.shape[1] == allele_ct
+    return out
+
+
+def write_md_fixture(path, vals_list, is_phased, dtype):
+    with pgenlib.PgenWriter(path, 5, variant_ct=len(vals_list), nonref_flags=False, allele_ct_limit=4, dosage_present=True, dosage_phase_present=is_phased) as w:
+        for vals in vals_list:
+            arr = np.asarray(vals, dtype)
+            if is_phased:
+                w.append_phased_dosages(arr)
+            else:
+                w.append_dosages(arr)
+
+
+def check_md_fixture(tmp_path, name, pgen_b64, vals_list, is_phased):
+    fixture_bytes = base64.b64decode(pgen_b64)
+    # The writer applies plink2's VCF/BCF import rules.
+    for dtype in [np.float32, np.float64]:
+        path = tmp_path / (name + "_" + dtype.__name__ + ".pgen")
+        write_md_fixture(bytes(path), vals_list, is_phased, dtype)
+        assert path.read_bytes() == fixture_bytes
+    path = tmp_path / (name + ".pgen")
+    path.write_bytes(fixture_bytes)
+    allele_idx_offsets = np.asarray(MD_ALLELE_IDX_OFFSETS, np.uintp)
+    nsample = 5
+    with pgenlib.PgenReader(bytes(path), allele_idx_offsets=allele_idx_offsets) as r:
+        for sample_subset in [None, [0, 2, 4], [3]]:
+            samples = list(range(nsample)) if sample_subset is None else sample_subset
+            if sample_subset is not None:
+                r.change_sample_subset(np.asarray(sample_subset, np.uint32))
+            hap_cols = np.asarray([[2 * s, 2 * s + 1] for s in samples]).ravel()
+            for vidx, vals in enumerate(vals_list):
+                allele_ct = MD_ALLELE_IDX_OFFSETS[vidx + 1] - MD_ALLELE_IDX_OFFSETS[vidx]
+                if is_phased:
+                    want_hap = md_allele_dosage_cols(vals, allele_ct, 1.0)
+                else:
+                    # unphased dosages are split evenly between haplotypes
+                    want_hap = np.repeat(md_allele_dosage_cols(vals, allele_ct, 2.0) / 2, 2, axis=0)
+                want_hap = np.where(np.isnan(want_hap), -9, want_hap)[hap_cols]
+                for aidx in range(allele_ct):
+                    for dtype in [np.float32, np.float64]:
+                        got = np.empty([2 * len(samples)], dtype)
+                        r.read_phased_dosages(vidx, got, allele_idx=aidx)
+                        assert np.array_equal(got == -9, want_hap[:, aidx] == -9)
+                        assert np.allclose(got, want_hap[:, aidx], rtol=0, atol=1.0 / 16384)
+                        got_range = np.empty([1, 2 * len(samples)], dtype)
+                        r.read_phased_dosages_range(vidx, vidx + 1, got_range, allele_idx=aidx)
+                        assert np.array_equal(got_range[0], got)
+                        got_list = np.empty([1, 2 * len(samples)], dtype)
+                        r.read_phased_dosages_list(np.asarray([vidx], np.uint32), got_list, allele_idx=aidx)
+                        assert np.array_equal(got_list[0], got)
+                    got_dosages = np.empty([len(samples)], np.float64)
+                    r.read_dosages(vidx, got_dosages, allele_idx=aidx)
+                    nonmissing = (got_dosages != -9)
+                    assert np.allclose((got[0::2] + got[1::2])[nonmissing], got_dosages[nonmissing], rtol=0, atol=1e-6)
+                with pytest.raises(RuntimeError):
+                    r.read_phased_dosages(vidx, got, allele_idx=allele_ct)
+
+
+def test_multiallelic_dosages(tmp_path):
+    check_md_fixture(tmp_path, "md_hds", MD_HDS_PGEN_B64, MD_HDS_VALS, True)
+    check_md_fixture(tmp_path, "md_ds", MD_DS_PGEN_B64, MD_DS_VALS, False)
+
+
+def test_multiallelic_dosage_round_trip(tmp_path):
+    rng = np.random.default_rng(0)
+    for case_idx in range(12):
+        nsample = int(rng.integers(1, 300))
+        allele_cts = rng.integers(2, 7, size=int(rng.integers(1, 8)))
+        is_phased = (case_idx % 2 == 1)
+        row_max = 1.0 if is_phased else 2.0
+        row_ct = 2 * nsample if is_phased else nsample
+        vals_list = []
+        for allele_ct in allele_cts:
+            w = rng.random([row_ct, allele_ct])
+            w[rng.random([row_ct, allele_ct]) < 0.4] = 0
+            w[:, 0] += 1e-3
+            vals = (w / w.sum(axis=1, keepdims=True) * row_max)[:, 1:]
+            vals[rng.random(row_ct) < 0.05] = -9
+            vals_list.append(vals)
+        path = bytes(tmp_path / ("md_round_trip_" + str(case_idx) + ".pgen"))
+        with pgenlib.PgenWriter(path, nsample, variant_ct=len(allele_cts), nonref_flags=False, allele_ct_limit=int(allele_cts.max()), dosage_present=True, dosage_phase_present=is_phased) as w:
+            for vals in vals_list:
+                if is_phased:
+                    w.append_phased_dosages(vals)
+                else:
+                    w.append_dosages(vals)
+        allele_idx_offsets = np.concatenate([[0], np.cumsum(allele_cts)]).astype(np.uintp)
+        with pgenlib.PgenReader(path, allele_idx_offsets=allele_idx_offsets) as r:
+            for vidx, vals in enumerate(vals_list):
+                allele_ct = allele_cts[vidx]
+                want = md_allele_dosage_cols(vals, allele_ct, row_max)
+                if is_phased:
+                    # a phased missing sample has both haplotypes missing
+                    missing = np.repeat(np.isnan(want[0::2, 0]) | np.isnan(want[1::2, 0]), 2)
+                else:
+                    want = np.repeat(want / 2, 2, axis=0)
+                    missing = np.isnan(want[:, 0])
+                for aidx in range(allele_ct):
+                    got = np.empty([2 * nsample], np.float64)
+                    r.read_phased_dosages(vidx, got, allele_idx=aidx)
+                    assert np.array_equal(got == -9, missing)
+                    assert np.allclose(got[~missing], want[~missing, aidx], rtol=0, atol=1.0 / 8192)
+
+
+def test_multiallelic_dosage_writer_checks(tmp_path):
+    path = bytes(tmp_path / "md_checks.pgen")
+    with pgenlib.PgenWriter(path, 2, variant_ct=1, nonref_flags=False, allele_ct_limit=3, dosage_present=True) as w:
+        with pytest.raises(RuntimeError):
+            # 4 alleles > allele_ct_limit
+            w.append_dosages(np.zeros([2, 3], np.float64))
+        with pytest.raises(RuntimeError):
+            w.append_dosages(np.zeros([1, 2], np.float64))
+        with pytest.raises(RuntimeError):
+            # dosage_phase_present is False
+            w.append_phased_dosages(np.zeros([4, 2], np.float64))
+        with pytest.raises(RuntimeError):
+            w.append_dosages(np.zeros([2, 2], np.int32))
+        w.append_dosages(np.zeros([2, 2], np.float32))
+
+
 def test_argument_checks(tmp_path):
     path = bytes(tmp_path / "b.pgen")
     geno = np.array([0, 1, 2, 0], np.int8)

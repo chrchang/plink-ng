@@ -197,11 +197,15 @@ cdef extern from "../plink2/include/pgenlib_misc.h" namespace "plink2":
         kfPgenGlobalHardcallPhasePresent
     cdef enum:
         kfPgenGlobalDosagePresent
+    cdef enum:
+        kfPgenGlobalDosagePhasePresent
+    cdef enum:
+        kfPgenGlobalMultiallelicDosagePresent
 
-    BoolErr cachealigned_malloc(uintptr_t size, void* aligned_pp)
-    void aligned_free(void* aligned_ptr)
+    BoolErr cachealigned_malloc(uintptr_t size, void* aligned_pp) nogil
+    void aligned_free(void* aligned_ptr) nogil
 
-    uintptr_t RoundUpPow2(uintptr_t val, uintptr_t alignment)
+    uintptr_t RoundUpPow2(uintptr_t val, uintptr_t alignment) nogil
     uintptr_t DivUp(uintptr_t val, uintptr_t divisor) nogil
     void ZeroTrailingNyps(uintptr_t nyp_ct, uintptr_t* bitarr)
     void ZeroWArr(uintptr_t entry_ct, uintptr_t* ularr) nogil
@@ -239,6 +243,16 @@ cdef extern from "../plink2/include/pgenlib_misc.h" namespace "plink2":
         uint32_t phasepresent_ct
         uint32_t dosage_ct
         uint32_t dphase_ct
+        uintptr_t* multidosage_present
+        unsigned char* multidosage_cts
+        AlleleCode* multidosage_codes
+        uint16_t* multidosage_vals
+        uintptr_t* multidphase_present
+        unsigned char* multidphase_cts
+        AlleleCode* multidphase_codes
+        int16_t* multidphase_delta
+        uint32_t multidosage_sample_ct
+        uint32_t multidphase_sample_ct
     cdef enum:
         kPglMaxAlleleCt
     cdef enum:
@@ -289,6 +303,8 @@ cdef extern from "../plink2/include/pgenlib_ffi_support.h" namespace "plink2":
     void PhasedDosage16ToDoublesMinus9(const PgenVariantStruct* pgvp, uint32_t sample_ct, double* hap_dosages) nogil
     void AlleleCodesToHapDosageFloatsMinus9(const int32_t* allele_codes, const unsigned char* phasebytes, uint32_t sample_ct, int32_t allele_idx, float* hap_dosages) nogil
     void AlleleCodesToHapDosageDoublesMinus9(const int32_t* allele_codes, const unsigned char* phasebytes, uint32_t sample_ct, int32_t allele_idx, double* hap_dosages) nogil
+    void MultiallelicDosagesToHapDosageFloats(const PgenVariantStruct* pgvp, uint32_t allele_idx, float* hap_dosages) nogil
+    void MultiallelicDosagesToHapDosageDoubles(const PgenVariantStruct* pgvp, uint32_t allele_idx, double* hap_dosages) nogil
     void DenseDosage16ToFloatsMinus9(const uint16_t* dosage_main, uint32_t dosage_ct, float* geno_float)
     void DenseDosage16ToDoubles(const uint16_t* dosage_main, uint32_t dosage_ct, double missing_val, double* geno_double)
     void BytesToBitsUnsafe(const uint8_t* boolbytes, uint32_t sample_ct, uintptr_t* bitarr)
@@ -297,6 +313,8 @@ cdef extern from "../plink2/include/pgenlib_ffi_support.h" namespace "plink2":
     int32_t ConvertMultiAlleleCodesUnsafe(const int32_t* allele_codes, const unsigned char* phasepresent_bytes, uint32_t sample_ct, uintptr_t* genoarr, uintptr_t* patch_01_set, AlleleCode* patch_01_vals, uintptr_t* patch_10_set, AlleleCode* patch_10_vals, uint32_t* patch_01_ctp, uint32_t* patch_10_ctp, uintptr_t* phasepresent, uintptr_t* phaseinfo)
     void FloatsToDosage16(const float* floatarr, uint32_t sample_ct, uint32_t hard_call_halfdist, uintptr_t* genoarr, uintptr_t* dosage_present, uint16_t* dosage_main, uint32_t* dosage_ct_ptr)
     void DoublesToDosage16(const double* doublearr, uint32_t sample_ct, uint32_t hard_call_halfdist, uintptr_t* genoarr, uintptr_t* dosage_present, uint16_t* dosage_main, uint32_t* dosage_ct_ptr)
+    void FloatsToMultiallelicDosageRecord(const float* vals, uint32_t sample_ct, uint32_t allele_ct, uint32_t is_phased, uint32_t hc_thresh, PgenVariantStruct* pgvp)
+    void DoublesToMultiallelicDosageRecord(const double* vals, uint32_t sample_ct, uint32_t allele_ct, uint32_t is_phased, uint32_t hc_thresh, PgenVariantStruct* pgvp)
 
     void BiallelicDosage16MaybemissingInvert(uint32_t dosage_ct, uint16_t* dosage_main)
 
@@ -350,6 +368,8 @@ cdef extern from "../plink2/include/pgenlib_read.h" namespace "plink2":
 
     PglErr PgrGetDp(const uintptr_t* sample_include, PgrSampleSubsetIndexStruct pssi, uint32_t sample_ct, uint32_t vidx, PgenReaderStruct* pgr_ptr, PgenVariantStruct* pgvp) nogil
 
+    PglErr PgrGetMDp(const uintptr_t* sample_include, PgrSampleSubsetIndexStruct pssi, uint32_t sample_ct, uint32_t vidx, PgenReaderStruct* pgr_ptr, PgenVariantStruct* pgvp) nogil
+
     PglErr PgrGet1D(const uintptr_t* sample_include, PgrSampleSubsetIndexStruct pssi, uint32_t sample_ct, uint32_t vidx, uint32_t allele_idx, PgenReaderStruct* pgr_ptr, uintptr_t* allele_countvec, uintptr_t* dosage_present, uint16_t* dosage_main, uint32_t* dosage_ct_ptr) nogil
 
     PglErr PgrGetDifflistOrGenovec(const uintptr_t* sample_include, PgrSampleSubsetIndexStruct pssi, uint32_t sample_ct, uint32_t max_difflist_len, uint32_t vidx, PgenReaderStruct* pgr_ptr, uintptr_t* genovec, uint32_t* difflist_common_geno_ptr, uintptr_t* main_raregeno, uint32_t* difflist_sample_ids, uint32_t* difflist_len_ptr) nogil
@@ -392,6 +412,12 @@ cdef extern from "../plink2/include/pgenlib_write.h" namespace "plink2":
     PglErr SpgwAppendMultiallelicGenovecHphase(const uintptr_t* genovec, const uintptr_t* patch_01_set, const AlleleCode* patch_01_vals, const uintptr_t* patch_10_set, const AlleleCode* patch_10_vals, const uintptr_t* phasepresent, const uintptr_t* phaseinfo, uint32_t allele_ct, uint32_t patch_01_ct, uint32_t patch_10_ct, STPgenWriter* spgwp)
 
     PglErr SpgwAppendBiallelicGenovecDosage16(const uintptr_t* genovec, const uintptr_t* dosage_present, const uint16_t* dosage_main, uint32_t dosage_ct, STPgenWriter* spgwp)
+
+    PglErr SpgwAppendBiallelicGenovecHphaseDosage16(const uintptr_t* genovec, const uintptr_t* phasepresent, const uintptr_t* phaseinfo, const uintptr_t* dosage_present, const uint16_t* dosage_main, uint32_t dosage_ct, STPgenWriter* spgwp)
+
+    PglErr SpgwAppendBiallelicGenovecDphase16(const uintptr_t* genovec, const uintptr_t* phasepresent, const uintptr_t* phaseinfo, const uintptr_t* dosage_present, const uintptr_t* dphase_present, const uint16_t* dosage_main, const int16_t* dphase_delta, uint32_t dosage_ct, uint32_t dphase_ct, STPgenWriter* spgwp)
+
+    PglErr SpgwAppendMultiallelicGenovecDphase16(const PgenVariantStruct* pgvp, uint32_t allele_ct, STPgenWriter* spgwp)
 
     PglErr SpgwFinish(STPgenWriter* spgwp)
 
@@ -540,6 +566,61 @@ cdef class PgenReader:
     # for read_phased_dosages*() on multiallelic variants
     cdef int32_t* _allele_codes_buf
     cdef unsigned char* _phasebytes_buf
+    # Rare-alt dosage buffers for read_phased_dosages*() on multiallelic
+    # variants with dosages, allocated on first use and grown as needed;
+    # _md_entry_cap is the number of rare-alt entries per sample they can
+    # hold.
+    cdef unsigned char* _md_alloc
+    cdef uint32_t _md_entry_cap
+
+    cdef PglErr ensure_md_bufs(self, uint32_t allele_ct) noexcept nogil:
+        cdef uint32_t entry_ct = allele_ct - 2
+        if entry_ct > 255:
+            entry_ct = 255
+        if entry_ct <= self._md_entry_cap:
+            return kPglRetSuccess
+        cdef uint32_t raw_sample_ct = self._info_ptr[0].raw_sample_ct
+        cdef uintptr_t bitvec_byte_ct = DivUp(raw_sample_ct, kBitsPerVec) * kBytesPerVec
+        cdef uintptr_t cts_byte_ct = RoundUpPow2(raw_sample_ct, kBytesPerVec)
+        cdef uintptr_t codes_byte_ct = RoundUpPow2(<uintptr_t>raw_sample_ct * entry_ct * sizeof(AlleleCode), kBytesPerVec)
+        cdef uintptr_t vals_byte_ct = RoundUpPow2(<uintptr_t>raw_sample_ct * entry_ct * sizeof(uint16_t), kBytesPerVec)
+        cdef unsigned char* md_alloc
+        if cachealigned_malloc(2 * (bitvec_byte_ct + cts_byte_ct + codes_byte_ct + vals_byte_ct), &md_alloc):
+            return kPglRetNomem
+        if self._md_alloc:
+            aligned_free(self._md_alloc)
+        self._md_alloc = md_alloc
+        self._md_entry_cap = entry_ct
+        self._pgv.multidosage_present = <uintptr_t*>md_alloc
+        md_alloc = &(md_alloc[bitvec_byte_ct])
+        self._pgv.multidosage_cts = md_alloc
+        md_alloc = &(md_alloc[cts_byte_ct])
+        self._pgv.multidosage_codes = <AlleleCode*>md_alloc
+        md_alloc = &(md_alloc[codes_byte_ct])
+        self._pgv.multidosage_vals = <uint16_t*>md_alloc
+        md_alloc = &(md_alloc[vals_byte_ct])
+        self._pgv.multidphase_present = <uintptr_t*>md_alloc
+        md_alloc = &(md_alloc[bitvec_byte_ct])
+        self._pgv.multidphase_cts = md_alloc
+        md_alloc = &(md_alloc[cts_byte_ct])
+        self._pgv.multidphase_codes = <AlleleCode*>md_alloc
+        md_alloc = &(md_alloc[codes_byte_ct])
+        self._pgv.multidphase_delta = <int16_t*>md_alloc
+        return kPglRetSuccess
+
+    cdef free_md_bufs(self):
+        if self._md_alloc:
+            aligned_free(self._md_alloc)
+            self._md_alloc = NULL
+        self._md_entry_cap = 0
+        self._pgv.multidosage_present = NULL
+        self._pgv.multidosage_cts = NULL
+        self._pgv.multidosage_codes = NULL
+        self._pgv.multidosage_vals = NULL
+        self._pgv.multidphase_present = NULL
+        self._pgv.multidphase_cts = NULL
+        self._pgv.multidphase_codes = NULL
+        self._pgv.multidphase_delta = NULL
 
     cdef set_allele_idx_offsets_internal(self, cnp.ndarray[cnp.uintp_t,mode="c",ndim=1] allele_idx_offsets):
         # Make a copy instead of trying to share this with the caller.
@@ -1846,8 +1927,7 @@ cdef class PgenReader:
     cdef PglErr read_phased_dosages_internal(self, uint32_t variant_idx, uint32_t allele_idx, float* data32_ptr, double* data64_ptr) noexcept nogil:
         # Fills 2 * subset_size entries of whichever of data32_ptr/data64_ptr
         # is non-null.  Returns kPglRetInvalidCmdline if allele_idx is out of
-        # range, and kPglRetNotYetSupported for a multiallelic variant with
-        # dosage data.
+        # range.
         cdef uint32_t subset_size = self._subset_size
         cdef const uintptr_t* allele_idx_offsets = self._info_ptr[0].allele_idx_offsets
         cdef uint32_t allele_ct = 2
@@ -1873,16 +1953,26 @@ cdef class PgenReader:
             else:
                 PhasedDosage16ToDoublesMinus9(&self._pgv, subset_size, data64_ptr)
             return kPglRetSuccess
-        if (PgrGetVrtype(self._state_ptr, variant_idx) & 0x60) != 0:
-            return kPglRetNotYetSupported
-        reterr = self.get_alleles_internal(variant_idx)
+        cdef uint32_t has_dosage = (PgrGetVrtype(self._state_ptr, variant_idx) & 0x60) != 0
+        if has_dosage:
+            reterr = self.ensure_md_bufs(allele_ct)
+            if reterr != kPglRetSuccess:
+                return reterr
+            reterr = PgrGetMDp(self._subset_include_vec, self._subset_index, subset_size, variant_idx, self._state_ptr, &self._pgv)
+        else:
+            reterr = self.get_alleles_internal(variant_idx)
         if reterr != kPglRetSuccess:
             return reterr
+        # Hardcalls first; then the samples with explicit dosages.
         GenoarrMPToAlleleCodesMinus9(&self._pgv, subset_size, self._phasebytes_buf, self._allele_codes_buf)
         if data32_ptr != NULL:
             AlleleCodesToHapDosageFloatsMinus9(self._allele_codes_buf, self._phasebytes_buf, subset_size, allele_idx, data32_ptr)
+            if has_dosage:
+                MultiallelicDosagesToHapDosageFloats(&self._pgv, allele_idx, data32_ptr)
         else:
             AlleleCodesToHapDosageDoublesMinus9(self._allele_codes_buf, self._phasebytes_buf, subset_size, allele_idx, data64_ptr)
+            if has_dosage:
+                MultiallelicDosagesToHapDosageDoubles(&self._pgv, allele_idx, data64_ptr)
         return kPglRetSuccess
 
 
@@ -2313,6 +2403,7 @@ cdef class PgenReader:
                 self._state_ptr = NULL
             PyMem_Free(self._info_ptr)
             self._info_ptr = NULL
+            self.free_md_bufs()
             if reterr != kPglRetSuccess:
                 raise RuntimeError("close() error " + str(reterr))
         return
@@ -2339,6 +2430,8 @@ cdef class PgenReader:
                     aligned_free(PgrGetFreadBuf(self._state_ptr))
                 PyMem_Free(self._state_ptr)
             PyMem_Free(self._info_ptr)
+        if self._md_alloc:
+            aligned_free(self._md_alloc)
         return
 
 
@@ -2364,6 +2457,53 @@ cdef class PgenWriter:
     cdef uintptr_t* _phaseinfo
     cdef uintptr_t* _dosage_present
     cdef uint16_t* _dosage_main
+    # For append_dosages() with 2-D input and append_phased_dosages():
+    # PgenVariant view of the buffers above plus dosage-phase and rare-alt
+    # dosage buffers (in _md_alloc, allocated on first use and grown as
+    # needed; _md_entry_cap is the number of rare-alt entries per sample they
+    # can hold).
+    cdef PgenVariantStruct _pgv
+    cdef unsigned char* _md_alloc
+    cdef uint32_t _md_entry_cap
+
+    cdef ensure_md_bufs(self, uint32_t allele_ct):
+        cdef uint32_t entry_ct = allele_ct - 2
+        if self._md_alloc and (entry_ct <= self._md_entry_cap):
+            return
+        cdef uint32_t sample_ct = SpgwGetSampleCt(self._state_ptr)
+        cdef uintptr_t bitvec_byte_ct = DivUp(sample_ct, kBitsPerCacheline) * kCacheline
+        cdef uintptr_t dphase_delta_byte_ct = RoundUpPow2(sample_ct * sizeof(int16_t), kCacheline)
+        cdef uintptr_t cts_byte_ct = RoundUpPow2(sample_ct, kCacheline)
+        cdef uintptr_t codes_byte_ct = RoundUpPow2(<uintptr_t>sample_ct * entry_ct * sizeof(AlleleCode), kCacheline)
+        cdef uintptr_t vals_byte_ct = RoundUpPow2(<uintptr_t>sample_ct * entry_ct * sizeof(uint16_t), kCacheline)
+        cdef unsigned char* md_alloc
+        if cachealigned_malloc(3 * bitvec_byte_ct + dphase_delta_byte_ct + 2 * (cts_byte_ct + codes_byte_ct + vals_byte_ct), &md_alloc):
+            raise MemoryError()
+        if self._md_alloc:
+            aligned_free(self._md_alloc)
+        self._md_alloc = md_alloc
+        self._md_entry_cap = entry_ct
+        # The present bitvecs are needed even when allele_ct == 2.
+        self._pgv.dphase_present = <uintptr_t*>md_alloc
+        md_alloc = &(md_alloc[bitvec_byte_ct])
+        self._pgv.dphase_delta = <int16_t*>md_alloc
+        md_alloc = &(md_alloc[dphase_delta_byte_ct])
+        self._pgv.multidosage_present = <uintptr_t*>md_alloc
+        md_alloc = &(md_alloc[bitvec_byte_ct])
+        self._pgv.multidosage_cts = md_alloc
+        md_alloc = &(md_alloc[cts_byte_ct])
+        self._pgv.multidosage_codes = <AlleleCode*>md_alloc
+        md_alloc = &(md_alloc[codes_byte_ct])
+        self._pgv.multidosage_vals = <uint16_t*>md_alloc
+        md_alloc = &(md_alloc[vals_byte_ct])
+        self._pgv.multidphase_present = <uintptr_t*>md_alloc
+        md_alloc = &(md_alloc[bitvec_byte_ct])
+        self._pgv.multidphase_cts = md_alloc
+        md_alloc = &(md_alloc[cts_byte_ct])
+        self._pgv.multidphase_codes = <AlleleCode*>md_alloc
+        md_alloc = &(md_alloc[codes_byte_ct])
+        self._pgv.multidphase_delta = <int16_t*>md_alloc
+        return
 
     def __cinit__(self, bytes filename, uint32_t sample_ct,
                   object variant_ct = None, object nonref_flags = True,
@@ -2414,8 +2554,14 @@ cdef class PgenWriter:
             phase_dosage_gflags |= kfPgenGlobalHardcallPhasePresent
         if dosage_present:
             phase_dosage_gflags |= kfPgenGlobalDosagePresent
+            if allele_ct_limit > 2:
+                phase_dosage_gflags |= kfPgenGlobalMultiallelicDosagePresent
+        if dosage_phase_present:
+            # phased dosages generate phased hardcalls
+            phase_dosage_gflags |= kfPgenGlobalDosagePhasePresent | kfPgenGlobalHardcallPhasePresent
         self._phase_dosage_gflags = phase_dosage_gflags
-        assert not dosage_phase_present
+        self._md_alloc = NULL
+        self._md_entry_cap = 0
 
         cdef uintptr_t alloc_cacheline_ct
         cdef uint32_t max_vrec_len
@@ -2468,6 +2614,16 @@ cdef class PgenWriter:
         # trailing bits are clear
         self._genovec[(sample_ct - 1) // kBitsPerWordD2] = 0
         self._phasepresent[(sample_ct - 1) // kBitsPerWord] = 0
+
+        self._pgv.genovec = self._genovec
+        self._pgv.patch_01_set = self._patch_01_set
+        self._pgv.patch_01_vals = self._patch_01_vals
+        self._pgv.patch_10_set = self._patch_10_set
+        self._pgv.patch_10_vals = self._patch_10_vals
+        self._pgv.phasepresent = self._phasepresent
+        self._pgv.phaseinfo = self._phaseinfo
+        self._pgv.dosage_present = self._dosage_present
+        self._pgv.dosage_main = self._dosage_main
         return
 
 
@@ -2610,16 +2766,70 @@ cdef class PgenWriter:
             raise RuntimeError("append_dosages() error " + str(reterr))
         return
 
+    cdef append_allele_dosages_internal(self, cnp.ndarray floatarr, uint32_t allele_ct, bint is_phased, str func_name):
+        # floatarr: C-contiguous float32/float64, with (is_phased? 2 : 1) *
+        # sample_ct rows of (allele_ct - 1) ALT dosages.
+        if allele_ct > self._allele_ct_limit:
+            raise RuntimeError(func_name + "() allele count (" + str(allele_ct) + ") exceeds allele_ct_limit (" + str(self._allele_ct_limit) + ").")
+        cdef uint32_t sample_ct = SpgwGetSampleCt(self._state_ptr)
+        cdef uintptr_t row_ct = sample_ct
+        if is_phased:
+            row_ct = 2 * row_ct
+        if <uintptr_t>floatarr.size < row_ct * (allele_ct - 1):
+            raise RuntimeError(func_name + "() dosage array has too few entries (" + str(floatarr.size) + "; need " + str(row_ct * (allele_ct - 1)) + ").")
+        floatarr = np.ascontiguousarray(floatarr)
+        self.ensure_md_bufs(allele_ct)
+        if floatarr.dtype == np.float32:
+            FloatsToMultiallelicDosageRecord(<float*>cnp.PyArray_DATA(floatarr), sample_ct, allele_ct, is_phased, 1638, &self._pgv)
+        elif floatarr.dtype == np.float64:
+            DoublesToMultiallelicDosageRecord(<double*>cnp.PyArray_DATA(floatarr), sample_ct, allele_ct, is_phased, 1638, &self._pgv)
+        else:
+            raise RuntimeError("Invalid " + func_name + "() dosage array element type (float32 or float64 expected).")
+        cdef PgenVariantStruct* pgvp = &self._pgv
+        cdef PglErr reterr
+        if allele_ct > 2:
+            reterr = SpgwAppendMultiallelicGenovecDphase16(pgvp, allele_ct, self._state_ptr)
+        elif pgvp[0].dphase_ct != 0:
+            reterr = SpgwAppendBiallelicGenovecDphase16(pgvp[0].genovec, pgvp[0].phasepresent, pgvp[0].phaseinfo, pgvp[0].dosage_present, pgvp[0].dphase_present, pgvp[0].dosage_main, pgvp[0].dphase_delta, pgvp[0].dosage_ct, pgvp[0].dphase_ct, self._state_ptr)
+        elif pgvp[0].phasepresent_ct != 0:
+            reterr = SpgwAppendBiallelicGenovecHphaseDosage16(pgvp[0].genovec, pgvp[0].phasepresent, pgvp[0].phaseinfo, pgvp[0].dosage_present, pgvp[0].dosage_main, pgvp[0].dosage_ct, self._state_ptr)
+        else:
+            reterr = SpgwAppendBiallelicGenovecDosage16(pgvp[0].genovec, pgvp[0].dosage_present, pgvp[0].dosage_main, pgvp[0].dosage_ct, self._state_ptr)
+        if reterr != kPglRetSuccess:
+            raise RuntimeError(func_name + "() error " + str(reterr))
+        return
+
     cpdef append_dosages(self, cnp.ndarray floatarr):
         self.check_room(1)
         if (self._phase_dosage_gflags & kfPgenGlobalDosagePresent) == 0:
             raise RuntimeError("append_dosages cannot be called when PgenWriter was constructed with dosage_present False")
+        if floatarr.ndim == 2:
+            if floatarr.shape[1] == 0:
+                raise RuntimeError("append_dosages() 2-D dosage array must have at least one column.")
+            self.append_allele_dosages_internal(floatarr, floatarr.shape[1] + 1, False, "append_dosages")
+            return
+        if floatarr.ndim != 1:
+            raise RuntimeError("append_dosages() requires a 1-D or 2-D dosage array.")
         if floatarr.dtype == np.float32:
             self.append_dosages_internal32(floatarr)
         elif floatarr.dtype == np.float64:
             self.append_dosages_internal64(floatarr)
         else:
             raise RuntimeError("Invalid append_dosages() dosage array element type (float32 or float64 expected).")
+        return
+
+    cpdef append_phased_dosages(self, cnp.ndarray floatarr):
+        self.check_room(1)
+        if (self._phase_dosage_gflags & kfPgenGlobalDosagePhasePresent) == 0:
+            raise RuntimeError("append_phased_dosages cannot be called when PgenWriter was constructed with dosage_phase_present False")
+        cdef uint32_t allele_ct = 2
+        if floatarr.ndim == 2:
+            if floatarr.shape[1] == 0:
+                raise RuntimeError("append_phased_dosages() 2-D dosage array must have at least one column.")
+            allele_ct = floatarr.shape[1] + 1
+        elif floatarr.ndim != 1:
+            raise RuntimeError("append_phased_dosages() requires a 1-D or 2-D dosage array.")
+        self.append_allele_dosages_internal(floatarr, allele_ct, True, "append_phased_dosages")
         return
 
 
@@ -2822,6 +3032,9 @@ cdef class PgenWriter:
             if self._nonref_flags:
                 aligned_free(self._nonref_flags)
                 self._nonref_flags = NULL
+            if self._md_alloc:
+                aligned_free(self._md_alloc)
+                self._md_alloc = NULL
             PyMem_Free(self._state_ptr)
             self._state_ptr = NULL
         return
@@ -2848,4 +3061,6 @@ cdef class PgenWriter:
             aligned_free(self._spgw_alloc)
         if self._nonref_flags:
             aligned_free(self._nonref_flags)
+        if self._md_alloc:
+            aligned_free(self._md_alloc)
         return

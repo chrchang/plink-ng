@@ -503,6 +503,94 @@ void AlleleCodesToHapDosageDoublesMinus9(const int32_t* allele_codes, const unsi
   }
 }
 
+// Shared by MultiallelicDosagesToHapDosage{Floats,Doubles}(); exactly one of
+// hap_floats and hap_doubles is non-null.
+static void MultiallelicDosagesToHapDosageMain(const PgenVariant* pgvp, uint32_t allele_idx, float* hap_floats, double* hap_doubles) {
+  const uint32_t dosage_ct = pgvp->dosage_ct;
+  if (!dosage_ct) {
+    return;
+  }
+  const uintptr_t* dosage_present = pgvp->dosage_present;
+  const uint16_t* dosage_main = pgvp->dosage_main;
+  const uint32_t dphase_ct = pgvp->dphase_ct;
+  const uintptr_t* dphase_present = pgvp->dphase_present;
+  const int16_t* dphase_delta_iter = pgvp->dphase_delta;
+  const uint32_t multidosage_sample_ct = pgvp->multidosage_sample_ct;
+  const uintptr_t* multidosage_present = pgvp->multidosage_present;
+  const unsigned char* multidosage_cts_iter = pgvp->multidosage_cts;
+  const AlleleCode* multidosage_codes_iter = pgvp->multidosage_codes;
+  const uint16_t* multidosage_vals_iter = pgvp->multidosage_vals;
+  const uint32_t multidphase_sample_ct = pgvp->multidphase_sample_ct;
+  const uintptr_t* multidphase_present = pgvp->multidphase_present;
+  const unsigned char* multidphase_cts_iter = pgvp->multidphase_cts;
+  const AlleleCode* multidphase_codes_iter = pgvp->multidphase_codes;
+  const int16_t* multidphase_delta_iter = pgvp->multidphase_delta;
+  uintptr_t sample_uidx_base = 0;
+  uintptr_t cur_bits = dosage_present[0];
+  for (uint32_t dosage_idx = 0; dosage_idx != dosage_ct; ++dosage_idx) {
+    const uintptr_t sample_uidx = BitIter1(dosage_present, &sample_uidx_base, &cur_bits);
+    // u: allele_idx's dosage (16384 = one copy); d: its haplotype difference
+    // (first minus second, same units).  Haplotype dosages are (u + d) / 32768
+    // and (u - d) / 32768.
+    const int32_t alt_dosage = dosage_main[dosage_idx];
+    int32_t rare_dosage_sum = 0;
+    int32_t u = 0;
+    if (multidosage_sample_ct && IsSet(multidosage_present, sample_uidx)) {
+      const uint32_t entry_ct = *multidosage_cts_iter++;
+      for (uint32_t entry_idx = 0; entry_idx != entry_ct; ++entry_idx) {
+        const uint32_t code = *multidosage_codes_iter++;
+        const int32_t val = *multidosage_vals_iter++;
+        rare_dosage_sum += val;
+        if (code == allele_idx) {
+          u = val;
+        }
+      }
+    }
+    if (!allele_idx) {
+      u = 32768 - alt_dosage;
+    } else if (allele_idx == 1) {
+      u = alt_dosage - rare_dosage_sum;
+    }
+    int32_t d = 0;
+    if (dphase_ct && IsSet(dphase_present, sample_uidx)) {
+      const int32_t alt_delta = *dphase_delta_iter++;
+      int32_t rare_delta_sum = 0;
+      if (multidphase_sample_ct && IsSet(multidphase_present, sample_uidx)) {
+        const uint32_t entry_ct = *multidphase_cts_iter++;
+        for (uint32_t entry_idx = 0; entry_idx != entry_ct; ++entry_idx) {
+          const uint32_t code = *multidphase_codes_iter++;
+          const int32_t val = *multidphase_delta_iter++;
+          rare_delta_sum += val;
+          if (code == allele_idx) {
+            d = val;
+          }
+        }
+      }
+      if (!allele_idx) {
+        d = -alt_delta;
+      } else if (allele_idx == 1) {
+        d = alt_delta - rare_delta_sum;
+      }
+    }
+    // multiply by 2^{-15}
+    if (hap_floats) {
+      hap_floats[2 * sample_uidx] = S_CAST(float, u + d) * S_CAST(float, 0.000030517578125);
+      hap_floats[2 * sample_uidx + 1] = S_CAST(float, u - d) * S_CAST(float, 0.000030517578125);
+    } else {
+      hap_doubles[2 * sample_uidx] = S_CAST(double, u + d) * 0.000030517578125;
+      hap_doubles[2 * sample_uidx + 1] = S_CAST(double, u - d) * 0.000030517578125;
+    }
+  }
+}
+
+void MultiallelicDosagesToHapDosageFloats(const PgenVariant* pgvp, uint32_t allele_idx, float* hap_dosages) {
+  MultiallelicDosagesToHapDosageMain(pgvp, allele_idx, hap_dosages, nullptr);
+}
+
+void MultiallelicDosagesToHapDosageDoubles(const PgenVariant* pgvp, uint32_t allele_idx, double* hap_dosages) {
+  MultiallelicDosagesToHapDosageMain(pgvp, allele_idx, nullptr, hap_dosages);
+}
+
 double LinearCombinationMeanimpute(const double* weights, const uintptr_t* genoarr, const uintptr_t* dosage_present, const uint16_t* dosage_main, uint32_t sample_ct, uint32_t dosage_ct) {
   const uint32_t word_ct = DivUp(sample_ct, kBitsPerWordD2);
   double result = 0.0;
@@ -955,6 +1043,130 @@ void DoublesToDosage16(const double* doublearr, uint32_t sample_ct, uint32_t har
     dosage_present_alias[widx] = dosage_present_hw;
   }
   *dosage_ct_ptr = dosage_main_iter - dosage_main;
+}
+
+// Biallelic phased case of ToMultiallelicDosageRecordMain().  plink2 imports
+// biallelic HDS with its own rule (ParseVcfBiallelicHds() and
+// VcfConvertPhasedBiallelicDosageLine(), then ApplyHardCallThreshPhased()):
+// the dosage and the haplotype difference are rounded separately, and with
+// no GT field and --dosage-erase-threshold 0 the whole rule reduces to the
+// per-sample logic below.
+static void ToBiallelicPhasedDosageRecord(const float* float_vals, const double* double_vals, uint32_t sample_ct, uint32_t hc_thresh, PgenVariant* pgvp) {
+  const uint32_t sample_ctl = BitCtToWordCt(sample_ct);
+  uintptr_t* genovec = pgvp->genovec;
+  uintptr_t* phasepresent = pgvp->phasepresent;
+  uintptr_t* phaseinfo = pgvp->phaseinfo;
+  uintptr_t* dosage_present = pgvp->dosage_present;
+  uintptr_t* dphase_present = pgvp->dphase_present;
+  ZeroWArr(NypCtToWordCt(sample_ct), genovec);
+  ZeroWArr(sample_ctl, phasepresent);
+  ZeroWArr(sample_ctl, phaseinfo);
+  ZeroWArr(sample_ctl, dosage_present);
+  ZeroWArr(sample_ctl, dphase_present);
+  uint16_t* dosage_main_iter = pgvp->dosage_main;
+  int16_t* dphase_delta_iter = pgvp->dphase_delta;
+  const uint32_t hard_call_halfdist = 8192 - hc_thresh;
+  uint32_t phasepresent_ct = 0;
+  for (uint32_t sample_idx = 0; sample_idx != sample_ct; ++sample_idx) {
+    double hap1;
+    double hap2;
+    if (float_vals) {
+      hap1 = S_CAST(double, float_vals[2 * sample_idx]);
+      hap2 = S_CAST(double, float_vals[2 * sample_idx + 1]);
+    } else {
+      hap1 = double_vals[2 * sample_idx];
+      hap2 = double_vals[2 * sample_idx + 1];
+    }
+    uintptr_t cur_geno = 3;
+    // written to be false on NaN
+    if ((hap1 >= 0.0) && (hap1 <= 1.0) && (hap2 >= 0.0) && (hap2 <= 1.0)) {
+      // 16384 = one copy
+      const uint32_t dosage_int = S_CAST(int32_t, (hap1 + hap2) * 16384 + 0.5);
+      const int32_t dphase_delta = S_CAST(int32_t, (1.0 + hap1 - hap2) * 16384 + 0.5) - 16384;
+      const uint32_t abs_dphase_delta = abs_i32(dphase_delta);
+      const uint32_t side1 = dosage_int + dphase_delta;
+      const uint32_t side2 = dosage_int - dphase_delta;
+      if ((!(side1 % 16384)) && (!(side2 % 16384)) && (!((side1 ^ side2) & 16384))) {
+        // Exactly a hardcall (with each haplotype at 0, 1, or 0.5): no dosage.
+        cur_geno = dosage_int / 16384;
+      } else {
+        SetBit(sample_idx, dosage_present);
+        *dosage_main_iter++ = dosage_int;
+        const uint32_t halfdist = abs_i32(S_CAST(int32_t, dosage_int & 16383) - 8192);
+        uint32_t keep_dphase = (dphase_delta != 0);
+        if (halfdist >= hard_call_halfdist) {
+          cur_geno = (dosage_int + 8192) / 16384;
+          // dphase_delta is maximal iff one haplotype is 0 or 1; then the
+          // reader can infer it from the phased hardcall.
+          if ((cur_geno == 1) && (abs_dphase_delta > 8192) && ((abs_dphase_delta == dosage_int) || (abs_dphase_delta + dosage_int == 32768))) {
+            keep_dphase = 0;
+          }
+        }
+        if (keep_dphase) {
+          SetBit(sample_idx, dphase_present);
+          *dphase_delta_iter++ = dphase_delta;
+        }
+      }
+      if ((cur_geno == 1) && (abs_dphase_delta > 8192)) {
+        SetBit(sample_idx, phasepresent);
+        if (dphase_delta > 0) {
+          SetBit(sample_idx, phaseinfo);
+        }
+        ++phasepresent_ct;
+      }
+    }
+    genovec[sample_idx / kBitsPerWordD2] |= cur_geno << (2 * (sample_idx % kBitsPerWordD2));
+  }
+  pgvp->patch_01_ct = 0;
+  pgvp->patch_10_ct = 0;
+  pgvp->phasepresent_ct = phasepresent_ct;
+  pgvp->dosage_ct = dosage_main_iter - pgvp->dosage_main;
+  pgvp->dphase_ct = dphase_delta_iter - pgvp->dphase_delta;
+  pgvp->multidosage_sample_ct = 0;
+  pgvp->multidphase_sample_ct = 0;
+}
+
+// Shared by {Floats,Doubles}ToMultiallelicDosageRecord(); exactly one of
+// float_vals and double_vals is non-null.
+static void ToMultiallelicDosageRecordMain(const float* float_vals, const double* double_vals, uint32_t sample_ct, uint32_t allele_ct, uint32_t is_phased, uint32_t hc_thresh, PgenVariant* pgvp) {
+  if ((allele_ct == 2) && is_phased) {
+    ToBiallelicPhasedDosageRecord(float_vals, double_vals, sample_ct, hc_thresh, pgvp);
+    return;
+  }
+  const uint32_t alt_ct = allele_ct - 1;
+  const uint32_t val_ct = is_phased? (2 * alt_ct) : alt_ct;
+  double vals[2 * kPglMaxAltAlleleCt];
+  SampleAlleleVals sav;
+  MultiallelicImportCall call;
+  MultiallelicRecordFiller mrf;
+  MultiallelicRecordFillInit(sample_ct, pgvp, &mrf);
+  for (uint32_t sample_idx = 0; sample_idx != sample_ct; ++sample_idx) {
+    const uintptr_t offset = S_CAST(uintptr_t, sample_idx) * val_ct;
+    if (float_vals) {
+      for (uint32_t uii = 0; uii != val_ct; ++uii) {
+        vals[uii] = S_CAST(double, float_vals[offset + uii]);
+      }
+    } else {
+      memcpy(vals, &(double_vals[offset]), val_ct * sizeof(double));
+    }
+    uint32_t has_dphase;
+    const DosageParseResult dpr = MdValsToSampleAlleleVals(vals, val_ct, is_phased? kMdFormHds : kMdFormDs, allele_ct, 0, 0.0, &sav, &has_dphase);
+    if (dpr == kDosageParseOk) {
+      MultiallelicImportCallFromVals(&sav, has_dphase, hc_thresh, 0, &call);
+    } else {
+      MultiallelicImportCallSetMissing(&call);
+    }
+    MultiallelicRecordFillSample(sample_idx, &call, &sav, &mrf);
+  }
+  MultiallelicRecordFillFinish(&mrf);
+}
+
+void FloatsToMultiallelicDosageRecord(const float* vals, uint32_t sample_ct, uint32_t allele_ct, uint32_t is_phased, uint32_t hc_thresh, PgenVariant* pgvp) {
+  ToMultiallelicDosageRecordMain(vals, nullptr, sample_ct, allele_ct, is_phased, hc_thresh, pgvp);
+}
+
+void DoublesToMultiallelicDosageRecord(const double* vals, uint32_t sample_ct, uint32_t allele_ct, uint32_t is_phased, uint32_t hc_thresh, PgenVariant* pgvp) {
+  ToMultiallelicDosageRecordMain(nullptr, vals, sample_ct, allele_ct, is_phased, hc_thresh, pgvp);
 }
 
 #ifdef __cplusplus

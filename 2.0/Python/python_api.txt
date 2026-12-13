@@ -139,7 +139,11 @@ class PgenReader:
     haplotypes.
   - No explicit dosage: 0 or 1 per haplotype for homozygous and phased het
     hardcalls, 0.5 on each haplotype for unphased hets.
-  Multiallelic variants are supported when they have no dosage data.
+  For a multiallelic variant with dosages, the values for allele_idx are the
+  stored haplotype dosages of that allele when the sample has dosage-phase,
+  and half of its dosage on each haplotype otherwise (the .pgen format doesn't
+  permit the "phased het hardcall, no dosage-phase" case for multiallelic
+  variants).
 
 * read_alleles(uint32_t variant_idx, np.ndarray[np.int32_t] allele_int32_out)
 * read_alleles_and_phasepresent(uint32_t variant_idx,
@@ -311,10 +315,39 @@ class PgenWriter:
   Takes a numpy float32 or float64 array of dosages, and appends it to the
   .pgen.
   - The writer must have been initialized with dosage_present = True.
-  - Regular dosages are expected to be in [0, 2] (you'll want to multiply
-    haploid dosages by 2).
-  - Except for small (2^{-16}) tolerances around 0 and 2, any out-of-range
-    value (including -9) is interpreted as missing.
+  - For a biallelic variant, floatarr can be 1-dimensional, with sample_ct ALT
+    dosages.  Regular dosages are expected to be in [0, 2] (you'll want to
+    multiply haploid dosages by 2).  Except for small (2^{-16}) tolerances
+    around 0 and 2, any out-of-range value (including -9) is interpreted as
+    missing.
+  - Alternatively, floatarr can be 2-dimensional, with sample_ct rows of
+    (allele_ct - 1) ALT dosages each, like VCF FORMAT:DS; this is required
+    for multiallelic variants, and allele_ct must not exceed the constructor's
+    allele_ct_limit.  The REF dosage is the remainder.  This is converted the
+    same way plink2 --vcf dosage=DS imports a GT-less DS field:
+    --hard-call-threshold 0.1, --dosage-erase-threshold 0, and a sample is
+    missing if any of its values is negative (e.g. -9) or NaN, or its values
+    sum to more than 2 beyond a small rounding tolerance.
+
+* append_phased_dosages(floatarr)
+  Takes a numpy float32 or float64 array of per-haplotype (phased) dosages,
+  and appends it to the .pgen.
+  - The writer must have been initialized with dosage_phase_present = True
+    (which requires dosage_present = True, and implies
+    hardcall_phase_present).
+  - floatarr is laid out like read_phased_dosages() output: (2 * sample_ct)
+    rows, with rows 2n and (2n+1) holding the first and second haplotypes of
+    sample n.  For a biallelic variant, it can be 1-dimensional, with one ALT
+    dosage per haplotype; otherwise it must be 2-dimensional, with
+    (allele_ct - 1) ALT dosages per row (like VCF FORMAT:HDS), and allele_ct
+    must not exceed allele_ct_limit.
+  - Values are in [0, 1].  This is converted the same way plink2 --vcf
+    dosage=HDS imports a GT-less HDS field (with --hard-call-threshold 0.1 and
+    --dosage-erase-threshold 0); in particular, the hardcall is phased when
+    the haplotype dosages make that unambiguous.  A sample is missing if
+    either haplotype has an invalid value: negative (e.g. -9), NaN, or ALT
+    dosages summing to more than 1 (beyond a small rounding tolerance for
+    multiallelic variants).
 
 * append_biallelic_batch(np.ndarray[np.int8_t,mode="c",ndim=2] genobytes_batch)
   append_alleles_batch(np.ndarray[np.int32_t,mode="c",ndim=2] allele_codes_batch,

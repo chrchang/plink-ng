@@ -1308,6 +1308,162 @@ typedef struct PgenExtensionLlStruct {
 // these values into table indexes (e.g. VCF text export) should check first.
 BoolErr PglDosagesAreInvalid(const uintptr_t* __restrict dosage_present, const uint16_t* __restrict dosage_main, uint32_t dosage_ct, const uintptr_t* __restrict dphase_present, const int16_t* __restrict dphase_delta, uint32_t dphase_ct);
 
+// One sample's per-allele values: codes[] are allele indexes (0 = REF, 1 =
+// ALT1, then the rare alts with nonzero dosage), u[] the dosages (16384 = one
+// copy), and d[] the dosage-phase deltas (zero without an explicit phased
+// dosage).
+typedef struct SampleAlleleValsStruct {
+  uint32_t codes[257];
+  int32_t u[257];
+  int32_t d[257];
+  uint32_t ct;
+} SampleAlleleVals;
+
+int32_t AlleleValLookup(const SampleAlleleVals* savp, const int32_t* vals, uint32_t allele_idx);
+
+// sum_i |u_i - 16384 * h_i| for the genotype (a1, a2).
+uint32_t HardcallL1Dist(const SampleAlleleVals* savp, uint32_t a1, uint32_t a2);
+
+// Rounds every allele's dosage.  Returns sum_i |u_i - 16384 * r_i| (twice the
+// --hard-call-threshold distance), and sets *a1_ptr/*a2_ptr to the rounded
+// genotype (a1 <= a2), or kMissingAlleleCode if the rounded counts don't sum
+// to 2.
+uint32_t RoundAlleleVals(const SampleAlleleVals* savp, uint32_t* a1_ptr, uint32_t* a2_ptr);
+
+// Euclidean-nearest genotype, ties broken in favor of lower-index alleles.
+void NearestHardcall(const SampleAlleleVals* savp, uint32_t* a1_ptr, uint32_t* a2_ptr);
+
+// For a new heterozygous hardcall a1 < a2 with an explicit dosage-phase:
+// returns nonzero iff the call is phased (the alleles' haplotype differences
+// differ by more than one copy), and sets *phaseinfo_bit_ptr to 1 iff a2 is on
+// the first haplotype.
+uint32_t MultiallelicHetPhased(const SampleAlleleVals* savp, uint32_t a1, uint32_t a2, uint32_t* phaseinfo_bit_ptr);
+
+// --dosage-erase-threshold test for a multiallelic dosage; erase_thresh is in
+// dosage units (16384 = one copy).  Without dosage-phase, the hardcall
+// distance must be <= erase_thresh; with it, the L1 distance from the doubled
+// haplotype dosages to the nearest valid phased or unphased hardcall must be
+// <= 4 * erase_thresh (see the definition in plink2_help.cc).  With two
+// alleles, this matches BiallelicDphaseErasable().
+uint32_t MultiallelicDosageErasable(const SampleAlleleVals* savp, uint32_t has_dphase, uint32_t erase_thresh);
+
+// kDosageParseForceMissing = --import-dosage-certainty filter applied
+ENUM_U31_DEF_START()
+  kDosageParseOk,
+  kDosageParsePolyploid,
+  kDosageParseMissing,
+  kDosageParseForceMissing,
+  // only returned by the multiallelic parsers
+  kDosageParseInvalid
+ENUM_U31_DEF_END(DosageParseResult);
+
+// Per-sample input forms, with K alleles:
+//   DS: K-1 ALT dosages, on a 0..2 scale for diploid calls and 0..1 for
+//       haploid ones (as indicated by GT; diploid without GT).
+//   HDS: K-1 ALT dosages (0..1) per haplotype: the first haplotype's, then
+//        the second's.  K-1 values indicates a haploid call.
+//   GP: genotype probabilities, K(K+1)/2 of them (colex order) for diploid
+//       calls and K for haploid ones.
+// The REF dosage is the remainder (see RoundAltsRemainder()).  Since DS/HDS
+// values are usually rounded to a few decimal places, ALT sums are allowed to
+// slightly exceed the maximum (by up to kMdDosageSumTol per ALT allele).  GP
+// values are normalized by their sum, as in the biallelic case.
+
+// 1/200: tolerates DS/HDS rounded to two decimal places.
+static const double kMdDosageSumTol = 0.005;
+
+// Largest-remainder rounding of nonnegative vals[0..ct-1] (which sum to
+// target, up to floating-point error) to integers summing to target.  Ties go
+// to the lower index.
+void LargestRemainderRoundD(const double* vals, uint32_t ct, uint32_t target, int32_t* results);
+
+// Rounds scaled[1..ct-1] (ALT dosages; scaled[0] is REF, and the entries sum
+// to target up to floating-point error and input rounding, or a bit more
+// when the ALT values overshoot) to the nearest integer (ties up), as the
+// biallelic code does, and gives REF the remainder.  This makes text values
+// that were printed from integer dosages round-trip exactly.  If the rounded
+// ALT values exceed target, falls back to largest-remainder rounding of the
+// values rescaled to sum to target.
+void RoundAltsRemainder(const double* scaled, uint32_t ct, uint32_t target, int32_t* results);
+
+// Largest genotype probability of the maximal-heterozygosity genotype
+// distribution for the given allele dosages (in copies, summing to 2): one
+// haplotype takes the highest-dosage alleles up to one copy, the other the
+// rest, independently.  (This is how --import-dosage-certainty treats
+// dosages without genotype probabilities; it reduces to the biallelic rule.)
+double MaxHetGenotypeProb(const double* copies, uint32_t allele_ct);
+
+// Nonzero-dosage entries of dense u[]/d[], in increasing allele order.
+void SampleAlleleValsFromDense(const int32_t* u, const int32_t* d, uint32_t allele_ct, SampleAlleleVals* savp);
+
+ENUM_U31_DEF_START()
+  kMdFormDs,
+  kMdFormHds,
+  kMdFormGp
+ENUM_U31_DEF_END(MdForm);
+
+// Converts parsed multiallelic dosage values to SampleAlleleVals, applying
+// --import-dosage-certainty (import_dosage_certainty has already been
+// multiplied by (1 - epsilon)).  Shared by VCF and BCF import, and
+// pgenlib's Python PgenWriter.
+//   vals: the parsed values, val_ct of them.
+//   form: 0 = DS, 1 = HDS, 2 = GP.
+//   is_haploid: for DS and GP, whether GT indicates a haploid call.
+// Returns kDosageParseOk, kDosageParseForceMissing (--import-dosage-certainty,
+// or an all-zero GP), kDosageParsePolyploid, or kDosageParseInvalid.
+DosageParseResult MdValsToSampleAlleleVals(const double* vals, uint32_t val_ct, MdForm form, uint32_t allele_ct, uint32_t is_haploid, double import_dosage_certainty, SampleAlleleVals* savp, uint32_t* has_dphase_ptr);
+
+// Stored record contents for one sample of a multiallelic variant, from its
+// per-allele dosages (SampleAlleleVals) via the --hard-call-threshold /
+// --dosage-erase-threshold rules (see plink2_help.cc).  a1 == a2 ==
+// kMissingAlleleCode for a missing hardcall.
+typedef struct MultiallelicImportCallStruct {
+  uint32_t a1;
+  uint32_t a2;
+  uint32_t phased;
+  uint32_t phaseinfo_bit;  // a2 on the first haplotype
+  uint32_t keep_dosage;
+  uint32_t has_dphase;  // savp->d[] is a known nonzero haplotype split
+} MultiallelicImportCall;
+
+HEADER_INLINE void MultiallelicImportCallSetMissing(MultiallelicImportCall* callp) {
+  callp->a1 = kMissingAlleleCode;
+  callp->a2 = kMissingAlleleCode;
+  callp->phased = 0;
+  callp->phaseinfo_bit = 0;
+  callp->keep_dosage = 0;
+  callp->has_dphase = 0;
+}
+
+// hc_thresh and erase_thresh are in dosage units (16384 = one copy).
+void MultiallelicImportCallFromVals(const SampleAlleleVals* savp, uint32_t has_dphase, uint32_t hc_thresh, uint32_t erase_thresh, MultiallelicImportCall* callp);
+
+// Fills a multiallelic record's sparse hardcalls, hardcall phase, dosages,
+// rare-alt dosages, and dosage-phase values into a PgenVariant's buffers, one
+// sample at a time in increasing sample order.
+typedef struct MultiallelicRecordFillerStruct {
+  PgenVariant* pgvp;
+  AlleleCode* patch_01_vals_iter;
+  AlleleCode* patch_10_vals_iter;
+  uint16_t* dosage_main_iter;
+  unsigned char* multidosage_cts_iter;
+  AlleleCode* multidosage_codes_iter;
+  uint16_t* multidosage_vals_iter;
+  int16_t* dphase_delta_iter;
+  unsigned char* multidphase_cts_iter;
+  AlleleCode* multidphase_codes_iter;
+  int16_t* multidphase_delta_iter;
+  uint32_t phasepresent_ct;
+} MultiallelicRecordFiller;
+
+void MultiallelicRecordFillInit(uint32_t sample_ct, PgenVariant* pgvp, MultiallelicRecordFiller* mrfp);
+
+// Every sample must be filled, since genovec starts out all-hom-REF.  savp is
+// only read if callp->keep_dosage is set; its codes must be increasing.
+void MultiallelicRecordFillSample(uint32_t sample_idx, const MultiallelicImportCall* callp, const SampleAlleleVals* savp, MultiallelicRecordFiller* mrfp);
+
+void MultiallelicRecordFillFinish(MultiallelicRecordFiller* mrfp);
+
 #ifdef __cplusplus
 }  // namespace plink2
 #endif
