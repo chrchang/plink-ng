@@ -406,6 +406,51 @@ AppendDosages <- function(pgen_writer, dosages) {
     invisible(.Call(`_pgenlibr_AppendDosages`, pgen_writer, dosages))
 }
 
+#' Appends a biallelic hardcall variant, given only the samples whose
+#' genotype differs from the common one, to a .pgen being written.
+#'
+#' This is the inverse of ReadSparseHardcalls(); the result is the same as
+#' AppendBiallelic() on the equivalent dense vector, but much less work is
+#' done when few samples are listed.
+#'
+#' @param pgen_writer Object returned by NewPgenWriter().
+#' @param sample_nums Strictly increasing integer vector of 1-based sample
+#' indexes.  (ReadSparseHardcalls()'s "sample_nums" component is in this
+#' format.)
+#' @param counts Integer or numeric vector of the same length as sample_nums,
+#' with allele allele_num counts in \{0, 1, 2, NA, -9\}.  NA and -9 indicate
+#' a missing genotype.  Listed samples with the common genotype are fine.
+#' @param allele_num Allele index; 2 (the default) means counts are ALT counts
+#' and all other samples are homozygous REF, and 1 means counts are REF counts
+#' and all other samples are homozygous ALT.
+#' @return No return value, called for side-effect.
+#' @export
+AppendSparseHardcalls <- function(pgen_writer, sample_nums, counts, allele_num = 2L) {
+    invisible(.Call(`_pgenlibr_AppendSparseHardcalls`, pgen_writer, sample_nums, counts, allele_num))
+}
+
+#' Appends a biallelic dosage variant, given only the samples whose dosage
+#' differs from the common one, to a .pgen being written.
+#'
+#' This is the inverse of ReadSparse(); the result is the same as
+#' AppendDosages() on the equivalent dense vector, but much less work is done
+#' when few samples are listed.
+#'
+#' @param pgen_writer Object returned by NewPgenWriter(), with
+#' dosage_present = TRUE.
+#' @param sample_nums Strictly increasing integer vector of 1-based sample
+#' indexes.  (ReadSparse()'s "sample_nums" component is in this format.)
+#' @param dosages Numeric vector of the same length as sample_nums, with
+#' allele allele_num dosages in [0, 2], or NA for missing.
+#' @param allele_num Allele index; 2 (the default) means dosages are ALT
+#' dosages and all other samples have ALT dosage 0, and 1 means dosages are
+#' REF dosages and all other samples have ALT dosage 2.
+#' @return No return value, called for side-effect.
+#' @export
+AppendSparse <- function(pgen_writer, sample_nums, dosages, allele_num = 2L) {
+    invisible(.Call(`_pgenlibr_AppendSparse`, pgen_writer, sample_nums, dosages, allele_num))
+}
+
 #' Returns the number of variants appended so far to a .pgen being written.
 #'
 #' @param pgen_writer Object returned by NewPgenWriter().
