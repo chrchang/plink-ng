@@ -16,7 +16,8 @@
 #   1 - |corr| by ~5e-7; exactly where it stops varies with floating-point
 #   rounding across platforms.  A broken pass yields errors many orders of
 #   magnitude larger.)
-# - PCs inside the noise bulk: eigenvalues match to 1e-3 relative;
+# - PCs inside the noise bulk: eigenvalues match to the requested bulk-tol=
+#   (2e-2 by default; 1e-3 is requested in most checks below);
 # - small sample count (the Krylov space is exhausted) and
 #   rank-deficient genotype matrices (fewer variants than requested Krylov
 #   directions): results still match exact PCA;
@@ -98,11 +99,25 @@ for threads in 1 3 0; do
   else
     targ="--threads $threads"
   fi
-  $plink2 --bfile tmp_data --pca 10 approx $targ --seed 7 --out tmp_approx > /dev/null
+  $plink2 --bfile tmp_data --pca 10 approx bulk-tol=0.001 $targ --seed 7 --out tmp_approx > /dev/null
   # more than one pass must have happened for this test to mean anything
   test "$(grep -o '[0-9]* passes over the data' tmp_approx.log | cut -d ' ' -f 1)" -ge 3
   compare_pcs tmp_exact tmp_approx 4 1e-6 4 2e-6
   compare_pcs tmp_exact tmp_approx 0 0 10 1e-3
+done
+# Default bulk-tol=.
+$plink2 --bfile tmp_data --pca 10 approx --seed 7 --out tmp_approx > /dev/null
+compare_pcs tmp_exact tmp_approx 4 1e-6 4 2e-6
+compare_pcs tmp_exact tmp_approx 0 0 10 2e-2
+# bulk-tol= without 'approx', or out of range.
+if $plink2 --bfile tmp_data --pca 10 bulk-tol=0.01 --out tmp_approx > /dev/null; then
+  exit 1
+fi
+grep -q "bulk-tol= requires 'approx'" tmp_approx.log
+for tol in 0 1 x; do
+  if $plink2 --bfile tmp_data --pca 10 approx bulk-tol=$tol --out tmp_approx > /dev/null; then
+    exit 1
+  fi
 done
 
 # 1b. Same data with one variant made triallelic (expanded-double path).
@@ -110,7 +125,7 @@ $plink2 --bfile tmp_data --export vcf --out tmp_data > /dev/null
 awk -F '\t' -v OFS='\t' '!/^#/ && ($3 == "v10") { $5 = $5 ",G"; for (i = 10; i <= NF; ++i) { if ($i == "1/1") { $i = "2/2" } } } { print }' tmp_data.vcf > tmp_multi.vcf
 $plink2 --vcf tmp_multi.vcf --make-pgen --out tmp_multi > /dev/null
 $plink2 --pfile tmp_multi --pca 10 --out tmp_exact_multi > /dev/null
-$plink2 --pfile tmp_multi --pca 10 approx --seed 7 --out tmp_approx > /dev/null
+$plink2 --pfile tmp_multi --pca 10 approx bulk-tol=0.001 --seed 7 --out tmp_approx > /dev/null
 compare_pcs tmp_exact_multi tmp_approx 4 1e-6 4 2e-6
 compare_pcs tmp_exact_multi tmp_approx 0 0 10 1e-3
 
@@ -142,9 +157,7 @@ compare_pcs tmp_exact tmp_approx 0 0 10 2e-6
 gen_data 300 13001 5 0.02
 $plink2 --bfile tmp_data --pca 6 meanimpute --out tmp_exact > /dev/null
 for threads in 1 3; do
-  # (A fixed seed: PCs 5 and 6 are close, so for ~2% of random starts the
-  # trailing eigenvalue misses the 1e-3 bound below.)
-  $plink2 --bfile tmp_data --pca 6 approx --threads $threads --seed 7 --out tmp_approx > /dev/null
+  $plink2 --bfile tmp_data --pca 6 approx bulk-tol=0.001 --threads $threads --seed 7 --out tmp_approx > /dev/null
   compare_pcs tmp_exact tmp_approx 4 1e-6 4 2e-6
   compare_pcs tmp_exact tmp_approx 0 0 6 1e-3
 done

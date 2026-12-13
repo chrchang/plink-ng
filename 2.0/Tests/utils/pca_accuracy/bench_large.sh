@@ -6,8 +6,8 @@
 #
 # Timing at a scale where exact PCA is impractical.  The reference binary
 # should be a tightly converged build (e.g. built by build.sh with
-# EXTRA_CXXFLAGS="-DPCA_APPROX_VEC_TOL=1e-9 -DPCA_APPROX_VAL_TOL=1e-7
-# -DPCA_APPROX_MAX_PASSES=80"); the other binaries' eigenvalues and
+# EXTRA_CXXFLAGS="-DPCA_APPROX_VEC_TOL=1e-9 -DPCA_APPROX_MAX_PASSES=80"; it is
+# run with bulk-tol=1e-7); the other binaries' eigenvalues and
 # eigenvectors are compared against it with harness.py's measures (vec/val;
 # "var" is not available without the exact top-J eigenpairs).
 set -eo pipefail
@@ -29,7 +29,7 @@ ref=$1
 shift
 printf "%3s %-24s %6s %6s %8s %6s %10s\n" K binary vec val seconds passes peak_MiB
 for k in $ks; do
-  "$ref" --bfile "$data" --pca "$k" approx --seed 1 $targs --out "$work/ref_k$k" > /dev/null
+  "$ref" --bfile "$data" --pca "$k" approx bulk-tol=1e-7 --seed 1 $targs --out "$work/ref_k$k" > /dev/null
   for b in "$@"; do
     label=$(basename "$b")
     out=$work/${label}_k$k
