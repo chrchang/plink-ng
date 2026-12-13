@@ -3963,6 +3963,64 @@ void GetMCounts64(const uintptr_t* __restrict sample_include, const uintptr_t* _
   }
 }
 
+// How chrX imputation-r2 is computed, given the sexes of the (main) sample
+// set.  Unknown-sex samples always make it NA.
+ENUM_U31_DEF_START()
+  kXImpR2Na,
+  // All female: same as an autosome.
+  kXImpR2Female,
+  // All male: same as chrY.
+  kXImpR2Male,
+  // Minimac3-r2 with both sexes present: female and male statistics are
+  // combined at the haplotype level, with each male contributing one
+  // haplotype.  (MaCH-r2 has no clean equivalent here, so it's NA.)
+  kXImpR2Mixed
+ENUM_U31_DEF_END(XImpR2Mode);
+
+// The expected-variance term is computed as 2 * sum_{j<k} A_j A_k / H instead
+// of H - sum_k A_k^2 / H, so that it's exactly zero for monomorphic subsets.
+static double Minimac3ExpectedVariance(const double* hap_sums, uint32_t allele_ct, double hap_ct) {
+  double cross_sum = 0.0;
+  double prefix_sum = 0.0;
+  for (uint32_t allele_idx = 0; allele_idx != allele_ct; ++allele_idx) {
+    cross_sum += hap_sums[allele_idx] * prefix_sum;
+    prefix_sum += hap_sums[allele_idx];
+  }
+  return 2 * cross_sum / hap_ct;
+}
+
+// sums[] and r2 are PgrGetMDCounts() results (minimac3-r2 form) for a sample
+// subset in which every call is treated as diploid.  This adds the subset's
+// haplotype count, per-allele haplotype dosage sums, and haplotype
+// sum-of-squared-norms (one allele copy = 1) to the accumulators, scaled by
+// hap_mult: 0.5 for male haploid calls, which are stored as two identical
+// haplotypes.
+static void AddMinimac3R2Stats(const uint64_t* sums, double r2, uint32_t allele_ct, double hap_mult, double* hap_ct_ptr, double* acc_hap_sums, double* hap_ssq_ptr, double* tmp_hap_sums) {
+  double hap_ct = 0.0;
+  double meansq_sum = 0.0;
+  for (uint32_t allele_idx = 0; allele_idx != allele_ct; ++allele_idx) {
+    const double cur_hap_sum = u63tod(sums[allele_idx]) * (1.0 / kDosageMid);
+    tmp_hap_sums[allele_idx] = cur_hap_sum;
+    hap_ct += cur_hap_sum;
+    meansq_sum += cur_hap_sum * cur_hap_sum;
+  }
+  if (hap_ct == 0.0) {
+    return;
+  }
+  meansq_sum /= hap_ct;
+  double hap_ssq = meansq_sum;
+  const double expected_variance = Minimac3ExpectedVariance(tmp_hap_sums, allele_ct, hap_ct);
+  // r2 is NaN when pgenlib's (exact) expected variance is zero.
+  if ((expected_variance != 0.0) && (r2 == r2)) {
+    hap_ssq += r2 * expected_variance;
+  }
+  for (uint32_t allele_idx = 0; allele_idx != allele_ct; ++allele_idx) {
+    acc_hap_sums[allele_idx] += tmp_hap_sums[allele_idx] * hap_mult;
+  }
+  *hap_ct_ptr += hap_ct * hap_mult;
+  *hap_ssq_ptr += hap_ssq * hap_mult;
+}
+
 typedef struct LoadAlleleAndGenoCountsCtxStruct {
   const uintptr_t* variant_include;
   const ChrInfo* cip;
@@ -3976,6 +4034,10 @@ typedef struct LoadAlleleAndGenoCountsCtxStruct {
   uintptr_t* sex_nonfemale_interleaved_vec;
   uint32_t* sex_nonfemale_cumulative_popcounts;
   uintptr_t* nosex_interleaved_vec;
+  // Only filled when x_imp_r2_mode == kXImpR2Mixed.
+  uintptr_t* sex_female;
+  uintptr_t* sex_female_interleaved_vec;
+  uint32_t* sex_female_cumulative_popcounts;
   const uintptr_t* founder_info;
   uintptr_t* founder_info_interleaved_vec;
   uint32_t* founder_info_cumulative_popcounts;
@@ -3996,6 +4058,7 @@ typedef struct LoadAlleleAndGenoCountsCtxStruct {
   uint32_t founder_chry_missingstat_sample_ct;
   uint32_t first_hap_uidx;
   uint32_t is_minimac3_r2;
+  XImpR2Mode x_imp_r2_mode;
 
   PgenReader** pgr_ptrs;
 
@@ -4004,6 +4067,8 @@ typedef struct LoadAlleleAndGenoCountsCtxStruct {
   uintptr_t** dosage_presents;
   Dosage** dosage_mains;
   uint64_t** all_dosages;
+  // 4 * max_allele_ct entries per thread, when chrX imputation-r2 is computed.
+  uint64_t** x_imp_r2_bufs;
   uint32_t* read_variant_uidx_starts;
 
   // shouldn't need array, or errno storage, since kPglRetMalformedInput is the
@@ -4033,6 +4098,67 @@ typedef struct LoadAlleleAndGenoCountsCtxStruct {
   uintptr_t** missing_hc_acc1;
 } LoadAlleleAndGenoCountsCtx;
 
+// Computes chrX imputation-r2 for the main sample set; see XImpR2Mode.  buf
+// must have room for 4 * allele_ct entries.  The reader's subset index is
+// cleared afterward, since the rest of the chrX code path reads raw.
+static PglErr ComputeXImpR2(const LoadAlleleAndGenoCountsCtx* ctx, uint32_t variant_uidx, uint32_t allele_ct, PgenReader* pgrp, PgrSampleSubsetIndex* pssi_ptr, uint64_t* buf, double* imp_r2_ptr) {
+  const XImpR2Mode mode = ctx->x_imp_r2_mode;
+  if (mode == kXImpR2Na) {
+    *imp_r2_ptr = 0.0 / 0.0;
+    return kPglRetSuccess;
+  }
+  STD_ARRAY_DECL(uint32_t, 4, genocounts);
+  uint32_t het_ct;
+  PglErr reterr;
+  if (mode != kXImpR2Mixed) {
+    // Males are handled as on chrY: MaCH-r2 with the haploid correction, which
+    // is also minimac3-r2 for haploid data.
+    const uint32_t is_male = (mode == kXImpR2Male);
+    PgrSetSampleSubsetIndex(ctx->sample_include_cumulative_popcounts, pgrp, pssi_ptr);
+    reterr = PgrGetMDCounts(ctx->sample_include, ctx->sample_include_interleaved_vec, *pssi_ptr, ctx->sample_ct, variant_uidx, ctx->is_minimac3_r2 && (!is_male), pgrp, imp_r2_ptr, &het_ct, genocounts, buf);
+    if (is_male) {
+      *imp_r2_ptr *= 0.5;
+    }
+  } else {
+    uint64_t* female_sums = buf;
+    uint64_t* male_sums = &(buf[2 * allele_ct]);
+    double female_r2;
+    double male_r2;
+    PgrSetSampleSubsetIndex(ctx->sex_female_cumulative_popcounts, pgrp, pssi_ptr);
+    reterr = PgrGetMDCounts(ctx->sex_female, ctx->sex_female_interleaved_vec, *pssi_ptr, ctx->sample_ct - ctx->male_ct, variant_uidx, 1, pgrp, &female_r2, &het_ct, genocounts, female_sums);
+    if (likely(!reterr)) {
+      // No unknown-sex samples, so sex_nonfemale == sex_male.
+      PgrSetSampleSubsetIndex(ctx->sex_nonfemale_cumulative_popcounts, pgrp, pssi_ptr);
+      reterr = PgrGetMDCounts(ctx->sex_male, ctx->sex_male_interleaved_vec, *pssi_ptr, ctx->male_ct, variant_uidx, 0, pgrp, &male_r2, &het_ct, genocounts, male_sums);
+    }
+    if (likely(!reterr)) {
+      double hap_sums[kPglMaxAlleleCt];
+      double tmp_hap_sums[kPglMaxAlleleCt];
+      ZeroDArr(allele_ct, hap_sums);
+      double hap_ct = 0.0;
+      double hap_ssq = 0.0;
+      AddMinimac3R2Stats(female_sums, female_r2, allele_ct, 1.0, &hap_ct, hap_sums, &hap_ssq, tmp_hap_sums);
+      // male_r2 is in MaCH-r2 form (twice minimac3-r2 for these duplicated
+      // haplotypes).
+      AddMinimac3R2Stats(male_sums, 0.5 * male_r2, allele_ct, 0.5, &hap_ct, hap_sums, &hap_ssq, tmp_hap_sums);
+      double imp_r2 = 0.0 / 0.0;
+      if (hap_ct != 0.0) {
+        const double expected_variance = Minimac3ExpectedVariance(hap_sums, allele_ct, hap_ct);
+        if (expected_variance != 0.0) {
+          double meansq_sum = 0.0;
+          for (uint32_t allele_idx = 0; allele_idx != allele_ct; ++allele_idx) {
+            meansq_sum += hap_sums[allele_idx] * hap_sums[allele_idx];
+          }
+          imp_r2 = (hap_ssq - meansq_sum / hap_ct) / expected_variance;
+        }
+      }
+      *imp_r2_ptr = imp_r2;
+    }
+  }
+  PgrClearSampleSubsetIndex(pgrp, pssi_ptr);
+  return reterr;
+}
+
 THREAD_FUNC_DECL LoadAlleleAndGenoCountsThread(void* raw_arg) {
   ThreadGroupFuncArg* arg = S_CAST(ThreadGroupFuncArg*, raw_arg);
   const uintptr_t tidx = arg->tidx;
@@ -4058,6 +4184,7 @@ THREAD_FUNC_DECL LoadAlleleAndGenoCountsThread(void* raw_arg) {
     pgv.dosage_present = ctx->dosage_presents[tidx];
     pgv.dosage_main = ctx->dosage_mains[tidx];
   }
+  uint64_t* x_imp_r2_buf = ctx->x_imp_r2_bufs? ctx->x_imp_r2_bufs[tidx] : nullptr;
   uint64_t* all_dosages = nullptr;
   if (ctx->all_dosages) {
     all_dosages = ctx->all_dosages[tidx];
@@ -4257,8 +4384,9 @@ THREAD_FUNC_DECL LoadAlleleAndGenoCountsThread(void* raw_arg) {
                 goto LoadAlleleAndGenoCountsThread_err;
               }
               hethap_ct = genocounts[1];
-              if (imp_r2_vals && (!is_minimac3_r2)) {
-                // note that female is not counted here
+              if (imp_r2_vals) {
+                // PgrGetDCounts() was called in MaCH-r2 mode, and the
+                // haploid-corrected MaCH-r2 is minimac3-r2 here.
                 imp_r2_vals[variant_uidx] *= 0.5;
               }
               if (allele_presents_bytearr) {
@@ -4412,11 +4540,7 @@ THREAD_FUNC_DECL LoadAlleleAndGenoCountsThread(void* raw_arg) {
             }
             GenoarrCountSubsetFreqs(pgv.genovec, sex_male_interleaved_vec, raw_sample_ct, male_ct, sex_specific_genocounts);
             hethap_ct = sex_specific_genocounts[1];
-            // Could compute imputation r2 iff there are no unknown-sex
-            // samples, but probably not worth it since larger datasets could
-            // have a small number of Klinefelter syndrome cases, etc. coded as
-            // unknown-sex, and we don't want to discourage their inclusion;
-            // let's delegate that chrX filter to other software for now.
+            // Imputation r2 is computed separately, by ComputeXImpR2().
 
             if (allele_presents_bytearr) {
               if (pgv.dosage_ct && ((sample_ct == raw_sample_ct) || (!IntersectionIsEmpty(sample_include, pgv.dosage_present, raw_sample_ctl)))) {
@@ -4576,7 +4700,8 @@ THREAD_FUNC_DECL LoadAlleleAndGenoCountsThread(void* raw_arg) {
                 goto LoadAlleleAndGenoCountsThread_err;
               }
               md_counts_sample_ct = chry_missingstat_sample_ct;
-              if (imp_r2_vals && (!is_minimac3_r2)) {
+              // MaCH-r2 mode; see the biallelic case.
+              if (imp_r2_vals) {
                 imp_r2_vals[variant_uidx] *= 0.5;
               }
               if (allele_presents_bytearr) {
@@ -4664,8 +4789,8 @@ THREAD_FUNC_DECL LoadAlleleAndGenoCountsThread(void* raw_arg) {
               goto LoadAlleleAndGenoCountsThread_err;
             }
             ZeroTrailingNyps(raw_sample_ct, pgv.genovec);
-            // We don't attempt to compute imp_r2 on chrX, so flat counts are
-            // fine.
+            // Imputation r2 is computed separately, by ComputeXImpR2(), so
+            // flat counts are fine.
             GetMFlatCounts64(sample_include, sample_include_interleaved_vec, &pgv, raw_sample_ct, sample_ct, allele_ct, genocounts, all_dosages);
 
             // Double all counts, then subtract male counts.
@@ -4751,6 +4876,13 @@ THREAD_FUNC_DECL LoadAlleleAndGenoCountsThread(void* raw_arg) {
             variant_missing_dosage_cts[variant_uidx] = missing_dosage_ct;
           }
         }
+        if (imp_r2_vals && is_x_or_y && (!is_y)) {
+          const PglErr reterr = ComputeXImpR2(ctx, variant_uidx, allele_ct, pgrp, &pssi, x_imp_r2_buf, &(imp_r2_vals[variant_uidx]));
+          if (unlikely(reterr)) {
+            new_err_info = (S_CAST(uint64_t, variant_uidx) << 32) | S_CAST(uint32_t, reterr);
+            goto LoadAlleleAndGenoCountsThread_err;
+          }
+        }
         if (raw_geno_cts && (!is_y)) {
           STD_ARRAY_REF(uint32_t, 3) cur_raw_geno_cts = raw_geno_cts[variant_uidx];
           cur_raw_geno_cts[0] = genocounts[0];
@@ -4804,13 +4936,14 @@ THREAD_FUNC_DECL LoadAlleleAndGenoCountsThread(void* raw_arg) {
   THREAD_RETURN;
 }
 
-PglErr LoadAlleleAndGenoCounts(const uintptr_t* sample_include, const uintptr_t* founder_info, const uintptr_t* sex_nm, const uintptr_t* sex_male, const uintptr_t* variant_include, const ChrInfo* cip, const uintptr_t* allele_idx_offsets, uint32_t raw_sample_ct, uint32_t sample_ct, uint32_t founder_ct, uint32_t male_ct, uint32_t nosex_ct, uint32_t raw_variant_ct, uint32_t variant_ct, uint32_t first_hap_uidx, uint32_t is_minimac3_r2, uint32_t y_nosex_missing_stats, uint32_t max_thread_ct, uintptr_t pgr_alloc_cacheline_ct, PgenFileInfo* pgfip, uintptr_t* allele_presents, uint64_t* allele_ddosages, uint64_t* founder_allele_ddosages, uint32_t* variant_missing_hc_cts, uint32_t* variant_missing_dosage_cts, uint32_t* variant_hethap_cts, STD_ARRAY_PTR_DECL(uint32_t, 3, raw_geno_cts), STD_ARRAY_PTR_DECL(uint32_t, 3, founder_raw_geno_cts), STD_ARRAY_PTR_DECL(uint32_t, 3, x_male_geno_cts), STD_ARRAY_PTR_DECL(uint32_t, 3, founder_x_male_geno_cts), STD_ARRAY_PTR_DECL(uint32_t, 3, x_nosex_geno_cts), STD_ARRAY_PTR_DECL(uint32_t, 3, founder_x_nosex_geno_cts), double* imp_r2_vals, uint32_t* sample_missing_hc_incr) {
+PglErr LoadAlleleAndGenoCounts(const uintptr_t* sample_include, const uintptr_t* founder_info, const uintptr_t* sex_nm, const uintptr_t* sex_male, const uintptr_t* variant_include, const ChrInfo* cip, const uintptr_t* allele_idx_offsets, uint32_t raw_sample_ct, uint32_t sample_ct, uint32_t founder_ct, uint32_t male_ct, uint32_t nosex_ct, uint32_t raw_variant_ct, uint32_t variant_ct, uint32_t first_hap_uidx, uint32_t is_minimac3_r2, uint32_t y_nosex_missing_stats, uint32_t max_thread_ct, uintptr_t pgr_alloc_cacheline_ct, PgenFileInfo* pgfip, uintptr_t* allele_presents, uint64_t* allele_ddosages, uint64_t* founder_allele_ddosages, uint32_t* variant_missing_hc_cts, uint32_t* variant_missing_dosage_cts, uint32_t* variant_hethap_cts, STD_ARRAY_PTR_DECL(uint32_t, 3, raw_geno_cts), STD_ARRAY_PTR_DECL(uint32_t, 3, founder_raw_geno_cts), STD_ARRAY_PTR_DECL(uint32_t, 3, x_male_geno_cts), STD_ARRAY_PTR_DECL(uint32_t, 3, founder_x_male_geno_cts), STD_ARRAY_PTR_DECL(uint32_t, 3, x_nosex_geno_cts), STD_ARRAY_PTR_DECL(uint32_t, 3, founder_x_nosex_geno_cts), double* imp_r2_vals, uint32_t* sample_missing_hc_incr, uint32_t* x_imp_r2_computed_ptr) {
   unsigned char* bigstack_mark = g_bigstack_base;
   unsigned char* bigstack_end_mark = g_bigstack_end;
   PglErr reterr = kPglRetSuccess;
   ThreadGroup tg;
   PreinitThreads(&tg);
   LoadAlleleAndGenoCountsCtx ctx;
+  *x_imp_r2_computed_ptr = 0;
   {
     if (!variant_ct) {
       goto LoadAlleleAndGenoCounts_ret_1;
@@ -4904,6 +5037,30 @@ PglErr LoadAlleleAndGenoCounts(const uintptr_t* sample_include, const uintptr_t*
     ctx.variant_hethap_cts = variant_hethap_cts;
     ctx.first_hap_uidx = first_hap_uidx;
     ctx.is_minimac3_r2 = is_minimac3_r2;
+    ctx.x_imp_r2_mode = kXImpR2Na;
+    ctx.sex_female = nullptr;
+    ctx.sex_female_interleaved_vec = nullptr;
+    ctx.sex_female_cumulative_popcounts = nullptr;
+    uint32_t x_code_unused;
+    if (imp_r2_vals && ctx.sample_ct && (!ctx.nosex_ct) && XymtExists(cip, kChrOffsetX, &x_code_unused)) {
+      if (!ctx.male_ct) {
+        ctx.x_imp_r2_mode = kXImpR2Female;
+      } else if (ctx.male_ct == ctx.sample_ct) {
+        ctx.x_imp_r2_mode = kXImpR2Male;
+      } else if (is_minimac3_r2) {
+        ctx.x_imp_r2_mode = kXImpR2Mixed;
+        if (unlikely(bigstack_alloc_w(raw_sample_ctv * kWordsPerVec, &ctx.sex_female) ||
+                     bigstack_alloc_w(raw_sample_ctv * kWordsPerVec, &ctx.sex_female_interleaved_vec) ||
+                     bigstack_alloc_u32(raw_sample_ctl, &ctx.sex_female_cumulative_popcounts))) {
+          goto LoadAlleleAndGenoCounts_ret_NOMEM;
+        }
+        BitvecInvmaskCopy(ctx.sample_include, ctx.sex_male, raw_sample_ctl, ctx.sex_female);
+        ZeroTrailingWords(raw_sample_ctl, ctx.sex_female);
+        FillInterleavedMaskVec(ctx.sex_female, raw_sample_ctv, ctx.sex_female_interleaved_vec);
+        FillCumulativePopcounts(ctx.sex_female, raw_sample_ctl, ctx.sex_female_cumulative_popcounts);
+      }
+    }
+    *x_imp_r2_computed_ptr = (ctx.x_imp_r2_mode != kXImpR2Na);
 
     ctx.founder_info = nullptr;
     ctx.founder_info_interleaved_vec = nullptr;
@@ -5047,6 +5204,17 @@ PglErr LoadAlleleAndGenoCounts(const uintptr_t* sample_include, const uintptr_t*
       }
     } else {
       ctx.all_dosages = nullptr;
+    }
+    ctx.x_imp_r2_bufs = nullptr;
+    if (ctx.x_imp_r2_mode != kXImpR2Na) {
+      if (unlikely(bigstack_alloc_u64p(calc_thread_ct, &ctx.x_imp_r2_bufs))) {
+        goto LoadAlleleAndGenoCounts_ret_NOMEM;
+      }
+      for (uint32_t tidx = 0; tidx != calc_thread_ct; ++tidx) {
+        if (unlikely(bigstack_alloc_u64(max_allele_ct * 4, &(ctx.x_imp_r2_bufs[tidx])))) {
+          goto LoadAlleleAndGenoCounts_ret_NOMEM;
+        }
+      }
     }
     // When the caller asked for it, per-sample missingness is tallied here
     // rather than in a second pass over the same data.

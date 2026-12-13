@@ -2913,6 +2913,7 @@ PglErr GlmMain(const uintptr_t* orig_sample_include, const SampleIdInfo* siip, c
     // bugfix (20 Feb 2018): common.is_xchr_model_1 initialization was either
     // accidentally deleted, or I forgot to add it in the first place...
     common.is_xchr_model_1 = (xchr_model == 1);
+    common.x_all_male = orig_sample_ct && (male_ct == orig_sample_ct);
     common.tests_flag = glm_info_ptr->tests_range_list.name_ct || (glm_flags & kfGlmTestsAll);
     const uint32_t joint_test = domdev_third || common.tests_flag;
     if (glm_info_ptr->parameters_range_list.name_ct) {

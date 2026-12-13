@@ -2212,7 +2212,7 @@ PglErr GlmLinear(const char* cur_pheno_name, const char* const* test_names, cons
               cur_test_names = test_names;
               cur_test_mults = common->test_beta_mults;
             }
-            mach_r2_mult = GlmMachR2Mult(cip, chr_idx);
+            mach_r2_mult = GlmMachR2Mult(cip, chr_idx, common->x_all_male);
             if (cur_constraint_ct) {
               primary_reported_test_idx = cur_biallelic_reported_test_ct - 1;
             }
@@ -4753,7 +4753,7 @@ PglErr GlmLinearBatch(const uintptr_t* pheno_batch, const PhenoCol* pheno_cols, 
                 cur_test_names = test_names;
                 cur_test_mults = common->test_beta_mults;
               }
-              mach_r2_mult = GlmMachR2Mult(cip, chr_idx);
+              mach_r2_mult = GlmMachR2Mult(cip, chr_idx, common->x_all_male);
               if (cur_constraint_ct) {
                 primary_reported_test_idx = cur_biallelic_reported_test_ct - 1;
               }

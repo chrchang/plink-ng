@@ -618,10 +618,10 @@ cd TEST_GLM_CHRY_COVAR_SUBSETS
 cd ..
 echo "TEST_GLM_CHRY_COVAR_SUBSETS passed."
 
-cd TEST_GLM_MACHR2_SEXCHR
-./run_tests.sh $d $2 $3 > TEST_GLM_MACHR2_SEXCHR.log
+cd TEST_IMP_R2_SEXCHR
+./run_tests.sh $d $2 $3 > TEST_IMP_R2_SEXCHR.log
 cd ..
-echo "TEST_GLM_MACHR2_SEXCHR passed."
+echo "TEST_IMP_R2_SEXCHR passed."
 
 cd TEST_KING_SPARSE_NSNP
 ./run_tests.sh $d $2 $3 > TEST_KING_SPARSE_NSNP.log

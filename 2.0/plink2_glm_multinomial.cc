@@ -3044,7 +3044,7 @@ PglErr GlmMultinomial(const char* cur_pheno_name, const char* const* level_names
               chr_end = cip->chr_fo_vidx_start[chr_fo_idx + 1];
             } while (write_variant_uidx >= chr_end);
             const uint32_t chr_idx = cip->chr_file_order[chr_fo_idx];
-            mach_r2_mult = GlmMachR2Mult(cip, chr_idx);
+            mach_r2_mult = GlmMachR2Mult(cip, chr_idx, common->x_all_male);
             if (chr_col) {
               char* chr_name_end = chrtoa(cip, chr_idx, chr_buf);
               *chr_name_end = '\t';

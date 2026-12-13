@@ -6688,7 +6688,7 @@ PglErr GlmLogistic(const char* cur_pheno_name, const char* const* test_names, co
               cur_test_names = test_names;
               cur_test_mults = common->test_beta_mults;
             }
-            mach_r2_mult = GlmMachR2Mult(cip, chr_idx);
+            mach_r2_mult = GlmMachR2Mult(cip, chr_idx, common->x_all_male);
             if (cur_constraint_ct) {
               // bugfix (17 May 2018): this was using reported_test_ct instead
               // of cur_reported_test_ct.
