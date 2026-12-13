@@ -4,7 +4,9 @@ import random, sys
 
 # usage: make_data.py <sexmode: female|male|mixed|nosex> <out prefix>
 # Writes <prefix>.vcf (phased GT + HDS), <prefix>.psam, and <prefix>.ref
-# (independent minimac3-r2 / MaCH-r2 reference values per variant ID).
+# (independent minimac3-r2 / MaCH-r2 reference values, ALT frequencies, and
+# haplotype count per variant ID; males contribute one haplotype, everyone
+# else two).
 sexmode, prefix = sys.argv[1], sys.argv[2]
 random.seed(31)
 n = 150
@@ -118,4 +120,6 @@ with open(prefix + ".ref", "w") as f:
             else:
                 unph.append(hs[0])
         mach = r2_stats(unph, alt_ct) * (2 if all(p == 2 for p, _, _ in calls) else 1)
-        f.write("v%d\t%r\t%r\n" % (pos, minimac3, mach))
+        q_haps = [[q(float("%.6f" % x)) for x in h] for h in haps]
+        freqs = [sum(h[k] for h in q_haps) / len(q_haps) for k in range(alt_ct)]
+        f.write("v%d\t%r\t%r\t%s\t%d\n" % (pos, minimac3, mach, ",".join(repr(x) for x in freqs), len(haps)))

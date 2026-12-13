@@ -3890,13 +3890,9 @@ void GetMFlatCounts64(const uintptr_t* __restrict sample_include, const uintptr_
   }
 }
 
-void GetMCounts64(const uintptr_t* __restrict sample_include, const uintptr_t* __restrict sample_include_interleaved_vec, const PgenVariant* pgvp, uint32_t raw_sample_ct, uint32_t sample_ct, uint32_t allele_ct, STD_ARRAY_REF(uint32_t, 4) genocounts, uint64_t* __restrict one_cts, uint64_t* __restrict two_cts) {
-  // This mirrors GetMultiallelicCountsAndDosage16s().
-  if (sample_ct == raw_sample_ct) {
-    GenoarrCountFreqsUnsafe(pgvp->genovec, sample_ct, genocounts);
-  } else {
-    GenoarrCountSubsetFreqs(pgvp->genovec, sample_include_interleaved_vec, raw_sample_ct, sample_ct, genocounts);
-  }
+// one_cts[]/two_cts[] for the samples in sample_include (nullptr = all
+// samples), given their hardcall genocounts.
+static void GetMCounts64Main(const uintptr_t* __restrict sample_include, const PgenVariant* pgvp, uint32_t allele_ct, STD_ARRAY_KREF(uint32_t, 4) genocounts, uint64_t* __restrict one_cts, uint64_t* __restrict two_cts) {
   one_cts[0] = genocounts[1];
   one_cts[1] = genocounts[1];
   ZeroU64Arr(allele_ct - 2, &(one_cts[2]));
@@ -3907,7 +3903,7 @@ void GetMCounts64(const uintptr_t* __restrict sample_include, const uintptr_t* _
   const AlleleCode* patch_10_vals = pgvp->patch_10_vals;
   const uint32_t patch_01_ct = pgvp->patch_01_ct;
   const uint32_t patch_10_ct = pgvp->patch_10_ct;
-  if (sample_ct == raw_sample_ct) {
+  if (!sample_include) {
     one_cts[1] -= patch_01_ct;
     for (uint32_t uii = 0; uii != patch_01_ct; ++uii) {
       one_cts[patch_01_vals[uii]] += 1;
@@ -3961,6 +3957,95 @@ void GetMCounts64(const uintptr_t* __restrict sample_include, const uintptr_t* _
       two_cts[1] -= subsetted_patch_10_ct;
     }
   }
+}
+
+void GetMCounts64(const uintptr_t* __restrict sample_include, const uintptr_t* __restrict sample_include_interleaved_vec, const PgenVariant* pgvp, uint32_t raw_sample_ct, uint32_t sample_ct, uint32_t allele_ct, STD_ARRAY_REF(uint32_t, 4) genocounts, uint64_t* __restrict one_cts, uint64_t* __restrict two_cts) {
+  // This mirrors GetMultiallelicCountsAndDosage16s().
+  if (sample_ct == raw_sample_ct) {
+    GenoarrCountFreqsUnsafe(pgvp->genovec, sample_ct, genocounts);
+  } else {
+    GenoarrCountSubsetFreqs(pgvp->genovec, sample_include_interleaved_vec, raw_sample_ct, sample_ct, genocounts);
+  }
+  GetMCounts64Main((sample_ct == raw_sample_ct)? nullptr : sample_include, pgvp, allele_ct, genocounts, one_cts, two_cts);
+}
+
+// For a multiallelic record read raw by PgrGetMD(): per-allele dosage sums
+// over the samples in sample_include, using dosages where present and
+// hardcalls elsewhere, in PgrGetMDCounts()'s all_dosages[] units (16384 = one
+// allele copy; every call is treated as diploid, so a haploid call counts as
+// two copies).  If ssqs is non-null, it gets the corresponding sums of
+// squares, as PgrGetMDCounts() uses them for MaCH-r2.  two_cts_buf must have
+// room for allele_ct entries, and hc_mask_buf for BitCtToWordCt(raw_sample_ct)
+// words.  Returns the number of samples with a dosage or a nonmissing
+// hardcall.
+static uint32_t GetMDosageSums(const uintptr_t* __restrict sample_include, const PgenVariant* pgvp, uint32_t raw_sample_ct, uint32_t allele_ct, uintptr_t* __restrict hc_mask_buf, uint64_t* __restrict two_cts_buf, uint64_t* __restrict sums, uint64_t* __restrict ssqs) {
+  const uint32_t raw_sample_ctl = BitCtToWordCt(raw_sample_ct);
+  const uint32_t dosage_ct = pgvp->dosage_ct;
+  const uintptr_t* hc_mask = sample_include;
+  if (dosage_ct) {
+    BitvecInvmaskCopy(sample_include, pgvp->dosage_present, raw_sample_ctl, hc_mask_buf);
+    hc_mask = hc_mask_buf;
+  }
+  const uint32_t hc_ct = PopcountWords(hc_mask, raw_sample_ctl);
+  STD_ARRAY_DECL(uint32_t, 4, genocounts);
+  GenoarrCountSubsetFreqs2(pgvp->genovec, hc_mask, raw_sample_ct, hc_ct, genocounts);
+  GetMCounts64Main(hc_mask, pgvp, allele_ct, genocounts, sums, two_cts_buf);
+  for (uint32_t aidx = 0; aidx != allele_ct; ++aidx) {
+    const uint64_t one_ct = sums[aidx];
+    const uint64_t two_ct = two_cts_buf[aidx];
+    sums[aidx] = one_ct * kDosageMid + two_ct * kDosageMax;
+    if (ssqs) {
+      ssqs[aidx] = one_ct * kDosageMid * kDosageMid + two_ct * kDosageMax * kDosageMax;
+    }
+  }
+  uint32_t nm_ct = hc_ct - genocounts[3];
+  if (dosage_ct) {
+    const uintptr_t* dosage_present = pgvp->dosage_present;
+    const uint16_t* dosage_main = pgvp->dosage_main;
+    // Rare-alt entries are concatenated over the samples in
+    // multidosage_present, a subset of dosage_present.
+    const uintptr_t* multidosage_present = pgvp->multidosage_present;
+    const unsigned char* multidosage_cts = pgvp->multidosage_cts;
+    const AlleleCode* multidosage_codes = pgvp->multidosage_codes;
+    const uint16_t* multidosage_vals = pgvp->multidosage_vals;
+    uint32_t multidosage_sample_rem = pgvp->multidosage_sample_ct;
+    uintptr_t sample_uidx_base = 0;
+    uintptr_t dosage_present_bits = dosage_present[0];
+    for (uint32_t dosage_idx = 0; dosage_idx != dosage_ct; ++dosage_idx) {
+      const uintptr_t sample_uidx = BitIter1(dosage_present, &sample_uidx_base, &dosage_present_bits);
+      uint32_t rare_ct = 0;
+      if (multidosage_sample_rem && IsSet(multidosage_present, sample_uidx)) {
+        rare_ct = *multidosage_cts++;
+        --multidosage_sample_rem;
+      }
+      if (!IsSet(sample_include, sample_uidx)) {
+        multidosage_codes = &(multidosage_codes[rare_ct]);
+        multidosage_vals = &(multidosage_vals[rare_ct]);
+        continue;
+      }
+      const uint64_t alt_dosage = dosage_main[dosage_idx];
+      uint64_t rare_sum = 0;
+      for (uint32_t entry_idx = 0; entry_idx != rare_ct; ++entry_idx) {
+        const AlleleCode cur_code = *multidosage_codes++;
+        const uint64_t cur_val = *multidosage_vals++;
+        rare_sum += cur_val;
+        sums[cur_code] += cur_val;
+        if (ssqs) {
+          ssqs[cur_code] += cur_val * cur_val;
+        }
+      }
+      const uint64_t ref_dosage = kDosageMax - alt_dosage;
+      const uint64_t alt1_dosage = alt_dosage - rare_sum;
+      sums[0] += ref_dosage;
+      sums[1] += alt1_dosage;
+      if (ssqs) {
+        ssqs[0] += ref_dosage * ref_dosage;
+        ssqs[1] += alt1_dosage * alt1_dosage;
+      }
+      ++nm_ct;
+    }
+  }
+  return nm_ct;
 }
 
 // How chrX imputation-r2 is computed, given the sexes of the (main) sample
@@ -4069,6 +4154,13 @@ typedef struct LoadAlleleAndGenoCountsCtxStruct {
   uint64_t** all_dosages;
   // 4 * max_allele_ct entries per thread, when chrX imputation-r2 is computed.
   uint64_t** x_imp_r2_bufs;
+  // Rare-alt dosage buffers (multidosage_* fields only) for PgrGetMD() reads of
+  // multiallelic chrX/chrY records, and GetMDosageSums() workspaces
+  // (raw_sample_ctl words; 3 * max_allele_ct entries).  Null unless the file
+  // has multiallelic dosages and chrX/chrY dosages are needed.
+  PgenVariant* md_pgvs;
+  uintptr_t** md_hc_masks;
+  uint64_t** md_sum_bufs;
   uint32_t* read_variant_uidx_starts;
 
   // shouldn't need array, or errno storage, since kPglRetMalformedInput is the
@@ -4185,6 +4277,25 @@ THREAD_FUNC_DECL LoadAlleleAndGenoCountsThread(void* raw_arg) {
     pgv.dosage_main = ctx->dosage_mains[tidx];
   }
   uint64_t* x_imp_r2_buf = ctx->x_imp_r2_bufs? ctx->x_imp_r2_bufs[tidx] : nullptr;
+  pgv.multidosage_present = nullptr;
+  pgv.multidosage_cts = nullptr;
+  pgv.multidosage_codes = nullptr;
+  pgv.multidosage_vals = nullptr;
+  pgv.multidphase_present = nullptr;
+  pgv.multidphase_cts = nullptr;
+  pgv.multidphase_codes = nullptr;
+  pgv.multidphase_delta = nullptr;
+  uintptr_t* md_hc_mask = nullptr;
+  uint64_t* md_sum_buf = nullptr;
+  if (ctx->md_pgvs) {
+    const PgenVariant* md_pgvp = &(ctx->md_pgvs[tidx]);
+    pgv.multidosage_present = md_pgvp->multidosage_present;
+    pgv.multidosage_cts = md_pgvp->multidosage_cts;
+    pgv.multidosage_codes = md_pgvp->multidosage_codes;
+    pgv.multidosage_vals = md_pgvp->multidosage_vals;
+    md_hc_mask = ctx->md_hc_masks[tidx];
+    md_sum_buf = ctx->md_sum_bufs[tidx];
+  }
   uint64_t* all_dosages = nullptr;
   if (ctx->all_dosages) {
     all_dosages = ctx->all_dosages[tidx];
@@ -4725,44 +4836,73 @@ THREAD_FUNC_DECL LoadAlleleAndGenoCountsThread(void* raw_arg) {
               // elsewhere.
               // unknown-sex might need to be excluded from missing-genotype
               // and hethap counts.
-              const PglErr reterr = PgrGetM(nullptr, pssi, raw_sample_ct, variant_uidx, pgrp, &pgv);
+              // md_sum_buf is only allocated when multiallelic dosages may be
+              // present.
+              const PglErr reterr = md_sum_buf? PgrGetMD(nullptr, pssi, raw_sample_ct, variant_uidx, pgrp, &pgv) : PgrGetM(nullptr, pssi, raw_sample_ct, variant_uidx, pgrp, &pgv);
               if (unlikely(reterr)) {
                 new_err_info = (S_CAST(uint64_t, variant_uidx) << 32) | S_CAST(uint32_t, reterr);
                 goto LoadAlleleAndGenoCountsThread_err;
               }
-              // possible todo: use a specialized function which just checks
-              // which alleles exist
+              const uint32_t has_dosage = md_sum_buf && pgv.dosage_ct;
               ZeroTrailingNyps(raw_sample_ct, pgv.genovec);
-              GetMFlatCounts64(sample_include, sample_include_interleaved_vec, &pgv, raw_sample_ct, sample_ct, allele_ct, genocounts, all_dosages);
-              if (allele_presents_bytearr) {
-                for (uintptr_t aidx = 0; aidx != allele_ct; ++aidx) {
-                  if (all_dosages[aidx]) {
-                    allele_presents_bytearr[cur_allele_idx_offset + aidx] = 128;
+              uint64_t* two_cts = &(all_dosages[allele_ct]);
+              uintptr_t hethap_x2 = 0;
+              if (!has_dosage) {
+                // possible todo: use a specialized function which just checks
+                // which alleles exist
+                GetMFlatCounts64(sample_include, sample_include_interleaved_vec, &pgv, raw_sample_ct, sample_ct, allele_ct, genocounts, all_dosages);
+                if (allele_presents_bytearr) {
+                  for (uintptr_t aidx = 0; aidx != allele_ct; ++aidx) {
+                    if (all_dosages[aidx]) {
+                      allele_presents_bytearr[cur_allele_idx_offset + aidx] = 128;
+                    }
                   }
                 }
-              }
 
-              uint64_t* two_cts = &(all_dosages[allele_ct]);
-              GetMCounts64(sex_nonfemale, sex_nonfemale_interleaved_vec, &pgv, raw_sample_ct, nonfemale_ct, allele_ct, genocounts, all_dosages, two_cts);
-              if (allele_ddosages) {
-                for (uintptr_t aidx = 0; aidx != allele_ct; ++aidx) {
-                  allele_ddosages[cur_allele_idx_offset + aidx] = all_dosages[aidx] * kDosageMid + two_cts[aidx] * kDosageMax;
+                GetMCounts64(sex_nonfemale, sex_nonfemale_interleaved_vec, &pgv, raw_sample_ct, nonfemale_ct, allele_ct, genocounts, all_dosages, two_cts);
+                if (allele_ddosages) {
+                  for (uintptr_t aidx = 0; aidx != allele_ct; ++aidx) {
+                    allele_ddosages[cur_allele_idx_offset + aidx] = all_dosages[aidx] * kDosageMid + two_cts[aidx] * kDosageMax;
+                  }
                 }
-              }
-              uintptr_t hethap_x2 = 0;
-              for (uint32_t aidx = 0; aidx != allele_ct; ++aidx) {
-                hethap_x2 += all_dosages[aidx];
-              }
-              if (imp_r2_vals) {
                 for (uint32_t aidx = 0; aidx != allele_ct; ++aidx) {
-                  const uint64_t one_ct = all_dosages[aidx];
-                  const uint64_t two_ct = two_cts[aidx];
-                  // now sums
-                  all_dosages[aidx] = one_ct * kDosageMid + two_ct * kDosageMax;
-                  // now ssqs
-                  two_cts[aidx] = one_ct * kDosageMid * kDosageMid + two_ct * kDosageMax * kDosageMax;
+                  hethap_x2 += all_dosages[aidx];
                 }
-                imp_r2_vals[variant_uidx] = 0.5 * MultiallelicDiploidMachR2(all_dosages, two_cts, nonfemale_ct - genocounts[3], allele_ct);
+                if (imp_r2_vals) {
+                  for (uint32_t aidx = 0; aidx != allele_ct; ++aidx) {
+                    const uint64_t one_ct = all_dosages[aidx];
+                    const uint64_t two_ct = two_cts[aidx];
+                    // now sums
+                    all_dosages[aidx] = one_ct * kDosageMid + two_ct * kDosageMax;
+                    // now ssqs
+                    two_cts[aidx] = one_ct * kDosageMid * kDosageMid + two_ct * kDosageMax * kDosageMax;
+                  }
+                  imp_r2_vals[variant_uidx] = 0.5 * MultiallelicDiploidMachR2(all_dosages, two_cts, nonfemale_ct - genocounts[3], allele_ct);
+                }
+              } else {
+                uint64_t* md_sums = md_sum_buf;
+                uint64_t* md_ssqs = &(md_sum_buf[allele_ct]);
+                uint64_t* md_two_cts = &(md_sum_buf[2 * allele_ct]);
+                if (allele_presents_bytearr) {
+                  GetMDosageSums(sample_include, &pgv, raw_sample_ct, allele_ct, md_hc_mask, md_two_cts, md_sums, nullptr);
+                  for (uintptr_t aidx = 0; aidx != allele_ct; ++aidx) {
+                    if (md_sums[aidx]) {
+                      allele_presents_bytearr[cur_allele_idx_offset + aidx] = 128;
+                    }
+                  }
+                }
+                const uint32_t nm_ct = GetMDosageSums(sex_nonfemale, &pgv, raw_sample_ct, allele_ct, md_hc_mask, md_two_cts, md_sums, imp_r2_vals? md_ssqs : nullptr);
+                if (allele_ddosages) {
+                  memcpy(&(allele_ddosages[cur_allele_idx_offset]), md_sums, allele_ct * sizeof(int64_t));
+                }
+                if (imp_r2_vals) {
+                  imp_r2_vals[variant_uidx] = 0.5 * MultiallelicDiploidMachR2(md_sums, md_ssqs, nm_ct, allele_ct);
+                }
+                // Hardcall-based genotype and hethap counts.
+                GetMCounts64(sex_nonfemale, sex_nonfemale_interleaved_vec, &pgv, raw_sample_ct, nonfemale_ct, allele_ct, genocounts, all_dosages, two_cts);
+                for (uint32_t aidx = 0; aidx != allele_ct; ++aidx) {
+                  hethap_x2 += all_dosages[aidx];
+                }
               }
               // argh
               if (raw_geno_cts) {
@@ -4779,15 +4919,23 @@ THREAD_FUNC_DECL LoadAlleleAndGenoCountsThread(void* raw_arg) {
                 }
               }
               hethap_ct = hethap_x2 / 2;
+              if (has_dosage && variant_missing_dosage_cts) {
+                // Missing-dosage counts are relative to the chrY missing-stat
+                // samples (males, or all nonfemales).
+                GetMDosageSums((nonfemale_ct != chry_missingstat_sample_ct)? sex_male : sex_nonfemale, &pgv, raw_sample_ct, allele_ct, md_hc_mask, &(md_sum_buf[2 * allele_ct]), all_dosages, nullptr);
+                md_counts_sample_ct = chry_missingstat_sample_ct;
+              }
             }
           } else {
             // chrX
-            // multiallelic dosages not supported yet
-            const PglErr reterr = PgrGetM(nullptr, pssi, raw_sample_ct, variant_uidx, pgrp, &pgv);
+            // md_sum_buf is only allocated when multiallelic dosages may be
+            // present.
+            const PglErr reterr = md_sum_buf? PgrGetMD(nullptr, pssi, raw_sample_ct, variant_uidx, pgrp, &pgv) : PgrGetM(nullptr, pssi, raw_sample_ct, variant_uidx, pgrp, &pgv);
             if (unlikely(reterr)) {
               new_err_info = (S_CAST(uint64_t, variant_uidx) << 32) | S_CAST(uint32_t, reterr);
               goto LoadAlleleAndGenoCountsThread_err;
             }
+            const uint32_t has_dosage = md_sum_buf && pgv.dosage_ct;
             ZeroTrailingNyps(raw_sample_ct, pgv.genovec);
             // Imputation r2 is computed separately, by ComputeXImpR2(), so
             // flat counts are fine.
@@ -4836,17 +4984,44 @@ THREAD_FUNC_DECL LoadAlleleAndGenoCountsThread(void* raw_arg) {
                 all_dosages[1] += male_patch_10_ct * 2;
               }
             }
-            if (allele_presents_bytearr) {
-              for (uintptr_t allele_idx = 0; allele_idx != allele_ct; ++allele_idx) {
-                if (all_dosages[allele_idx]) {
-                  allele_presents_bytearr[cur_allele_idx_offset + allele_idx] = 128;
+            if (!has_dosage) {
+              if (allele_presents_bytearr) {
+                for (uintptr_t allele_idx = 0; allele_idx != allele_ct; ++allele_idx) {
+                  if (all_dosages[allele_idx]) {
+                    allele_presents_bytearr[cur_allele_idx_offset + allele_idx] = 128;
+                  }
                 }
               }
-            }
-            if (allele_ddosages) {
-              for (uintptr_t aidx = 0; aidx != allele_ct; ++aidx) {
-                allele_ddosages[cur_allele_idx_offset + aidx] = all_dosages[aidx] * kDosageMid;
+              if (allele_ddosages) {
+                for (uintptr_t aidx = 0; aidx != allele_ct; ++aidx) {
+                  allele_ddosages[cur_allele_idx_offset + aidx] = all_dosages[aidx] * kDosageMid;
+                }
               }
+            } else {
+              // Same arithmetic as above, with dosages: every sample's
+              // (diploid-scale) sums count twice, minus the males' once, so
+              // each male call counts as one copy.  (Unknown-sex samples count
+              // as diploid, as in the biallelic case.)
+              uint64_t* male_sums = md_sum_buf;
+              uint64_t* md_two_cts = &(md_sum_buf[2 * allele_ct]);
+              GetMDosageSums(sample_include, &pgv, raw_sample_ct, allele_ct, md_hc_mask, md_two_cts, all_dosages, nullptr);
+              if (male_ct) {
+                GetMDosageSums(sex_male, &pgv, raw_sample_ct, allele_ct, md_hc_mask, md_two_cts, male_sums, nullptr);
+              } else {
+                ZeroU64Arr(allele_ct, male_sums);
+              }
+              for (uintptr_t aidx = 0; aidx != allele_ct; ++aidx) {
+                const uint64_t cur_ddosage = 2 * all_dosages[aidx] - male_sums[aidx];
+                if (allele_presents_bytearr && cur_ddosage) {
+                  allele_presents_bytearr[cur_allele_idx_offset + aidx] = 128;
+                }
+                if (allele_ddosages) {
+                  allele_ddosages[cur_allele_idx_offset + aidx] = cur_ddosage;
+                }
+              }
+              // all_dosages[] now covers sample_include, for the missing-dosage
+              // count.
+              md_counts_sample_ct = sample_ct;
             }
             if (x_male_geno_cts) {
               STD_ARRAY_REF(uint32_t, 3) cur_x_male_geno_cts = x_male_geno_cts[variant_uidx - x_start];
@@ -5204,6 +5379,30 @@ PglErr LoadAlleleAndGenoCounts(const uintptr_t* sample_include, const uintptr_t*
       }
     } else {
       ctx.all_dosages = nullptr;
+    }
+    ctx.md_pgvs = nullptr;
+    ctx.md_hc_masks = nullptr;
+    ctx.md_sum_bufs = nullptr;
+    if (xy_dosages_needed && ctx.all_dosages) {
+      // ctx.all_dosages is non-null iff max_allele_ct > 2 and per-allele
+      // counts are needed.
+      const uint32_t md_allele_ct = MultiallelicDosageMaxAlleleCt(variant_include, allele_idx_offsets, pgfip->vrtypes, variant_ct);
+      if (md_allele_ct) {
+        if (unlikely(BIGSTACK_ALLOC_X(PgenVariant, calc_thread_ct, &ctx.md_pgvs) ||
+                     bigstack_alloc_wp(calc_thread_ct, &ctx.md_hc_masks) ||
+                     bigstack_alloc_u64p(calc_thread_ct, &ctx.md_sum_bufs))) {
+          goto LoadAlleleAndGenoCounts_ret_NOMEM;
+        }
+        for (uint32_t tidx = 0; tidx != calc_thread_ct; ++tidx) {
+          uint32_t* md_u_unused;
+          int32_t* md_d_unused;
+          if (unlikely(BigstackAllocMultidosage(raw_sample_ct, md_allele_ct, 0, &(ctx.md_pgvs[tidx]), &md_u_unused, &md_d_unused) ||
+                       bigstack_alloc_w(raw_sample_ctl, &(ctx.md_hc_masks[tidx])) ||
+                       bigstack_alloc_u64(max_allele_ct * 3, &(ctx.md_sum_bufs[tidx])))) {
+            goto LoadAlleleAndGenoCounts_ret_NOMEM;
+          }
+        }
+      }
     }
     ctx.x_imp_r2_bufs = nullptr;
     if (ctx.x_imp_r2_mode != kXImpR2Na) {
