@@ -4190,6 +4190,38 @@ typedef struct LoadAlleleAndGenoCountsCtxStruct {
   uintptr_t** missing_hc_acc1;
 } LoadAlleleAndGenoCountsCtx;
 
+// max_difflist_len to pass to PgrGetDifflistOrGenovec() when counting
+// missing calls.  LD-compressed records are only returned as difflists when
+// the merged list is at most 1/4 of the usual limit: merging longer lists
+// costs more than the full-width update it saves.
+static inline uint32_t MissingDifflistLimit(const PgenReader* pgrp, uint32_t variant_uidx, uint32_t max_difflist_len) {
+  return VrtypeLdCompressed(PgrGetVrtype(pgrp, variant_uidx))? (max_difflist_len / 4) : max_difflist_len;
+}
+
+// Adds 1 to missing_cts[sample_uidx] for every missing call in a sparse
+// record.  This lets a mostly-nonmissing variant skip the full-width
+// missingness bitarray and vertical-count update; the callers add these
+// per-thread counts to the vertical-count totals at the end.  (Incrementing
+// the vertical count's 32-bit layer directly, at VcountScramble1() indexes,
+// avoids the extra array but was ~10% slower overall.)
+// Trailing raregeno entries are zeroed here.
+static void DifflistMissingIncr(uint32_t difflist_len, const uint32_t* difflist_sample_ids, uintptr_t* raregeno, uint32_t* missing_cts) {
+  ZeroTrailingNyps(difflist_len, raregeno);
+  const uint32_t raregeno_word_ct = NypCtToWordCt(difflist_len);
+  for (uint32_t widx = 0; widx != raregeno_word_ct; ++widx) {
+    const uintptr_t raregeno_word = raregeno[widx];
+    uintptr_t missing_word = raregeno_word & (raregeno_word >> 1) & kMask5555;
+    if (missing_word) {
+      const uint32_t* cur_difflist_sample_ids = &(difflist_sample_ids[widx * kBitsPerWordD2]);
+      do {
+        const uint32_t difflist_idx = ctzw(missing_word) / 2;
+        missing_cts[cur_difflist_sample_ids[difflist_idx]] += 1;
+        missing_word &= missing_word - 1;
+      } while (missing_word);
+    }
+  }
+}
+
 // Computes chrX imputation-r2 for the main sample set; see XImpR2Mode.  buf
 // must have room for 4 * allele_ct entries.  The reader's subset index is
 // cleared afterward, since the rest of the chrX code path reads raw.
@@ -4316,12 +4348,22 @@ THREAD_FUNC_DECL LoadAlleleAndGenoCountsThread(void* raw_arg) {
   VecW* missing_hc_acc32 = nullptr;
   uint32_t all_ct_rem15 = 15;
   uint32_t all_ct_rem255d15 = 17;
+  const uint32_t fuse_max_difflist_len = raw_sample_ct / kPglMaxDifflistLenDivisor;
+  uintptr_t* fuse_raregeno = nullptr;
+  uint32_t* fuse_difflist_sample_ids = nullptr;
+  uint32_t* fuse_sparse_missing_cts = nullptr;
   if (ctx->missing_hc_acc1) {
     missing_hc_acc1 = ctx->missing_hc_acc1[tidx];
     ZeroWArr(acc1_vec_ct * kWordsPerVec * 45, missing_hc_acc1);
     missing_hc_acc4 = &(R_CAST(VecW*, missing_hc_acc1)[acc1_vec_ct]);
     missing_hc_acc8 = &(missing_hc_acc4[acc1_vec_ct * 4]);
     missing_hc_acc32 = &(missing_hc_acc8[acc1_vec_ct * 8]);
+    // Difflist buffers follow the accumulator in the same allocation; see
+    // LoadAlleleAndGenoCounts().
+    fuse_raregeno = &(missing_hc_acc1[DivUp(acc1_vec_ct * (45 * k1LU * kBytesPerVec), kCacheline) * kWordsPerCacheline]);
+    fuse_difflist_sample_ids = R_CAST(uint32_t*, &(fuse_raregeno[DivUp(fuse_max_difflist_len, kNypsPerCacheline) * kWordsPerCacheline]));
+    fuse_sparse_missing_cts = &(fuse_difflist_sample_ids[DivUp(fuse_max_difflist_len, kInt32PerCacheline) * kInt32PerCacheline]);
+    ZeroU32Arr(raw_sample_ct, fuse_sparse_missing_cts);
   }
   uint64_t new_err_info;
   do {
@@ -4427,26 +4469,51 @@ THREAD_FUNC_DECL LoadAlleleAndGenoCountsThread(void* raw_arg) {
               // derived here instead of by PgrGetDCounts().  Restricted to
               // dosage-free biallelic autosomes by the caller, which is what
               // makes the two cheap to compute from the same buffer.
-              const PglErr reterr = PgrGet(nullptr, pssi, raw_sample_ct, variant_uidx, pgrp, pgv.genovec);
+              // Sparse records are read as difflists, so that they can skip
+              // the full-width missingness update; see DifflistMissingIncr().
+              uint32_t difflist_common_geno;
+              uint32_t difflist_len;
+              const PglErr reterr = PgrGetDifflistOrGenovec(nullptr, pssi, raw_sample_ct, MissingDifflistLimit(pgrp, variant_uidx, fuse_max_difflist_len), variant_uidx, pgrp, pgv.genovec, &difflist_common_geno, fuse_raregeno, fuse_difflist_sample_ids, &difflist_len);
               if (unlikely(reterr)) {
                 new_err_info = (S_CAST(uint64_t, variant_uidx) << 32) | S_CAST(uint32_t, reterr);
                 goto LoadAlleleAndGenoCountsThread_err;
               }
-              ZeroTrailingNyps(raw_sample_ct, pgv.genovec);
-              GenoarrToMissingnessUnsafe(pgv.genovec, raw_sample_ct, missing_hc_acc1);
-              VcountIncr1To4(missing_hc_acc1, acc1_vec_ct, missing_hc_acc4);
-              if (!(--all_ct_rem15)) {
-                Vcount0Incr4To8(acc1_vec_ct * 4, missing_hc_acc4, missing_hc_acc8);
-                all_ct_rem15 = 15;
-                if (!(--all_ct_rem255d15)) {
-                  Vcount0Incr8To32(acc1_vec_ct * 8, missing_hc_acc8, missing_hc_acc32);
-                  all_ct_rem255d15 = 17;
+              if (difflist_common_geno < 3) {
+                DifflistMissingIncr(difflist_len, fuse_difflist_sample_ids, fuse_raregeno, fuse_sparse_missing_cts);
+                if (sample_ct == raw_sample_ct) {
+                  GenoarrCountFreqsUnsafe(fuse_raregeno, difflist_len, genocounts);
+                  genocounts[difflist_common_geno] += raw_sample_ct - difflist_len;
+                } else {
+                  STD_ARRAY_FILL0(genocounts);
+                  uint32_t included_ct = 0;
+                  for (uint32_t difflist_idx = 0; difflist_idx != difflist_len; ++difflist_idx) {
+                    if (IsSet(sample_include, fuse_difflist_sample_ids[difflist_idx])) {
+                      genocounts[GetNyparrEntry(fuse_raregeno, difflist_idx)] += 1;
+                      ++included_ct;
+                    }
+                  }
+                  genocounts[difflist_common_geno] += sample_ct - included_ct;
                 }
-              }
-              if (sample_ct == raw_sample_ct) {
-                GenoarrCountFreqsUnsafe(pgv.genovec, raw_sample_ct, genocounts);
               } else {
-                GenoarrCountSubsetFreqs(pgv.genovec, sample_include_interleaved_vec, raw_sample_ct, sample_ct, genocounts);
+                if (difflist_common_geno == 3) {
+                  PgrDifflistToGenovecUnsafe(fuse_raregeno, fuse_difflist_sample_ids, 3, raw_sample_ct, difflist_len, pgv.genovec);
+                }
+                ZeroTrailingNyps(raw_sample_ct, pgv.genovec);
+                GenoarrToMissingnessUnsafe(pgv.genovec, raw_sample_ct, missing_hc_acc1);
+                VcountIncr1To4(missing_hc_acc1, acc1_vec_ct, missing_hc_acc4);
+                if (!(--all_ct_rem15)) {
+                  Vcount0Incr4To8(acc1_vec_ct * 4, missing_hc_acc4, missing_hc_acc8);
+                  all_ct_rem15 = 15;
+                  if (!(--all_ct_rem255d15)) {
+                    Vcount0Incr8To32(acc1_vec_ct * 8, missing_hc_acc8, missing_hc_acc32);
+                    all_ct_rem255d15 = 17;
+                  }
+                }
+                if (sample_ct == raw_sample_ct) {
+                  GenoarrCountFreqsUnsafe(pgv.genovec, raw_sample_ct, genocounts);
+                } else {
+                  GenoarrCountSubsetFreqs(pgv.genovec, sample_include_interleaved_vec, raw_sample_ct, sample_ct, genocounts);
+                }
               }
               // matches GetBasicGenotypeCountsAndDosage16s()'s hardcall path
               cur_dosages[0] = (genocounts[0] * 2 + genocounts[1]) * 16384LLU;
@@ -5421,11 +5488,15 @@ PglErr LoadAlleleAndGenoCounts(const uintptr_t* sample_include, const uintptr_t*
     uintptr_t thread_alloc_cacheline_ct = 0;
     const uint32_t acc1_vec_ct = BitCtToVecCt(raw_sample_ct);
     const uintptr_t acc1_alloc_cacheline_ct = DivUp(acc1_vec_ct * (45 * k1LU * kBytesPerVec), kCacheline);
+    // followed by raregeno and difflist_sample_ids buffers for sparse reads,
+    // and per-sample missing counts from those reads
+    const uint32_t fuse_max_difflist_len = raw_sample_ct / kPglMaxDifflistLenDivisor;
+    const uintptr_t fuse_extra_cacheline_ct = DivUp(fuse_max_difflist_len, kNypsPerCacheline) + DivUp(fuse_max_difflist_len, kInt32PerCacheline) + DivUp(raw_sample_ct, kInt32PerCacheline);
     if (sample_missing_hc_incr) {
       if (unlikely(bigstack_alloc_wp(calc_thread_ct, &ctx.missing_hc_acc1))) {
         goto LoadAlleleAndGenoCounts_ret_NOMEM;
       }
-      thread_alloc_cacheline_ct = acc1_alloc_cacheline_ct;
+      thread_alloc_cacheline_ct = acc1_alloc_cacheline_ct + fuse_extra_cacheline_ct;
     }
     STD_ARRAY_DECL(unsigned char*, 2, main_loadbufs);
     // defensive
@@ -5440,7 +5511,7 @@ PglErr LoadAlleleAndGenoCounts(const uintptr_t* sample_include, const uintptr_t*
       goto LoadAlleleAndGenoCounts_ret_NOMEM;
     }
     if (ctx.missing_hc_acc1) {
-      const uintptr_t acc1_alloc = acc1_alloc_cacheline_ct * kCacheline;
+      const uintptr_t acc1_alloc = (acc1_alloc_cacheline_ct + fuse_extra_cacheline_ct) * kCacheline;
       for (uint32_t tidx = 0; tidx != calc_thread_ct; ++tidx) {
         ctx.missing_hc_acc1[tidx] = S_CAST(uintptr_t*, bigstack_alloc_raw(acc1_alloc));
       }
@@ -5517,6 +5588,14 @@ PglErr LoadAlleleAndGenoCounts(const uintptr_t* sample_include, const uintptr_t*
       }
       for (uint32_t sample_uidx = 0; sample_uidx != raw_sample_ct; ++sample_uidx) {
         sample_missing_hc_incr[sample_uidx] += scrambled_missing_hc_cts[VcountScramble1(sample_uidx)];
+      }
+      // sparse-read counts, laid out as in LoadAlleleAndGenoCountsThread()
+      const uintptr_t sparse_cts_offset = (acc1_alloc_cacheline_ct + DivUp(fuse_max_difflist_len, kNypsPerCacheline) + DivUp(fuse_max_difflist_len, kInt32PerCacheline)) * kWordsPerCacheline;
+      for (uint32_t tidx = 0; tidx != calc_thread_ct; ++tidx) {
+        const uint32_t* thread_sparse_missing_cts = R_CAST(uint32_t*, &(ctx.missing_hc_acc1[tidx][sparse_cts_offset]));
+        for (uint32_t sample_uidx = 0; sample_uidx != raw_sample_ct; ++sample_uidx) {
+          sample_missing_hc_incr[sample_uidx] += thread_sparse_missing_cts[sample_uidx];
+        }
       }
     }
     if (allele_presents) {
@@ -16706,6 +16785,14 @@ typedef struct LoadSampleMissingCtsCtxStruct {
   uintptr_t** missing_dosage_acc1;
   uintptr_t** hethap_acc1;
 
+  // raregenos and difflist_sample_id_bufs are non-null iff sparse records on
+  // diploid chromosomes are read as difflists, which is only done when
+  // dosage-missingness is not needed.  See DifflistMissingIncr().
+  uint32_t max_difflist_len;
+  uintptr_t** raregenos;
+  uint32_t** difflist_sample_id_bufs;
+  uint32_t** sparse_missing_cts;
+
   uint64_t err_info;
 } LoadSampleMissingCtsCtx;
 
@@ -16754,6 +16841,17 @@ THREAD_FUNC_DECL LoadSampleMissingCtsThread(void* raw_arg) {
   uint32_t all_ct_rem255d15 = 17;
   uint32_t hap_ct_rem15 = 15;
   uint32_t hap_ct_rem255d15 = 17;
+  const uint32_t difflist_ok = (ctx->raregenos != nullptr);
+  const uint32_t max_difflist_len = ctx->max_difflist_len;
+  uintptr_t* raregeno = nullptr;
+  uint32_t* difflist_sample_ids = nullptr;
+  uint32_t* sparse_missing_cts = nullptr;
+  if (difflist_ok) {
+    raregeno = ctx->raregenos[tidx];
+    difflist_sample_ids = ctx->difflist_sample_id_bufs[tidx];
+    sparse_missing_cts = ctx->sparse_missing_cts[tidx];
+    ZeroU32Arr(raw_sample_ct, sparse_missing_cts);
+  }
   uint64_t new_err_info = 0;
   do {
     PgenReader* pgrp = ctx->pgr_ptrs[tidx];
@@ -16787,13 +16885,33 @@ THREAD_FUNC_DECL LoadSampleMissingCtsThread(void* raw_arg) {
           }
         }
       }
-      // could instead have missing_hc and (missing_hc - missing_dosage); that
-      // has the advantage of letting you skip one of the two increment
-      // operations when the variant is all hardcalls.
-      PglErr reterr = PgrGetMissingnessD(nullptr, null_pssi, raw_sample_ct, variant_uidx, pgrp, missing_hc_acc1, missing_dosage_acc1, cur_hets, genovec_buf);
-      if (unlikely(reterr)) {
-        new_err_info = (S_CAST(uint64_t, variant_uidx) << 32) | S_CAST(uint32_t, reterr);
-        goto LoadSampleMissingCtsThread_err;
+      if (difflist_ok && (!cur_hets)) {
+        // Diploid chromosome, hardcall missingness only.
+        uint32_t difflist_common_geno;
+        uint32_t difflist_len;
+        PglErr reterr = PgrGetDifflistOrGenovec(nullptr, null_pssi, raw_sample_ct, MissingDifflistLimit(pgrp, variant_uidx, max_difflist_len), variant_uidx, pgrp, genovec_buf, &difflist_common_geno, raregeno, difflist_sample_ids, &difflist_len);
+        if (unlikely(reterr)) {
+          new_err_info = (S_CAST(uint64_t, variant_uidx) << 32) | S_CAST(uint32_t, reterr);
+          goto LoadSampleMissingCtsThread_err;
+        }
+        if (difflist_common_geno < 3) {
+          DifflistMissingIncr(difflist_len, difflist_sample_ids, raregeno, sparse_missing_cts);
+          continue;
+        }
+        if (difflist_common_geno == 3) {
+          PgrDifflistToGenovecUnsafe(raregeno, difflist_sample_ids, 3, raw_sample_ct, difflist_len, genovec_buf);
+        }
+        ZeroTrailingNyps(raw_sample_ct, genovec_buf);
+        GenoarrToMissingnessUnsafe(genovec_buf, raw_sample_ct, missing_hc_acc1);
+      } else {
+        // could instead have missing_hc and (missing_hc - missing_dosage);
+        // that has the advantage of letting you skip one of the two increment
+        // operations when the variant is all hardcalls.
+        PglErr reterr = PgrGetMissingnessD(nullptr, null_pssi, raw_sample_ct, variant_uidx, pgrp, missing_hc_acc1, missing_dosage_acc1, cur_hets, genovec_buf);
+        if (unlikely(reterr)) {
+          new_err_info = (S_CAST(uint64_t, variant_uidx) << 32) | S_CAST(uint32_t, reterr);
+          goto LoadSampleMissingCtsThread_err;
+        }
       }
       if (is_y) {
         BitvecAnd(y_include, raw_sample_ctaw, missing_hc_acc1);
@@ -16898,6 +17016,19 @@ PglErr LoadSampleMissingCts(const uintptr_t* sample_include, const uintptr_t* se
       BitvecXor3Copy(sample_include, sex_male, sex_nm, raw_sample_ctl, y_include);
       ctx.y_include = y_include;
     }
+    const uint32_t max_difflist_len = raw_sample_ct / kPglMaxDifflistLenDivisor;
+    ctx.max_difflist_len = max_difflist_len;
+    ctx.raregenos = nullptr;
+    ctx.difflist_sample_id_bufs = nullptr;
+    ctx.sparse_missing_cts = nullptr;
+    if (!sample_missing_dosage_cts) {
+      if (unlikely(bigstack_alloc_wp(calc_thread_ct, &ctx.raregenos) ||
+                   bigstack_alloc_u32p(calc_thread_ct, &ctx.difflist_sample_id_bufs) ||
+                   bigstack_alloc_u32p(calc_thread_ct, &ctx.sparse_missing_cts))) {
+        goto LoadSampleMissingCts_ret_NOMEM;
+      }
+      thread_alloc_cacheline_ct += DivUp(max_difflist_len, kNypsPerCacheline) + DivUp(max_difflist_len, kInt32PerCacheline) + DivUp(raw_sample_ct, kInt32PerCacheline);
+    }
     STD_ARRAY_DECL(unsigned char*, 2, main_loadbufs);
     uint32_t read_block_size;
     if (unlikely(PgenMtLoadInit(variant_include, raw_sample_ct, raw_variant_ct, bigstack_left(), pgr_alloc_cacheline_ct, thread_alloc_cacheline_ct, 0, 0, pgfip, &calc_thread_ct, &ctx.genovecs, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &read_block_size, nullptr, main_loadbufs, &ctx.pgr_ptrs, &ctx.read_variant_uidx_starts))) {
@@ -16910,6 +17041,11 @@ PglErr LoadSampleMissingCts(const uintptr_t* sample_include, const uintptr_t* se
         ctx.missing_dosage_acc1[tidx] = S_CAST(uintptr_t*, bigstack_alloc_raw(acc1_alloc));
       }
       ctx.hethap_acc1[tidx] = S_CAST(uintptr_t*, bigstack_alloc_raw(acc1_alloc));
+      if (ctx.raregenos) {
+        ctx.raregenos[tidx] = S_CAST(uintptr_t*, bigstack_alloc_raw(DivUp(max_difflist_len, kNypsPerCacheline) * kCacheline));
+        ctx.difflist_sample_id_bufs[tidx] = S_CAST(uint32_t*, bigstack_alloc_raw(DivUp(max_difflist_len, kInt32PerCacheline) * kCacheline));
+        ctx.sparse_missing_cts[tidx] = S_CAST(uint32_t*, bigstack_alloc_raw(DivUp(raw_sample_ct, kInt32PerCacheline) * kCacheline));
+      }
     }
     ctx.variant_include = variant_include;
     ctx.cip = cip;
@@ -17007,6 +17143,14 @@ PglErr LoadSampleMissingCts(const uintptr_t* sample_include, const uintptr_t* se
         sample_missing_dosage_cts[sample_uidx] = scrambled_missing_dosage_cts[scrambled_idx];
       }
       sample_hethap_cts[sample_uidx] = scrambled_hethap_cts[scrambled_idx];
+    }
+    if (ctx.sparse_missing_cts) {
+      for (uint32_t tidx = 0; tidx != calc_thread_ct; ++tidx) {
+        const uint32_t* thread_sparse_missing_cts = ctx.sparse_missing_cts[tidx];
+        for (uint32_t sample_uidx = 0; sample_uidx != raw_sample_ct; ++sample_uidx) {
+          sample_missing_hc_cts[sample_uidx] += thread_sparse_missing_cts[sample_uidx];
+        }
+      }
     }
     if (pct > 10) {
       putc_unlocked('\b', stdout);
