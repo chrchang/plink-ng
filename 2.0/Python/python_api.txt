@@ -360,7 +360,21 @@ class PgenWriter:
   append_partially_phased(), and append_dosages().  Input matrices must be
   variant-major.  When allele_cts is provided, it must be an np.uint32 array.
 
-* (probable todo: sparse append)
+* append_sparse(sample_idxs, geno_arr, uint32_t allele_idx = 1)
+  Appends a biallelic hardcall variant given only the samples whose genotype
+  differs from the common one; the inverse of read_sparse{8,32,64}(), whose
+  output can be passed directly.
+  - sample_idxs is an integer numpy array of strictly increasing (0-based)
+    sample indexes, and geno_arr is an integer numpy array of the same length
+    with values in {0, 1, 2, -9} (3 is also accepted as missing).
+  - With allele_idx = 1, geno_arr contains ALT allele counts and all other
+    samples are homozygous REF.  With allele_idx = 0, geno_arr contains REF
+    allele counts and all other samples are homozygous ALT.
+  - Listed samples with the common genotype are fine.
+  - The output is identical to what append_biallelic() writes for the
+    equivalent dense array, but much less work is done when the list is short
+    (fewer than about sample_ct / 4 entries); longer lists are converted to a
+    dense array internally.
 
 * close()
   Backfills the header and closes the file; no further append operations can be

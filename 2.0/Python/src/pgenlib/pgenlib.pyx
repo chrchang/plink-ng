@@ -405,6 +405,8 @@ cdef extern from "../plink2/include/pgenlib_write.h" namespace "plink2":
 
     PglErr SpgwAppendBiallelicGenovec(const uintptr_t* genovec, STPgenWriter* spgwp)
 
+    PglErr SpgwAppendBiallelicDifflistLimited(const uintptr_t* raregeno, const uint32_t* difflist_sample_ids, uint32_t difflist_common_geno, uint32_t difflist_len, STPgenWriter* spgwp)
+
     PglErr SpgwAppendMultiallelicSparse(const uintptr_t* genovec, const uintptr_t* patch_01_set, const AlleleCode* patch_01_vals, const uintptr_t* patch_10_set, const AlleleCode* patch_10_vals, uint32_t allele_ct, uint32_t patch_01_ct, uint32_t patch_10_ct, STPgenWriter* spgwp)
 
     PglErr SpgwAppendBiallelicGenovecHphase(const uintptr_t* genovec, const uintptr_t* phasepresent, const uintptr_t* phaseinfo, STPgenWriter* spgwp)
@@ -2649,6 +2651,67 @@ cdef class PgenWriter:
             raise RuntimeError("append_biallelic() error " + str(reterr))
         return
 
+
+    cpdef append_sparse(self, object sample_idxs, object geno_arr, uint32_t allele_idx = 1):
+        # Inverse of PgenReader.read_sparse*().
+        cdef PglErr reterr
+        self.check_room(1)
+        if allele_idx > 1:
+            raise RuntimeError("append_sparse() allele_idx must be 0 or 1")
+        cdef uint32_t sample_ct = SpgwGetSampleCt(self._state_ptr)
+        idxs = np.asarray(sample_idxs)
+        geno = np.asarray(geno_arr)
+        if (idxs.ndim != 1) or (geno.ndim != 1):
+            raise RuntimeError("append_sparse() sample_idxs and geno_arr must be 1-D arrays")
+        if (idxs.shape[0] != 0) and (idxs.dtype.kind not in "iu"):
+            raise RuntimeError("append_sparse() sample_idxs must have an integer type")
+        if (geno.shape[0] != 0) and (geno.dtype.kind not in "iu"):
+            raise RuntimeError("append_sparse() geno_arr must have an integer type")
+        if idxs.shape[0] != geno.shape[0]:
+            raise RuntimeError("append_sparse() sample_idxs and geno_arr lengths differ (" + str(idxs.shape[0]) + " vs. " + str(geno.shape[0]) + ")")
+        cdef uint32_t difflist_common_geno = 2 - 2 * allele_idx
+        if idxs.shape[0] != 0:
+            if (idxs[0] < 0) or (idxs[-1] >= sample_ct):
+                raise RuntimeError("append_sparse() sample index out of range (sample_ct is " + str(sample_ct) + ")")
+            if not np.all(idxs[1:] > idxs[:-1]):
+                raise RuntimeError("append_sparse() sample_idxs must be strictly increasing")
+            if not np.all((geno == 0) | (geno == 1) | (geno == 2) | (geno == 3) | (geno == -9)):
+                raise RuntimeError("append_sparse() geno_arr values must be in {0, 1, 2, -9}")
+            geno = geno.astype(np.int8)
+            geno[geno == -9] = 3
+            if allele_idx == 0:
+                # geno_arr has REF allele counts
+                geno = np.where(geno == 3, geno, 2 - geno).astype(np.int8)
+            # The difflist must exclude the common genotype.
+            keep = (geno != difflist_common_geno)
+            idxs = idxs[keep]
+            geno = geno[keep]
+        cdef uint32_t difflist_len = idxs.shape[0]
+        cdef cnp.ndarray[cnp.int8_t,mode="c",ndim=1] dense
+        if difflist_len > 2 * (sample_ct // kPglMaxDifflistLenDivisor):
+            # Too long for the sparse interface.
+            dense = np.full(sample_ct, difflist_common_geno, dtype=np.int8)
+            dense[idxs] = geno
+            BytesToGenoarrUnsafe(&(dense[0]), sample_ct, self._genovec)
+            reterr = SpgwAppendBiallelicGenovec(self._genovec, self._state_ptr)
+            if reterr != kPglRetSuccess:
+                raise RuntimeError("append_sparse() error " + str(reterr))
+            return
+        # difflist_sample_ids needs a trailing sample_ct entry.
+        cdef cnp.ndarray[cnp.uint32_t,mode="c",ndim=1] difflist_sample_ids = np.empty(difflist_len + 1, dtype=np.uint32)
+        cdef cnp.ndarray[cnp.int8_t,mode="c",ndim=1] rare_genobytes
+        difflist_sample_ids[difflist_len] = sample_ct
+        if difflist_len != 0:
+            difflist_sample_ids[:difflist_len] = idxs
+            rare_genobytes = np.ascontiguousarray(geno, dtype=np.int8)
+            # BytesToGenoarrUnsafe() doesn't clear trailing bits, which the
+            # writer requires to be zero.
+            self._genovec[(difflist_len - 1) // kBitsPerWordD2] = 0
+            BytesToGenoarrUnsafe(&(rare_genobytes[0]), difflist_len, self._genovec)
+        reterr = SpgwAppendBiallelicDifflistLimited(self._genovec, &(difflist_sample_ids[0]), difflist_common_geno, difflist_len, self._state_ptr)
+        if reterr != kPglRetSuccess:
+            raise RuntimeError("append_sparse() error " + str(reterr))
+        return
 
     cpdef append_alleles(self, cnp.ndarray[cnp.int32_t,mode="c"] allele_int32, bint all_phased = False, object allele_ct = None):
         self.check_room(1)
