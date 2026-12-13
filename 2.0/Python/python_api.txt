@@ -376,6 +376,21 @@ class PgenWriter:
     (fewer than about sample_ct / 4 entries); longer lists are converted to a
     dense array internally.
 
+* append_sparse_dosages(sample_idxs, dosage_arr, uint32_t allele_idx = 1)
+  Appends a biallelic dosage variant given only the samples whose dosage
+  differs from the common one; the inverse of read_sparse_dosages{32,64}(),
+  whose output can be passed directly.
+  - The writer must have been initialized with dosage_present = True.
+  - sample_idxs is as for append_sparse(); dosage_arr is a numpy float32 or
+    float64 array of the same length.
+  - With allele_idx = 1, dosage_arr contains ALT dosages and all other samples
+    have ALT dosage 0.  With allele_idx = 0, dosage_arr contains REF dosages
+    and all other samples have ALT dosage 2.
+  - Values are interpreted as by append_dosages() (e.g. -9 and NaN are
+    missing), and the output is identical to what append_dosages() writes for
+    the equivalent dense array.  Work is proportional to the number of listed
+    samples, apart from a fast word-level pass over the variant's hardcalls.
+
 * close()
   Backfills the header and closes the file; no further append operations can be
   performed.  Throws an exception if the number of written variants is not

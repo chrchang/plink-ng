@@ -1045,6 +1045,63 @@ void DoublesToDosage16(const double* doublearr, uint32_t sample_ct, uint32_t har
   *dosage_ct_ptr = dosage_main_iter - dosage_main;
 }
 
+// Shared by Sparse{Floats,Doubles}ToDosage16(); exactly one of float_vals and
+// double_vals is non-null.
+static void SparseToDosage16Main(const uint32_t* sample_ids, const float* float_vals, const double* double_vals, uint32_t list_len, uint32_t sample_ct, uint32_t common_geno, uint32_t hard_call_halfdist, uintptr_t* genoarr, uintptr_t* dosage_present, uint16_t* dosage_main, uint32_t* dosage_ct_ptr) {
+  const uintptr_t common_word = common_geno * kMask5555;
+  const uint32_t word_ct = NypCtToWordCt(sample_ct);
+  for (uint32_t widx = 0; widx != word_ct; ++widx) {
+    genoarr[widx] = common_word;
+  }
+  ZeroTrailingNyps(sample_ct, genoarr);
+  ZeroWArr(BitCtToWordCt(sample_ct), dosage_present);
+  uint16_t* dosage_main_iter = dosage_main;
+  for (uint32_t list_idx = 0; list_idx != list_len; ++list_idx) {
+    const uint32_t sample_idx = sample_ids[list_idx];
+    // Same arithmetic as {Floats,Doubles}ToDosage16(), including the float
+    // rounding of the scaled value.
+    uint32_t in_range;
+    uint32_t dosage_int = 0;
+    if (float_vals) {
+      // 0..2 -> 0..32768
+      const float fxx = float_vals[list_idx] * 16384 + 0.5;
+      in_range = (fxx >= 0.0) && (fxx < 32769);
+      if (in_range) {
+        dosage_int = S_CAST(int32_t, fxx);
+      }
+    } else {
+      const double dxx = double_vals[list_idx] * 16384 + 0.5;
+      in_range = (dxx >= 0.0) && (dxx < 32769);
+      if (in_range) {
+        dosage_int = S_CAST(int32_t, dxx);
+      }
+    }
+    uintptr_t cur_geno = 3;
+    if (in_range) {
+      const uint32_t cur_halfdist = BiallelicDosage16Halfdist(dosage_int);
+      if (cur_halfdist >= hard_call_halfdist) {
+        cur_geno = (dosage_int + (8192 * k1LU)) / 16384;
+      }
+      if (cur_halfdist != 8192) {
+        SetBit(sample_idx, dosage_present);
+        *dosage_main_iter++ = dosage_int;
+      }
+    }
+    const uint32_t shift = 2 * (sample_idx % kBitsPerWordD2);
+    uintptr_t* geno_wordp = &(genoarr[sample_idx / kBitsPerWordD2]);
+    *geno_wordp = ((*geno_wordp) & (~((3 * k1LU) << shift))) | (cur_geno << shift);
+  }
+  *dosage_ct_ptr = dosage_main_iter - dosage_main;
+}
+
+void SparseFloatsToDosage16(const uint32_t* sample_ids, const float* vals, uint32_t list_len, uint32_t sample_ct, uint32_t common_geno, uint32_t hard_call_halfdist, uintptr_t* genoarr, uintptr_t* dosage_present, uint16_t* dosage_main, uint32_t* dosage_ct_ptr) {
+  SparseToDosage16Main(sample_ids, vals, nullptr, list_len, sample_ct, common_geno, hard_call_halfdist, genoarr, dosage_present, dosage_main, dosage_ct_ptr);
+}
+
+void SparseDoublesToDosage16(const uint32_t* sample_ids, const double* vals, uint32_t list_len, uint32_t sample_ct, uint32_t common_geno, uint32_t hard_call_halfdist, uintptr_t* genoarr, uintptr_t* dosage_present, uint16_t* dosage_main, uint32_t* dosage_ct_ptr) {
+  SparseToDosage16Main(sample_ids, nullptr, vals, list_len, sample_ct, common_geno, hard_call_halfdist, genoarr, dosage_present, dosage_main, dosage_ct_ptr);
+}
+
 // Biallelic phased case of ToMultiallelicDosageRecordMain().  plink2 imports
 // biallelic HDS with its own rule (ParseVcfBiallelicHds() and
 // VcfConvertPhasedBiallelicDosageLine(), then ApplyHardCallThreshPhased()):

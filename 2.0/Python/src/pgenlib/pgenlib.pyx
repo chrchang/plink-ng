@@ -313,6 +313,8 @@ cdef extern from "../plink2/include/pgenlib_ffi_support.h" namespace "plink2":
     int32_t ConvertMultiAlleleCodesUnsafe(const int32_t* allele_codes, const unsigned char* phasepresent_bytes, uint32_t sample_ct, uintptr_t* genoarr, uintptr_t* patch_01_set, AlleleCode* patch_01_vals, uintptr_t* patch_10_set, AlleleCode* patch_10_vals, uint32_t* patch_01_ctp, uint32_t* patch_10_ctp, uintptr_t* phasepresent, uintptr_t* phaseinfo)
     void FloatsToDosage16(const float* floatarr, uint32_t sample_ct, uint32_t hard_call_halfdist, uintptr_t* genoarr, uintptr_t* dosage_present, uint16_t* dosage_main, uint32_t* dosage_ct_ptr)
     void DoublesToDosage16(const double* doublearr, uint32_t sample_ct, uint32_t hard_call_halfdist, uintptr_t* genoarr, uintptr_t* dosage_present, uint16_t* dosage_main, uint32_t* dosage_ct_ptr)
+    void SparseFloatsToDosage16(const uint32_t* sample_ids, const float* vals, uint32_t list_len, uint32_t sample_ct, uint32_t common_geno, uint32_t hard_call_halfdist, uintptr_t* genoarr, uintptr_t* dosage_present, uint16_t* dosage_main, uint32_t* dosage_ct_ptr)
+    void SparseDoublesToDosage16(const uint32_t* sample_ids, const double* vals, uint32_t list_len, uint32_t sample_ct, uint32_t common_geno, uint32_t hard_call_halfdist, uintptr_t* genoarr, uintptr_t* dosage_present, uint16_t* dosage_main, uint32_t* dosage_ct_ptr)
     void FloatsToMultiallelicDosageRecord(const float* vals, uint32_t sample_ct, uint32_t allele_ct, uint32_t is_phased, uint32_t hc_thresh, PgenVariantStruct* pgvp)
     void DoublesToMultiallelicDosageRecord(const double* vals, uint32_t sample_ct, uint32_t allele_ct, uint32_t is_phased, uint32_t hc_thresh, PgenVariantStruct* pgvp)
 
@@ -2652,29 +2654,36 @@ cdef class PgenWriter:
         return
 
 
+    cdef check_sparse_args(self, idxs, vals, uint32_t allele_idx, str func_name, str vals_name):
+        # Shared argument checks for append_sparse() and
+        # append_sparse_dosages().
+        if allele_idx > 1:
+            raise RuntimeError(func_name + "() allele_idx must be 0 or 1")
+        if (idxs.ndim != 1) or (vals.ndim != 1):
+            raise RuntimeError(func_name + "() sample_idxs and " + vals_name + " must be 1-D arrays")
+        if (idxs.shape[0] != 0) and (idxs.dtype.kind not in "iu"):
+            raise RuntimeError(func_name + "() sample_idxs must have an integer type")
+        if idxs.shape[0] != vals.shape[0]:
+            raise RuntimeError(func_name + "() sample_idxs and " + vals_name + " lengths differ (" + str(idxs.shape[0]) + " vs. " + str(vals.shape[0]) + ")")
+        cdef uint32_t sample_ct = SpgwGetSampleCt(self._state_ptr)
+        if idxs.shape[0] != 0:
+            if (idxs[0] < 0) or (idxs[-1] >= sample_ct):
+                raise RuntimeError(func_name + "() sample index out of range (sample_ct is " + str(sample_ct) + ")")
+            if not np.all(idxs[1:] > idxs[:-1]):
+                raise RuntimeError(func_name + "() sample_idxs must be strictly increasing")
+
     cpdef append_sparse(self, object sample_idxs, object geno_arr, uint32_t allele_idx = 1):
         # Inverse of PgenReader.read_sparse*().
         cdef PglErr reterr
         self.check_room(1)
-        if allele_idx > 1:
-            raise RuntimeError("append_sparse() allele_idx must be 0 or 1")
         cdef uint32_t sample_ct = SpgwGetSampleCt(self._state_ptr)
         idxs = np.asarray(sample_idxs)
         geno = np.asarray(geno_arr)
-        if (idxs.ndim != 1) or (geno.ndim != 1):
-            raise RuntimeError("append_sparse() sample_idxs and geno_arr must be 1-D arrays")
-        if (idxs.shape[0] != 0) and (idxs.dtype.kind not in "iu"):
-            raise RuntimeError("append_sparse() sample_idxs must have an integer type")
+        self.check_sparse_args(idxs, geno, allele_idx, "append_sparse", "geno_arr")
         if (geno.shape[0] != 0) and (geno.dtype.kind not in "iu"):
             raise RuntimeError("append_sparse() geno_arr must have an integer type")
-        if idxs.shape[0] != geno.shape[0]:
-            raise RuntimeError("append_sparse() sample_idxs and geno_arr lengths differ (" + str(idxs.shape[0]) + " vs. " + str(geno.shape[0]) + ")")
         cdef uint32_t difflist_common_geno = 2 - 2 * allele_idx
         if idxs.shape[0] != 0:
-            if (idxs[0] < 0) or (idxs[-1] >= sample_ct):
-                raise RuntimeError("append_sparse() sample index out of range (sample_ct is " + str(sample_ct) + ")")
-            if not np.all(idxs[1:] > idxs[:-1]):
-                raise RuntimeError("append_sparse() sample_idxs must be strictly increasing")
             if not np.all((geno == 0) | (geno == 1) | (geno == 2) | (geno == 3) | (geno == -9)):
                 raise RuntimeError("append_sparse() geno_arr values must be in {0, 1, 2, -9}")
             geno = geno.astype(np.int8)
@@ -2711,6 +2720,37 @@ cdef class PgenWriter:
         reterr = SpgwAppendBiallelicDifflistLimited(self._genovec, &(difflist_sample_ids[0]), difflist_common_geno, difflist_len, self._state_ptr)
         if reterr != kPglRetSuccess:
             raise RuntimeError("append_sparse() error " + str(reterr))
+        return
+
+    cpdef append_sparse_dosages(self, object sample_idxs, object dosage_arr, uint32_t allele_idx = 1):
+        # Inverse of PgenReader.read_sparse_dosages*().
+        self.check_room(1)
+        if (self._phase_dosage_gflags & kfPgenGlobalDosagePresent) == 0:
+            raise RuntimeError("append_sparse_dosages cannot be called when PgenWriter was constructed with dosage_present False")
+        idxs = np.asarray(sample_idxs)
+        vals = np.asarray(dosage_arr)
+        self.check_sparse_args(idxs, vals, allele_idx, "append_sparse_dosages", "dosage_arr")
+        if (vals.dtype != np.float32) and (vals.dtype != np.float64):
+            raise RuntimeError("Invalid append_sparse_dosages() dosage array element type (float32 or float64 expected).")
+        if allele_idx == 0:
+            # dosage_arr has REF dosages
+            vals = vals.dtype.type(2) - vals
+        cdef cnp.ndarray[cnp.uint32_t,mode="c",ndim=1] sample_ids = np.ascontiguousarray(idxs, dtype=np.uint32)
+        vals = np.ascontiguousarray(vals)
+        cdef uint32_t list_len = sample_ids.shape[0]
+        cdef uint32_t sample_ct = SpgwGetSampleCt(self._state_ptr)
+        cdef uint32_t common_geno = 2 - 2 * allele_idx
+        cdef uint32_t dosage_ct
+        cdef const uint32_t* sample_ids_ptr = NULL
+        if list_len != 0:
+            sample_ids_ptr = &(sample_ids[0])
+        if vals.dtype == np.float32:
+            SparseFloatsToDosage16(sample_ids_ptr, <float*>cnp.PyArray_DATA(vals), list_len, sample_ct, common_geno, 6554, self._genovec, self._dosage_present, self._dosage_main, &dosage_ct)
+        else:
+            SparseDoublesToDosage16(sample_ids_ptr, <double*>cnp.PyArray_DATA(vals), list_len, sample_ct, common_geno, 6554, self._genovec, self._dosage_present, self._dosage_main, &dosage_ct)
+        cdef PglErr reterr = SpgwAppendBiallelicGenovecDosage16(self._genovec, self._dosage_present, self._dosage_main, dosage_ct, self._state_ptr)
+        if reterr != kPglRetSuccess:
+            raise RuntimeError("append_sparse_dosages() error " + str(reterr))
         return
 
     cpdef append_alleles(self, cnp.ndarray[cnp.int32_t,mode="c"] allele_int32, bint all_phased = False, object allele_ct = None):
