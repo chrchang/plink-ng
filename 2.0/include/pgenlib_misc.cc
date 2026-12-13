@@ -17,6 +17,7 @@
 #include "pgenlib_misc.h"
 
 #include <limits.h>
+#include <math.h>
 
 #ifdef __cplusplus
 namespace plink2 {
