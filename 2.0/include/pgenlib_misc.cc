@@ -4038,6 +4038,570 @@ BoolErr ParseDeltalist64(const unsigned char* fread_end, uint64_t idx_end, uint3
   return 0;
 }
 
+int32_t AlleleValLookup(const SampleAlleleVals* savp, const int32_t* vals, uint32_t allele_idx) {
+  for (uint32_t uii = 0; uii != savp->ct; ++uii) {
+    if (savp->codes[uii] == allele_idx) {
+      return vals[uii];
+    }
+  }
+  return 0;
+}
+
+// sum_i |u_i - 16384 * h_i| for the genotype (a1, a2).
+uint32_t HardcallL1Dist(const SampleAlleleVals* savp, uint32_t a1, uint32_t a2) {
+  uint32_t tot = 0;
+  uint32_t a1_seen = 0;
+  uint32_t a2_seen = 0;
+  for (uint32_t uii = 0; uii != savp->ct; ++uii) {
+    const uint32_t code = savp->codes[uii];
+    const int32_t h = 16384 * ((code == a1) + (code == a2));
+    a1_seen |= (code == a1);
+    a2_seen |= (code == a2);
+    tot += abs_i32(savp->u[uii] - h);
+  }
+  tot += 16384 * ((!a1_seen) + (!a2_seen));
+  return tot;
+}
+
+// Rounds every allele's dosage.  Returns sum_i |u_i - 16384 * r_i| (twice the
+// --hard-call-threshold distance), and sets *a1_ptr/*a2_ptr to the rounded
+// genotype, or kMissingAlleleCode if the rounded counts don't sum to 2.
+uint32_t RoundAlleleVals(const SampleAlleleVals* savp, uint32_t* a1_ptr, uint32_t* a2_ptr) {
+  uint32_t tot = 0;
+  uint32_t copy_ct = 0;
+  uint32_t a1 = kMissingAlleleCode;
+  uint32_t a2 = kMissingAlleleCode;
+  for (uint32_t uii = 0; uii != savp->ct; ++uii) {
+    const int32_t u = savp->u[uii];
+    const uint32_t r = (u + 8192) / 16384;
+    tot += abs_i32(u - S_CAST(int32_t, 16384 * r));
+    for (uint32_t ujj = 0; ujj != r; ++ujj) {
+      if (copy_ct == 0) {
+        a1 = savp->codes[uii];
+      } else if (copy_ct == 1) {
+        a2 = savp->codes[uii];
+      }
+      ++copy_ct;
+    }
+  }
+  if (copy_ct != 2) {
+    a1 = kMissingAlleleCode;
+    a2 = kMissingAlleleCode;
+  } else if (a1 > a2) {
+    const uint32_t tmp = a1;
+    a1 = a2;
+    a2 = tmp;
+  }
+  *a1_ptr = a1;
+  *a2_ptr = a2;
+  return tot;
+}
+
+// Euclidean-nearest genotype, ties broken in favor of lower-index alleles
+// (lexicographically smallest (a1, a2) with a1 <= a2).  Only alleles with
+// nonzero dosage can be optimal.
+void NearestHardcall(const SampleAlleleVals* savp, uint32_t* a1_ptr, uint32_t* a2_ptr) {
+  // Up to a constant, 16384 * squared distance is
+  //   hom a: 4 * 16384 - 4 * u_a
+  //   het a/b: 2 * 16384 - 2 * (u_a + u_b)
+  int32_t u1 = -1;
+  int32_t u2 = -1;
+  for (uint32_t uii = 0; uii != savp->ct; ++uii) {
+    const int32_t u = savp->u[uii];
+    if (u > u1) {
+      u2 = u1;
+      u1 = u;
+    } else if (u > u2) {
+      u2 = u;
+    }
+  }
+  const int64_t hom_score = 4 * 16384 - 4 * S_CAST(int64_t, u1);
+  const int64_t het_score = (u2 >= 0)? (2 * 16384 - 2 * (S_CAST(int64_t, u1) + u2)) : INT64_MAX;
+  // lowest-index alleles with dosage u1, and with dosage u2
+  uint32_t t1_min = UINT32_MAX;
+  uint32_t t1_second = UINT32_MAX;
+  uint32_t t2_min = UINT32_MAX;
+  for (uint32_t uii = 0; uii != savp->ct; ++uii) {
+    const uint32_t code = savp->codes[uii];
+    if (savp->u[uii] == u1) {
+      if (code < t1_min) {
+        t1_second = t1_min;
+        t1_min = code;
+      } else if (code < t1_second) {
+        t1_second = code;
+      }
+    } else if ((savp->u[uii] == u2) && (code < t2_min)) {
+      t2_min = code;
+    }
+  }
+  uint32_t best_a1 = UINT32_MAX;
+  uint32_t best_a2 = UINT32_MAX;
+  if (hom_score <= het_score) {
+    best_a1 = t1_min;
+    best_a2 = t1_min;
+  }
+  if (het_score <= hom_score) {
+    uint32_t c1;
+    uint32_t c2;
+    if (u1 == u2) {
+      c1 = t1_min;
+      c2 = t1_second;
+    } else {
+      c1 = MINV(t1_min, t2_min);
+      c2 = MAXV(t1_min, t2_min);
+    }
+    if ((c1 < best_a1) || ((c1 == best_a1) && (c2 < best_a2))) {
+      best_a1 = c1;
+      best_a2 = c2;
+    }
+  }
+  *a1_ptr = best_a1;
+  *a2_ptr = best_a2;
+}
+
+uint32_t MultiallelicHetPhased(const SampleAlleleVals* savp, uint32_t a1, uint32_t a2, uint32_t* phaseinfo_bit_ptr) {
+  const int32_t delta_diff = AlleleValLookup(savp, savp->d, a2) - AlleleValLookup(savp, savp->d, a1);
+  *phaseinfo_bit_ptr = (delta_diff > 0);
+  return (abs_i32(delta_diff) > 16384);
+}
+
+uint32_t MultiallelicDosageErasable(const SampleAlleleVals* savp, uint32_t has_dphase, uint32_t erase_thresh) {
+  if (!has_dphase) {
+    uint32_t dummy1;
+    uint32_t dummy2;
+    return (RoundAlleleVals(savp, &dummy1, &dummy2) <= 2 * erase_thresh);
+  }
+  // x_ji = twice haplotype j's allele-i dosage, on the 16384 scale (so 32768
+  // = one copy on a haplotype).  The targets are integer vectors r_1, r_2
+  // with sum_i r_ji = 2 and r_1 + r_2 even in every component: both
+  // haplotypes single alleles (r_j = 2e_{a_j}), or both half a, half b
+  // (r_1 = r_2 = e_a + e_b; an unphased a/b het).  Erasable iff
+  //   min sum_{j,i} |x_ji - 16384 * r_ji| <= 4 * erase_thresh.
+  // Alleles absent from savp have x = 0; a half target on one of them costs
+  // at least 32768 > 4 * erase_thresh, so they can be skipped.
+  // Each target's cost is sum_{j,i} |x_ji| plus per-allele adjustments.
+  int32_t base = 0;
+  int32_t whole1_best = INT32_MAX;
+  int32_t whole2_best = INT32_MAX;
+  int32_t half_best = INT32_MAX;
+  int32_t half_second = INT32_MAX;
+  for (uint32_t uii = 0; uii != savp->ct; ++uii) {
+    const int32_t x1 = savp->u[uii] + savp->d[uii];
+    const int32_t x2 = savp->u[uii] - savp->d[uii];
+    const int32_t abs1 = abs_i32(x1);
+    const int32_t abs2 = abs_i32(x2);
+    base += abs1 + abs2;
+    const int32_t whole1 = S_CAST(int32_t, abs_i32(x1 - 32768)) - abs1;
+    const int32_t whole2 = S_CAST(int32_t, abs_i32(x2 - 32768)) - abs2;
+    if (whole1 < whole1_best) {
+      whole1_best = whole1;
+    }
+    if (whole2 < whole2_best) {
+      whole2_best = whole2;
+    }
+    const int32_t half = S_CAST(int32_t, abs_i32(x1 - 16384)) - abs1 + S_CAST(int32_t, abs_i32(x2 - 16384)) - abs2;
+    if (half < half_best) {
+      half_second = half_best;
+      half_best = half;
+    } else if (half < half_second) {
+      half_second = half;
+    }
+  }
+  int32_t best_adj = whole1_best + whole2_best;
+  // REF and ALT1 are always present, so half_second is set
+  if (half_best + half_second < best_adj) {
+    best_adj = half_best + half_second;
+  }
+  return (base + best_adj <= S_CAST(int32_t, 4 * erase_thresh));
+}
+
+void LargestRemainderRoundD(const double* vals, uint32_t ct, uint32_t target, int32_t* results) {
+  double rems[kPglMaxAlleleCt];
+  int32_t deficit = target;
+  for (uint32_t uii = 0; uii != ct; ++uii) {
+    double floor_val = floor(vals[uii]);
+    if (floor_val < 0.0) {
+      floor_val = 0.0;
+    }
+    int32_t quotient = S_CAST(int32_t, floor_val);
+    if (quotient > S_CAST(int32_t, target)) {
+      quotient = target;
+    }
+    results[uii] = quotient;
+    rems[uii] = vals[uii] - floor_val;
+    deficit -= quotient;
+  }
+  // Floating-point error can only make the floors' sum exceed target by
+  // flooring a value just above an integer; take any excess from the largest
+  // entries.
+  while (deficit < 0) {
+    uint32_t best_idx = 0;
+    for (uint32_t uii = 1; uii != ct; ++uii) {
+      if (results[uii] > results[best_idx]) {
+        best_idx = uii;
+      }
+    }
+    results[best_idx] -= 1;
+    ++deficit;
+  }
+  for (; deficit; --deficit) {
+    uint32_t best_idx = 0;
+    for (uint32_t uii = 1; uii != ct; ++uii) {
+      if (rems[uii] > rems[best_idx]) {
+        best_idx = uii;
+      }
+    }
+    results[best_idx] += 1;
+    rems[best_idx] = -1.0;
+  }
+}
+
+void RoundAltsRemainder(const double* scaled, uint32_t ct, uint32_t target, int32_t* results) {
+  int32_t alt_sum = 0;
+  for (uint32_t uii = 1; uii != ct; ++uii) {
+    const int32_t cur_val = S_CAST(int32_t, scaled[uii] + 0.5);
+    results[uii] = cur_val;
+    alt_sum += cur_val;
+  }
+  if (alt_sum <= S_CAST(int32_t, target)) {
+    results[0] = target - alt_sum;
+    return;
+  }
+  double tot = 0.0;
+  for (uint32_t uii = 0; uii != ct; ++uii) {
+    tot += scaled[uii];
+  }
+  double rescaled[kPglMaxAlleleCt];
+  const double mult = u31tod(target) / tot;
+  for (uint32_t uii = 0; uii != ct; ++uii) {
+    rescaled[uii] = scaled[uii] * mult;
+  }
+  LargestRemainderRoundD(rescaled, ct, target, results);
+}
+
+double MaxHetGenotypeProb(const double* copies, uint32_t allele_ct) {
+  double sorted[kPglMaxAlleleCt];
+  uint32_t nz_ct = 0;
+  for (uint32_t allele_idx = 0; allele_idx != allele_ct; ++allele_idx) {
+    const double cur_copies = copies[allele_idx];
+    if (cur_copies <= 0.0) {
+      continue;
+    }
+    uint32_t insert_idx = nz_ct;
+    for (; insert_idx && (sorted[insert_idx - 1] < cur_copies); --insert_idx) {
+      sorted[insert_idx] = sorted[insert_idx - 1];
+    }
+    sorted[insert_idx] = cur_copies;
+    ++nz_ct;
+  }
+  double hap1[kPglMaxAlleleCt];
+  double hap2[kPglMaxAlleleCt];
+  double cap = 1.0;
+  for (uint32_t uii = 0; uii != nz_ct; ++uii) {
+    const double take = MINV(sorted[uii], cap);
+    hap1[uii] = take;
+    hap2[uii] = sorted[uii] - take;
+    cap -= take;
+  }
+  double max_prob = 0.0;
+  for (uint32_t uii = 0; uii != nz_ct; ++uii) {
+    const double hom_prob = hap1[uii] * hap2[uii];
+    if (hom_prob > max_prob) {
+      max_prob = hom_prob;
+    }
+    for (uint32_t ujj = uii + 1; ujj != nz_ct; ++ujj) {
+      const double het_prob = hap1[uii] * hap2[ujj] + hap1[ujj] * hap2[uii];
+      if (het_prob > max_prob) {
+        max_prob = het_prob;
+      }
+    }
+  }
+  return max_prob;
+}
+
+void SampleAlleleValsFromDense(const int32_t* u, const int32_t* d, uint32_t allele_ct, SampleAlleleVals* savp) {
+  uint32_t nz_ct = 0;
+  for (uint32_t allele_idx = 0; allele_idx != allele_ct; ++allele_idx) {
+    if (u[allele_idx]) {
+      savp->codes[nz_ct] = allele_idx;
+      savp->u[nz_ct] = u[allele_idx];
+      savp->d[nz_ct] = d? d[allele_idx] : 0;
+      ++nz_ct;
+    }
+  }
+  savp->ct = nz_ct;
+}
+
+DosageParseResult MdValsToSampleAlleleVals(const double* vals, uint32_t val_ct, MdForm form, uint32_t allele_ct, uint32_t is_haploid, double import_dosage_certainty, SampleAlleleVals* savp, uint32_t* has_dphase_ptr) {
+  const uint32_t alt_ct = allele_ct - 1;
+  double scaled[kPglMaxAlleleCt];
+  int32_t u[kPglMaxAlleleCt];
+  *has_dphase_ptr = 0;
+  for (uint32_t uii = 0; uii != val_ct; ++uii) {
+    // written to be true on NaN
+    if (!(vals[uii] >= 0.0)) {
+      return kDosageParseInvalid;
+    }
+  }
+  if (form == kMdFormGp) {
+    const uint32_t geno_ct = is_haploid? allele_ct : ((allele_ct * (allele_ct + 1)) / 2);
+    if (val_ct != geno_ct) {
+      return kDosageParseInvalid;
+    }
+    double denom = 0.0;
+    double max_prob = 0.0;
+    for (uint32_t uii = 0; uii != val_ct; ++uii) {
+      const double cur_prob = vals[uii];
+      if (cur_prob > 1.0) {
+        return kDosageParseInvalid;
+      }
+      denom += cur_prob;
+      if (cur_prob > max_prob) {
+        max_prob = cur_prob;
+      }
+    }
+    // (An all-zero GP is force-missing even without
+    // --import-dosage-certainty, as in the biallelic case.)
+    if (max_prob <= import_dosage_certainty) {
+      return kDosageParseForceMissing;
+    }
+    const double mult = (is_haploid? 32768.0 : 16384.0) / denom;
+    if (is_haploid) {
+      for (uint32_t allele_idx = 0; allele_idx != allele_ct; ++allele_idx) {
+        scaled[allele_idx] = vals[allele_idx] * mult;
+      }
+    } else {
+      for (uint32_t allele_idx = 0; allele_idx != allele_ct; ++allele_idx) {
+        scaled[allele_idx] = 0.0;
+      }
+      uint32_t geno_idx = 0;
+      for (uint32_t allele_k = 0; allele_k != allele_ct; ++allele_k) {
+        for (uint32_t allele_j = 0; allele_j <= allele_k; ++allele_j, ++geno_idx) {
+          const double cur_val = vals[geno_idx] * mult;
+          scaled[allele_j] += cur_val;
+          scaled[allele_k] += cur_val;
+        }
+      }
+    }
+    RoundAltsRemainder(scaled, allele_ct, 32768, u);
+    SampleAlleleValsFromDense(u, nullptr, allele_ct, savp);
+    return kDosageParseOk;
+  }
+  uint32_t hap_ct;
+  if (form == kMdFormHds) {
+    if (val_ct == alt_ct) {
+      hap_ct = 1;
+    } else if (val_ct == 2 * alt_ct) {
+      hap_ct = 2;
+    } else if (!(val_ct % alt_ct)) {
+      return kDosageParsePolyploid;
+    } else {
+      return kDosageParseInvalid;
+    }
+  } else {
+    if (val_ct != alt_ct) {
+      return kDosageParseInvalid;
+    }
+    hap_ct = is_haploid? 1 : 2;
+  }
+  // per-haplotype (or whole-call, for DS) allele dosages in copies, REF first
+  double copies[2][kPglMaxAlleleCt];
+  const uint32_t vec_ct = (form == kMdFormHds)? hap_ct : 1;
+  // maximum ALT-dosage sum of one vector
+  const double vec_max = (form == kMdFormHds)? 1.0 : u31tod(hap_ct);
+  for (uint32_t vec_idx = 0; vec_idx != vec_ct; ++vec_idx) {
+    const double* cur_vals = &(vals[vec_idx * alt_ct]);
+    double* cur_copies = copies[vec_idx];
+    double alt_sum = 0.0;
+    for (uint32_t alt_idx = 0; alt_idx != alt_ct; ++alt_idx) {
+      const double cur_val = cur_vals[alt_idx];
+      if (cur_val > vec_max) {
+        return kDosageParseInvalid;
+      }
+      cur_copies[alt_idx + 1] = cur_val;
+      alt_sum += cur_val;
+    }
+    if (alt_sum > vec_max + kMdDosageSumTol * alt_ct) {
+      return kDosageParseInvalid;
+    }
+    // On overshoot, the ALT values are left alone (rescaling would break
+    // round trips of exported values); see RoundAltsRemainder().
+    cur_copies[0] = (alt_sum <= vec_max)? (vec_max - alt_sum) : 0.0;
+  }
+  if (import_dosage_certainty != 0.0) {
+    double max_prob;
+    if (hap_ct == 1) {
+      max_prob = 0.0;
+      for (uint32_t allele_idx = 0; allele_idx != allele_ct; ++allele_idx) {
+        if (copies[0][allele_idx] > max_prob) {
+          max_prob = copies[0][allele_idx];
+        }
+      }
+    } else {
+      double summed[kPglMaxAlleleCt];
+      for (uint32_t allele_idx = 0; allele_idx != allele_ct; ++allele_idx) {
+        summed[allele_idx] = (vec_ct == 2)? (copies[0][allele_idx] + copies[1][allele_idx]) : copies[0][allele_idx];
+      }
+      max_prob = MaxHetGenotypeProb(summed, allele_ct);
+    }
+    if (max_prob <= import_dosage_certainty) {
+      return kDosageParseForceMissing;
+    }
+  }
+  if (vec_ct == 1) {
+    // DS, or haploid HDS: one vector summing to hap_ct copies
+    const double mult = 32768.0 / u31tod(hap_ct);
+    for (uint32_t allele_idx = 0; allele_idx != allele_ct; ++allele_idx) {
+      scaled[allele_idx] = copies[0][allele_idx] * mult;
+    }
+    RoundAltsRemainder(scaled, allele_ct, 32768, u);
+    SampleAlleleValsFromDense(u, nullptr, allele_ct, savp);
+    return kDosageParseOk;
+  }
+  // diploid HDS
+  int32_t hap1[kPglMaxAlleleCt];
+  int32_t hap2[kPglMaxAlleleCt];
+  for (uint32_t allele_idx = 0; allele_idx != allele_ct; ++allele_idx) {
+    scaled[allele_idx] = copies[0][allele_idx] * 16384.0;
+  }
+  RoundAltsRemainder(scaled, allele_ct, 16384, hap1);
+  for (uint32_t allele_idx = 0; allele_idx != allele_ct; ++allele_idx) {
+    scaled[allele_idx] = copies[1][allele_idx] * 16384.0;
+  }
+  RoundAltsRemainder(scaled, allele_ct, 16384, hap2);
+  int32_t d[kPglMaxAlleleCt];
+  uint32_t has_dphase = 0;
+  for (uint32_t allele_idx = 0; allele_idx != allele_ct; ++allele_idx) {
+    u[allele_idx] = hap1[allele_idx] + hap2[allele_idx];
+    d[allele_idx] = hap1[allele_idx] - hap2[allele_idx];
+    has_dphase |= (d[allele_idx] != 0);
+  }
+  SampleAlleleValsFromDense(u, d, allele_ct, savp);
+  *has_dphase_ptr = has_dphase;
+  return kDosageParseOk;
+}
+
+void MultiallelicImportCallFromVals(const SampleAlleleVals* savp, uint32_t has_dphase, uint32_t hc_thresh, uint32_t erase_thresh, MultiallelicImportCall* callp) {
+  uint32_t a1;
+  uint32_t a2;
+  const uint32_t dist_x2 = RoundAlleleVals(savp, &a1, &a2);
+  if (dist_x2 > 2 * hc_thresh) {
+    a1 = kMissingAlleleCode;
+    a2 = kMissingAlleleCode;
+  }
+  callp->a1 = a1;
+  callp->a2 = a2;
+  callp->phased = 0;
+  callp->phaseinfo_bit = 0;
+  if (has_dphase && (a1 != a2) && (a1 != kMissingAlleleCode)) {
+    callp->phased = MultiallelicHetPhased(savp, a1, a2, &callp->phaseinfo_bit);
+  }
+  callp->keep_dosage = !MultiallelicDosageErasable(savp, has_dphase, erase_thresh);
+  callp->has_dphase = has_dphase;
+}
+
+void MultiallelicRecordFillInit(uint32_t sample_ct, PgenVariant* pgvp, MultiallelicRecordFiller* mrfp) {
+  const uint32_t sample_ctl = BitCtToWordCt(sample_ct);
+  ZeroWArr(NypCtToWordCt(sample_ct), pgvp->genovec);
+  ZeroWArr(sample_ctl, pgvp->patch_01_set);
+  ZeroWArr(sample_ctl, pgvp->patch_10_set);
+  ZeroWArr(sample_ctl, pgvp->phasepresent);
+  ZeroWArr(sample_ctl, pgvp->phaseinfo);
+  ZeroWArr(sample_ctl, pgvp->dosage_present);
+  ZeroWArr(sample_ctl, pgvp->multidosage_present);
+  ZeroWArr(sample_ctl, pgvp->dphase_present);
+  ZeroWArr(sample_ctl, pgvp->multidphase_present);
+  mrfp->pgvp = pgvp;
+  mrfp->patch_01_vals_iter = pgvp->patch_01_vals;
+  mrfp->patch_10_vals_iter = pgvp->patch_10_vals;
+  mrfp->dosage_main_iter = pgvp->dosage_main;
+  mrfp->multidosage_cts_iter = pgvp->multidosage_cts;
+  mrfp->multidosage_codes_iter = pgvp->multidosage_codes;
+  mrfp->multidosage_vals_iter = pgvp->multidosage_vals;
+  mrfp->dphase_delta_iter = pgvp->dphase_delta;
+  mrfp->multidphase_cts_iter = pgvp->multidphase_cts;
+  mrfp->multidphase_codes_iter = pgvp->multidphase_codes;
+  mrfp->multidphase_delta_iter = pgvp->multidphase_delta;
+  mrfp->phasepresent_ct = 0;
+}
+
+void MultiallelicRecordFillSample(uint32_t sample_idx, const MultiallelicImportCall* callp, const SampleAlleleVals* savp, MultiallelicRecordFiller* mrfp) {
+  PgenVariant* pgvp = mrfp->pgvp;
+  const uint32_t a1 = callp->a1;
+  const uint32_t a2 = callp->a2;
+  uintptr_t cur_geno;
+  if (a1 == kMissingAlleleCode) {
+    cur_geno = 3;
+  } else if (!a1) {
+    cur_geno = (a2 != 0);
+    if (a2 > 1) {
+      SetBit(sample_idx, pgvp->patch_01_set);
+      *(mrfp->patch_01_vals_iter)++ = a2;
+    }
+  } else {
+    cur_geno = 2;
+    if (a2 > 1) {
+      SetBit(sample_idx, pgvp->patch_10_set);
+      *(mrfp->patch_10_vals_iter)++ = a1;
+      *(mrfp->patch_10_vals_iter)++ = a2;
+    }
+  }
+  pgvp->genovec[sample_idx / kBitsPerWordD2] |= cur_geno << (2 * (sample_idx % kBitsPerWordD2));
+  if (callp->phased) {
+    SetBit(sample_idx, pgvp->phasepresent);
+    if (callp->phaseinfo_bit) {
+      SetBit(sample_idx, pgvp->phaseinfo);
+    }
+    mrfp->phasepresent_ct += 1;
+  }
+  if (!callp->keep_dosage) {
+    return;
+  }
+  SetBit(sample_idx, pgvp->dosage_present);
+  const uint32_t ref_present = (savp->codes[0] == 0);
+  *(mrfp->dosage_main_iter)++ = 32768 - (ref_present? savp->u[0] : 0);
+  uint32_t rare_start = 0;
+  while ((rare_start != savp->ct) && (savp->codes[rare_start] < 2)) {
+    ++rare_start;
+  }
+  if (rare_start != savp->ct) {
+    SetBit(sample_idx, pgvp->multidosage_present);
+    *(mrfp->multidosage_cts_iter)++ = savp->ct - rare_start;
+    for (uint32_t uii = rare_start; uii != savp->ct; ++uii) {
+      *(mrfp->multidosage_codes_iter)++ = savp->codes[uii];
+      *(mrfp->multidosage_vals_iter)++ = savp->u[uii];
+    }
+  }
+  if (callp->has_dphase) {
+    SetBit(sample_idx, pgvp->dphase_present);
+    // alt-sum delta
+    *(mrfp->dphase_delta_iter)++ = ref_present? (-savp->d[0]) : 0;
+    uint32_t rare_dphase_ct = 0;
+    for (uint32_t uii = rare_start; uii != savp->ct; ++uii) {
+      if (savp->d[uii]) {
+        *(mrfp->multidphase_codes_iter)++ = savp->codes[uii];
+        *(mrfp->multidphase_delta_iter)++ = savp->d[uii];
+        ++rare_dphase_ct;
+      }
+    }
+    if (rare_dphase_ct) {
+      SetBit(sample_idx, pgvp->multidphase_present);
+      *(mrfp->multidphase_cts_iter)++ = rare_dphase_ct;
+    }
+  }
+}
+
+void MultiallelicRecordFillFinish(MultiallelicRecordFiller* mrfp) {
+  PgenVariant* pgvp = mrfp->pgvp;
+  pgvp->patch_01_ct = mrfp->patch_01_vals_iter - pgvp->patch_01_vals;
+  pgvp->patch_10_ct = S_CAST(uintptr_t, mrfp->patch_10_vals_iter - pgvp->patch_10_vals) / 2;
+  pgvp->phasepresent_ct = mrfp->phasepresent_ct;
+  pgvp->dosage_ct = mrfp->dosage_main_iter - pgvp->dosage_main;
+  pgvp->multidosage_sample_ct = mrfp->multidosage_cts_iter - pgvp->multidosage_cts;
+  pgvp->dphase_ct = mrfp->dphase_delta_iter - pgvp->dphase_delta;
+  pgvp->multidphase_sample_ct = mrfp->multidphase_cts_iter - pgvp->multidphase_cts;
+}
+
 #ifdef __cplusplus
 }  // namespace plink2
 #endif

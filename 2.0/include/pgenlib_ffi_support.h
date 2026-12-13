@@ -98,6 +98,19 @@ void AlleleCodesToHapDosageFloatsMinus9(const int32_t* allele_codes, const unsig
 
 void AlleleCodesToHapDosageDoublesMinus9(const int32_t* allele_codes, const unsigned char* phasebytes, uint32_t sample_ct, int32_t allele_idx, double* hap_dosages);
 
+// For a multiallelic record loaded by PgrGetMDp() (with rare-alt dosage
+// buffers): overwrites the haplotype dosages of allele allele_idx for every
+// sample with an explicit dosage, on a [0, 1] scale, as plink2 --export
+// vcf-dosage=HDS does: the stored per-haplotype values when the sample has
+// dosage-phase, and an even split otherwise.  (Unlike the biallelic case,
+// there's no implicit dosage-phase for phased heterozygous hardcalls, since
+// the .pgen specification doesn't permit that state in multiallelic records.)
+// Other samples are left alone; fill them first with
+// AlleleCodesToHapDosage{Floats,Doubles}Minus9().
+void MultiallelicDosagesToHapDosageFloats(const PgenVariant* pgvp, uint32_t allele_idx, float* hap_dosages);
+
+void MultiallelicDosagesToHapDosageDoubles(const PgenVariant* pgvp, uint32_t allele_idx, double* hap_dosages);
+
 // Currently requires trailing bits of genoarr to be zeroed out.
 double LinearCombinationMeanimpute(const double* weights, const uintptr_t* genoarr, const uintptr_t* dosage_present, const uint16_t* dosage_main, uint32_t sample_ct, uint32_t dosage_ct);
 
@@ -144,6 +157,28 @@ int32_t ConvertMultiAlleleCodesUnsafe(const int32_t* allele_codes, const unsigne
 void FloatsToDosage16(const float* floatarr, uint32_t sample_ct, uint32_t hard_call_halfdist, uintptr_t* genoarr, uintptr_t* dosage_present, uint16_t* dosage_main, uint32_t* dosage_ct_ptr);
 
 void DoublesToDosage16(const double* doublearr, uint32_t sample_ct, uint32_t hard_call_halfdist, uintptr_t* genoarr, uintptr_t* dosage_present, uint16_t* dosage_main, uint32_t* dosage_ct_ptr);
+
+// Converts per-allele dosages to a record for
+// SpgwAppendMultiallelicGenovecDphase16() (or, when allele_ct == 2, the
+// biallelic dosage append functions), with the same hardcall, hardcall-phase,
+// and dosage-erasure rules as plink2's VCF/BCF dosage import (hc_thresh is
+// --hard-call-threshold in dosage units, 16384 = one copy; the
+// --dosage-erase-threshold is 0).
+// - Unphased (is_phased == 0): vals has sample_ct rows of (allele_ct - 1) ALT
+//   dosages, on a [0, 2] scale (like VCF FORMAT:DS).
+// - Phased: vals has 2 * sample_ct rows, the first and second haplotypes of
+//   each sample, of (allele_ct - 1) ALT dosages on a [0, 1] scale (like
+//   FORMAT:HDS).
+// The REF dosage is the remainder.  A sample with an invalid value (negative,
+// e.g. -9, NaN, too large, or ALT dosages summing to more than the maximum
+// beyond a small rounding tolerance) is missing.
+// Every PgenVariant array is written, including dphase_present/dphase_delta
+// and the multidosage/multidphase arrays (whose present bitvecs must be
+// allocated even when allele_ct == 2, and whose entry arrays need room for
+// sample_ct * (allele_ct - 2) entries).  Trailing bits of genovec are cleared.
+void FloatsToMultiallelicDosageRecord(const float* vals, uint32_t sample_ct, uint32_t allele_ct, uint32_t is_phased, uint32_t hc_thresh, PgenVariant* pgvp);
+
+void DoublesToMultiallelicDosageRecord(const double* vals, uint32_t sample_ct, uint32_t allele_ct, uint32_t is_phased, uint32_t hc_thresh, PgenVariant* pgvp);
 
 HEADER_INLINE void BiallelicDosage16MaybemissingInvert(uint32_t dosage_ct, uint16_t* dosage_main) {
   for (uint32_t uii = 0; uii != dosage_ct; ++uii) {
