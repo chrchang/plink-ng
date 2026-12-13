@@ -6,6 +6,10 @@
 # to the old pass.  Every case below pins the two against each other, since a
 # mistake there would silently change QC numbers rather than fail loudly.
 #
+# Both passes also read sparse records as difflists and count only their
+# missing calls, so the sparse fileset below is checked against a .bed copy of
+# itself: .bed is always read densely.
+#
 # --mind forces the old path: its filter has to run before allele frequencies
 # are computed, so the counts cannot ride along with them.  The threshold is
 # set so that nothing is actually removed, which makes the two runs comparable.
@@ -76,6 +80,40 @@ test "$(grep -c 'Calculating sample missingness' tmp_m.log)" -eq 1
 # ...and a multiallelic file is not eligible, so it keeps the full pass.
 $BUILD/plink2 $EXTRA1 $EXTRA2 --pfile tmp_multi --missing --out tmp_x > tmp_x.stdout
 test "$(grep -c 'Calculating sample missingness' tmp_x.log)" -eq 1
+
+# Mostly-sparse records (rare, near-fixed-ALT, almost-all-missing, empty, and
+# LD-compressed ones) through both passes, against .bed, which is never
+# sparse.  Two sample counts, so that both thread partitions and a subset
+# with a different difflist-length limit are covered.
+awk -f make_sparse_vcf.awk > tmp_s.vcf
+for i in $(seq 0 399); do
+    s=$(printf 's%03d' $i)
+    if [ $(( i % 17 )) -eq 0 ]; then
+        echo -e "$s\t$s\t0"
+    elif [ $(( i % 2 )) -eq 0 ]; then
+        echo -e "$s\t$s\t1"
+    else
+        echo -e "$s\t$s\t2"
+    fi
+done > tmp_ssex.txt
+awk 'NR % 3 == 0 {print $1, $2}' tmp_ssex.txt > tmp_skeep.txt
+$BUILD/plink2 $EXTRA1 $EXTRA2 --vcf tmp_s.vcf --double-id --update-sex tmp_ssex.txt --make-pgen --out tmp_sp
+$BUILD/plink2 $EXTRA1 $EXTRA2 --pfile tmp_sp --chr 1,2 --make-pgen --out tmp_sp_auto
+for ds in tmp_sp tmp_sp_auto; do
+    $BUILD/plink2 $EXTRA1 $EXTRA2 --pfile $ds --make-bed --out ${ds}_b
+    for args in "--missing" "--missing $SCOLS" "--missing --keep tmp_skeep.txt --freq cols=chrom,ref,alt,altfreq,nobs --hardy" "--missing $UNFUSED" "--missing $UNFUSED --keep tmp_skeep.txt" "--missing --threads 1" "--missing $UNFUSED --threads 3"; do
+        $BUILD/plink2 $EXTRA1 $EXTRA2 --pfile $ds $args --out tmp_sp_p
+        $BUILD/plink2 $EXTRA1 $EXTRA2 --bfile ${ds}_b $args --out tmp_sp_b
+        diff -q tmp_sp_p.smiss tmp_sp_b.smiss
+        diff -q tmp_sp_p.vmiss tmp_sp_b.vmiss
+    done
+done
+$BUILD/plink2 $EXTRA1 $EXTRA2 --pfile tmp_sp --missing --keep tmp_skeep.txt --freq cols=chrom,ref,alt,altfreq,nobs --hardy --out tmp_sp_p
+$BUILD/plink2 $EXTRA1 $EXTRA2 --bfile tmp_sp_b --missing --keep tmp_skeep.txt --freq cols=chrom,ref,alt,altfreq,nobs --hardy --out tmp_sp_b
+diff -q tmp_sp_p.afreq tmp_sp_b.afreq
+diff -q tmp_sp_p.hardy tmp_sp_b.hardy
+# the counts must not be trivially zero
+test "$(awk 'NR > 1 && $(NF - 1) > 0' tmp_sp_p.smiss | wc -l)" -gt 100
 
 # --mind still filters on the same counts it always did.
 $BUILD/plink2 $EXTRA1 $EXTRA2 --pfile tmp_all --mind 0.08 --missing --out tmp_mind
