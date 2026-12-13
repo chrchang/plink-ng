@@ -3,6 +3,9 @@
 #include "include/pgenlib_write.h"
 #include "pvar.h"  // includes Rcpp
 
+#include <math.h>
+#include <vector>
+
 class RPgenReader {
 public:
   // similar to Python/pgenlib.pyx ; has a bit more functionality as of Feb
@@ -1596,6 +1599,10 @@ public:
 
   void AppendDosages(NumericVector dosages);
 
+  void AppendSparseHardcalls(SEXP sample_nums, SEXP counts, int allele_num);
+
+  void AppendSparse(SEXP sample_nums, NumericVector dosages, int allele_num);
+
   void Close();
 
   ~RPgenWriter();
@@ -1941,6 +1948,177 @@ void RPgenWriter::AppendDosages(NumericVector dosages) {
   }
 }
 
+// Converts AppendSparse[Hardcalls]()'s sample_nums (1-based, strictly
+// increasing, at most sample_ct) to 0-based sample IDs, followed by a
+// sample_ct sentinel.
+static std::vector<uint32_t> SparseSampleIds(SEXP sample_nums, uint32_t sample_ct) {
+  uintptr_t list_len;
+  const int* ints = nullptr;
+  const double* dbls = nullptr;
+  if (TYPEOF(sample_nums) == INTSXP) {
+    list_len = Rf_xlength(sample_nums);
+    ints = INTEGER(sample_nums);
+  } else if (TYPEOF(sample_nums) == REALSXP) {
+    list_len = Rf_xlength(sample_nums);
+    dbls = REAL(sample_nums);
+  } else {
+    stop("Unsupported sample_nums type (integer or numeric vector expected)");
+  }
+  std::vector<uint32_t> sample_ids(list_len + 1);
+  uint32_t prev_num = 0;
+  for (uintptr_t list_idx = 0; list_idx != list_len; ++list_idx) {
+    double cur_num;
+    if (ints) {
+      if (ints[list_idx] == NA_INTEGER) {
+        stop("sample_nums cannot contain NA");
+      }
+      cur_num = ints[list_idx];
+    } else {
+      cur_num = dbls[list_idx];
+      if (ISNAN(cur_num) || (cur_num != floor(cur_num))) {
+        stop("sample_nums must be whole numbers");
+      }
+    }
+    if ((cur_num < 1) || (cur_num > sample_ct)) {
+      char errstr_buf[256];
+      snprintf(errstr_buf, 256, "sample_nums element out of range (%g; must be 1..%u)", cur_num, sample_ct);
+      stop(errstr_buf);
+    }
+    const uint32_t cur_num_u = static_cast<uint32_t>(cur_num);
+    if (cur_num_u <= prev_num) {
+      stop("sample_nums must be strictly increasing");
+    }
+    prev_num = cur_num_u;
+    sample_ids[list_idx] = cur_num_u - 1;
+  }
+  sample_ids[list_len] = sample_ct;
+  return sample_ids;
+}
+
+static int SparseAlleleIdx(int allele_num) {
+  if ((allele_num != 1) && (allele_num != 2)) {
+    stop("allele_num must be 1 or 2");
+  }
+  return allele_num - 1;
+}
+
+void RPgenWriter::AppendSparseHardcalls(SEXP sample_nums, SEXP counts, int allele_num) {
+  CheckAppendOk();
+  const int allele_idx = SparseAlleleIdx(allele_num);
+  const uint32_t sample_ct = plink2::SpgwGetSampleCt(_state_ptr);
+  std::vector<uint32_t> sample_ids = SparseSampleIds(sample_nums, sample_ct);
+  const uint32_t list_len = sample_ids.size() - 1;
+  if ((TYPEOF(counts) != INTSXP) && (TYPEOF(counts) != REALSXP)) {
+    stop("Unsupported counts type (integer or numeric vector expected)");
+  }
+  if (static_cast<uintptr_t>(Rf_xlength(counts)) != list_len) {
+    stop("sample_nums and counts have different lengths");
+  }
+  // Unlisted samples have no copies of allele allele_num: hom-REF (0 ALT
+  // copies) when allele_num is 2, hom-ALT when it's 1.
+  const uintptr_t common_geno = 2 - 2 * allele_idx;
+  // Compact list of non-common genotypes (as ALT counts), with sample_ids
+  // compacted in place.
+  uintptr_t* raregeno = _genovec;
+  plink2::ZeroWArr(plink2::NypCtToWordCt(sample_ct), raregeno);
+  uint32_t difflist_len = 0;
+  for (uint32_t list_idx = 0; list_idx != list_len; ++list_idx) {
+    uintptr_t cur_geno;
+    if (TYPEOF(counts) == INTSXP) {
+      const int cur_val = INTEGER(counts)[list_idx];
+      if ((cur_val >= 0) && (cur_val <= 2)) {
+        cur_geno = cur_val;
+      } else if ((cur_val == NA_INTEGER) || (cur_val == -9)) {
+        cur_geno = 3;
+      } else {
+        stop("counts values must be in {0, 1, 2, NA, -9}");
+      }
+    } else {
+      const double cur_val = REAL(counts)[list_idx];
+      if ((cur_val == 0.0) || (cur_val == 1.0) || (cur_val == 2.0)) {
+        cur_geno = static_cast<uintptr_t>(cur_val);
+      } else if (ISNAN(cur_val) || (cur_val == -9.0)) {
+        cur_geno = 3;
+      } else {
+        stop("counts values must be in {0, 1, 2, NA, -9}");
+      }
+    }
+    if (allele_idx == 0) {
+      // REF counts -> ALT counts
+      if (cur_geno != 3) {
+        cur_geno = 2 - cur_geno;
+      }
+    }
+    if (cur_geno == common_geno) {
+      continue;
+    }
+    sample_ids[difflist_len] = sample_ids[list_idx];
+    raregeno[difflist_len / plink2::kBitsPerWordD2] |= cur_geno << (2 * (difflist_len % plink2::kBitsPerWordD2));
+    ++difflist_len;
+  }
+  sample_ids[difflist_len] = sample_ct;
+  plink2::PglErr reterr;
+  if (difflist_len <= 2 * (sample_ct / plink2::kPglMaxDifflistLenDivisor)) {
+    reterr = plink2::SpgwAppendBiallelicDifflistLimited(raregeno, &(sample_ids[0]), common_geno, difflist_len, _state_ptr);
+  } else {
+    // Too long for the sparse interface; expand into _genovec, which raregeno
+    // currently occupies.  (raregeno lives there because the sparse
+    // interface's readers may over-read up to a vector boundary.)
+    std::vector<uintptr_t> raregeno_copy(raregeno, &(raregeno[plink2::NypCtToWordCt(difflist_len)]));
+    uintptr_t* genovec = _genovec;
+    const uint32_t word_ct = plink2::NypCtToWordCt(sample_ct);
+    for (uint32_t widx = 0; widx != word_ct; ++widx) {
+      genovec[widx] = common_geno * plink2::kMask5555;
+    }
+    plink2::ZeroTrailingNyps(sample_ct, genovec);
+    for (uint32_t difflist_idx = 0; difflist_idx != difflist_len; ++difflist_idx) {
+      const uint32_t sample_idx = sample_ids[difflist_idx];
+      const uintptr_t cur_geno = plink2::GetNyparrEntry(&(raregeno_copy[0]), difflist_idx);
+      const uint32_t shift = 2 * (sample_idx % plink2::kBitsPerWordD2);
+      uintptr_t* geno_wordp = &(genovec[sample_idx / plink2::kBitsPerWordD2]);
+      *geno_wordp = ((*geno_wordp) & (~((3 * plink2::k1LU) << shift))) | (cur_geno << shift);
+    }
+    reterr = plink2::SpgwAppendBiallelicGenovec(genovec, _state_ptr);
+  }
+  if (reterr != plink2::kPglRetSuccess) {
+    char errstr_buf[256];
+    snprintf(errstr_buf, 256, "AppendSparseHardcalls() error %d", static_cast<int>(reterr));
+    stop(errstr_buf);
+  }
+}
+
+void RPgenWriter::AppendSparse(SEXP sample_nums, NumericVector dosages, int allele_num) {
+  CheckAppendOk();
+  if (!(_phase_dosage_gflags & plink2::kfPgenGlobalDosagePresent)) {
+    stop("dosages cannot be appended when pgen_writer was created with dosage_present = FALSE");
+  }
+  const int allele_idx = SparseAlleleIdx(allele_num);
+  const uint32_t sample_ct = plink2::SpgwGetSampleCt(_state_ptr);
+  std::vector<uint32_t> sample_ids = SparseSampleIds(sample_nums, sample_ct);
+  const uint32_t list_len = sample_ids.size() - 1;
+  if (static_cast<uintptr_t>(dosages.size()) != list_len) {
+    stop("sample_nums and dosages have different lengths");
+  }
+  // ALT dosages
+  std::vector<double> alt_dosages(list_len);
+  for (uint32_t list_idx = 0; list_idx != list_len; ++list_idx) {
+    const double cur_val = dosages[list_idx];
+    if ((!ISNAN(cur_val)) && (!((cur_val >= 0.0) && (cur_val <= 2.0)))) {
+      stop("dosages must be in [0, 2], or NA");
+    }
+    alt_dosages[list_idx] = allele_idx? cur_val : (2.0 - cur_val);
+  }
+  uint32_t dosage_ct;
+  // Same hard-call threshold as AppendDosages().
+  plink2::SparseDoublesToDosage16(&(sample_ids[0]), list_len? (&(alt_dosages[0])) : nullptr, list_len, sample_ct, 2 - 2 * allele_idx, 6554, _genovec, _dosage_present, _dosage_main, &dosage_ct);
+  const plink2::PglErr reterr = plink2::SpgwAppendBiallelicGenovecDosage16(_genovec, _dosage_present, _dosage_main, dosage_ct, _state_ptr);
+  if (reterr != plink2::kPglRetSuccess) {
+    char errstr_buf[256];
+    snprintf(errstr_buf, 256, "SpgwAppendBiallelicGenovecDosage16() error %d", static_cast<int>(reterr));
+    stop(errstr_buf);
+  }
+}
+
 plink2::PglErr RPgenWriter::Release(bool finish) {
   plink2::PglErr reterr = plink2::kPglRetSuccess;
   if (_state_ptr) {
@@ -2096,6 +2274,53 @@ void AppendAlleles(List pgen_writer, SEXP acbuf, Nullable<LogicalVector> phasepr
 // [[Rcpp::export]]
 void AppendDosages(List pgen_writer, NumericVector dosages) {
   GetPgenWriterXPtr(pgen_writer)->AppendDosages(dosages);
+}
+
+//' Appends a biallelic hardcall variant, given only the samples whose
+//' genotype differs from the common one, to a .pgen being written.
+//'
+//' This is the inverse of ReadSparseHardcalls(); the result is the same as
+//' AppendBiallelic() on the equivalent dense vector, but much less work is
+//' done when few samples are listed.
+//'
+//' @param pgen_writer Object returned by NewPgenWriter().
+//' @param sample_nums Strictly increasing integer vector of 1-based sample
+//' indexes.  (ReadSparseHardcalls()'s "sample_nums" component is in this
+//' format.)
+//' @param counts Integer or numeric vector of the same length as sample_nums,
+//' with allele allele_num counts in \{0, 1, 2, NA, -9\}.  NA and -9 indicate
+//' a missing genotype.  Listed samples with the common genotype are fine.
+//' @param allele_num Allele index; 2 (the default) means counts are ALT counts
+//' and all other samples are homozygous REF, and 1 means counts are REF counts
+//' and all other samples are homozygous ALT.
+//' @return No return value, called for side-effect.
+//' @export
+// [[Rcpp::export]]
+void AppendSparseHardcalls(List pgen_writer, SEXP sample_nums, SEXP counts, int allele_num = 2) {
+  GetPgenWriterXPtr(pgen_writer)->AppendSparseHardcalls(sample_nums, counts, allele_num);
+}
+
+//' Appends a biallelic dosage variant, given only the samples whose dosage
+//' differs from the common one, to a .pgen being written.
+//'
+//' This is the inverse of ReadSparse(); the result is the same as
+//' AppendDosages() on the equivalent dense vector, but much less work is done
+//' when few samples are listed.
+//'
+//' @param pgen_writer Object returned by NewPgenWriter(), with
+//' dosage_present = TRUE.
+//' @param sample_nums Strictly increasing integer vector of 1-based sample
+//' indexes.  (ReadSparse()'s "sample_nums" component is in this format.)
+//' @param dosages Numeric vector of the same length as sample_nums, with
+//' allele allele_num dosages in [0, 2], or NA for missing.
+//' @param allele_num Allele index; 2 (the default) means dosages are ALT
+//' dosages and all other samples have ALT dosage 0, and 1 means dosages are
+//' REF dosages and all other samples have ALT dosage 2.
+//' @return No return value, called for side-effect.
+//' @export
+// [[Rcpp::export]]
+void AppendSparse(List pgen_writer, SEXP sample_nums, NumericVector dosages, int allele_num = 2) {
+  GetPgenWriterXPtr(pgen_writer)->AppendSparse(sample_nums, dosages, allele_num);
 }
 
 //' Returns the number of variants appended so far to a .pgen being written.

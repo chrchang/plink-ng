@@ -414,3 +414,110 @@ test_that("ReadList and ReadIntList select an allele", {
   }
   ClosePvar(pvar)
 })
+
+test_that("AppendSparseHardcalls and AppendSparse match the dense appends", {
+  withr::local_seed(852)
+  tmpdir <- withr::local_tempdir()
+  read_bytes <- function(path) readBin(path, "raw", file.size(path))
+  for (case_idx in 1:40) {
+    sample_ct <- sample(c(1L, 5L, 31L, 33L, 64L, 65L, 257L, 1000L, 4097L), 1)
+    variant_ct <- sample(1:6, 1)
+    dosage_mode <- (case_idx %% 2 == 0)
+    dense_path <- file.path(tmpdir, "dense.pgen")
+    sparse_path <- file.path(tmpdir, "sparse.pgen")
+    pw_dense <- NewPgenWriter(dense_path, sample_ct, variant_ct,
+                              dosage_present = dosage_mode)
+    pw_sparse <- NewPgenWriter(sparse_path, sample_ct, variant_ct,
+                               dosage_present = dosage_mode)
+    for (vidx in seq_len(variant_ct)) {
+      allele_num <- sample(1:2, 1)
+      listed <- which(runif(sample_ct) < sample(c(0, 0.005, 0.05, 0.3, 1), 1))
+      if (dosage_mode) {
+        vals <- runif(length(listed)) * 2
+        kind <- sample(1:4, length(listed), replace = TRUE)
+        vals[kind == 1] <- sample(0:2, sum(kind == 1), replace = TRUE)
+        vals[kind == 2] <- NA
+        vals[kind == 3] <- pmin(pmax(round(vals[kind == 3]) +
+                                     rnorm(sum(kind == 3), 0, 0.05), 0), 2)
+        dense <- rep(if (allele_num == 2) 0 else 2, sample_ct)
+        dense[listed] <- if (allele_num == 2) vals else 2 - vals
+        AppendDosages(pw_dense, dense)
+        if (runif(1) < 0.2) {
+          AppendDosages(pw_sparse, dense)
+        } else {
+          AppendSparse(pw_sparse, listed, vals, allele_num)
+        }
+      } else {
+        # may include the common genotype, which must be dropped
+        counts <- sample(c(0L, 1L, 2L, NA), length(listed), replace = TRUE)
+        alt <- if (allele_num == 2) counts else 2L - counts
+        dense <- rep(if (allele_num == 2) 0L else 2L, sample_ct)
+        dense[listed] <- alt
+        AppendBiallelic(pw_dense, dense)
+        if (runif(1) < 0.2) {
+          AppendBiallelic(pw_sparse, dense)
+        } else {
+          if (vidx %% 2 == 0) {
+            counts <- as.numeric(counts)
+            listed <- as.numeric(listed)
+          }
+          AppendSparseHardcalls(pw_sparse, listed, counts, allele_num)
+        }
+      }
+    }
+    ClosePgenWriter(pw_dense)
+    ClosePgenWriter(pw_sparse)
+    expect_identical(read_bytes(sparse_path), read_bytes(dense_path))
+  }
+
+  # ReadSparseHardcalls() / ReadSparse() round trip
+  sample_ct <- 1000L
+  geno <- rep(0L, sample_ct)
+  geno[c(4, 101, 1000)] <- c(1L, 2L, NA)
+  dosages <- rep(0, sample_ct)
+  dosages[c(4, 101, 501, 1000)] <- c(0.25, 1, 2, NA)
+  path <- file.path(tmpdir, "round_trip.pgen")
+  pw <- NewPgenWriter(path, sample_ct, 4L, dosage_present = TRUE)
+  AppendBiallelic(pw, geno)
+  AppendBiallelic(pw, 2L - geno)
+  AppendDosages(pw, dosages)
+  AppendDosages(pw, 2 - dosages)
+  ClosePgenWriter(pw)
+  path2 <- file.path(tmpdir, "round_trip2.pgen")
+  pgen <- NewPgen(path)
+  pw <- NewPgenWriter(path2, sample_ct, 4L, dosage_present = TRUE)
+  x <- ReadSparseHardcalls(pgen, 1)
+  AppendSparseHardcalls(pw, x$sample_nums, x$counts)
+  x <- ReadSparseHardcalls(pgen, 2, allele_num = 1, return_ints = TRUE)
+  AppendSparseHardcalls(pw, x$sample_nums, x$counts, allele_num = 1)
+  x <- ReadSparse(pgen, 3)
+  AppendSparse(pw, x$sample_nums, x$dosages)
+  x <- ReadSparse(pgen, 4, allele_num = 1)
+  AppendSparse(pw, x$sample_nums, x$dosages, allele_num = 1)
+  ClosePgenWriter(pw)
+  ClosePgen(pgen)
+  expect_identical(read_bytes(path2), read_bytes(path))
+
+  # argument checking
+  pw <- NewPgenWriter(file.path(tmpdir, "sparse_errors.pgen"), 10L, 1L)
+  expect_error(AppendSparseHardcalls(pw, c(1L, 2L), 1L))         # lengths
+  expect_error(AppendSparseHardcalls(pw, c(2L, 1L), c(1L, 1L)))  # order
+  expect_error(AppendSparseHardcalls(pw, c(1L, 1L), c(1L, 1L)))  # duplicate
+  expect_error(AppendSparseHardcalls(pw, 0L, 1L))                # range
+  expect_error(AppendSparseHardcalls(pw, 11L, 1L))
+  expect_error(AppendSparseHardcalls(pw, 1.5, 1L))
+  expect_error(AppendSparseHardcalls(pw, NA_integer_, 1L))
+  expect_error(AppendSparseHardcalls(pw, 1L, 3L))                # value
+  expect_error(AppendSparseHardcalls(pw, 1L, 1L, allele_num = 3L))
+  expect_error(AppendSparse(pw, 1L, 0.5))                 # dosage_present
+  AppendSparseHardcalls(pw, integer(0), integer(0))
+  expect_error(AppendSparseHardcalls(pw, 1L, 1L))         # writer full
+  ClosePgenWriter(pw)
+  pw <- NewPgenWriter(file.path(tmpdir, "sparse_errors2.pgen"), 10L, 1L,
+                      dosage_present = TRUE)
+  expect_error(AppendSparse(pw, c(1L, 2L), 0.5))
+  expect_error(AppendSparse(pw, 1L, 2.5))
+  expect_error(AppendSparse(pw, 1L, -9))
+  AppendSparse(pw, 3L, NA_real_)
+  ClosePgenWriter(pw)
+})

@@ -330,6 +330,32 @@ BEGIN_RCPP
     return R_NilValue;
 END_RCPP
 }
+// AppendSparseHardcalls
+void AppendSparseHardcalls(List pgen_writer, SEXP sample_nums, SEXP counts, int allele_num);
+RcppExport SEXP _pgenlibr_AppendSparseHardcalls(SEXP pgen_writerSEXP, SEXP sample_numsSEXP, SEXP countsSEXP, SEXP allele_numSEXP) {
+BEGIN_RCPP
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< List >::type pgen_writer(pgen_writerSEXP);
+    Rcpp::traits::input_parameter< SEXP >::type sample_nums(sample_numsSEXP);
+    Rcpp::traits::input_parameter< SEXP >::type counts(countsSEXP);
+    Rcpp::traits::input_parameter< int >::type allele_num(allele_numSEXP);
+    AppendSparseHardcalls(pgen_writer, sample_nums, counts, allele_num);
+    return R_NilValue;
+END_RCPP
+}
+// AppendSparse
+void AppendSparse(List pgen_writer, SEXP sample_nums, NumericVector dosages, int allele_num);
+RcppExport SEXP _pgenlibr_AppendSparse(SEXP pgen_writerSEXP, SEXP sample_numsSEXP, SEXP dosagesSEXP, SEXP allele_numSEXP) {
+BEGIN_RCPP
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< List >::type pgen_writer(pgen_writerSEXP);
+    Rcpp::traits::input_parameter< SEXP >::type sample_nums(sample_numsSEXP);
+    Rcpp::traits::input_parameter< NumericVector >::type dosages(dosagesSEXP);
+    Rcpp::traits::input_parameter< int >::type allele_num(allele_numSEXP);
+    AppendSparse(pgen_writer, sample_nums, dosages, allele_num);
+    return R_NilValue;
+END_RCPP
+}
 // GetWrittenVariantCt
 int GetWrittenVariantCt(List pgen_writer);
 RcppExport SEXP _pgenlibr_GetWrittenVariantCt(SEXP pgen_writerSEXP) {
@@ -463,6 +489,8 @@ static const R_CallMethodDef CallEntries[] = {
     {"_pgenlibr_AppendBiallelic", (DL_FUNC) &_pgenlibr_AppendBiallelic, 2},
     {"_pgenlibr_AppendAlleles", (DL_FUNC) &_pgenlibr_AppendAlleles, 5},
     {"_pgenlibr_AppendDosages", (DL_FUNC) &_pgenlibr_AppendDosages, 2},
+    {"_pgenlibr_AppendSparseHardcalls", (DL_FUNC) &_pgenlibr_AppendSparseHardcalls, 4},
+    {"_pgenlibr_AppendSparse", (DL_FUNC) &_pgenlibr_AppendSparse, 4},
     {"_pgenlibr_GetWrittenVariantCt", (DL_FUNC) &_pgenlibr_GetWrittenVariantCt, 1},
     {"_pgenlibr_ClosePgenWriter", (DL_FUNC) &_pgenlibr_ClosePgenWriter, 1},
     {"_pgenlibr_NewPvar", (DL_FUNC) &_pgenlibr_NewPvar, 3},
