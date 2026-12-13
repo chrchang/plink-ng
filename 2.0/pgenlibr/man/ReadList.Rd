@@ -4,7 +4,7 @@
 \alias{ReadList}
 \title{Load dosages for multiple variants as a numeric matrix.}
 \usage{
-ReadList(pgen, variant_subset, meanimpute = FALSE)
+ReadList(pgen, variant_subset, meanimpute = FALSE, allele_num = NULL)
 }
 \arguments{
 \item{pgen}{Object returned by NewPgen().}
@@ -14,12 +14,17 @@ to load.}
 
 \item{meanimpute}{Optional; if true, missing values are mean-imputed
 instead of being represented by NA.}
+
+\item{allele_num}{Optional allele index; 1 corresponds to REF, 2 to the
+first ALT allele, 3 to the second ALT allele if it exists, etc.  Every
+variant in variant_subset must have this allele.  If NULL (the default),
+all ALT alleles are combined.}
 }
 \value{
 Numeric matrix, where rows correspond to samples, and columns
-correspond to variant_subset.  Values are in [0, 2] indicating ALT
-allele dosages, or NA for missing dosages.  For multiallelic variants, all
-ALT alelles are combined.
+correspond to variant_subset.  Values are in [0, 2] indicating dosages of
+allele allele_num (or of all ALT alleles combined, when allele_num is NULL),
+or NA for missing dosages.
 }
 \description{
 This function treats the data as diploid; divide by 2 to obtain haploid
