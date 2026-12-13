@@ -5,3 +5,7 @@ tmp_data.*
 tmp_filtered.*
 tmp_filtered_tabs.*
 keep.txt
+bed_filtered2.*
+pgen_filtered2.*
+tmp_filtered2.*
+keep2.txt
