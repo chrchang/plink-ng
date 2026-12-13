@@ -2279,6 +2279,7 @@ PglErr DispHelp(const char* const* argvk, uint32_t param_ct) {
 "              set in the future.\n"
 "      a1freqcc: A1 frequency in cases, then controls (case/control only).\n"
 "      machr2: Unphased MaCH imputation quality (frequently labeled 'INFO').\n"
+"              NA on MT, and on chrX unless all samples are female.\n"
 "      firth: Reports whether Firth regression was used (firth-fallback only;\n"
 "             includes multinomial reports).\n"
 "      test: Test identifier.  (Required unless only one test is run.)\n"

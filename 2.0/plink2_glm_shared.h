@@ -306,6 +306,22 @@ HEADER_INLINE uint32_t GetGlmErrArg2(GlmErr glm_err) {
 
 char* AppendGlmErrstr(GlmErr glm_err, char* write_iter);
 
+// The worker threads compute MACH_R2 with the diploid formula on 0..2 dosages.
+// Returns the factor that the reported value must be multiplied by on
+// chr_idx, or 0 if NA must be reported instead.  Haploid chromosomes get the
+// same 0.5 correction as --freq.  chrX is NA, like --freq, unless all samples
+// are female (GlmMain then clears its haploid_mask bit, and it's treated like
+// an autosome); MT is always NA.
+HEADER_INLINE double GlmMachR2Mult(const ChrInfo* cip, uint32_t chr_idx) {
+  if (chr_idx == cip->xymt_codes[kChrOffsetMT]) {
+    return 0.0;
+  }
+  if (!IsSet(cip->haploid_mask, chr_idx)) {
+    return 1.0;
+  }
+  return (chr_idx == cip->xymt_codes[kChrOffsetX])? 0.0 : 0.5;
+}
+
 GlmErr CheckMaxCorrAndVif(const double* predictor_dotprods, uint32_t first_predictor_idx, uint32_t predictor_ct, uintptr_t sample_ct, double max_corr, double vif_thresh, double* dbl_2d_buf, double* corr_buf, double* inverse_corr_buf, MatrixInvertBuf1* matrix_invert_buf1);
 
 GlmErr CheckMaxCorrAndVifNm(const double* predictor_dotprods, const double* corr_inv, uint32_t predictor_ct, uint32_t geno_pred_ct, double sample_ct_recip, double sample_ct_m1_recip, double max_corr, double vif_thresh, double* __restrict semicomputed_corr_matrix, double* __restrict semicomputed_inv_corr_sqrts, double* __restrict corr_row_buf, double* __restrict inverse_corr_diag, double* __restrict ainv_b_buf);
