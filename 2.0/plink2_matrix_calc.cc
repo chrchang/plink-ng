@@ -7379,8 +7379,16 @@ CONSTI32(kPcaApproxMaxPasses, PCA_APPROX_MAX_PASSES);
 // - Or, for a PC inside a cluster (gap_i < bulk_gap * theta_i: typically one
 //   inside the Marchenko-Pastur bulk, where eigenvectors are not well
 //   determined, but eigenvalues and explained variances still converge):
-//   theta_i increased by at most val_tol * theta_i in the last pass.  (Ritz
-//   values increase monotonically toward the true eigenvalues.)
+//   the estimated remaining eigenvalue error is at most bulk_tol * theta_i
+//   (bulk_tol is the --pca bulk-tol= setting).
+//   Ritz values increase monotonically toward the true eigenvalues, but inside
+//   the bulk they do so slowly, roughly as C / q^2 after q passes (the
+//   gap-free rate in Musco and Musco), so the last pass's increase
+//   understates the remaining error by a factor that grows with q; a test on
+//   that increase alone left bulk eigenvalues ~1% low at 50k samples.  Under
+//   the C / q^2 model, the remaining error is about q/2 times the last
+//   increase; on simulated 50k-sample data, this estimate was 1.5-3x
+//   conservative at every pass.
 #ifndef PCA_APPROX_VEC_TOL
 #  define PCA_APPROX_VEC_TOL 1e-3
 #endif
@@ -7389,10 +7397,6 @@ static const double kPcaApproxVecTol = PCA_APPROX_VEC_TOL;
 #  define PCA_APPROX_BULK_GAP 0.02
 #endif
 static const double kPcaApproxBulkGap = PCA_APPROX_BULK_GAP;
-#ifndef PCA_APPROX_VAL_TOL
-#  define PCA_APPROX_VAL_TOL 3e-3
-#endif
-static const double kPcaApproxValTol = PCA_APPROX_VAL_TOL;
 
 typedef struct CalcPcaCtxStruct {
   uint32_t sample_ct;
@@ -8852,7 +8856,7 @@ PglErr NeighbourFromEigvecFile(const uintptr_t* sample_include, const SampleIdIn
 }
 
 #ifndef NOLAPACK
-PglErr CalcPca(const uintptr_t* sample_include, const SampleIdInfo* siip, const uintptr_t* variant_include, const ChrInfo* cip, const uint32_t* variant_bps, const char* const* variant_ids, const uintptr_t* allele_idx_offsets, const char* const* allele_storage, const AlleleCode* maj_alleles, const double* allele_freqs, const NeighbourInfo* neighbour_ip, uint32_t raw_sample_ct, uintptr_t pca_sample_ct, uint32_t raw_variant_ct, uint32_t variant_ct, uint32_t max_allele_ct, uint32_t max_allele_slen, uint32_t pc_ct, PcaFlags pca_flags, uint32_t max_thread_ct, uintptr_t pgr_alloc_cacheline_ct, PgenFileInfo* pgfip, PgenReader* simple_pgrp, sfmt_t* sfmtp, double* grm, char* outname, char* outname_end) {
+PglErr CalcPca(const uintptr_t* sample_include, const SampleIdInfo* siip, const uintptr_t* variant_include, const ChrInfo* cip, const uint32_t* variant_bps, const char* const* variant_ids, const uintptr_t* allele_idx_offsets, const char* const* allele_storage, const AlleleCode* maj_alleles, const double* allele_freqs, const NeighbourInfo* neighbour_ip, uint32_t raw_sample_ct, uintptr_t pca_sample_ct, uint32_t raw_variant_ct, uint32_t variant_ct, uint32_t max_allele_ct, uint32_t max_allele_slen, uint32_t pc_ct, PcaFlags pca_flags, double bulk_tol, uint32_t max_thread_ct, uintptr_t pgr_alloc_cacheline_ct, PgenFileInfo* pgfip, PgenReader* simple_pgrp, sfmt_t* sfmtp, double* grm, char* outname, char* outname_end) {
   unsigned char* bigstack_mark = g_bigstack_base;
   FILE* outfile = nullptr;
   char* cswritep = nullptr;
@@ -9391,7 +9395,7 @@ PglErr CalcPca(const uintptr_t* sample_include, const SampleIdInfo* siip, const 
             const double dxx = DotprodD(&(rr[row_idx * bw]), last_coefs, bw);
             res_sq += dxx * dxx;
           }
-          const uint32_t pc_converged = (sqrt(res_sq) <= kPcaApproxVecTol * gap) || ((pass_ct > 1) && (gap < kPcaApproxBulkGap * theta) && (theta - prev_thetas[pc_idx] <= kPcaApproxValTol * theta));
+          const uint32_t pc_converged = (sqrt(res_sq) <= kPcaApproxVecTol * gap) || ((pass_ct > 1) && (gap < kPcaApproxBulkGap * theta) && (0.5 * pass_ct * (theta - prev_thetas[pc_idx]) <= bulk_tol * theta));
           converged = converged && pc_converged;
           prev_thetas[pc_idx] = theta;
         }

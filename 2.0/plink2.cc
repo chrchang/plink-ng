@@ -638,6 +638,7 @@ typedef struct Plink2CmdlineStruct {
   double max_maf;
   double thin_keep_prob;
   double thin_keep_sample_prob;
+  double pca_bulk_tol;
   uint64_t min_allele_ddosage;
   uint64_t max_allele_ddosage;
   int32_t missing_pheno;
@@ -3163,7 +3164,7 @@ PglErr Plink2Core(const Plink2Cmdline* pcp, MakePlink2Flags make_plink2_flags, c
 #ifndef NOLAPACK
       if (pcp->command_flags1 & kfCommand1Pca) {
         // if the GRM is on the stack, this always frees it
-        reterr = CalcPca(sample_include, &pii.sii, grm_variant_include, cip, variant_bps, variant_ids, allele_idx_offsets, allele_storage, maj_alleles, allele_freqs, &(pcp->neighbour_info), raw_sample_ct, sample_ct, raw_variant_ct, grm_variant_ct, max_allele_ct, max_allele_slen, pcp->pca_ct, pcp->pca_flags, pcp->max_thread_ct, pgr_alloc_cacheline_ct, &pgfi, &simple_pgr, sfmtp, grm, outname, outname_end);
+        reterr = CalcPca(sample_include, &pii.sii, grm_variant_include, cip, variant_bps, variant_ids, allele_idx_offsets, allele_storage, maj_alleles, allele_freqs, &(pcp->neighbour_info), raw_sample_ct, sample_ct, raw_variant_ct, grm_variant_ct, max_allele_ct, max_allele_slen, pcp->pca_ct, pcp->pca_flags, pcp->pca_bulk_tol, pcp->max_thread_ct, pgr_alloc_cacheline_ct, &pgfi, &simple_pgr, sfmtp, grm, outname, outname_end);
         if (unlikely(reterr)) {
           goto Plink2Core_ret_1;
         }
@@ -4972,6 +4973,7 @@ int main(int argc, char** argv) {
     pc.to_bp = -1;
     pc.window_bp = -1;
     pc.pca_ct = 0;
+    pc.pca_bulk_tol = 0.0;
     pc.xchr_model = 2;
     pc.parallel_idx = 0;
     pc.parallel_tot = 1;
@@ -12828,7 +12830,7 @@ int main(int argc, char** argv) {
           logerrputs("Error: --pca requires " PROG_NAME_STR " to be built with LAPACK.\n");
           goto main_ret_INVALID_CMDLINE;
 #endif
-          if (unlikely(EnforceParamCtRange(argvk[arg_idx], param_ct, 0, 6))) {
+          if (unlikely(EnforceParamCtRange(argvk[arg_idx], param_ct, 0, 7))) {
             goto main_ret_INVALID_CMDLINE_2A;
           }
           uint32_t explicit_scols = 0;
@@ -12846,6 +12848,16 @@ int main(int argc, char** argv) {
               pc.pca_flags |= kfPcaBiallelicVarWts;
             } else if (strequal_k(cur_modif, "vzs", cur_modif_slen)) {
               pc.pca_flags |= kfPcaVarZs;
+            } else if (StrStartsWith0(cur_modif, "bulk-tol=", cur_modif_slen)) {
+              if (unlikely(pc.pca_bulk_tol != 0.0)) {
+                logerrputs("Error: Multiple --pca bulk-tol= modifiers.\n");
+                goto main_ret_INVALID_CMDLINE;
+              }
+              const char* tol_str = &(cur_modif[strlen("bulk-tol=")]);
+              if (unlikely((!ScantokDouble(tol_str, &pc.pca_bulk_tol)) || (!(pc.pca_bulk_tol > 0.0)) || (pc.pca_bulk_tol >= 1.0))) {
+                snprintf(g_logbuf, kLogbufSize, "Error: Invalid --pca bulk-tol= argument '%s' (must be in (0, 1)).\n", tol_str);
+                goto main_ret_INVALID_CMDLINE_WWA;
+              }
             } else if (StrStartsWith0(cur_modif, "scols=", cur_modif_slen)) {
               if (unlikely(explicit_scols)) {
                 logerrputs("Error: Multiple --pca scols= modifiers.\n");
@@ -12886,7 +12898,14 @@ int main(int argc, char** argv) {
               logerrputs("Error: --pca approx does not support more than 100 PCs.\n");
               goto main_ret_INVALID_CMDLINE;
             }
+            if (pc.pca_bulk_tol == 0.0) {
+              pc.pca_bulk_tol = 0.02;
+            }
           } else {
+            if (unlikely(pc.pca_bulk_tol != 0.0)) {
+              logerrputs("Error: --pca bulk-tol= requires 'approx'.\n");
+              goto main_ret_INVALID_CMDLINE_A;
+            }
             // todo: if --make-rel/--make-grm present, verify consistency
             if (unlikely(pc.parallel_tot != 1)) {
               logerrputs("Error: Non-approximate --pca cannot be used with --parallel.\n");
