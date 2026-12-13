@@ -195,6 +195,8 @@ typedef struct GlmCtxStruct {
   uint32_t tests_flag;
   GlmFlags glm_flags;
   uint32_t is_xchr_model_1;
+  // All samples are known to be male; see GlmMachR2Mult().
+  uint32_t x_all_male;
   double max_corr;
   double vif_thresh;
   uintptr_t max_reported_test_ct;
@@ -305,6 +307,27 @@ HEADER_INLINE uint32_t GetGlmErrArg2(GlmErr glm_err) {
 }
 
 char* AppendGlmErrstr(GlmErr glm_err, char* write_iter);
+
+// The worker threads compute MACH_R2 with the diploid formula on 0..2 dosages.
+// Returns the factor that the reported value must be multiplied by on
+// chr_idx, or 0 if NA must be reported instead; this matches --freq.
+// - Haploid chromosomes other than chrX get a 0.5 correction.
+// - chrX is treated like an autosome when all samples are female (GlmMain
+//   then clears its haploid_mask bit), and like other haploid chromosomes when
+//   all samples are male.  Otherwise there's no single correction, so it's NA.
+// - MT is always NA.
+HEADER_INLINE double GlmMachR2Mult(const ChrInfo* cip, uint32_t chr_idx, uint32_t x_all_male) {
+  if (chr_idx == cip->xymt_codes[kChrOffsetMT]) {
+    return 0.0;
+  }
+  if (!IsSet(cip->haploid_mask, chr_idx)) {
+    return 1.0;
+  }
+  if (chr_idx == cip->xymt_codes[kChrOffsetX]) {
+    return x_all_male? 0.5 : 0.0;
+  }
+  return 0.5;
+}
 
 GlmErr CheckMaxCorrAndVif(const double* predictor_dotprods, uint32_t first_predictor_idx, uint32_t predictor_ct, uintptr_t sample_ct, double max_corr, double vif_thresh, double* dbl_2d_buf, double* corr_buf, double* inverse_corr_buf, MatrixInvertBuf1* matrix_invert_buf1);
 

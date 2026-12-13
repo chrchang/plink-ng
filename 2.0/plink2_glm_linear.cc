@@ -1908,7 +1908,6 @@ PglErr GlmLinear(const char* cur_pheno_name, const char* const* test_names, cons
     if (sample_ct_y) {
       GetXymtCodeStartAndEndUnsafe(cip, kChrOffsetY, &y_code, &y_start, &y_end);
     }
-    const uint32_t mt_code = cip->xymt_codes[kChrOffsetMT];
     const uint32_t chr_col = glm_cols & kfGlmColChrom;
 
     // includes trailing tab
@@ -2110,7 +2109,7 @@ PglErr GlmLinear(const char* cur_pheno_name, const char* const* test_names, cons
     uint32_t chr_fo_idx = UINT32_MAX;
     uint32_t chr_end = 0;
     uint32_t chr_buf_blen = 0;
-    uint32_t suppress_mach_r2 = 0;
+    double mach_r2_mult = 1.0;
 
     uint32_t cur_biallelic_reported_test_ct = 0;
     uint32_t primary_reported_test_idx = include_intercept;
@@ -2213,7 +2212,7 @@ PglErr GlmLinear(const char* cur_pheno_name, const char* const* test_names, cons
               cur_test_names = test_names;
               cur_test_mults = common->test_beta_mults;
             }
-            suppress_mach_r2 = (chr_idx == x_code) || (chr_idx == mt_code);
+            mach_r2_mult = GlmMachR2Mult(cip, chr_idx, common->x_all_male);
             if (cur_constraint_ct) {
               primary_reported_test_idx = cur_biallelic_reported_test_ct - 1;
             }
@@ -2380,8 +2379,8 @@ PglErr GlmLinear(const char* cur_pheno_name, const char* const* test_names, cons
                 }
                 if (mach_r2_col) {
                   *cswritep++ = '\t';
-                  if (!suppress_mach_r2) {
-                    cswritep = dtoa_g(auxp->mach_r2, cswritep);
+                  if (mach_r2_mult != 0.0) {
+                    cswritep = dtoa_g(auxp->mach_r2 * mach_r2_mult, cswritep);
                   } else {
                     cswritep = strcpya_k(cswritep, "NA");
                   }
@@ -4297,7 +4296,6 @@ PglErr GlmLinearBatch(const uintptr_t* pheno_batch, const PhenoCol* pheno_cols, 
     if (sample_ct_y) {
       GetXymtCodeStartAndEndUnsafe(cip, kChrOffsetY, &y_code, &y_start, &y_end);
     }
-    const uint32_t mt_code = cip->xymt_codes[kChrOffsetMT];
     const uint32_t chr_col = glm_cols & kfGlmColChrom;
 
     char* chr_buf = nullptr;
@@ -4655,7 +4653,7 @@ PglErr GlmLinearBatch(const uintptr_t* pheno_batch, const PhenoCol* pheno_cols, 
       uint32_t chr_fo_idx = UINT32_MAX;
       uint32_t chr_end = 0;
       uint32_t chr_buf_blen = 0;
-      uint32_t suppress_mach_r2 = 0;
+      double mach_r2_mult = 1.0;
 
       uint32_t cur_biallelic_reported_test_ct = 0;
       uint32_t primary_reported_test_idx = include_intercept;
@@ -4755,7 +4753,7 @@ PglErr GlmLinearBatch(const uintptr_t* pheno_batch, const PhenoCol* pheno_cols, 
                 cur_test_names = test_names;
                 cur_test_mults = common->test_beta_mults;
               }
-              suppress_mach_r2 = (chr_idx == x_code) || (chr_idx == mt_code);
+              mach_r2_mult = GlmMachR2Mult(cip, chr_idx, common->x_all_male);
               if (cur_constraint_ct) {
                 primary_reported_test_idx = cur_biallelic_reported_test_ct - 1;
               }
@@ -4928,8 +4926,8 @@ PglErr GlmLinearBatch(const uintptr_t* pheno_batch, const PhenoCol* pheno_cols, 
                     }
                     if (mach_r2_col) {
                       *cswritep++ = '\t';
-                      if (!suppress_mach_r2) {
-                        cswritep = dtoa_g(auxp->mach_r2, cswritep);
+                      if (mach_r2_mult != 0.0) {
+                        cswritep = dtoa_g(auxp->mach_r2 * mach_r2_mult, cswritep);
                       } else {
                         cswritep = strcpya_k(cswritep, "NA");
                       }

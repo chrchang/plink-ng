@@ -4730,12 +4730,7 @@ void EnforceImpR2Thresh(const ChrInfo* cip, const double* imp_r2_vals, double im
   imp_r2_max *= 1 + k2m35;
   uint32_t removed_ct = 0;
   uint32_t relevant_variant_ct = prefilter_variant_ct;
-  // skip X, MT
-  uint32_t x_code;
-  if (XymtExists(cip, kChrOffsetX, &x_code)) {
-    const uint32_t chr_fo_idx = cip->chr_idx_to_foidx[x_code];
-    relevant_variant_ct -= PopcountBitRange(variant_include, cip->chr_fo_vidx_start[chr_fo_idx], cip->chr_fo_vidx_start[chr_fo_idx + 1]);
-  }
+  // skip MT.  (chrX values are NaN when they can't be computed.)
   uint32_t mt_code;
   if (XymtExists(cip, kChrOffsetMT, &mt_code)) {
     const uint32_t chr_fo_idx = cip->chr_idx_to_foidx[mt_code];
@@ -4753,7 +4748,7 @@ void EnforceImpR2Thresh(const ChrInfo* cip, const double* imp_r2_vals, double im
         do {
           chr_idx = cip->chr_file_order[++chr_fo_idx];
           // bugfix (9 Jul 2018): this boolean condition was reversed
-        } while ((chr_idx == x_code) || (chr_idx == mt_code));
+        } while (chr_idx == mt_code);
         chr_end = cip->chr_fo_vidx_start[chr_fo_idx + 1];
         variant_uidx = AdvBoundedTo1Bit(variant_include, cip->chr_fo_vidx_start[chr_fo_idx], chr_end);
       } while (variant_uidx >= chr_end);

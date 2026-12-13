@@ -2716,8 +2716,6 @@ PglErr GlmMultinomial(const char* cur_pheno_name, const char* const* level_names
       goto GlmMultinomial_ret_1;
     }
     const uint32_t report_neglog10p = (glm_flags / kfGlmLog10) & 1;
-    const uint32_t true_x_code = cip->xymt_codes[kChrOffsetX];
-    const uint32_t mt_code = cip->xymt_codes[kChrOffsetMT];
     const GlmColFlags glm_cols = glm_info_ptr->cols;
     const uint32_t chr_col = glm_cols & kfGlmColChrom;
 
@@ -2966,7 +2964,7 @@ PglErr GlmMultinomial(const char* cur_pheno_name, const char* const* level_names
     uint32_t chr_fo_idx = UINT32_MAX;
     uint32_t chr_end = 0;
     uint32_t chr_buf_blen = 0;
-    uint32_t suppress_mach_r2 = 0;
+    double mach_r2_mult = 1.0;
     uint32_t prev_block_variant_ct = 0;
     uint32_t pct = 0;
     uint32_t next_print_variant_idx = (variant_ct + 99) / 100;
@@ -3046,7 +3044,7 @@ PglErr GlmMultinomial(const char* cur_pheno_name, const char* const* level_names
               chr_end = cip->chr_fo_vidx_start[chr_fo_idx + 1];
             } while (write_variant_uidx >= chr_end);
             const uint32_t chr_idx = cip->chr_file_order[chr_fo_idx];
-            suppress_mach_r2 = (chr_idx == true_x_code) || (chr_idx == mt_code);
+            mach_r2_mult = GlmMachR2Mult(cip, chr_idx, common->x_all_male);
             if (chr_col) {
               char* chr_name_end = chrtoa(cip, chr_idx, chr_buf);
               *chr_name_end = '\t';
@@ -3184,8 +3182,8 @@ PglErr GlmMultinomial(const char* cur_pheno_name, const char* const* level_names
             }
             if (mach_r2_col) {
               *cswritep++ = '\t';
-              if (!suppress_mach_r2) {
-                cswritep = dtoa_g(auxp->mach_r2, cswritep);
+              if (mach_r2_mult != 0.0) {
+                cswritep = dtoa_g(auxp->mach_r2 * mach_r2_mult, cswritep);
               } else {
                 cswritep = strcpya_k(cswritep, "NA");
               }
