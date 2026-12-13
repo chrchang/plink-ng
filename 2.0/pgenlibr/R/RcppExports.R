@@ -253,13 +253,17 @@ ReadAlleles <- function(pgen, acbuf, variant_num, phasepresent_buf = NULL) {
 #' @param pgen Object returned by NewPgen().
 #' @param variant_subset Integer vector containing 1-based indexes of variants
 #' to load.
+#' @param allele_num Optional allele index; 1 corresponds to REF, 2 to the
+#' first ALT allele, 3 to the second ALT allele if it exists, etc.  Every
+#' variant in variant_subset must have this allele.  If NULL (the default),
+#' all ALT alleles are combined.
 #' @return Integer matrix, where rows correspond to samples, columns
 #' correspond to variant_subset, and values are in \{0, 1, 2, NA\} indicating
-#' the number of hardcall ALT allele copies.  For multiallelic variants, all
-#' ALT alleles are combined.
+#' the number of hardcall copies of allele allele_num, or of all ALT alleles
+#' combined when allele_num is NULL.
 #' @export
-ReadIntList <- function(pgen, variant_subset) {
-    .Call(`_pgenlibr_ReadIntList`, pgen, variant_subset)
+ReadIntList <- function(pgen, variant_subset, allele_num = NULL) {
+    .Call(`_pgenlibr_ReadIntList`, pgen, variant_subset, allele_num)
 }
 
 #' Load dosages for multiple variants as a numeric matrix.
@@ -272,13 +276,17 @@ ReadIntList <- function(pgen, variant_subset) {
 #' to load.
 #' @param meanimpute Optional; if true, missing values are mean-imputed
 #' instead of being represented by NA.
+#' @param allele_num Optional allele index; 1 corresponds to REF, 2 to the
+#' first ALT allele, 3 to the second ALT allele if it exists, etc.  Every
+#' variant in variant_subset must have this allele.  If NULL (the default),
+#' all ALT alleles are combined.
 #' @return Numeric matrix, where rows correspond to samples, and columns
-#' correspond to variant_subset.  Values are in [0, 2] indicating ALT
-#' allele dosages, or NA for missing dosages.  For multiallelic variants, all
-#' ALT alelles are combined.
+#' correspond to variant_subset.  Values are in [0, 2] indicating dosages of
+#' allele allele_num (or of all ALT alleles combined, when allele_num is NULL),
+#' or NA for missing dosages.
 #' @export
-ReadList <- function(pgen, variant_subset, meanimpute = FALSE) {
-    .Call(`_pgenlibr_ReadList`, pgen, variant_subset, meanimpute)
+ReadList <- function(pgen, variant_subset, meanimpute = FALSE, allele_num = NULL) {
+    .Call(`_pgenlibr_ReadList`, pgen, variant_subset, meanimpute, allele_num)
 }
 
 #' Compute variant scores.

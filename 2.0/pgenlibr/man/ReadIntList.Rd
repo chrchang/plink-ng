@@ -4,19 +4,24 @@
 \alias{ReadIntList}
 \title{Load hardcalls for multiple variants as an integer matrix.}
 \usage{
-ReadIntList(pgen, variant_subset)
+ReadIntList(pgen, variant_subset, allele_num = NULL)
 }
 \arguments{
 \item{pgen}{Object returned by NewPgen().}
 
 \item{variant_subset}{Integer vector containing 1-based indexes of variants
 to load.}
+
+\item{allele_num}{Optional allele index; 1 corresponds to REF, 2 to the
+first ALT allele, 3 to the second ALT allele if it exists, etc.  Every
+variant in variant_subset must have this allele.  If NULL (the default),
+all ALT alleles are combined.}
 }
 \value{
 Integer matrix, where rows correspond to samples, columns
 correspond to variant_subset, and values are in \{0, 1, 2, NA\} indicating
-the number of hardcall ALT allele copies.  For multiallelic variants, all
-ALT alleles are combined.
+the number of hardcall copies of allele allele_num, or of all ALT alleles
+combined when allele_num is NULL.
 }
 \description{
 This function treats the data as diploid; you can divide by 2, and then

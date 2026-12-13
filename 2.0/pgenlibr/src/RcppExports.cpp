@@ -228,27 +228,29 @@ BEGIN_RCPP
 END_RCPP
 }
 // ReadIntList
-IntegerMatrix ReadIntList(List pgen, IntegerVector variant_subset);
-RcppExport SEXP _pgenlibr_ReadIntList(SEXP pgenSEXP, SEXP variant_subsetSEXP) {
+IntegerMatrix ReadIntList(List pgen, IntegerVector variant_subset, Nullable<IntegerVector> allele_num);
+RcppExport SEXP _pgenlibr_ReadIntList(SEXP pgenSEXP, SEXP variant_subsetSEXP, SEXP allele_numSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
     Rcpp::traits::input_parameter< List >::type pgen(pgenSEXP);
     Rcpp::traits::input_parameter< IntegerVector >::type variant_subset(variant_subsetSEXP);
-    rcpp_result_gen = Rcpp::wrap(ReadIntList(pgen, variant_subset));
+    Rcpp::traits::input_parameter< Nullable<IntegerVector> >::type allele_num(allele_numSEXP);
+    rcpp_result_gen = Rcpp::wrap(ReadIntList(pgen, variant_subset, allele_num));
     return rcpp_result_gen;
 END_RCPP
 }
 // ReadList
-NumericMatrix ReadList(List pgen, IntegerVector variant_subset, bool meanimpute);
-RcppExport SEXP _pgenlibr_ReadList(SEXP pgenSEXP, SEXP variant_subsetSEXP, SEXP meanimputeSEXP) {
+NumericMatrix ReadList(List pgen, IntegerVector variant_subset, bool meanimpute, Nullable<IntegerVector> allele_num);
+RcppExport SEXP _pgenlibr_ReadList(SEXP pgenSEXP, SEXP variant_subsetSEXP, SEXP meanimputeSEXP, SEXP allele_numSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
     Rcpp::traits::input_parameter< List >::type pgen(pgenSEXP);
     Rcpp::traits::input_parameter< IntegerVector >::type variant_subset(variant_subsetSEXP);
     Rcpp::traits::input_parameter< bool >::type meanimpute(meanimputeSEXP);
-    rcpp_result_gen = Rcpp::wrap(ReadList(pgen, variant_subset, meanimpute));
+    Rcpp::traits::input_parameter< Nullable<IntegerVector> >::type allele_num(allele_numSEXP);
+    rcpp_result_gen = Rcpp::wrap(ReadList(pgen, variant_subset, meanimpute, allele_num));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -453,8 +455,8 @@ static const R_CallMethodDef CallEntries[] = {
     {"_pgenlibr_HasSparse", (DL_FUNC) &_pgenlibr_HasSparse, 3},
     {"_pgenlibr_ReadSparse", (DL_FUNC) &_pgenlibr_ReadSparse, 3},
     {"_pgenlibr_ReadAlleles", (DL_FUNC) &_pgenlibr_ReadAlleles, 4},
-    {"_pgenlibr_ReadIntList", (DL_FUNC) &_pgenlibr_ReadIntList, 2},
-    {"_pgenlibr_ReadList", (DL_FUNC) &_pgenlibr_ReadList, 3},
+    {"_pgenlibr_ReadIntList", (DL_FUNC) &_pgenlibr_ReadIntList, 3},
+    {"_pgenlibr_ReadList", (DL_FUNC) &_pgenlibr_ReadList, 4},
     {"_pgenlibr_VariantScores", (DL_FUNC) &_pgenlibr_VariantScores, 3},
     {"_pgenlibr_ClosePgen", (DL_FUNC) &_pgenlibr_ClosePgen, 1},
     {"_pgenlibr_NewPgenWriter", (DL_FUNC) &_pgenlibr_NewPgenWriter, 7},

@@ -310,3 +310,107 @@ test_that("VariantScores mean-imputes only fully missing calls", {
   }
   ClosePgen(pgen)
 })
+
+test_that("ReadList and ReadIntList select an allele", {
+  # Multiallelic dosage .pgens generated with
+  #   plink2 --vcf md_ds.vcf dosage=DS --make-pgen
+  #   plink2 --vcf md_hds.vcf dosage=HDS --make-pgen
+  # from GT-less VCFs with 5 samples and these variants and FORMAT values (one
+  # ALT dosage per ALT allele for DS; the first haplotype's ALT dosages, then
+  # the second's, for HDS; "." = missing):
+  #   m1 A/C,G    DS: 0.2,1.7  1,1  .  0.05,0.03  0.9,0.6
+  #   b1 A/C      DS: 0.2  1  1.93  .  0.6
+  #   m2 A/C,G,T  DS: 0.5,0.5,0.5  0,2,0  1.95,0,0  0.3,0.3,0.3  .
+  #   m1 HDS: 0.1,0.2,0.7,0.05  1,0,0,1  .  0.5,0.5,0,0.98  0.33,0.33,0.25,0.25
+  #   b1 HDS: 0,0.9  1,0  0.5,0.5  0.2,0.7  0.97,1
+  #   m2 HDS: 0.1,0.2,0.3,0.4,0.3,0.2  0,0,1,0,0,1  0.25,0.25,0.25,0,0,0  .
+  #           0,0,0,0.6,0.4,0
+  hex_to_raw <- function(h) {
+    as.raw(strtoi(substring(h, seq(1, nchar(h), 2), seq(2, nchar(h), 2)), 16L))
+  }
+  ds_hex <- paste0(
+    "6c1b100300000005000000441a000000000000006860681609193b030f010019",
+    "9a791f05006003000301cd6cec016626e70315cd0c857b6626eb030f01050d00",
+    "60cd7c993904000105010020002033133313")
+  hds_hex <- paste0(
+    "6c1b100300000005000000441a00000000000000f8f0e8281033fb030f010000",
+    "193343b87e3e4a030003010010b85e1f250733e348013e0a030003019a0948e1",
+    "1f0555020702199a399a39147e0600e014fefb030f010a150060003000400500",
+    "0103010300200020001000109a1907ccec003000c00500010301039af9660600",
+    "10001066e6")
+  # ALT dosages per variant: rows = samples, columns = ALT alleles.
+  ds_alt <- list(matrix(c(0.2, 1, NA, 0.05, 0.9, 1.7, 1, NA, 0.03, 0.6), 5),
+                 matrix(c(0.2, 1, 1.93, NA, 0.6), 5),
+                 matrix(c(0.5, 0, 1.95, 0.3, NA, 0.5, 2, 0, 0.3, NA,
+                          0.5, 0, 0, 0.3, NA), 5))
+  hds_alt <- list(matrix(c(0.1 + 0.7, 1, NA, 0.5 + 0, 0.33 + 0.25,
+                           0.2 + 0.05, 1, NA, 0.5 + 0.98, 0.33 + 0.25), 5),
+                  matrix(c(0.9, 1, 1, 0.9, 1.97), 5),
+                  matrix(c(0.1 + 0.4, 0, 0.25, NA, 0.6,
+                           0.2 + 0.3, 0, 0.25, NA, 0.4,
+                           0.3 + 0.2, 2, 0.25, NA, 0), 5))
+  # Hardcalls (plink2 --export vcf GT): m1 ./. 1/2 ./. 0/0 ./.;
+  # b1 ./. 0/1 1/1 ./. ./.; m2 ./. 2/2 1/1 ./. ./.
+  ds_hardcall_alleles <- list(matrix(c(NA, 1L, NA, 0L, NA,
+                                       NA, 2L, NA, 0L, NA), 5),
+                              matrix(c(NA, 0L, 1L, NA, NA,
+                                       NA, 1L, 1L, NA, NA), 5),
+                              matrix(c(NA, 2L, 1L, NA, NA,
+                                       NA, 2L, 1L, NA, NA), 5))
+  tmpdir <- withr::local_tempdir()
+  pvar_path <- file.path(tmpdir, "md.pvar")
+  writeLines(c("#CHROM\tPOS\tID\tREF\tALT",
+               "1\t100\tm1\tA\tC,G",
+               "1\t200\tb1\tA\tC",
+               "1\t300\tm2\tA\tC,G,T"), pvar_path)
+  pvar <- NewPvar(pvar_path)
+  for (fixture in list(list("ds", ds_hex, ds_alt), list("hds", hds_hex, hds_alt))) {
+    pgen_path <- file.path(tmpdir, paste0(fixture[[1]], ".pgen"))
+    writeBin(hex_to_raw(fixture[[2]]), pgen_path)
+    alt <- fixture[[3]]
+    pgen <- NewPgen(pgen_path, pvar = pvar)
+    # NULL allele_num: ALT alleles combined, as before.
+    alt_sum <- sapply(alt, rowSums)
+    expect_equal(ReadList(pgen, 1:3), alt_sum, tolerance = 1e-4)
+    for (allele_num in 1:4) {
+      variants <- which(sapply(alt, ncol) + 1 >= allele_num)
+      want <- sapply(alt[variants], function(x) {
+        cbind(2 - rowSums(x), x)[, allele_num]
+      })
+      got <- ReadList(pgen, variants, allele_num = allele_num)
+      expect_equal(got, unname(want), tolerance = 1e-4)
+      got_imputed <- ReadList(pgen, variants, TRUE, allele_num)
+      want_imputed <- apply(want, 2, function(x) {
+        x[is.na(x)] <- mean(x, na.rm = TRUE)
+        x
+      })
+      expect_equal(got_imputed, unname(want_imputed), tolerance = 1e-4)
+      buf <- Buf(pgen)
+      ibuf <- IntBuf(pgen)
+      got_int <- ReadIntList(pgen, variants, allele_num)
+      for (col in seq_along(variants)) {
+        Read(pgen, buf, variants[col], allele_num)
+        expect_identical(got[, col], as.numeric(buf))
+        ReadHardcalls(pgen, ibuf, variants[col], allele_num)
+        expect_identical(got_int[, col], as.integer(ibuf))
+      }
+      if (fixture[[1]] == "ds") {
+        want_int <- sapply(ds_hardcall_alleles[variants], function(x) {
+          as.integer(rowSums(x == allele_num - 1L))
+        })
+        expect_identical(got_int, want_int)
+      }
+      if (length(variants) < 3) {
+        expect_error(ReadList(pgen, 1:3, allele_num = allele_num),
+                     "allele_num out of range")
+        expect_error(ReadIntList(pgen, 1:3, allele_num = allele_num),
+                     "allele_num out of range")
+      }
+    }
+    expect_error(ReadList(pgen, 1:3, allele_num = 0L))
+    expect_error(ReadList(pgen, 1:3, allele_num = c(1L, 2L)))
+    expect_error(ReadIntList(pgen, 1:3, allele_num = NA_integer_))
+    ClosePgen(pgen)
+  }
+  ClosePvar(pvar)
+})

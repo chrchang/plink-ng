@@ -50,9 +50,10 @@ public:
                           Nullable<LogicalVector> phasepresent_buf,
                           int variant_idx);
 
-  void ReadIntList(IntegerMatrix buf, IntegerVector variant_subset);
+  // allele_idx < 0: all ALT alleles combined.
+  void ReadIntList(IntegerMatrix buf, IntegerVector variant_subset, int allele_idx);
 
-  void ReadList(NumericMatrix buf, IntegerVector variant_subset, bool meanimpute);
+  void ReadList(NumericMatrix buf, IntegerVector variant_subset, bool meanimpute, int allele_idx);
 
   void FillVariantScores(NumericVector result, NumericVector weights, Nullable<IntegerVector> variant_subset);
 
@@ -732,7 +733,21 @@ void RPgenReader::ReadAllelesNumeric(NumericMatrix acbuf, Nullable<LogicalVector
   }
 }
 
-void RPgenReader::ReadIntList(IntegerMatrix buf, IntegerVector variant_subset) {
+// Errors out if allele_idx (0-based; negative = all ALT alleles combined) is
+// not an allele of variant_idx.
+static void CheckListAlleleIdx(const RPgenReader& rp, uint32_t variant_idx, int allele_idx) {
+  if (allele_idx < 0) {
+    return;
+  }
+  const uint32_t allele_ct = rp.GetAlleleCt(variant_idx);
+  if (static_cast<uint32_t>(allele_idx) >= allele_ct) {
+    char errstr_buf[256];
+    snprintf(errstr_buf, 256, "allele_num out of range for variant %u (%d; must be 1..%u)", variant_idx + 1, allele_idx + 1, allele_ct);
+    stop(errstr_buf);
+  }
+}
+
+void RPgenReader::ReadIntList(IntegerMatrix buf, IntegerVector variant_subset, int allele_idx) {
   if (!_info_ptr) {
     stop("pgen is closed");
   }
@@ -747,10 +762,16 @@ void RPgenReader::ReadIntList(IntegerMatrix buf, IntegerVector variant_subset) {
       snprintf(errstr_buf, 256, "variant_subset element out of range (%d; must be 1..%u)", variant_idx + 1, raw_variant_ct);
       stop(errstr_buf);
     }
-    plink2::PglErr reterr = plink2::PgrGet(_subset_include_vec, _subset_index, _subset_size, variant_idx, _state_ptr, _pgv.genovec);
+    CheckListAlleleIdx(*this, variant_idx, allele_idx);
+    plink2::PglErr reterr;
+    if (allele_idx < 0) {
+      reterr = plink2::PgrGet(_subset_include_vec, _subset_index, _subset_size, variant_idx, _state_ptr, _pgv.genovec);
+    } else {
+      reterr = plink2::PgrGet1(_subset_include_vec, _subset_index, _subset_size, variant_idx, allele_idx, _state_ptr, _pgv.genovec);
+    }
     if (reterr != plink2::kPglRetSuccess) {
       char errstr_buf[256];
-      snprintf(errstr_buf, 256, "PgrGet() error %d", static_cast<int>(reterr));
+      snprintf(errstr_buf, 256, "PgrGet%s() error %d", (allele_idx < 0)? "" : "1", static_cast<int>(reterr));
       stop(errstr_buf);
     }
     plink2::GenoarrLookup256x4bx4(_pgv.genovec, kGenoRInt32Quads, _subset_size, buf_iter);
@@ -758,7 +779,7 @@ void RPgenReader::ReadIntList(IntegerMatrix buf, IntegerVector variant_subset) {
   }
 }
 
-void RPgenReader::ReadList(NumericMatrix buf, IntegerVector variant_subset, bool meanimpute) {
+void RPgenReader::ReadList(NumericMatrix buf, IntegerVector variant_subset, bool meanimpute, int allele_idx) {
   if (!_info_ptr) {
     stop("pgen is closed");
   }
@@ -773,11 +794,17 @@ void RPgenReader::ReadList(NumericMatrix buf, IntegerVector variant_subset, bool
       snprintf(errstr_buf, 256, "variant_subset element out of range (%d; must be 1..%u)", variant_idx + 1, raw_variant_ct);
       stop(errstr_buf);
     }
+    CheckListAlleleIdx(*this, variant_idx, allele_idx);
     uint32_t dosage_ct;
-    plink2::PglErr reterr = plink2::PgrGetD(_subset_include_vec, _subset_index, _subset_size, variant_idx, _state_ptr, _pgv.genovec, _pgv.dosage_present, _pgv.dosage_main, &dosage_ct);
+    plink2::PglErr reterr;
+    if (allele_idx < 0) {
+      reterr = plink2::PgrGetD(_subset_include_vec, _subset_index, _subset_size, variant_idx, _state_ptr, _pgv.genovec, _pgv.dosage_present, _pgv.dosage_main, &dosage_ct);
+    } else {
+      reterr = plink2::PgrGet1D(_subset_include_vec, _subset_index, _subset_size, variant_idx, allele_idx, _state_ptr, _pgv.genovec, _pgv.dosage_present, _pgv.dosage_main, &dosage_ct);
+    }
     if (reterr != plink2::kPglRetSuccess) {
       char errstr_buf[256];
-      snprintf(errstr_buf, 256, "PgrGetD() error %d", static_cast<int>(reterr));
+      snprintf(errstr_buf, 256, "PgrGet%sD() error %d", (allele_idx < 0)? "" : "1", static_cast<int>(reterr));
       stop(errstr_buf);
     }
     if (!meanimpute) {
@@ -1425,6 +1452,23 @@ void ReadAlleles(List pgen, SEXP acbuf, int variant_num, Nullable<LogicalVector>
   }
 }
 
+// Converts ReadList()/ReadIntList()'s allele_num to a 0-based allele index,
+// or -1 for NULL (all ALT alleles combined).
+static int ListAlleleIdx(Nullable<IntegerVector> allele_num) {
+  if (allele_num.isNull()) {
+    return -1;
+  }
+  IntegerVector allele_num_vec(allele_num);
+  if (allele_num_vec.size() != 1) {
+    stop("allele_num must be a single positive integer or NULL");
+  }
+  const int allele_num_val = allele_num_vec[0];
+  if ((allele_num_val == NA_INTEGER) || (allele_num_val < 1)) {
+    stop("allele_num must be a single positive integer or NULL");
+  }
+  return allele_num_val - 1;
+}
+
 //' Load hardcalls for multiple variants as an integer matrix.
 //'
 //' This function treats the data as diploid; you can divide by 2, and then
@@ -1433,20 +1477,24 @@ void ReadAlleles(List pgen, SEXP acbuf, int variant_num, Nullable<LogicalVector>
 //' @param pgen Object returned by NewPgen().
 //' @param variant_subset Integer vector containing 1-based indexes of variants
 //' to load.
+//' @param allele_num Optional allele index; 1 corresponds to REF, 2 to the
+//' first ALT allele, 3 to the second ALT allele if it exists, etc.  Every
+//' variant in variant_subset must have this allele.  If NULL (the default),
+//' all ALT alleles are combined.
 //' @return Integer matrix, where rows correspond to samples, columns
 //' correspond to variant_subset, and values are in \{0, 1, 2, NA\} indicating
-//' the number of hardcall ALT allele copies.  For multiallelic variants, all
-//' ALT alleles are combined.
+//' the number of hardcall copies of allele allele_num, or of all ALT alleles
+//' combined when allele_num is NULL.
 //' @export
 // [[Rcpp::export]]
-IntegerMatrix ReadIntList(List pgen, IntegerVector variant_subset) {
+IntegerMatrix ReadIntList(List pgen, IntegerVector variant_subset, Nullable<IntegerVector> allele_num = R_NilValue) {
   // return value: rows = samples, columns = variants (from R's perspective)
   if (strcmp_r_c(pgen[0], "pgen")) {
     stop("pgen is not a pgen object");
   }
   XPtr<class RPgenReader> rp = as<XPtr<class RPgenReader> >(pgen[1]);
   IntegerMatrix result(rp->GetSubsetSize(), variant_subset.size());
-  rp->ReadIntList(result, variant_subset);
+  rp->ReadIntList(result, variant_subset, ListAlleleIdx(allele_num));
   return result;
 }
 
@@ -1460,19 +1508,23 @@ IntegerMatrix ReadIntList(List pgen, IntegerVector variant_subset) {
 //' to load.
 //' @param meanimpute Optional; if true, missing values are mean-imputed
 //' instead of being represented by NA.
+//' @param allele_num Optional allele index; 1 corresponds to REF, 2 to the
+//' first ALT allele, 3 to the second ALT allele if it exists, etc.  Every
+//' variant in variant_subset must have this allele.  If NULL (the default),
+//' all ALT alleles are combined.
 //' @return Numeric matrix, where rows correspond to samples, and columns
-//' correspond to variant_subset.  Values are in [0, 2] indicating ALT
-//' allele dosages, or NA for missing dosages.  For multiallelic variants, all
-//' ALT alelles are combined.
+//' correspond to variant_subset.  Values are in [0, 2] indicating dosages of
+//' allele allele_num (or of all ALT alleles combined, when allele_num is NULL),
+//' or NA for missing dosages.
 //' @export
 // [[Rcpp::export]]
-NumericMatrix ReadList(List pgen, IntegerVector variant_subset, bool meanimpute = false) {
+NumericMatrix ReadList(List pgen, IntegerVector variant_subset, bool meanimpute = false, Nullable<IntegerVector> allele_num = R_NilValue) {
   if (strcmp_r_c(pgen[0], "pgen")) {
     stop("pgen is not a pgen object");
   }
   XPtr<class RPgenReader> rp = as<XPtr<class RPgenReader> >(pgen[1]);
   NumericMatrix result(rp->GetSubsetSize(), variant_subset.size());
-  rp->ReadList(result, variant_subset, meanimpute);
+  rp->ReadList(result, variant_subset, meanimpute, ListAlleleIdx(allele_num));
   return result;
 }
 
