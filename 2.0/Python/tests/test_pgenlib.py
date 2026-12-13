@@ -851,6 +851,159 @@ def test_multiallelic_dosage_writer_checks(tmp_path):
         w.append_dosages(np.zeros([2, 2], np.float32))
 
 
+def test_append_sparse(tmp_path):
+    # append_sparse() must write exactly what append_biallelic() writes for
+    # the equivalent dense genotypes, including when interleaved with dense
+    # appends (LD compression against the previous variant), and must accept
+    # read_sparse*() output.
+    rng = np.random.default_rng(0)
+    for case_idx in range(60):
+        nsample = int(rng.choice([1, 5, 31, 33, 64, 65, 257, 1000, 4097]))
+        nvariant = int(rng.integers(1, 10))
+        kwargs = [{}, {"hardcall_phase_present": True}, {"dosage_present": True}][case_idx % 3]
+        genos = []
+        appends = []
+        for vidx in range(nvariant):
+            allele_idx = int(rng.integers(0, 2))
+            common = 2 - 2 * allele_idx
+            geno = np.full(nsample, common, np.int8)
+            listed = rng.random(nsample) < rng.choice([0.0, 0.005, 0.05, 0.2, 0.9])
+            geno[listed] = rng.choice([0, 1, 2, -9], listed.sum())
+            genos.append(geno)
+            if rng.random() < 0.2:
+                appends.append(None)
+                continue
+            sample_idxs = np.nonzero(listed)[0]
+            # may include the common genotype, which must be dropped
+            vals = geno[sample_idxs]
+            if allele_idx == 0:
+                vals = np.where(vals == -9, -9, 2 - vals)
+            dtype = [np.int8, np.int32, np.int64][vidx % 3]
+            appends.append((sample_idxs.astype([np.uint32, np.int64][vidx % 2]), vals.astype(dtype), allele_idx))
+        dense_path = tmp_path / ("dense_" + str(case_idx) + ".pgen")
+        sparse_path = tmp_path / ("sparse_" + str(case_idx) + ".pgen")
+        with pgenlib.PgenWriter(bytes(dense_path), nsample, variant_ct=nvariant, nonref_flags=False, **kwargs) as w:
+            for geno in genos:
+                w.append_biallelic(geno)
+        with pgenlib.PgenWriter(bytes(sparse_path), nsample, variant_ct=nvariant, nonref_flags=False, **kwargs) as w:
+            for geno, args in zip(genos, appends):
+                if args is None:
+                    w.append_biallelic(geno)
+                else:
+                    w.append_sparse(args[0], args[1], allele_idx=args[2])
+        assert sparse_path.read_bytes() == dense_path.read_bytes()
+
+    # read_sparse*() round trip
+    nsample = 1000
+    geno = np.zeros(nsample, np.int8)
+    geno[[3, 100, 999]] = [1, 2, -9]
+    path = bytes(tmp_path / "sparse_round_trip.pgen")
+    with pgenlib.PgenWriter(path, nsample, variant_ct=2, nonref_flags=False) as w:
+        w.append_biallelic(geno)
+        w.append_biallelic(np.where(geno == -9, -9, 2 - geno).astype(np.int8))
+    path2 = bytes(tmp_path / "sparse_round_trip2.pgen")
+    with pgenlib.PgenReader(path) as r:
+        with pgenlib.PgenWriter(path2, nsample, variant_ct=2, nonref_flags=False) as w:
+            w.append_sparse(*r.read_sparse8(0))
+            w.append_sparse(*r.read_sparse32(1, allele_idx=0), allele_idx=0)
+    assert (tmp_path / "sparse_round_trip2.pgen").read_bytes() == (tmp_path / "sparse_round_trip.pgen").read_bytes()
+
+    w = pgenlib.PgenWriter(bytes(tmp_path / "sparse_errors.pgen"), 10, variant_ct=1, nonref_flags=False)
+    for bad_args in [([1, 2], [1]),               # length mismatch
+                     ([2, 1], [1, 1]),            # not increasing
+                     ([1, 1], [1, 1]),            # duplicate
+                     ([10], [1]),                 # out of range
+                     ([-1], [1]),
+                     ([1], [4]),                  # invalid genotype
+                     ([1.0], [1]),                # non-integer
+                     ([[1]], [[1]])]:
+        with pytest.raises(RuntimeError):
+            w.append_sparse(np.asarray(bad_args[0]), np.asarray(bad_args[1]))
+    with pytest.raises(RuntimeError):
+        w.append_sparse(np.asarray([1]), np.asarray([1]), allele_idx=2)
+    w.append_sparse(np.zeros(0, np.uint32), np.zeros(0, np.int8))
+    w.close()
+
+
+def test_append_sparse_dosages(tmp_path):
+    # append_sparse_dosages() must write exactly what append_dosages() writes
+    # for the equivalent dense dosages, and must accept
+    # read_sparse_dosages*() output.
+    rng = np.random.default_rng(1)
+    for case_idx in range(60):
+        nsample = int(rng.choice([1, 5, 31, 33, 64, 65, 257, 1000, 4097]))
+        nvariant = int(rng.integers(1, 8))
+        dtype = [np.float32, np.float64][case_idx % 2]
+        denses = []
+        appends = []
+        for vidx in range(nvariant):
+            allele_idx = int(rng.integers(0, 2))
+            listed = rng.random(nsample) < rng.choice([0.0, 0.005, 0.05, 0.3, 1.0])
+            ct = int(listed.sum())
+            kind = rng.integers(0, 5, ct)
+            # integral, near-integral, missing (-9 or NaN), out of range,
+            # anything in [0, 2]
+            vals = np.select([kind == 0, kind == 1, kind == 2, kind == 3],
+                             [rng.integers(0, 3, ct), rng.integers(0, 3, ct) + rng.normal(0, 0.05, ct), rng.choice([-9.0, np.nan], ct), rng.choice([2.00002, -0.00002, 2.5], ct)],
+                             rng.random(ct) * 2).astype(dtype)
+            sample_idxs = np.nonzero(listed)[0]
+            alt_vals = vals if allele_idx == 1 else dtype(2) - vals
+            dense = np.full(nsample, 2 - 2 * allele_idx, dtype)
+            dense[sample_idxs] = alt_vals
+            denses.append(dense)
+            if rng.random() < 0.2:
+                appends.append(None)
+            else:
+                appends.append((sample_idxs.astype([np.uint32, np.int64][vidx % 2]), vals, allele_idx))
+        dense_path = tmp_path / ("dense_dosages_" + str(case_idx) + ".pgen")
+        sparse_path = tmp_path / ("sparse_dosages_" + str(case_idx) + ".pgen")
+        with pgenlib.PgenWriter(bytes(dense_path), nsample, variant_ct=nvariant, nonref_flags=False, dosage_present=True) as w:
+            for dense in denses:
+                w.append_dosages(dense)
+        with pgenlib.PgenWriter(bytes(sparse_path), nsample, variant_ct=nvariant, nonref_flags=False, dosage_present=True) as w:
+            for dense, args in zip(denses, appends):
+                if args is None:
+                    w.append_dosages(dense)
+                else:
+                    w.append_sparse_dosages(args[0], args[1], allele_idx=args[2])
+        assert sparse_path.read_bytes() == dense_path.read_bytes()
+
+    # read_sparse_dosages*() round trip
+    nsample = 1000
+    dosages = np.zeros(nsample, np.float64)
+    dosages[[3, 100, 500, 999]] = [0.25, 1, 2, -9]
+    path = tmp_path / "sparse_dosages_round_trip.pgen"
+    with pgenlib.PgenWriter(bytes(path), nsample, variant_ct=2, nonref_flags=False, dosage_present=True) as w:
+        w.append_dosages(dosages)
+        w.append_dosages(np.where(dosages == -9, -9, 2 - dosages))
+    path2 = tmp_path / "sparse_dosages_round_trip2.pgen"
+    with pgenlib.PgenReader(bytes(path)) as r:
+        assert r.has_sparse_dosages(0) and r.has_sparse_dosages(1, allele_idx=0)
+        with pgenlib.PgenWriter(bytes(path2), nsample, variant_ct=2, nonref_flags=False, dosage_present=True) as w:
+            w.append_sparse_dosages(*r.read_sparse_dosages32(0))
+            w.append_sparse_dosages(*r.read_sparse_dosages64(1, allele_idx=0), allele_idx=0)
+    assert path2.read_bytes() == path.read_bytes()
+
+    w = pgenlib.PgenWriter(bytes(tmp_path / "sparse_dosage_errors.pgen"), 10, variant_ct=1, nonref_flags=False, dosage_present=True)
+    for bad_args in [([1, 2], [1.0]),             # length mismatch
+                     ([2, 1], [1.0, 1.0]),        # not increasing
+                     ([10], [1.0]),               # out of range
+                     ([1], [1]),                  # integer dosages
+                     ([1.0], [1.0])]:             # non-integer index
+        with pytest.raises(RuntimeError):
+            w.append_sparse_dosages(np.asarray(bad_args[0]), np.asarray(bad_args[1]))
+    with pytest.raises(RuntimeError):
+        w.append_sparse_dosages(np.asarray([1]), np.asarray([1.0]), allele_idx=2)
+    w.append_sparse_dosages(np.zeros(0, np.uint32), np.zeros(0, np.float32))
+    w.close()
+    w = pgenlib.PgenWriter(bytes(tmp_path / "sparse_dosage_errors2.pgen"), 10, variant_ct=1, nonref_flags=False)
+    with pytest.raises(RuntimeError):
+        # dosage_present is False
+        w.append_sparse_dosages(np.asarray([1]), np.asarray([0.5]))
+    w.append_sparse(np.asarray([1]), np.asarray([1]))
+    w.close()
+
+
 def test_argument_checks(tmp_path):
     path = bytes(tmp_path / "b.pgen")
     geno = np.array([0, 1, 2, 0], np.int8)

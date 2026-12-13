@@ -158,6 +158,16 @@ void FloatsToDosage16(const float* floatarr, uint32_t sample_ct, uint32_t hard_c
 
 void DoublesToDosage16(const double* doublearr, uint32_t sample_ct, uint32_t hard_call_halfdist, uintptr_t* genoarr, uintptr_t* dosage_present, uint16_t* dosage_main, uint32_t* dosage_ct_ptr);
 
+// Sparse counterparts of {Floats,Doubles}ToDosage16(): samples not in
+// sample_ids have ALT dosage common_geno (0 or 2), with no explicit dosage,
+// and the vals of listed samples are converted exactly as
+// {Floats,Doubles}ToDosage16() would convert them.  sample_ids must be
+// strictly increasing and less than sample_ct.  Trailing bits of genoarr and
+// dosage_present are cleared.
+void SparseFloatsToDosage16(const uint32_t* sample_ids, const float* vals, uint32_t list_len, uint32_t sample_ct, uint32_t common_geno, uint32_t hard_call_halfdist, uintptr_t* genoarr, uintptr_t* dosage_present, uint16_t* dosage_main, uint32_t* dosage_ct_ptr);
+
+void SparseDoublesToDosage16(const uint32_t* sample_ids, const double* vals, uint32_t list_len, uint32_t sample_ct, uint32_t common_geno, uint32_t hard_call_halfdist, uintptr_t* genoarr, uintptr_t* dosage_present, uint16_t* dosage_main, uint32_t* dosage_ct_ptr);
+
 // Converts per-allele dosages to a record for
 // SpgwAppendMultiallelicGenovecDphase16() (or, when allele_ct == 2, the
 // biallelic dosage append functions), with the same hardcall, hardcall-phase,
