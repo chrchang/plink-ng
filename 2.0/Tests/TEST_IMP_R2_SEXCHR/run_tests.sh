@@ -14,6 +14,11 @@
 # no unknown-sex samples, with each male contributing one haplotype; it used
 # to be NA.  On chrY it used to be twice the right value on the fast path.
 # --mach-r2-filter/--minimac3-r2-filter now act on computed chrX values.
+#
+# Multiallelic dosages on chrX, and on chrY when there are unknown-sex
+# samples (or females, for trim-alts), are now used for --freq frequencies,
+# OBS_CT, imputation-r2, "--geno dosage" missing counts in the same pass, and
+# "--make-pgen trim-alts"; only hardcalls used to be.
 
 set -exo pipefail
 
@@ -127,13 +132,14 @@ PY
 done
 
 # Part 2: --freq against independently computed values, from phased HDS
-# data (including a triallelic variant and duplicated variants).
+# data (including a triallelic variant and duplicated variants).  The
+# triallelic variant has many dosage-only calls (no hardcall).
 for sexmode in female male mixed nosex; do
     python3 make_data.py $sexmode tmp_hds
     $plink2 --vcf tmp_hds.vcf dosage=HDS --psam tmp_hds.psam --make-pgen --out tmp_hds > /dev/null
     for metric in minimac3r2 machr2; do
-        $plink2 --pfile tmp_hds --freq cols=chrom,$metric --out tmp_hds_$metric > /dev/null
-        $plink2 --pfile tmp_hds --freq cols=chrom,$metric --threads 1 --out tmp_hds_${metric}_t1 > /dev/null
+        $plink2 --pfile tmp_hds --freq cols=chrom,altfreq,nobs,$metric --out tmp_hds_$metric > /dev/null
+        $plink2 --pfile tmp_hds --freq cols=chrom,altfreq,nobs,$metric --threads 1 --out tmp_hds_${metric}_t1 > /dev/null
         cmp tmp_hds_$metric.afreq tmp_hds_${metric}_t1.afreq
     done
     python3 - $sexmode <<'PY'
@@ -142,17 +148,26 @@ sexmode = sys.argv[1]
 ref = {}
 with open("tmp_hds.ref") as f:
     for line in f:
-        vid, minimac3, mach = line.rstrip("\n").split("\t")
-        ref[vid] = (float(minimac3), float(mach))
+        vid, minimac3, mach, freqs, hap_ct = line.rstrip("\n").split("\t")
+        ref[vid] = (float(minimac3), float(mach), [float(x) for x in freqs.split(",")], int(hap_ct))
 
 def check(fname, which, expect_na):
     with open(fname) as f:
         header = f.readline().rstrip("\n").split("\t")
         i = header.index("ID")
+        fi = header.index("ALT_FREQS")
+        oi = header.index("OBS_CT")
+        ri = header.index(("MINIMAC3_R2", "MACH_R2")[which])
         rows = [line.rstrip("\n").split("\t") for line in f]
     assert len(rows) == len(ref)
     for r in rows:
-        val = r[-1]
+        freqs, hap_ct = ref[r[i]][2:]
+        assert int(r[oi]) == hap_ct, (fname, r[i], r[oi], hap_ct)
+        got = [float(x) for x in r[fi].split(",")]
+        assert len(got) == len(freqs), (fname, r[i])
+        for g, w in zip(got, freqs):
+            assert abs(g - w) <= 1e-6, (fname, r[i], g, w)
+        val = r[ri]
         want = ref[r[i]][which]
         if expect_na:
             assert val == "NA", (fname, r[i], val)
@@ -175,9 +190,8 @@ $plink2 --pfile tmp_hds --mach-r2-filter 0.87 --write-snplist --out tmp_fltm > /
 [[ "$(cat tmp_fltm.snplist | wc -l)" -eq 10 ]]
 
 # chrY: minimac3-r2 equals (haploid-corrected) MaCH-r2, on both the fast path
-# and the unknown-sex-sample path, and both equal all-male chrX MaCH-r2.
-# (The unknown-sex-sample path still ignores multiallelic dosages, so the
-# triallelic variant v10000040 is left out of that comparison.)
+# and the unknown-sex-sample path, and both equal all-male chrX MaCH-r2; so do
+# the frequencies.
 python3 make_data.py male tmp_hds
 $plink2 --vcf tmp_hds.vcf dosage=HDS --psam tmp_hds.psam --make-pgen --out tmp_hds > /dev/null
 $plink2 --pfile tmp_hds --freq cols=chrom,machr2 --out tmp_xm > /dev/null
@@ -188,6 +202,76 @@ $plink2 --pfile tmp_y --freq cols=chrom,machr2 --out tmp_ym > /dev/null
 $plink2 --pfile tmp_y --freq cols=chrom,minimac3r2 --out tmp_y3 > /dev/null
 awk 'BEGIN{FS=OFS="\t"} NR==3{$2="NA"} {print}' tmp_hds.psam > tmp_y.psam
 $plink2 --pfile tmp_y --freq cols=chrom,minimac3r2 --out tmp_y3s > /dev/null
+$plink2 --pfile tmp_y --freq cols=chrom,ref,alt,altfreq,machr2 --out tmp_yms > /dev/null
+$plink2 --pfile tmp_hds --freq cols=chrom,ref,alt,altfreq,machr2 --out tmp_xmf > /dev/null
 [[ "$(cut -f2- tmp_xm.afreq)" == "$(cut -f2- tmp_ym.afreq)" ]]
 [[ "$(cut -f3 tmp_ym.afreq | tail -n +2)" == "$(cut -f3 tmp_y3.afreq | tail -n +2)" ]]
-[[ "$(grep -v v10000040 tmp_y3.afreq | cut -f3)" == "$(grep -v v10000040 tmp_y3s.afreq | cut -f3)" ]]
+[[ "$(cut -f3 tmp_y3.afreq)" == "$(cut -f3 tmp_y3s.afreq)" ]]
+[[ "$(cut -f2- tmp_xmf.afreq)" == "$(cut -f2- tmp_yms.afreq)" ]]
+
+# "--geno dosage" alongside --freq (one pass computes both): one missing
+# sample at the triallelic variant, with many dosage-only calls there.
+# chrX (mixed sex): 2 of 150 missing.  chrY (one unknown-sex sample, males
+# only in the missing-stat denominator): 1 of 149.
+python3 make_data.py mixed tmp_hds
+awk 'BEGIN{FS=OFS="\t"} $3=="v10000040"{$10=".:.";$11=".:."} {print}' tmp_hds.vcf > tmp_miss.vcf
+$plink2 --vcf tmp_miss.vcf dosage=HDS --psam tmp_hds.psam --make-pgen --out tmp_miss > /dev/null
+$plink2 --pfile tmp_miss --geno 0.013 dosage --freq --write-snplist --out tmp_gx1 > /dev/null
+$plink2 --pfile tmp_miss --geno 0.014 dosage --freq --write-snplist --out tmp_gx2 > /dev/null
+[[ "$(cat tmp_gx1.snplist | wc -l)" -eq 9 ]]
+[[ "$(cat tmp_gx2.snplist | wc -l)" -eq 10 ]]
+python3 make_data.py male tmp_hds
+awk 'BEGIN{FS=OFS="\t"} $3=="v10000040"{$10=".:."} {print}' tmp_hds.vcf > tmp_miss.vcf
+$plink2 --vcf tmp_miss.vcf dosage=HDS --psam tmp_hds.psam --make-pgen --out tmp_miss > /dev/null
+awk 'BEGIN{FS=OFS="\t"} /^#/{print;next} {$1="Y"; print}' tmp_miss.pvar > tmp_ymiss.pvar
+cp tmp_miss.pgen tmp_ymiss.pgen
+awk 'BEGIN{FS=OFS="\t"} NR==3{$2="NA"} {print}' tmp_hds.psam > tmp_ymiss.psam
+$plink2 --pfile tmp_ymiss --geno 0.006 dosage --freq --write-snplist --out tmp_gy1 > /dev/null
+$plink2 --pfile tmp_ymiss --geno 0.007 dosage --freq --write-snplist --out tmp_gy2 > /dev/null
+[[ "$(cat tmp_gy1.snplist | wc -l)" -eq 9 ]]
+[[ "$(cat tmp_gy2.snplist | wc -l)" -eq 10 ]]
+
+# "--make-pgen trim-alts" keeps a rare ALT that only appears in dosages (on
+# chrY, also via the slow path that counts female calls).
+python3 - <<'PY'
+n = 12
+sex = [(1, 2, 2)[i % 3] for i in range(n)]
+with open("tmp_trim.psam", "w") as f:
+    f.write("#IID\tSEX\n")
+    for i in range(n):
+        f.write("s%d\t%d\n" % (i, sex[i]))
+with open("tmp_trim.vcf", "w") as f:
+    f.write("##fileformat=VCFv4.2\n##contig=<ID=X,length=100000000>\n##contig=<ID=Y,length=50000000>\n")
+    f.write('##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n')
+    f.write('##FORMAT=<ID=HDS,Number=.,Type=Float,Description="Haploid dosage">\n')
+    f.write("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t" + "\t".join("s%d" % i for i in range(n)) + "\n")
+    for chrom, pos in (("X", 10000000), ("Y", 5000000)):
+        calls = []
+        for i in range(n):
+            if sex[i] == 1:
+                calls.append("0:0.9,0.1" if i == 0 else "0:0.05,0")
+            elif chrom == "Y":
+                calls.append("0:0,0.2" if i == 1 else ".:.")
+            else:
+                calls.append("0|1:0,0,0.9,0.1" if i == 1 else "0|0:0,0,0,0")
+        f.write("%s\t%d\tv%s\tA\tC,G\t.\t.\t.\tGT:HDS\t%s\n" % (chrom, pos, chrom, "\t".join(calls)))
+PY
+$plink2 --vcf tmp_trim.vcf dosage=HDS --psam tmp_trim.psam --make-pgen --out tmp_trim > /dev/null
+$plink2 --pfile tmp_trim --freq --out tmp_trim > /dev/null
+$plink2 --pfile tmp_trim --make-pgen trim-alts --out tmp_trim_x > /dev/null
+[[ "$(grep -v '^#' tmp_trim_x.pvar | cut -f5)" == "$(printf 'C,G\nC,G')" ]]
+# s0 (male) leaves G to females only on chrY
+awk 'BEGIN{FS=OFS="\t"} /^#/{print;next} $1=="Y"{$10="0:0.95,0"} {print}' tmp_trim.vcf > tmp_trim2.vcf
+$plink2 --vcf tmp_trim2.vcf dosage=HDS --psam tmp_trim.psam --make-pgen --out tmp_trim2 > /dev/null
+$plink2 --pfile tmp_trim2 --make-pgen trim-alts --out tmp_trim2_x > /dev/null
+[[ "$(grep '^Y' tmp_trim2_x.pvar | cut -f5)" == "C,G" ]]
+python3 - <<'PY'
+# chrX: males count once; C = (0.9 + 3*0.05 + 0.9) / 20, G = (0.1 + 0.1) / 20
+with open("tmp_trim.afreq") as f:
+    rows = [line.rstrip("\n").split("\t") for line in f if not line.startswith("#")]
+x = [r for r in rows if r[0] == "X"][0]
+got = [float(v) for v in x[4].split(",")]
+assert int(x[5]) == 20, x
+for g, w in zip(got, (1.95 / 20, 0.2 / 20)):
+    assert abs(g - w) <= 1e-4, (got, w)
+PY
