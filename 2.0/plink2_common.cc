@@ -107,9 +107,9 @@ BoolErr BigstackAllocPgv(uint32_t sample_ct, uint32_t multiallelic_needed, PgenG
     return 1;
   }
   const uint32_t sample_ctl = BitCtToWordCt(sample_ct);
-  // Rare-alt dosage buffers aren't allocated yet.  PgrGetMD()/PgrGetMDp()
-  // return kPglRetNotYetSupported on multiallelic dosage records when these
-  // are null.
+  // Rare-alt dosage buffers aren't allocated here; callers that need them use
+  // BigstackAllocMultidosage().  PgrGetMD()/PgrGetMDp() return
+  // kPglRetNotYetSupported on multiallelic dosage records when these are null.
   pgvp->multidosage_present = nullptr;
   pgvp->multidosage_cts = nullptr;
   pgvp->multidosage_codes = nullptr;
@@ -148,16 +148,10 @@ BoolErr BigstackAllocPgv(uint32_t sample_ct, uint32_t multiallelic_needed, PgenG
                  bigstack_allocv_dosage(sample_ct, &(pgvp->dosage_main)))) {
       return 1;
     }
-    if (multiallelic_needed) {
-      // todo
-    }
     if (gflags & kfPgenGlobalDosagePhasePresent) {
       if (unlikely(bigstack_allocv_w(sample_ctl, &(pgvp->dphase_present)) ||
                    bigstack_allocv_dphase(sample_ct, &(pgvp->dphase_delta)))) {
         return 1;
-      }
-      if (multiallelic_needed) {
-        // todo
       }
     } else {
       // bugfix (21 Sep 2026): these were left uninitialized
@@ -167,7 +161,6 @@ BoolErr BigstackAllocPgv(uint32_t sample_ct, uint32_t multiallelic_needed, PgenG
   } else {
     pgvp->dosage_present = nullptr;
     pgvp->dosage_main = nullptr;
-    // todo: multiallelic-dosage buffers
   }
   return BigstackBaseSetChecked(g_bigstack_base);
 }
@@ -4272,7 +4265,8 @@ PglErr PgenMtLoadInit(const uintptr_t* variant_include, uint32_t sample_ct, uint
   const uint32_t sample_ctcl2 = NypCtToCachelineCt(sample_ct);
   const uint32_t sample_ctcl = BitCtToCachelineCt(sample_ct);
 
-  // todo: multiallelic dosage
+  // (Rare-alt dosage buffers are allocated separately, by callers that need
+  // them.)
   const uintptr_t dosage_main_cl = DivUp(sample_ct, (kCacheline / sizeof(Dosage)));
   uintptr_t mhc_cl = 0;
   if (genovecs_ptr) {

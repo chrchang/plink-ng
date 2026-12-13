@@ -11245,7 +11245,6 @@ THREAD_FUNC_DECL MakePgenThread(void* raw_arg) {
             // explicit phasepresent required for these
             cur_write_phasepresent = write_phasepresent;
             // unsafe to just copy all_hets, because we may have resorted
-            // todo: multiallelic dosage
             PgrDetectGenoarrHets(write_genovec, sample_ct, write_phasepresent);
           }
           ApplyBiallelicDosageCallOps(sample_ct, hard_call_halfdist, fill_missing_from_dosage, dosage_erase_halfdist, write_genovec, write_phasepresent, write_phaseinfo, write_dosagepresent, write_dosagevals, write_dphasepresent, write_dphasedeltas, tmp_dphasedeltas, &is_hphase, &write_dosage_ct, &write_dphase_ct);
@@ -11584,7 +11583,8 @@ THREAD_FUNC_DECL MakePgenThread(void* raw_arg) {
           }
         }
       } else {
-        // multiallelic dosage not supported
+        // multiallelic, no dosages (multiallelic dosage records were written
+        // above)
         if (!is_hphase) {
           if (emp) {
             PgenEmitMultiallelicSparse(write_genovec, write_patch_01_set, write_patch_01_vals, write_patch_10_set, write_patch_10_vals, write_allele_ct, write_rare01_ct, write_rare10_ct, emp);
@@ -13908,7 +13908,6 @@ PglErr MakePlink2NoVsort(const uintptr_t* sample_include, const PedigreeIdInfo* 
       if (make_plink2_flags & (kfMakePlink2MSplitBase * 7)) {
         // don't duplicate complicated multiallelic split/merge/trim-alts logic
         // here for now.
-        // (also auto-punt multiallelic dosage?)
         goto MakePlink2NoVsort_fallback;
       }
       ctx.write_allele_idx_offsets = write_allele_idx_offsets;
