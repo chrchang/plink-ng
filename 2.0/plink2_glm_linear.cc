@@ -645,7 +645,6 @@ THREAD_FUNC_DECL GlmLinearThread(void* raw_arg) {
           }
         } else {
           reterr = PgrGetMD(cur_sample_include, pssi, cur_sample_ct, variant_uidx, pgrp, &pgv);
-          // todo: proper multiallelic dosage support
         }
         if (unlikely(reterr)) {
           new_err_info = (S_CAST(uint64_t, variant_uidx) << 32) | S_CAST(uint32_t, reterr);
@@ -863,18 +862,17 @@ THREAD_FUNC_DECL GlmLinearThread(void* raw_arg) {
             goto GlmLinearThread_err;
           }
         } else {
-          // multiallelic.
+          // multiallelic, hardcalls only.
           // If some but not all alleles have constant dosages, we remove just
           // those alleles from the regressions; trim-alts is not necessary to
           // see what's going on with the other alleles.  To reduce parsing
           // complexity, the number of output lines is not affected by this;
           // the ones corresponding to the constant alleles have NA values.
-          // Punt on sparse_optimization for now; may be worth revisiting after
-          // multiallelic dosage implemented.
+          // Punt on sparse_optimization for now.
           multi_start = &(nm_predictors_pmaj_buf[(expected_predictor_ct - allele_ct_m2) * nm_sample_ct]);
           ZeroU64Arr(allele_ct, machr2_dosage_sums);
           ZeroU64Arr(allele_ct, machr2_dosage_ssqs);
-          // postpone multiply for now, since no multiallelic dosages
+          // hardcall allele counts for now; scaled to dosage units below
           machr2_dosage_sums[0] = genocounts[1] + 2 * genocounts[0];
           machr2_dosage_ssqs[0] = genocounts[1] + 4LLU * genocounts[0];
           if ((genocounts[0] == nm_sample_ct) || (genocounts[1] == nm_sample_ct) || (genocounts[2] == nm_sample_ct)) {
@@ -3002,7 +3000,6 @@ THREAD_FUNC_DECL GlmLinearSubbatchThread(void* raw_arg) {
           }
         } else {
           reterr = PgrGetMD(cur_sample_include, pssi, cur_sample_ct, variant_uidx, pgrp, &pgv);
-          // todo: proper multiallelic dosage support
         }
         if (unlikely(reterr)) {
           new_err_info = (S_CAST(uint64_t, variant_uidx) << 32) | S_CAST(uint32_t, reterr);
@@ -3184,18 +3181,17 @@ THREAD_FUNC_DECL GlmLinearSubbatchThread(void* raw_arg) {
             goto GlmLinearSubbatchThread_err;
           }
         } else {
-          // multiallelic.
+          // multiallelic, hardcalls only.
           // If some but not all alleles have constant dosages, we remove just
           // those alleles from the regressions; trim-alts is not necessary to
           // see what's going on with the other alleles.  To reduce parsing
           // complexity, the number of output lines is not affected by this;
           // the ones corresponding to the constant alleles have NA values.
-          // Punt on sparse_optimization for now; may be worth revisiting after
-          // multiallelic dosage implemented.
+          // Punt on sparse_optimization for now.
           multi_start = &(nm_predictors_pmaj_buf[(expected_predictor_ct - allele_ct_m2) * nm_sample_ct]);
           ZeroU64Arr(allele_ct, machr2_dosage_sums);
           ZeroU64Arr(allele_ct, machr2_dosage_ssqs);
-          // postpone multiply for now, since no multiallelic dosages
+          // hardcall allele counts for now; scaled to dosage units below
           machr2_dosage_sums[0] = genocounts[1] + 2 * genocounts[0];
           machr2_dosage_ssqs[0] = genocounts[1] + 4LLU * genocounts[0];
           if ((genocounts[0] == nm_sample_ct) || (genocounts[1] == nm_sample_ct) || (genocounts[2] == nm_sample_ct)) {

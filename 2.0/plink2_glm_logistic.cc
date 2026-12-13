@@ -1624,7 +1624,6 @@ THREAD_FUNC_DECL GlmLogisticThreadF(void* raw_arg) {
           reterr = PgrGetD(cur_sample_include, pssi, cur_sample_ct, variant_uidx, pgrp, pgv.genovec, pgv.dosage_present, pgv.dosage_main, &(pgv.dosage_ct));
         } else {
           reterr = PgrGetMD(cur_sample_include, pssi, cur_sample_ct, variant_uidx, pgrp, &pgv);
-          // todo: proper multiallelic dosage support
         }
         if (unlikely(reterr)) {
           new_err_info = (S_CAST(uint64_t, variant_uidx) << 32) | S_CAST(uint32_t, reterr);
@@ -1791,7 +1790,7 @@ THREAD_FUNC_DECL GlmLogisticThreadF(void* raw_arg) {
             }
           }
         } else {
-          // multiallelic.
+          // multiallelic, hardcalls only.
           // Update (18 Mar 2020): If some but not all alleles have constant
           // dosages, we remove just those alleles from the regressions;
           // trim-alts is not necessary to see what's going on with the other
@@ -1802,7 +1801,7 @@ THREAD_FUNC_DECL GlmLogisticThreadF(void* raw_arg) {
           multi_start = &(nm_predictors_pmaj_buf[(expected_predictor_ct - allele_ct_m2) * nm_sample_ctav]);
           ZeroU64Arr(allele_ct, machr2_dosage_sums);
           ZeroU64Arr(allele_ct, machr2_dosage_ssqs);
-          // postpone multiply for now, since no multiallelic dosages
+          // hardcall one/two counts for now; converted to dosage sums below
           // Use sums as ones[] and ssqs as twos[] for rarealts; transform to
           // actual sums/ssqs later.
           machr2_dosage_sums[0] = genocounts[1];
@@ -5066,7 +5065,6 @@ THREAD_FUNC_DECL GlmLogisticThreadD(void* raw_arg) {
           reterr = PgrGetD(cur_sample_include, pssi, cur_sample_ct, variant_uidx, pgrp, pgv.genovec, pgv.dosage_present, pgv.dosage_main, &(pgv.dosage_ct));
         } else {
           reterr = PgrGetMD(cur_sample_include, pssi, cur_sample_ct, variant_uidx, pgrp, &pgv);
-          // todo: proper multiallelic dosage support
         }
         if (unlikely(reterr)) {
           new_err_info = (S_CAST(uint64_t, variant_uidx) << 32) | S_CAST(uint32_t, reterr);
@@ -5229,7 +5227,7 @@ THREAD_FUNC_DECL GlmLogisticThreadD(void* raw_arg) {
             }
           }
         } else {
-          // multiallelic.
+          // multiallelic, hardcalls only.
           // Update (18 Mar 2020): If some but not all alleles have constant
           // dosages, we remove just those alleles from the regressions;
           // trim-alts is not necessary to see what's going on with the other
@@ -5240,7 +5238,7 @@ THREAD_FUNC_DECL GlmLogisticThreadD(void* raw_arg) {
           multi_start = &(nm_predictors_pmaj_buf[(expected_predictor_ct - allele_ct_m2) * nm_sample_ctav]);
           ZeroU64Arr(allele_ct, machr2_dosage_sums);
           ZeroU64Arr(allele_ct, machr2_dosage_ssqs);
-          // postpone multiply for now, since no multiallelic dosages
+          // hardcall one/two counts for now; converted to dosage sums below
           // Use sums as ones[] and ssqs as twos[] for rarealts; transform to
           // actual sums/ssqs later.
           machr2_dosage_sums[0] = genocounts[1];
