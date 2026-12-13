@@ -114,6 +114,13 @@ diff -q tmp_sp_p.afreq tmp_sp_b.afreq
 diff -q tmp_sp_p.hardy tmp_sp_b.hardy
 # the counts must not be trivially zero
 test "$(awk 'NR > 1 && $(NF - 1) > 0' tmp_sp_p.smiss | wc -l)" -gt 100
+# Without --missing, subsetted genotype counts of sparse (difflist and 1-bit)
+# records come from the reader's count-only path instead.
+$BUILD/plink2 $EXTRA1 $EXTRA2 --pfile tmp_sp --keep tmp_skeep.txt --freq cols=chrom,ref,alt,altfreq,nobs --hardy --geno-counts cols=chrom,ref,alt,homref,refalt,altxy,hapref,hapalt,missing --out tmp_sp_p
+$BUILD/plink2 $EXTRA1 $EXTRA2 --bfile tmp_sp_b --keep tmp_skeep.txt --freq cols=chrom,ref,alt,altfreq,nobs --hardy --geno-counts cols=chrom,ref,alt,homref,refalt,altxy,hapref,hapalt,missing --out tmp_sp_b
+diff -q tmp_sp_p.afreq tmp_sp_b.afreq
+diff -q tmp_sp_p.hardy tmp_sp_b.hardy
+diff -q tmp_sp_p.gcount tmp_sp_b.gcount
 
 # --mind still filters on the same counts it always did.
 $BUILD/plink2 $EXTRA1 $EXTRA2 --pfile tmp_all --mind 0.08 --missing --out tmp_mind

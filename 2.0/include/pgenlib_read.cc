@@ -3559,6 +3559,58 @@ static inline PglErr SkipDeltalistIds(const unsigned char* fread_end, const unsi
   return SkipNonemptyDeltalistIds(fread_end, group_info, difflist_len, raw_sample_ct, has_genotypes, fread_pp);
 }
 
+// Decodes the sample IDs of one difflist group: first_id (from the group
+// header), followed by (group_len - 1) varint deltas.  Returns nonzero on
+// malformed input, including an ID >= raw_sample_ct.
+// Most deltas fit in one byte, so they're consumed eight at a time whenever
+// the next eight bytes are all single-byte varints.  (Decoding multibyte
+// varints from the same 8-byte load was tried, and was slower.)
+static BoolErr DecodeDifflistGroupIds(const unsigned char* fread_end, uint32_t first_id, uint32_t group_len, uint32_t raw_sample_ct, const unsigned char** fread_pp, uint32_t* __restrict sample_ids) {
+  const unsigned char* fread_ptr = *fread_pp;
+  // 64-bit even in the 32-bit build, so a malformed sum can't wrap around.
+  uint64_t raw_sample_idx = first_id;
+  sample_ids[0] = first_id;
+  uint32_t entry_idx = 1;
+  while (entry_idx != group_len) {
+    if ((group_len - entry_idx >= 8) && (S_CAST(uintptr_t, fread_end - fread_ptr) >= 8)) {
+      uint64_t cur_bytes;
+      memcpy(&cur_bytes, fread_ptr, 8);
+      const uint64_t continuation_bits = cur_bytes & 0x8080808080808080LLU;
+      if (!continuation_bits) {
+        for (uint32_t uii = 0; uii != 8; ++uii) {
+          raw_sample_idx += (cur_bytes >> (8 * uii)) & 0xff;
+          sample_ids[entry_idx + uii] = raw_sample_idx;
+        }
+        fread_ptr = &(fread_ptr[8]);
+        entry_idx += 8;
+        continue;
+      }
+      // Consume the single-byte varints before the first multibyte one.
+      const uint32_t single_byte_ct = ctzu64(continuation_bits) / 8;
+      for (uint32_t uii = 0; uii != single_byte_ct; ++uii) {
+        raw_sample_idx += (cur_bytes >> (8 * uii)) & 0xff;
+        sample_ids[entry_idx + uii] = raw_sample_idx;
+      }
+      fread_ptr = &(fread_ptr[single_byte_ct]);
+      entry_idx += single_byte_ct;
+    }
+    raw_sample_idx += GetVint31(fread_end, &fread_ptr);
+    sample_ids[entry_idx++] = raw_sample_idx;
+  }
+  *fread_pp = fread_ptr;
+  return (raw_sample_idx >= raw_sample_ct);
+}
+
+// Bit 2k of the return value is set iff sample_ids[k] is in sample_include,
+// for k in [0, ct).  ct must be at most kBitsPerWordD2.
+static inline uintptr_t DifflistInclusionNyps(const uintptr_t* __restrict sample_include, const uint32_t* __restrict sample_ids, uint32_t ct) {
+  uintptr_t result = 0;
+  for (uint32_t uii = 0; uii != ct; ++uii) {
+    result |= IsSet(sample_include, sample_ids[uii]) << (2 * uii);
+  }
+  return result;
+}
+
 PglErr CountparseDifflistSubset(const unsigned char* fread_end, const uintptr_t* __restrict sample_include, uint32_t common_geno, uint32_t raw_sample_ct, uint32_t sample_ct, const unsigned char** fread_pp, STD_ARRAY_REF(uint32_t, 4) genocounts, uintptr_t* __restrict raregeno_workspace) {
   const unsigned char* group_info_iter;
   uint32_t difflist_len;
@@ -3575,41 +3627,39 @@ PglErr CountparseDifflistSubset(const unsigned char* fread_end, const uintptr_t*
     // bugfix (26 Mar 2019): forgot to advance fread_pp
     return SkipNonemptyDeltalistIds(fread_end, group_info_iter, difflist_len, raw_sample_ct, 1, fread_pp);
   }
-  const uint32_t subgroup_idx_last = (difflist_len - 1) / kBitsPerWordD2;
+  // Subsetted: test each entry's sample ID against sample_include without
+  // branching, and count each raregeno word's included entries by popcount.
   const uint32_t sample_id_byte_ct = BytesToRepresentNzU32(raw_sample_ct);
-  uintptr_t* raregeno_workspace_iter = raregeno_workspace;
-  uintptr_t raw_sample_idx = 0;
-  for (uint32_t subgroup_idx = 0; ; ++subgroup_idx) {
-    uint32_t remaining_deltas_in_subgroup = kBitsPerWordD2 - 1;
-    if (subgroup_idx >= subgroup_idx_last) {
-      if (subgroup_idx > subgroup_idx_last) {
-        genocounts[common_geno] = sample_ct - genocounts[0] - genocounts[1] - genocounts[2] - genocounts[3];
-        return kPglRetSuccess;
-      }
-      remaining_deltas_in_subgroup &= difflist_len - 1;
+  const uintptr_t* raregeno_iter = raregeno_workspace;
+  uint32_t sample_ids[kPglDifflistGroupSize];
+  uint32_t included_ct = 0;
+  uint32_t geno1_ct = 0;
+  uint32_t geno2_ct = 0;
+  uint32_t geno3_ct = 0;
+  for (uint32_t group_start = 0; group_start < difflist_len; group_start += kPglDifflistGroupSize) {
+    const uint32_t group_len = MINV(kPglDifflistGroupSize, difflist_len - group_start);
+    const uint32_t first_id = SubU32Load(group_info_iter, sample_id_byte_ct);
+    group_info_iter = &(group_info_iter[sample_id_byte_ct]);
+    if (unlikely(DecodeDifflistGroupIds(fread_end, first_id, group_len, raw_sample_ct, fread_pp, sample_ids))) {
+      return kPglRetMalformedInput;
     }
-    if (!(subgroup_idx % (kPglDifflistGroupSize / kBitsPerWordD2))) {
-      raw_sample_idx = SubU32Load(group_info_iter, sample_id_byte_ct);
-      group_info_iter = &(group_info_iter[sample_id_byte_ct]);
-    } else {
-      raw_sample_idx += GetVint31(fread_end, fread_pp);
-    }
-    uintptr_t cur_raregeno_word = *raregeno_workspace_iter++;
-    for (; ; --remaining_deltas_in_subgroup) {
-      if (unlikely(raw_sample_idx >= raw_sample_ct)) {
-        return kPglRetMalformedInput;
-      }
-      if (IsSet(sample_include, raw_sample_idx)) {
-        const uintptr_t cur_geno = cur_raregeno_word & 3;
-        genocounts[cur_geno] += 1;
-      }
-      if (!remaining_deltas_in_subgroup) {
-        break;
-      }
-      raw_sample_idx += GetVint31(fread_end, fread_pp);
-      cur_raregeno_word >>= 2;
+    for (uint32_t word_start = 0; word_start < group_len; word_start += kBitsPerWordD2) {
+      const uintptr_t included_nyps = DifflistInclusionNyps(sample_include, &(sample_ids[word_start]), MINV(kBitsPerWordD2, group_len - word_start));
+      const uintptr_t raregeno_word = *raregeno_iter++;
+      const uintptr_t lo_bits = raregeno_word & included_nyps;
+      const uintptr_t hi_bits = (raregeno_word >> 1) & included_nyps;
+      included_ct += PopcountWord(included_nyps);
+      geno1_ct += PopcountWord(lo_bits & (~hi_bits));
+      geno2_ct += PopcountWord(hi_bits & (~lo_bits));
+      geno3_ct += PopcountWord(lo_bits & hi_bits);
     }
   }
+  genocounts[0] = included_ct - geno1_ct - geno2_ct - geno3_ct;
+  genocounts[1] = geno1_ct;
+  genocounts[2] = geno2_ct;
+  genocounts[3] = geno3_ct;
+  genocounts[common_geno] = sample_ct - included_ct;
+  return kPglRetSuccess;
 }
 
 // 1-bit, unsubsetted: count 1-bit array, then count raregeno
@@ -3653,44 +3703,48 @@ PglErr CountparseOnebitSubset(const unsigned char* fread_end, const uintptr_t* _
     // bugfix (26 Mar 2019): forgot to advance fread_pp
     return SkipNonemptyDeltalistIds(fread_end, group_info_iter, difflist_len, raw_sample_ct, 1, fread_pp);
   }
-  const uint32_t subgroup_idx_last = (difflist_len - 1) / kBitsPerWordD2;
+  // Subsetted: as in CountparseDifflistSubset(), plus a second mask
+  // marking the included entries whose 1-bit-array bit is set; those were
+  // counted in high_geno_ct.
   const uint32_t sample_id_byte_ct = BytesToRepresentNzU32(raw_sample_ct);
-  uintptr_t* raregeno_workspace_iter = raregeno_workspace;
-  uintptr_t raw_sample_idx = 0;
-  for (uint32_t subgroup_idx = 0; ; ++subgroup_idx) {
-    uint32_t remaining_deltas_in_subgroup = kBitsPerWordD2 - 1;
-    if (subgroup_idx >= subgroup_idx_last) {
-      if (subgroup_idx > subgroup_idx_last) {
-        // avoid read-after-write dependency?
-        genocounts[geno_code_low] = sample_ct - high_geno_ct - genocounts[0] - genocounts[1] - genocounts[2] - genocounts[3];
-        genocounts[geno_code_high] = high_geno_ct;
-        return kPglRetSuccess;
-      }
-      remaining_deltas_in_subgroup &= difflist_len - 1;
+  const uintptr_t* raregeno_iter = raregeno_workspace;
+  uint32_t sample_ids[kPglDifflistGroupSize];
+  uint32_t included_ct = 0;
+  uint32_t geno1_ct = 0;
+  uint32_t geno2_ct = 0;
+  uint32_t geno3_ct = 0;
+  for (uint32_t group_start = 0; group_start < difflist_len; group_start += kPglDifflistGroupSize) {
+    const uint32_t group_len = MINV(kPglDifflistGroupSize, difflist_len - group_start);
+    const uint32_t first_id = SubU32Load(group_info_iter, sample_id_byte_ct);
+    group_info_iter = &(group_info_iter[sample_id_byte_ct]);
+    if (unlikely(DecodeDifflistGroupIds(fread_end, first_id, group_len, raw_sample_ct, fread_pp, sample_ids))) {
+      return kPglRetMalformedInput;
     }
-    if (!(subgroup_idx % (kPglDifflistGroupSize / kBitsPerWordD2))) {
-      raw_sample_idx = SubU32Load(group_info_iter, sample_id_byte_ct);
-      group_info_iter = &(group_info_iter[sample_id_byte_ct]);
-    } else {
-      raw_sample_idx += GetVint31(fread_end, fread_pp);
-    }
-    uintptr_t cur_raregeno_word = *raregeno_workspace_iter++;
-    for (; ; --remaining_deltas_in_subgroup) {
-      if (unlikely(raw_sample_idx >= raw_sample_ct)) {
-        return kPglRetMalformedInput;
+    for (uint32_t word_start = 0; word_start < group_len; word_start += kBitsPerWordD2) {
+      const uint32_t word_len = MINV(kBitsPerWordD2, group_len - word_start);
+      const uint32_t* cur_sample_ids = &(sample_ids[word_start]);
+      const uintptr_t included_nyps = DifflistInclusionNyps(sample_include, cur_sample_ids, word_len);
+      uintptr_t onebit_nyps = 0;
+      for (uint32_t uii = 0; uii != word_len; ++uii) {
+        onebit_nyps |= S_CAST(uintptr_t, IsSetUnaligned(onebit_main_iter, cur_sample_ids[uii])) << (2 * uii);
       }
-      if (IsSet(sample_include, raw_sample_idx)) {
-        const uintptr_t cur_geno = cur_raregeno_word & 3;
-        genocounts[cur_geno] += 1;
-        high_geno_ct -= IsSetUnaligned(onebit_main_iter, raw_sample_idx);
-      }
-      if (!remaining_deltas_in_subgroup) {
-        break;
-      }
-      raw_sample_idx += GetVint31(fread_end, fread_pp);
-      cur_raregeno_word >>= 2;
+      const uintptr_t raregeno_word = *raregeno_iter++;
+      const uintptr_t lo_bits = raregeno_word & included_nyps;
+      const uintptr_t hi_bits = (raregeno_word >> 1) & included_nyps;
+      included_ct += PopcountWord(included_nyps);
+      high_geno_ct -= PopcountWord(onebit_nyps & included_nyps);
+      geno1_ct += PopcountWord(lo_bits & (~hi_bits));
+      geno2_ct += PopcountWord(hi_bits & (~lo_bits));
+      geno3_ct += PopcountWord(lo_bits & hi_bits);
     }
   }
+  genocounts[0] = included_ct - geno1_ct - geno2_ct - geno3_ct;
+  genocounts[1] = geno1_ct;
+  genocounts[2] = geno2_ct;
+  genocounts[3] = geno3_ct;
+  genocounts[geno_code_low] = sample_ct - high_geno_ct - included_ct;
+  genocounts[geno_code_high] = high_geno_ct;
+  return kPglRetSuccess;
 }
 
 // loads ldbase variant if necessary, guarantees pgrp->ldbase_genovec is filled
