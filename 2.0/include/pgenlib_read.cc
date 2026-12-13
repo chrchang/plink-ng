@@ -8210,6 +8210,47 @@ static PglErr ApplyRareAltTracks(const unsigned char* fread_end, const unsigned 
   return kPglRetSuccess;
 }
 
+// raw_vals holds one 16-bit value per set bit of raw_present, in order.
+// Copies the values whose positions are also set in sample_include to output;
+// there must be exactly write_ct (> 0) of them.  Every value is stored
+// whether or not it's kept, with the write position advancing only past kept
+// ones, since a data-dependent branch per value mispredicts heavily on
+// random subsets.
+static void CopyPresentU16Subset(const uintptr_t* __restrict raw_present, const uintptr_t* __restrict sample_include, const unsigned char* __restrict raw_vals, uint32_t write_ct, uint16_t* __restrict output) {
+  uint16_t* write_iter = output;
+  uint16_t* write_end = &(output[write_ct]);
+  uint32_t read_idx = 0;
+  for (uint32_t widx = 0; ; ++widx) {
+    uintptr_t cur_bits = raw_present[widx];
+    if (!cur_bits) {
+      continue;
+    }
+    const uint32_t cur_ct = PopcountWord(cur_bits);
+    const uintptr_t sample_include_word = sample_include[widx];
+    const uintptr_t kept_bits = cur_bits & sample_include_word;
+    if (kept_bits == cur_bits) {
+      memcpy(write_iter, &(raw_vals[read_idx * sizeof(int16_t)]), cur_ct * sizeof(int16_t));
+      write_iter = &(write_iter[cur_ct]);
+    } else if (kept_bits) {
+      // Stop after the last kept value, so that no store lands past
+      // write_end.
+      cur_bits = bzhi_max(cur_bits, 1 + bsrw(kept_bits));
+      uint32_t cur_read_idx = read_idx;
+      do {
+        const uint32_t bit_idx = ctzw(cur_bits);
+        CopyFromUnalignedOffsetU16(write_iter, raw_vals, cur_read_idx);
+        ++cur_read_idx;
+        write_iter += (sample_include_word >> bit_idx) & 1;
+        cur_bits &= cur_bits - 1;
+      } while (cur_bits);
+    }
+    if (write_iter == write_end) {
+      return;
+    }
+    read_idx += cur_ct;
+  }
+}
+
 // In the multiallelic case, if multidosage_startp is non-null, it's set to
 // the start of tracks #5-6, or nullptr if no (subsetted) dosages are present.
 // Similarly, if multidphase_startp is non-null, it's set to the start of
@@ -8334,26 +8375,7 @@ PglErr ParseDosage16Unchecked(const unsigned char* fread_ptr, const unsigned cha
       if (dosage_ct == raw_dosage_ct) {
         memcpy(dosage_main_write_iter, dosage_main_read_biter, dosage_ct * sizeof(int16_t));
       } else {
-        // bugfix (22 May 2017): dosage_entry_idx needs to iterate up to
-        // raw_dosage_ct, not dosage_ct
-        uintptr_t widx = ~k0LU;
-        uint32_t dosage_entry_idx = 0;
-        do {
-          uintptr_t cur_bits;
-          do {
-            cur_bits = raw_dosage_present[++widx];
-          } while (!cur_bits);
-          const uintptr_t sample_include_word = sample_include[widx];
-          do {
-            const uintptr_t low_bit = cur_bits & (-cur_bits);
-            if (sample_include_word & low_bit) {
-              CopyFromUnalignedOffsetU16(dosage_main_write_iter, dosage_main_read_biter, dosage_entry_idx);
-              ++dosage_main_write_iter;
-            }
-            ++dosage_entry_idx;
-            cur_bits ^= low_bit;
-          } while (cur_bits);
-        } while (dosage_entry_idx != raw_dosage_ct);
+        CopyPresentU16Subset(raw_dosage_present, sample_include, dosage_main_read_biter, dosage_ct, dosage_main_write_iter);
       }
     } else {
       if (!subsetting_required) {
@@ -8405,24 +8427,7 @@ PglErr ParseDosage16Unchecked(const unsigned char* fread_ptr, const unsigned cha
       if (dosage_ct == raw_dosage_ct) {
         memcpy(dosage_main_write_iter, dosage_main_read_biter, dosage_ct * sizeof(int16_t));
       } else {
-        uintptr_t widx = ~k0LU;
-        uint32_t dosage_entry_idx = 0;
-        do {
-          uintptr_t cur_bits;
-          do {
-            cur_bits = raw_dosage_present[++widx];
-          } while (!cur_bits);
-          const uintptr_t sample_include_word = sample_include[widx];
-          do {
-            const uintptr_t low_bit = cur_bits & (-cur_bits);
-            if (sample_include_word & low_bit) {
-              CopyFromUnalignedOffsetU16(dosage_main_write_iter, dosage_main_read_biter, dosage_entry_idx);
-              ++dosage_main_write_iter;
-            }
-            ++dosage_entry_idx;
-            cur_bits ^= low_bit;
-          } while (cur_bits);
-        } while (dosage_entry_idx != raw_dosage_ct);
+        CopyPresentU16Subset(raw_dosage_present, sample_include, dosage_main_read_biter, dosage_ct, dosage_main_write_iter);
       }
       if (dphase_ct == raw_dphase_ct) {
         memcpy(dphase_delta, fread_ptr, dphase_ct * sizeof(int16_t));
@@ -8430,28 +8435,9 @@ PglErr ParseDosage16Unchecked(const unsigned char* fread_ptr, const unsigned cha
           *dphase_ct_ptr = dphase_ct;
         }
       } else {
-        uintptr_t widx = ~k0LU;
-        uint32_t dphase_entry_idx = 0;
-        const unsigned char* dphase_delta_read = fread_ptr;
-        int16_t* dphase_delta_write_iter = dphase_delta;
-        do {
-          uintptr_t cur_bits;
-          do {
-            cur_bits = raw_dphase_present[++widx];
-          } while (!cur_bits);
-          const uintptr_t sample_include_word = sample_include[widx];
-          do {
-            const uintptr_t low_bit = cur_bits & (-cur_bits);
-            if (sample_include_word & low_bit) {
-              CopyFromUnalignedOffsetI16(dphase_delta_write_iter, dphase_delta_read, dphase_entry_idx);
-              ++dphase_delta_write_iter;
-            }
-            ++dphase_entry_idx;
-            cur_bits ^= low_bit;
-          } while (cur_bits);
-        } while (dphase_entry_idx != raw_dphase_ct);
+        CopyPresentU16Subset(raw_dphase_present, sample_include, fread_ptr, dphase_ct, R_CAST(uint16_t*, dphase_delta));
         if (dphase_ct_ptr) {
-          *dphase_ct_ptr = dphase_delta_write_iter - dphase_delta;
+          *dphase_ct_ptr = dphase_ct;
         }
       }
     } else {
