@@ -543,6 +543,11 @@ cd TEST_SAMPLE_DIFF_ALL_MISSING
 cd ..
 echo "TEST_SAMPLE_DIFF_ALL_MISSING passed."
 
+cd TEST_SAMPLE_DIFF_SPARSE
+./run_tests.sh $d $2 $3 > TEST_SAMPLE_DIFF_SPARSE.log
+cd ..
+echo "TEST_SAMPLE_DIFF_SPARSE passed."
+
 cd TEST_INDIV_SORT_PHASE_SEX
 ./run_tests.sh $d $2 $3 > TEST_INDIV_SORT_PHASE_SEX.log
 cd ..
