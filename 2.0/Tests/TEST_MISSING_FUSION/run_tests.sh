@@ -122,15 +122,16 @@ diff -q tmp_sp_p.afreq tmp_sp_b.afreq
 diff -q tmp_sp_p.hardy tmp_sp_b.hardy
 diff -q tmp_sp_p.gcount tmp_sp_b.gcount
 # Subsetted genotype reads of sparse records, with an evenly spaced and a
-# random subset.  With 4000 samples, difflists span several 64-entry groups,
-# so the reader's per-group choice between its fused and branch-free subset
-# loops comes into play.
+# random subset, and one keeping 95%.  With 4000 samples, difflists span
+# several 64-entry groups, and these subsets exercise both of the reader's
+# per-group subset loops.
 awk -v ns=4000 -f make_sparse_vcf.awk > tmp_sb.vcf
 $BUILD/plink2 $EXTRA1 $EXTRA2 --vcf tmp_sb.vcf --double-id --chr 1,2 --make-pgen --out tmp_sb
 $BUILD/plink2 $EXTRA1 $EXTRA2 --pfile tmp_sb --make-bed --out tmp_sb_b
 awk 'NR > 1 && NR % 3 == 0 {print $1, $2}' tmp_sb.psam > tmp_sbkeep3.txt
 awk 'NR > 1 && ((NR * 7919) % 1000) < 500 {print $1, $2}' tmp_sb.psam > tmp_sbkeep_rand.txt
-for keep in tmp_sbkeep3.txt tmp_sbkeep_rand.txt; do
+awk 'NR > 1 && NR % 20 != 0 {print $1, $2}' tmp_sb.psam > tmp_sbkeep95.txt
+for keep in tmp_sbkeep3.txt tmp_sbkeep_rand.txt tmp_sbkeep95.txt; do
   $BUILD/plink2 $EXTRA1 $EXTRA2 --pfile tmp_sb --keep $keep --export A-transpose --make-bed --out tmp_sbk_p
   $BUILD/plink2 $EXTRA1 $EXTRA2 --bfile tmp_sb_b --keep $keep --export A-transpose --make-bed --out tmp_sbk_b
   diff -q tmp_sbk_p.bed tmp_sbk_b.bed
