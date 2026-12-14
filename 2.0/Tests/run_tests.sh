@@ -683,6 +683,11 @@ cd TEST_GENO_DOSAGE_CHRX_SUBSET
 cd ..
 echo "TEST_GENO_DOSAGE_CHRX_SUBSET passed."
 
+cd TEST_DOSAGE_SUBSET
+./run_tests.sh $d $2 $3 > TEST_DOSAGE_SUBSET.log
+cd ..
+echo "TEST_DOSAGE_SUBSET passed."
+
 cd TEST_HET_SMALL_SAMPLE
 ./run_tests.sh $d $2 $3 > TEST_HET_SMALL_SAMPLE.log
 cd ..
