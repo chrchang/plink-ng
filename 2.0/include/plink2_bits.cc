@@ -1581,21 +1581,30 @@ void ExpandThenSubsetBytearrNested(const void* __restrict compact_bitarr, const 
         tmp_compact_read_word = bzhi_max(tmp_compact_read_word, mid_set_ct);
 
         uintptr_t cur_masked_top = subset_word & top_word;
-        while (cur_masked_top) {
-          const uintptr_t cur_masked_top_and_arg = cur_masked_top - k1LU;
-          const uintptr_t lowmask = (cur_masked_top ^ cur_masked_top_and_arg) >> 1;
-          const uint32_t read_idx_offset = PopcountWord(top_word & lowmask);
-          uintptr_t shifted_mid_read_word = tmp_mid_read_word >> read_idx_offset;
-          if (shifted_mid_read_word & 1) {
-            // bugfix (7 Sep 2017): forgot the "k1LU << " part of this
-            const uintptr_t cur_bit = k1LU << PopcountWord(subset_word & lowmask);
-            tmp_mid_write_word |= cur_bit;
-            tmp_compact_write_word += cur_bit * ((tmp_compact_read_word >> (mid_set_ct - PopcountWord(shifted_mid_read_word))) & 1);
-            if (shifted_mid_read_word == 1) {
-              break;
+        if (PopcountWord(cur_masked_top) > 8) {
+          // Past a few bits, the table-based PdepWord() and PextWord() beat
+          // stepping through them one at a time.  (Always using them slowed
+          // sparse subsets down.)
+          const uintptr_t mid_expanded_bits = PdepWord(tmp_mid_read_word, top_word);
+          tmp_mid_write_word = PextWord(mid_expanded_bits, subset_word);
+          tmp_compact_write_word = PextWord(PdepWord(tmp_compact_read_word, mid_expanded_bits), subset_word);
+        } else {
+          while (cur_masked_top) {
+            const uintptr_t cur_masked_top_and_arg = cur_masked_top - k1LU;
+            const uintptr_t lowmask = (cur_masked_top ^ cur_masked_top_and_arg) >> 1;
+            const uint32_t read_idx_offset = PopcountWord(top_word & lowmask);
+            uintptr_t shifted_mid_read_word = tmp_mid_read_word >> read_idx_offset;
+            if (shifted_mid_read_word & 1) {
+              // bugfix (7 Sep 2017): forgot the "k1LU << " part of this
+              const uintptr_t cur_bit = k1LU << PopcountWord(subset_word & lowmask);
+              tmp_mid_write_word |= cur_bit;
+              tmp_compact_write_word += cur_bit * ((tmp_compact_read_word >> (mid_set_ct - PopcountWord(shifted_mid_read_word))) & 1);
+              if (shifted_mid_read_word == 1) {
+                break;
+              }
             }
+            cur_masked_top &= cur_masked_top_and_arg;
           }
-          cur_masked_top &= cur_masked_top_and_arg;
         }
       }
       mid_write_word |= tmp_mid_write_word << write_idx_lowbits;
