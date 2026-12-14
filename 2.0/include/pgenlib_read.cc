@@ -2628,6 +2628,38 @@ static BoolErr DecodeDifflistGroupIds(const unsigned char* fread_end, uint32_t f
   sample_ids[0] = first_id;
   uint32_t entry_idx = 1;
   while (entry_idx != group_len) {
+#ifdef USE_SSE42
+    // Sixteen single-byte varints at a time: widen to 16 bits, take prefix
+    // sums in-register, and add them to the running ID.  (Sums of up to 16
+    // deltas below 128 fit in 16 bits.)  On Cascade Lake, this made
+    // subsetted counting of sparse records 5-7% faster.
+    if ((group_len - entry_idx >= 16) && (S_CAST(uintptr_t, fread_end - fread_ptr) >= 16)) {
+      const __m128i cur_bytes = _mm_loadu_si128(R_CAST(const __m128i*, fread_ptr));
+      if (!_mm_movemask_epi8(cur_bytes)) {
+        __m128i sums_lo = _mm_cvtepu8_epi16(cur_bytes);
+        __m128i sums_hi = _mm_cvtepu8_epi16(_mm_srli_si128(cur_bytes, 8));
+        sums_lo = _mm_add_epi16(sums_lo, _mm_slli_si128(sums_lo, 2));
+        sums_hi = _mm_add_epi16(sums_hi, _mm_slli_si128(sums_hi, 2));
+        sums_lo = _mm_add_epi16(sums_lo, _mm_slli_si128(sums_lo, 4));
+        sums_hi = _mm_add_epi16(sums_hi, _mm_slli_si128(sums_hi, 4));
+        sums_lo = _mm_add_epi16(sums_lo, _mm_slli_si128(sums_lo, 8));
+        sums_hi = _mm_add_epi16(sums_hi, _mm_slli_si128(sums_hi, 8));
+        sums_hi = _mm_add_epi16(sums_hi, _mm_shuffle_epi8(sums_lo, _mm_set1_epi16(0x0f0e)));
+        // In malformed input, raw_sample_idx may exceed 2^32 - 2^11; the
+        // stored IDs can then wrap, but the 64-bit total is still checked.
+        const __m128i base = _mm_set1_epi32(S_CAST(uint32_t, raw_sample_idx));
+        __m128i* write_iter = R_CAST(__m128i*, &(sample_ids[entry_idx]));
+        _mm_storeu_si128(&(write_iter[0]), _mm_add_epi32(base, _mm_cvtepu16_epi32(sums_lo)));
+        _mm_storeu_si128(&(write_iter[1]), _mm_add_epi32(base, _mm_cvtepu16_epi32(_mm_srli_si128(sums_lo, 8))));
+        _mm_storeu_si128(&(write_iter[2]), _mm_add_epi32(base, _mm_cvtepu16_epi32(sums_hi)));
+        _mm_storeu_si128(&(write_iter[3]), _mm_add_epi32(base, _mm_cvtepu16_epi32(_mm_srli_si128(sums_hi, 8))));
+        raw_sample_idx += S_CAST(uint32_t, _mm_extract_epi16(sums_hi, 7));
+        fread_ptr = &(fread_ptr[16]);
+        entry_idx += 16;
+        continue;
+      }
+    }
+#endif
     if ((group_len - entry_idx >= 8) && (S_CAST(uintptr_t, fread_end - fread_ptr) >= 8)) {
       uint64_t cur_bytes;
       memcpy(&cur_bytes, fread_ptr, 8);
@@ -2655,6 +2687,30 @@ static BoolErr DecodeDifflistGroupIds(const unsigned char* fread_end, uint32_t f
   }
   *fread_pp = fread_ptr;
   return (raw_sample_idx >= raw_sample_ct);
+}
+
+// Returns a mask with bit k set iff sample_ids[k] is in sample_include, for
+// k in [0, group_len).  group_len must be positive.
+// Without BMI2, x86 variable shifts cost 2-3 uops apiece, so there the mask
+// is filled from the top with constant shifts instead, which was ~10% faster
+// for subsetted counting on Cascade Lake (SSE4.2 build) except at <10%
+// density; with BMI2 it was slightly slower.  (An AVX2 gather of the subset
+// words was slower on Cascade Lake.)
+static inline uint64_t DifflistGroupKeptMask(const uintptr_t* __restrict sample_include, const uint32_t* __restrict sample_ids, uint32_t group_len) {
+  uint64_t kept_mask = 0;
+#ifdef USE_AVX2
+  for (uint32_t entry_idx = 0; entry_idx != group_len; ++entry_idx) {
+    kept_mask |= S_CAST(uint64_t, IsSet(sample_include, sample_ids[entry_idx])) << entry_idx;
+  }
+  return kept_mask;
+#else
+  for (uint32_t entry_idx = 0; entry_idx != group_len; ++entry_idx) {
+    const uint32_t sample_id = sample_ids[entry_idx];
+    const uint64_t is_kept = ((sample_include[sample_id / kBitsPerWord] & (k1LU << (sample_id % kBitsPerWord))) != 0);
+    kept_mask = (kept_mask >> 1) | (is_kept << 63);
+  }
+  return kept_mask >> (64 - group_len);
+#endif
 }
 
 // could merge ParseAndApplyDifflist() with this?
@@ -2770,10 +2826,7 @@ PglErr ParseAndApplyDifflistSubset(const unsigned char* fread_end, const uintptr
       if (unlikely(DecodeDifflistGroupIds(fread_end, first_id, group_len, raw_sample_ct, fread_pp, sample_ids))) {
         return kPglRetMalformedInput;
       }
-      uint64_t kept_entries = 0;
-      for (uint32_t entry_idx = 0; entry_idx != group_len; ++entry_idx) {
-        kept_entries |= S_CAST(uint64_t, IsSet(sample_include, sample_ids[entry_idx])) << entry_idx;
-      }
+      uint64_t kept_entries = DifflistGroupKeptMask(sample_include, sample_ids, group_len);
       while (kept_entries) {
         const uint32_t entry_idx = ctzu64(kept_entries);
         const uintptr_t cur_geno = (cur_raregeno_iter[entry_idx / kBitsPerWordD2] >> (2 * (entry_idx % kBitsPerWordD2))) & 3;
@@ -3678,12 +3731,22 @@ static inline PglErr SkipDeltalistIds(const unsigned char* fread_end, const unsi
 
 // Bit 2k of the return value is set iff sample_ids[k] is in sample_include,
 // for k in [0, ct).  ct must be at most kBitsPerWordD2.
+// (Written as in DifflistGroupKeptMask().)
 static inline uintptr_t DifflistInclusionNyps(const uintptr_t* __restrict sample_include, const uint32_t* __restrict sample_ids, uint32_t ct) {
   uintptr_t result = 0;
+#ifdef USE_AVX2
   for (uint32_t uii = 0; uii != ct; ++uii) {
     result |= IsSet(sample_include, sample_ids[uii]) << (2 * uii);
   }
   return result;
+#else
+  for (uint32_t uii = 0; uii != ct; ++uii) {
+    const uint32_t sample_id = sample_ids[uii];
+    const uintptr_t is_kept = ((sample_include[sample_id / kBitsPerWord] & (k1LU << (sample_id % kBitsPerWord))) != 0);
+    result = (result >> 2) | (is_kept << (kBitsPerWord - 2));
+  }
+  return result >> (kBitsPerWord - 2 * ct);
+#endif
 }
 
 PglErr CountparseDifflistSubset(const unsigned char* fread_end, const uintptr_t* __restrict sample_include, const uint32_t* __restrict sample_include_cumulative_popcounts, uint32_t common_geno, uint32_t raw_sample_ct, uint32_t sample_ct, const unsigned char** fread_pp, STD_ARRAY_REF(uint32_t, 4) genocounts, uintptr_t* __restrict raregeno_workspace) {
