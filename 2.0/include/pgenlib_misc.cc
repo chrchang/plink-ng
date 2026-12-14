@@ -183,10 +183,9 @@ void ExpandBytearrFromGenoarr(const void* __restrict compact_bitarr, const uintp
   }
 }
 #else  // !USE_AVX2
-#  if defined(USE_SHUFFLE8) && !defined(USE_SSE42)
-// ARM (NEON via simde).  This is also correct for SSE4.2 builds, and was
-// faster under Rosetta 2 except for nearly-complete random subsets, but it
-// hasn't been benchmarked on non-AVX2 x86 hardware.
+#  ifdef USE_SHUFFLE8
+// ARM (NEON via simde), and SSE4.2 builds for mid-density subsets; see
+// CopyNyparrNonemptySubset() below.
 
 // Row m: the indexes of m's set bits, in increasing order, followed by 0x80s
 // (which shuffle to zero).  Byte 8 holds popcount(m); the shuffle result
@@ -503,7 +502,7 @@ static void PackNypBytes(const unsigned char* entry_bytes, uint32_t entry_ct, ui
 // all-selected mask words are instead appended with word shifts, as in the
 // AVX2 version.  Unlike the scalar algorithms, the cost depends little on the
 // subset's layout.
-void CopyNyparrNonemptySubset(const uintptr_t* __restrict raw_nyparr, const uintptr_t* __restrict subset_mask, uint32_t raw_nyparr_entry_ct, uint32_t subset_entry_ct, uintptr_t* __restrict output_nyparr) {
+static void CopyNyparrNonemptySubsetShuffle(const uintptr_t* __restrict raw_nyparr, const uintptr_t* __restrict subset_mask, uint32_t raw_nyparr_entry_ct, uint32_t subset_entry_ct, uintptr_t* __restrict output_nyparr) {
   if (subset_entry_ct == raw_nyparr_entry_ct) {
     // subset_mask may be nullptr in this case
     memcpy(output_nyparr, raw_nyparr, DivUp(subset_entry_ct, kBitsPerWordD2) * sizeof(intptr_t));
@@ -638,8 +637,10 @@ void CopyNyparrNonemptySubset(const uintptr_t* __restrict raw_nyparr, const uint
     }
   }
 }
-#  else  // !ARM
-void CopyNyparrNonemptySubset(const uintptr_t* __restrict raw_nyparr, const uintptr_t* __restrict subset_mask, uint32_t raw_nyparr_entry_ct, uint32_t subset_entry_ct, uintptr_t* __restrict output_nyparr) {
+#  endif  // USE_SHUFFLE8
+
+#  if !defined(USE_SHUFFLE8) || defined(USE_SSE42)
+static void CopyNyparrNonemptySubsetScalar(const uintptr_t* __restrict raw_nyparr, const uintptr_t* __restrict subset_mask, uint32_t raw_nyparr_entry_ct, uint32_t subset_entry_ct, uintptr_t* __restrict output_nyparr) {
   if (subset_entry_ct == raw_nyparr_entry_ct) {
     // subset_mask may be nullptr in this case
     memcpy(output_nyparr, raw_nyparr, DivUp(subset_entry_ct, kBitsPerWordD2) * sizeof(intptr_t));
@@ -740,7 +741,27 @@ void CopyNyparrNonemptySubset(const uintptr_t* __restrict raw_nyparr, const uint
     }
   }
 }
-#  endif  // !ARM
+#  endif
+
+void CopyNyparrNonemptySubset(const uintptr_t* __restrict raw_nyparr, const uintptr_t* __restrict subset_mask, uint32_t raw_nyparr_entry_ct, uint32_t subset_entry_ct, uintptr_t* __restrict output_nyparr) {
+#  if !defined(USE_SHUFFLE8)
+  CopyNyparrNonemptySubsetScalar(raw_nyparr, subset_mask, raw_nyparr_entry_ct, subset_entry_ct, output_nyparr);
+#  elif !defined(USE_SSE42)
+  CopyNyparrNonemptySubsetShuffle(raw_nyparr, subset_mask, raw_nyparr_entry_ct, subset_entry_ct, output_nyparr);
+#  else
+  // On Cascade Lake (SSE4.2 build), the shuffle version was 1.3-6x as fast
+  // as the scalar one for subsets between 1/8 and 15/16 of the samples, but
+  // up to 1.3x slower for sparser random subsets and for random subsets
+  // from 15/16 up to ~99.5% (where words with a few holes keep forcing
+  // switches between its byte and bit modes).
+  const uint64_t subset_x16 = subset_entry_ct * S_CAST(uint64_t, 16);
+  if ((subset_x16 < raw_nyparr_entry_ct * S_CAST(uint64_t, 2)) || (subset_x16 >= raw_nyparr_entry_ct * S_CAST(uint64_t, 15))) {
+    CopyNyparrNonemptySubsetScalar(raw_nyparr, subset_mask, raw_nyparr_entry_ct, subset_entry_ct, output_nyparr);
+  } else {
+    CopyNyparrNonemptySubsetShuffle(raw_nyparr, subset_mask, raw_nyparr_entry_ct, subset_entry_ct, output_nyparr);
+  }
+#  endif
+}
 
 void CopyGenomatchSubset(const uintptr_t* __restrict raw_bitarr, const uintptr_t* __restrict genovec, uintptr_t match_word, uint32_t write_bit_idx_start, uint32_t bit_ct, void* __restrict output) {
   const uint32_t bit_idx_end = write_bit_idx_start + bit_ct;

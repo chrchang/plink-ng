@@ -131,11 +131,19 @@ $BUILD/plink2 $EXTRA1 $EXTRA2 --pfile tmp_sb --make-bed --out tmp_sb_b
 awk 'NR > 1 && NR % 3 == 0 {print $1, $2}' tmp_sb.psam > tmp_sbkeep3.txt
 awk 'NR > 1 && ((NR * 7919) % 1000) < 500 {print $1, $2}' tmp_sb.psam > tmp_sbkeep_rand.txt
 awk 'NR > 1 && NR % 20 != 0 {print $1, $2}' tmp_sb.psam > tmp_sbkeep95.txt
-for keep in tmp_sbkeep3.txt tmp_sbkeep_rand.txt tmp_sbkeep95.txt; do
+# Contiguous subsets: a rare variant's first difflist group usually spans
+# samples 0..~2800, so these usually keep all or none of its range, which
+# reading and counting both shortcut.
+awk 'NR > 1 && NR <= 3301 {print $1, $2}' tmp_sb.psam > tmp_sbkeep_head.txt
+awk 'NR > 3001 {print $1, $2}' tmp_sb.psam > tmp_sbkeep_tail.txt
+for keep in tmp_sbkeep3.txt tmp_sbkeep_rand.txt tmp_sbkeep95.txt tmp_sbkeep_head.txt tmp_sbkeep_tail.txt; do
   $BUILD/plink2 $EXTRA1 $EXTRA2 --pfile tmp_sb --keep $keep --export A-transpose --make-bed --out tmp_sbk_p
   $BUILD/plink2 $EXTRA1 $EXTRA2 --bfile tmp_sb_b --keep $keep --export A-transpose --make-bed --out tmp_sbk_b
   diff -q tmp_sbk_p.bed tmp_sbk_b.bed
   diff -q tmp_sbk_p.traw tmp_sbk_b.traw
+  $BUILD/plink2 $EXTRA1 $EXTRA2 --pfile tmp_sb --keep $keep --geno-counts --out tmp_sbk_p
+  $BUILD/plink2 $EXTRA1 $EXTRA2 --bfile tmp_sb_b --keep $keep --geno-counts --out tmp_sbk_b
+  diff -q <(cut -f 2,5- tmp_sbk_p.gcount) <(cut -f 2,6- tmp_sbk_b.gcount)
 done
 
 # --mind still filters on the same counts it always did.
