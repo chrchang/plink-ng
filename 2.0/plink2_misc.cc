@@ -8815,9 +8815,86 @@ static void SdiffMultiallelicIbsUpdate(const AlleleCode* allele_code_buf, uint32
   cur_counts->ibsx_cts[(ac11 == ac21) || (ac11 == ac22) || (ac12 == ac21) || (ac12 == ac22)] += 1;
 }
 
+// Biallelic hardcall pair update; a pair with both calls missing counts as
+// missing, not halfmiss.
+static inline void SdiffHcUpdate(uintptr_t hc1, uintptr_t hc2, uint32_t is_diploid_pair, SdiffCounts* cur_counts) {
+  if (hc1 == hc2) {
+    if (hc1 == 3) {
+      cur_counts->missing_ct += 1;
+      cur_counts->ibsmiss_ct += is_diploid_pair;
+    }
+    return;
+  }
+  if ((hc1 == 3) || (hc2 == 3)) {
+    cur_counts->halfmiss_ct += 1;
+    cur_counts->ibsmiss_ct += is_diploid_pair;
+    return;
+  }
+  cur_counts->diff_ct += 1;
+  if (is_diploid_pair) {
+    cur_counts->ibsx_cts[(hc1 | hc2) & 1] += 1;
+  }
+}
+
+// --sample-diff counts-only on a biallelic hardcall record loaded as a
+// difflist with a nonmissing common genotype: a pair where neither sample is
+// in the difflist is concordant, so only the pairs touching a difflist sample
+// are visited, via the per-sample pair index (sample_pair_starts,
+// sample_pairs).  geno_xor (sample_ct nyps) must be zero on entry, and is
+// zero again on return; a pair with both samples in the difflist is handled
+// from its lower-index sample.
+static void SdiffCountsDifflistUpdate(const uintptr_t* __restrict raregeno, const uint32_t* __restrict difflist_sample_ids, const uint32_t* __restrict id_pairs, const uintptr_t* __restrict sample_pair_starts, const uint32_t* __restrict sample_pairs, const uintptr_t* __restrict pair_sex_male, uint32_t difflist_common_geno, uint32_t difflist_len, uint32_t is_autosomal_diploid, uint32_t is_x, uint32_t is_y, uintptr_t* __restrict geno_xor, SdiffCounts* __restrict sdiff_counts) {
+  for (uint32_t difflist_idx = 0; difflist_idx != difflist_len; ++difflist_idx) {
+    const uint32_t sample_idx = difflist_sample_ids[difflist_idx];
+    const uintptr_t cur_xor = GetNyparrEntry(raregeno, difflist_idx) ^ difflist_common_geno;
+    geno_xor[sample_idx / kBitsPerWordD2] |= cur_xor << (2 * (sample_idx % kBitsPerWordD2));
+  }
+  for (uint32_t difflist_idx = 0; difflist_idx != difflist_len; ++difflist_idx) {
+    const uint32_t sample_idx = difflist_sample_ids[difflist_idx];
+    const uintptr_t cur_xor = GetNyparrEntry(geno_xor, sample_idx);
+    if (!cur_xor) {
+      // difflist entry equal to the common genotype
+      continue;
+    }
+    const uintptr_t hc1 = difflist_common_geno ^ cur_xor;
+    const uint32_t* pair_iter = &(sample_pairs[sample_pair_starts[sample_idx]]);
+    const uint32_t* pair_end = &(sample_pairs[sample_pair_starts[sample_idx + 1]]);
+    for (; pair_iter != pair_end; ++pair_iter) {
+      const uint32_t pair_idx = *pair_iter;
+      const uint32_t other_idx = id_pairs[2 * pair_idx] ^ id_pairs[2 * pair_idx + 1] ^ sample_idx;
+      const uintptr_t other_xor = GetNyparrEntry(geno_xor, other_idx);
+      if (other_xor && (other_idx < sample_idx)) {
+        continue;
+      }
+      uint32_t is_diploid_pair = is_autosomal_diploid;
+      if (is_x || is_y) {
+        const uint32_t is_male = IsSet(pair_sex_male, pair_idx);
+        if (is_y && (!is_male)) {
+          continue;
+        }
+        is_diploid_pair = is_x && (!is_male);
+      }
+      SdiffHcUpdate(hc1, difflist_common_geno ^ other_xor, is_diploid_pair, &(sdiff_counts[pair_idx]));
+    }
+  }
+  for (uint32_t difflist_idx = 0; difflist_idx != difflist_len; ++difflist_idx) {
+    geno_xor[difflist_sample_ids[difflist_idx] / kBitsPerWordD2] = 0;
+  }
+}
+
+// Number of pair-index entries the samples in a difflist own.
+static uintptr_t SdiffDifflistPairEntryCt(const uint32_t* difflist_sample_ids, const uintptr_t* sample_pair_starts, uint32_t difflist_len) {
+  uintptr_t entry_ct = 0;
+  for (uint32_t difflist_idx = 0; difflist_idx != difflist_len; ++difflist_idx) {
+    const uint32_t sample_idx = difflist_sample_ids[difflist_idx];
+    entry_ct += sample_pair_starts[sample_idx + 1] - sample_pair_starts[sample_idx];
+  }
+  return entry_ct;
+}
+
 // Simplest case.  May multithread this, add biallelic hardcall and other
 // optimizations, etc. later.
-PglErr SdiffCountsOnly(const uintptr_t* __restrict sample_include, const uint32_t* __restrict sample_include_cumulative_popcounts, const uint32_t* __restrict id_pairs, const uintptr_t* __restrict pair_sex_male, const uintptr_t* __restrict variant_include, const ChrInfo* cip, const uintptr_t* __restrict allele_idx_offsets, const SdiffInfo* sdip, uint32_t sample_ct, uint32_t variant_ct, uintptr_t id_pair_ct, PgenReader* simple_pgrp, SdiffCounts* sdiff_counts) {
+PglErr SdiffCountsOnly(const uintptr_t* __restrict sample_include, const uint32_t* __restrict sample_include_cumulative_popcounts, const uint32_t* __restrict id_pairs, const uintptr_t* __restrict pair_sex_male, const uintptr_t* __restrict variant_include, const ChrInfo* cip, const uintptr_t* __restrict allele_idx_offsets, const SdiffInfo* sdip, uint32_t raw_sample_ct, uint32_t sample_ct, uint32_t variant_ct, uintptr_t id_pair_ct, PgenReader* simple_pgrp, SdiffCounts* sdiff_counts) {
   unsigned char* bigstack_mark = g_bigstack_base;
   PglErr reterr = kPglRetSuccess;
   {
@@ -8868,6 +8945,61 @@ PglErr SdiffCountsOnly(const uintptr_t* __restrict sample_include, const uint32_
     pgv.patch_10_ct = 0;
     pgv.dosage_ct = 0;
     pgv.multidosage_sample_ct = 0;
+    // Sparse path for biallelic hardcall records (see
+    // SdiffCountsDifflistUpdate()).  A difflist sample costs one update per
+    // pair it belongs to, vs. one update per pair for the whole dense record;
+    // a record whose difflist samples belong to more than id_pair_ct pairs
+    // (counting a pair twice when both its samples are present) is expanded
+    // and takes the dense path.  The length limit is the longest difflist
+    // .pgen stores, since the reader compares it with the unsubsetted length.
+    // Skipped (dense path only) if the pair index doesn't fit in memory.
+    uint32_t max_difflist_len = 0;
+    uintptr_t* raregeno = nullptr;
+    uint32_t* difflist_sample_ids = nullptr;
+    uintptr_t* geno_xor = nullptr;
+    uintptr_t* sample_pair_starts = nullptr;
+    uint32_t* sample_pairs = nullptr;
+    // (sample_pairs holds u32 pair indexes; 2 * id_pair_ct must also fit in a
+    // 32-bit uintptr_t.)
+    if ((!dosage_needed) && (id_pair_ct <= 0x7fffffff)) {
+      max_difflist_len = raw_sample_ct / kPglMaxDifflistLenDivisor;
+      if (max_difflist_len) {
+        unsigned char* sparse_mark = g_bigstack_base;
+        if (bigstack_alloc_w(NypCtToWordCt(max_difflist_len), &raregeno) ||
+            bigstack_alloc_u32(max_difflist_len, &difflist_sample_ids) ||
+            bigstack_calloc_w(NypCtToWordCt(sample_ct), &geno_xor) ||
+            bigstack_calloc_w(sample_ct + 1, &sample_pair_starts) ||
+            bigstack_alloc_u32(2 * id_pair_ct, &sample_pairs)) {
+          BigstackReset(sparse_mark);
+          max_difflist_len = 0;
+        } else {
+          // sample_pair_starts[sample_idx + 1] = pair count, then end offset;
+          // the backward fill leaves each list in increasing pair order.
+          const uint32_t* id_pair_iter = id_pairs;
+          for (uintptr_t pair_idx = 0; pair_idx != id_pair_ct; ++pair_idx) {
+            sample_pair_starts[id_pair_iter[0] + 1] += 1;
+            sample_pair_starts[id_pair_iter[1] + 1] += 1;
+            id_pair_iter = &(id_pair_iter[2]);
+          }
+          for (uint32_t sample_idx = 0; sample_idx != sample_ct; ++sample_idx) {
+            sample_pair_starts[sample_idx + 1] += sample_pair_starts[sample_idx];
+          }
+          for (uintptr_t pair_idx = id_pair_ct; pair_idx; ) {
+            --pair_idx;
+            const uint32_t sample_idx1 = id_pairs[2 * pair_idx];
+            const uint32_t sample_idx2 = id_pairs[2 * pair_idx + 1];
+            sample_pairs[--sample_pair_starts[sample_idx1 + 1]] = pair_idx;
+            sample_pairs[--sample_pair_starts[sample_idx2 + 1]] = pair_idx;
+          }
+          // sample_pair_starts[sample_idx + 1] is now the start of sample_idx's
+          // list; shift down by one.
+          for (uint32_t sample_idx = 0; sample_idx != sample_ct; ++sample_idx) {
+            sample_pair_starts[sample_idx] = sample_pair_starts[sample_idx + 1];
+          }
+          sample_pair_starts[sample_ct] = 2 * id_pair_ct;
+        }
+      }
+    }
     const uint32_t x_code = cip->xymt_codes[kChrOffsetX];
     const uint32_t y_code = cip->xymt_codes[kChrOffsetY];
     uintptr_t variant_uidx_base = 0;
@@ -8899,8 +9031,16 @@ PglErr SdiffCountsOnly(const uintptr_t* __restrict sample_include, const uint32_
       if (allele_idx_offsets) {
         allele_ct = allele_idx_offsets[variant_uidx + 1] - allele_idx_offsets[variant_uidx];
       }
+      uint32_t difflist_common_geno = UINT32_MAX;
+      uint32_t difflist_len = 0;
       if (allele_ct == 2) {
-        if (!dosage_needed) {
+        if (max_difflist_len) {
+          reterr = PgrGetDifflistOrGenovec(sample_include, pssi, sample_ct, max_difflist_len, variant_uidx, simple_pgrp, pgv.genovec, &difflist_common_geno, raregeno, difflist_sample_ids, &difflist_len);
+          if ((!reterr) && (difflist_common_geno != UINT32_MAX) && ((difflist_common_geno == 3) || (SdiffDifflistPairEntryCt(difflist_sample_ids, sample_pair_starts, difflist_len) > id_pair_ct))) {
+            PgrDifflistToGenovecUnsafe(raregeno, difflist_sample_ids, difflist_common_geno, sample_ct, difflist_len, pgv.genovec);
+            difflist_common_geno = UINT32_MAX;
+          }
+        } else if (!dosage_needed) {
           reterr = PgrGet(sample_include, pssi, sample_ct, variant_uidx, simple_pgrp, pgv.genovec);
         } else {
           reterr = PgrGetD(sample_include, pssi, sample_ct, variant_uidx, simple_pgrp, pgv.genovec, pgv.dosage_present, pgv.dosage_main, &pgv.dosage_ct);
@@ -8927,6 +9067,10 @@ PglErr SdiffCountsOnly(const uintptr_t* __restrict sample_include, const uint32_
         printf("\b\b%u%%", pct++);
         fflush(stdout);
         next_print_variant_idx = (pct * S_CAST(uint64_t, variant_ct) + 99) / 100;
+      }
+      if (difflist_common_geno != UINT32_MAX) {
+        SdiffCountsDifflistUpdate(raregeno, difflist_sample_ids, id_pairs, sample_pair_starts, sample_pairs, pair_sex_male, difflist_common_geno, difflist_len, is_autosomal_diploid, is_x, is_y, geno_xor, sdiff_counts);
+        continue;
       }
       if (allele_ct == 2) {
         if (!pgv.dosage_ct) {
@@ -10262,7 +10406,7 @@ PglErr Sdiff(const uintptr_t* orig_sample_include, const SampleIdInfo* siip, con
     }
     // Main loops.
     if (flags & kfSdiffCountsOnly) {
-      reterr = SdiffCountsOnly(sample_include, sample_include_cumulative_popcounts, id_pairs, pair_sex_male, variant_include, cip, allele_idx_offsets, sdip, sample_ct, variant_ct, id_pair_ct, simple_pgrp, sdiff_counts);
+      reterr = SdiffCountsOnly(sample_include, sample_include_cumulative_popcounts, id_pairs, pair_sex_male, variant_include, cip, allele_idx_offsets, sdip, raw_sample_ct, sample_ct, variant_ct, id_pair_ct, simple_pgrp, sdiff_counts);
       if (unlikely(reterr)) {
         goto Sdiff_ret_1;
       }
