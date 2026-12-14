@@ -3772,10 +3772,23 @@ PglErr CountparseDifflistSubset(const unsigned char* fread_end, const uintptr_t*
   // using its stored extra-byte count; this keeps long runs of kept or
   // excluded samples cheap.  (As with unsubsetted counting, those IDs are then
   // not checked individually.)
-  // (Falling back to the original branch-per-entry loop for groups with at
-  // most 1/16 of their range in the subset was 5-15% faster on Cascade Lake
-  // in some builds, and up to 1.3x slower in others, depending on code
-  // alignment.)
+  // Groups whose range is nearly all in the subset use the original
+  // branch-per-entry loop instead, since its branch is then almost always
+  // predicted.  On Apple M2, that loop only wins when the range has almost no
+  // excluded samples (e.g. 'all but 10 samples' 2.13 -> 1.74us per record on
+  // 200k-sample sparse records; random 99% 9% slower).  On Cascade Lake
+  // without AVX2, the branch-free path was 1.1-1.17x slower than using that
+  // loop everywhere for random 97-99% subsets, so the cutoff is lower there.
+  // (Rosetta 2 disagrees, but it also mistuned the
+  // ParseAndApplyDifflistSubset() cutoff.)
+  // (Falling back to that loop for groups with at most 1/16 of their range
+  // in the subset was 5-15% faster on Cascade Lake in some builds, and up to
+  // 1.3x slower in others, depending on code alignment.)
+#if (defined(__x86_64__) || defined(__i386__)) && !defined(USE_AVX2)
+  const uint32_t fused_min_kept_frac_log2 = 5;
+#else
+  const uint32_t fused_min_kept_frac_log2 = 10;
+#endif
   const uint32_t sample_id_byte_ct = BytesToRepresentNzU32(raw_sample_ct);
   const uint32_t group_ct = DivUp(difflist_len, kPglDifflistGroupSize);
   const unsigned char* extra_byte_cts = &(group_info_iter[group_ct * sample_id_byte_ct]);
@@ -3826,6 +3839,33 @@ PglErr CountparseDifflistSubset(const unsigned char* fread_end, const uintptr_t*
         included_ct += kPglDifflistGroupSize;
       }
       raregeno_iter = &(raregeno_iter[kPglDifflistGroupSize / kBitsPerWordD2]);
+      continue;
+    }
+    // Fraction of the range kept > 1 - 2^{-fused_min_kept_frac_log2}.
+    if (S_CAST(uint64_t, range_len - range_kept_ct) << fused_min_kept_frac_log2 < range_len) {
+      uint32_t kept_cts[4] = {0, 0, 0, 0};
+      uintptr_t raw_sample_idx = first_id;
+      uintptr_t raregeno_word = 0;
+      for (uint32_t entry_idx = 0; ; ) {
+        if (!(entry_idx % kBitsPerWordD2)) {
+          raregeno_word = *raregeno_iter++;
+        }
+        if (unlikely(raw_sample_idx >= raw_sample_ct)) {
+          return kPglRetMalformedInput;
+        }
+        if (IsSet(sample_include, raw_sample_idx)) {
+          kept_cts[raregeno_word & 3] += 1;
+        }
+        if (++entry_idx == group_len) {
+          break;
+        }
+        raw_sample_idx += GetVint31(fread_end, fread_pp);
+        raregeno_word >>= 2;
+      }
+      included_ct += kept_cts[0] + kept_cts[1] + kept_cts[2] + kept_cts[3];
+      geno1_ct += kept_cts[1];
+      geno2_ct += kept_cts[2];
+      geno3_ct += kept_cts[3];
       continue;
     }
     if (unlikely(DecodeDifflistGroupIds(fread_end, first_id, group_len, raw_sample_ct, fread_pp, sample_ids))) {
