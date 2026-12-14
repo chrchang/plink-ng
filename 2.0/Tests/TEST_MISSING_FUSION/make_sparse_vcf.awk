@@ -5,7 +5,10 @@
 # LD-compresses some sparse and some dense records.  Autosomes and chrX.
 BEGIN {
   OFS = "\t";
-  ns = 400;
+  # Sample count; can be overridden with -v ns=<count>.
+  if (!ns) {
+    ns = 400;
+  }
   base = 5000000;
   srand(23);
   print "##fileformat=VCFv4.2";
