@@ -2628,6 +2628,38 @@ static BoolErr DecodeDifflistGroupIds(const unsigned char* fread_end, uint32_t f
   sample_ids[0] = first_id;
   uint32_t entry_idx = 1;
   while (entry_idx != group_len) {
+#ifdef USE_SSE42
+    // Sixteen single-byte varints at a time: widen to 16 bits, take prefix
+    // sums in-register, and add them to the running ID.  (Sums of up to 16
+    // deltas below 128 fit in 16 bits.)  On Cascade Lake, this made
+    // subsetted counting of sparse records 5-7% faster.
+    if ((group_len - entry_idx >= 16) && (S_CAST(uintptr_t, fread_end - fread_ptr) >= 16)) {
+      const __m128i cur_bytes = _mm_loadu_si128(R_CAST(const __m128i*, fread_ptr));
+      if (!_mm_movemask_epi8(cur_bytes)) {
+        __m128i sums_lo = _mm_cvtepu8_epi16(cur_bytes);
+        __m128i sums_hi = _mm_cvtepu8_epi16(_mm_srli_si128(cur_bytes, 8));
+        sums_lo = _mm_add_epi16(sums_lo, _mm_slli_si128(sums_lo, 2));
+        sums_hi = _mm_add_epi16(sums_hi, _mm_slli_si128(sums_hi, 2));
+        sums_lo = _mm_add_epi16(sums_lo, _mm_slli_si128(sums_lo, 4));
+        sums_hi = _mm_add_epi16(sums_hi, _mm_slli_si128(sums_hi, 4));
+        sums_lo = _mm_add_epi16(sums_lo, _mm_slli_si128(sums_lo, 8));
+        sums_hi = _mm_add_epi16(sums_hi, _mm_slli_si128(sums_hi, 8));
+        sums_hi = _mm_add_epi16(sums_hi, _mm_shuffle_epi8(sums_lo, _mm_set1_epi16(0x0f0e)));
+        // In malformed input, raw_sample_idx may exceed 2^32 - 2^11; the
+        // stored IDs can then wrap, but the 64-bit total is still checked.
+        const __m128i base = _mm_set1_epi32(S_CAST(uint32_t, raw_sample_idx));
+        __m128i* write_iter = R_CAST(__m128i*, &(sample_ids[entry_idx]));
+        _mm_storeu_si128(&(write_iter[0]), _mm_add_epi32(base, _mm_cvtepu16_epi32(sums_lo)));
+        _mm_storeu_si128(&(write_iter[1]), _mm_add_epi32(base, _mm_cvtepu16_epi32(_mm_srli_si128(sums_lo, 8))));
+        _mm_storeu_si128(&(write_iter[2]), _mm_add_epi32(base, _mm_cvtepu16_epi32(sums_hi)));
+        _mm_storeu_si128(&(write_iter[3]), _mm_add_epi32(base, _mm_cvtepu16_epi32(_mm_srli_si128(sums_hi, 8))));
+        raw_sample_idx += S_CAST(uint32_t, _mm_extract_epi16(sums_hi, 7));
+        fread_ptr = &(fread_ptr[16]);
+        entry_idx += 16;
+        continue;
+      }
+    }
+#endif
     if ((group_len - entry_idx >= 8) && (S_CAST(uintptr_t, fread_end - fread_ptr) >= 8)) {
       uint64_t cur_bytes;
       memcpy(&cur_bytes, fread_ptr, 8);
@@ -2657,6 +2689,30 @@ static BoolErr DecodeDifflistGroupIds(const unsigned char* fread_end, uint32_t f
   return (raw_sample_idx >= raw_sample_ct);
 }
 
+// Returns a mask with bit k set iff sample_ids[k] is in sample_include, for
+// k in [0, group_len).  group_len must be positive.
+// Without BMI2, x86 variable shifts cost 2-3 uops apiece, so there the mask
+// is filled from the top with constant shifts instead, which was ~10% faster
+// for subsetted counting on Cascade Lake (SSE4.2 build) except at <10%
+// density; with BMI2 it was slightly slower.  (An AVX2 gather of the subset
+// words was slower on Cascade Lake.)
+static inline uint64_t DifflistGroupKeptMask(const uintptr_t* __restrict sample_include, const uint32_t* __restrict sample_ids, uint32_t group_len) {
+  uint64_t kept_mask = 0;
+#ifdef USE_AVX2
+  for (uint32_t entry_idx = 0; entry_idx != group_len; ++entry_idx) {
+    kept_mask |= S_CAST(uint64_t, IsSet(sample_include, sample_ids[entry_idx])) << entry_idx;
+  }
+  return kept_mask;
+#else
+  for (uint32_t entry_idx = 0; entry_idx != group_len; ++entry_idx) {
+    const uint32_t sample_id = sample_ids[entry_idx];
+    const uint64_t is_kept = ((sample_include[sample_id / kBitsPerWord] & (k1LU << (sample_id % kBitsPerWord))) != 0);
+    kept_mask = (kept_mask >> 1) | (is_kept << 63);
+  }
+  return kept_mask >> (64 - group_len);
+#endif
+}
+
 // could merge ParseAndApplyDifflist() with this?
 PglErr ParseAndApplyDifflistSubset(const unsigned char* fread_end, const uintptr_t* __restrict sample_include, const uint32_t* __restrict sample_include_cumulative_popcounts, uint32_t sample_ct, const unsigned char** fread_pp, PgenReaderMain* pgrp, uintptr_t* __restrict genoarr) {
   // Side effects: uses pgr.workspace_raregeno_tmp_loadbuf.
@@ -2680,18 +2736,15 @@ PglErr ParseAndApplyDifflistSubset(const unsigned char* fread_end, const uintptr
   // of the group's sample range (up to the next group's first sample) in the
   // subset.  (Basing it on the previous group's kept entries mispredicted the
   // better loop too often.)
-#if defined(__x86_64__) || defined(__i386__)
-  // Measured under Rosetta 2 only, where the decoupled loop lost below 1/4
-  // and above 3/4; not yet tuned on native x86 hardware.
-  const uint32_t decoupled_min_eighths = 2;
-  const uint32_t decoupled_max_eighths = 6;
-#else
-  // On Apple M2, the decoupled loop won from just above 0 up to about 7/8.
-  const uint32_t decoupled_min_eighths = 0;
-  const uint32_t decoupled_max_eighths = 7;
-#endif
+  // The decoupled loop wins from just above 0 up to about 7/8, both on Apple
+  // M2 and on native x86 (Cascade Lake, AVX2).
+  // Groups whose whole range is outside the subset are skipped using their
+  // stored extra-byte counts (except the last group, which doesn't have one),
+  // and groups whose whole range is in the subset are written without
+  // per-entry subset lookups.
   const uint32_t sample_id_byte_ct = BytesToRepresentNzU32(raw_sample_ct);
   const uint32_t group_idx_last = (difflist_len - 1) / kPglDifflistGroupSize;
+  const unsigned char* extra_byte_cts = &(group_info_iter[(group_idx_last + 1) * sample_id_byte_ct]);
   uint32_t sample_ids[kPglDifflistGroupSize];
   for (uint32_t group_idx = 0; ; ++group_idx) {
     uint32_t group_len = kPglDifflistGroupSize;
@@ -2718,9 +2771,28 @@ PglErr ParseAndApplyDifflistSubset(const unsigned char* fread_end, const uintptr
     const uint32_t range_start_sample_idx = RawToSubsettedPos(sample_include, sample_include_cumulative_popcounts, first_id);
     // (A malformed next_first_id can make these differences meaningless, but
     // then it just picks a loop; both validate every sample ID.)
-    const uint64_t range_kept_x8 = (range_end_sample_idx - range_start_sample_idx) * S_CAST(uint64_t, 8);
+    const uint32_t range_kept_ct = range_end_sample_idx - range_start_sample_idx;
+    const uint64_t range_kept_x8 = range_kept_ct * S_CAST(uint64_t, 8);
     const uint64_t range_len = range_end_id - first_id;
-    if ((range_kept_x8 <= range_len * decoupled_min_eighths) || (range_kept_x8 > range_len * decoupled_max_eighths)) {
+    if ((!range_kept_ct) && (group_idx != group_idx_last)) {
+      // No sample in this group can be in the subset; skip its IDs.
+      const uint32_t id_byte_ct = kPglDifflistGroupSize - 1 + extra_byte_cts[group_idx];
+      if (unlikely(S_CAST(uintptr_t, fread_end - (*fread_pp)) < id_byte_ct)) {
+        return kPglRetMalformedInput;
+      }
+      *fread_pp = &((*fread_pp)[id_byte_ct]);
+    } else if ((range_kept_ct == range_len) && (range_end_id > first_id)) {
+      // Every sample in the group's range is in the subset, so each entry's
+      // subsetted position is just an offset from the range's start.
+      if (unlikely(DecodeDifflistGroupIds(fread_end, first_id, group_len, raw_sample_ct, fread_pp, sample_ids) || (sample_ids[group_len - 1] >= range_end_id))) {
+        return kPglRetMalformedInput;
+      }
+      const uint32_t offset = range_start_sample_idx - first_id;
+      for (uint32_t entry_idx = 0; entry_idx != group_len; ++entry_idx) {
+        const uintptr_t cur_geno = (cur_raregeno_iter[entry_idx / kBitsPerWordD2] >> (2 * (entry_idx % kBitsPerWordD2))) & 3;
+        AssignNyparrEntry(sample_ids[entry_idx] + offset, cur_geno, genoarr);
+      }
+    } else if ((!range_kept_x8) || (range_kept_x8 > range_len * 7)) {
       uintptr_t raw_sample_idx = first_id;
       const uintptr_t* group_raregeno_iter = cur_raregeno_iter;
       const uint32_t subgroup_ct = DivUp(group_len, kBitsPerWordD2);
@@ -2754,10 +2826,7 @@ PglErr ParseAndApplyDifflistSubset(const unsigned char* fread_end, const uintptr
       if (unlikely(DecodeDifflistGroupIds(fread_end, first_id, group_len, raw_sample_ct, fread_pp, sample_ids))) {
         return kPglRetMalformedInput;
       }
-      uint64_t kept_entries = 0;
-      for (uint32_t entry_idx = 0; entry_idx != group_len; ++entry_idx) {
-        kept_entries |= S_CAST(uint64_t, IsSet(sample_include, sample_ids[entry_idx])) << entry_idx;
-      }
+      uint64_t kept_entries = DifflistGroupKeptMask(sample_include, sample_ids, group_len);
       while (kept_entries) {
         const uint32_t entry_idx = ctzu64(kept_entries);
         const uintptr_t cur_geno = (cur_raregeno_iter[entry_idx / kBitsPerWordD2] >> (2 * (entry_idx % kBitsPerWordD2))) & 3;
@@ -3662,15 +3731,25 @@ static inline PglErr SkipDeltalistIds(const unsigned char* fread_end, const unsi
 
 // Bit 2k of the return value is set iff sample_ids[k] is in sample_include,
 // for k in [0, ct).  ct must be at most kBitsPerWordD2.
+// (Written as in DifflistGroupKeptMask().)
 static inline uintptr_t DifflistInclusionNyps(const uintptr_t* __restrict sample_include, const uint32_t* __restrict sample_ids, uint32_t ct) {
   uintptr_t result = 0;
+#ifdef USE_AVX2
   for (uint32_t uii = 0; uii != ct; ++uii) {
     result |= IsSet(sample_include, sample_ids[uii]) << (2 * uii);
   }
   return result;
+#else
+  for (uint32_t uii = 0; uii != ct; ++uii) {
+    const uint32_t sample_id = sample_ids[uii];
+    const uintptr_t is_kept = ((sample_include[sample_id / kBitsPerWord] & (k1LU << (sample_id % kBitsPerWord))) != 0);
+    result = (result >> 2) | (is_kept << (kBitsPerWord - 2));
+  }
+  return result >> (kBitsPerWord - 2 * ct);
+#endif
 }
 
-PglErr CountparseDifflistSubset(const unsigned char* fread_end, const uintptr_t* __restrict sample_include, uint32_t common_geno, uint32_t raw_sample_ct, uint32_t sample_ct, const unsigned char** fread_pp, STD_ARRAY_REF(uint32_t, 4) genocounts, uintptr_t* __restrict raregeno_workspace) {
+PglErr CountparseDifflistSubset(const unsigned char* fread_end, const uintptr_t* __restrict sample_include, const uint32_t* __restrict sample_include_cumulative_popcounts, uint32_t common_geno, uint32_t raw_sample_ct, uint32_t sample_ct, const unsigned char** fread_pp, STD_ARRAY_REF(uint32_t, 4) genocounts, uintptr_t* __restrict raregeno_workspace) {
   const unsigned char* group_info_iter;
   uint32_t difflist_len;
   PglErr reterr = ParseDifflistHeader(fread_end, raw_sample_ct, fread_pp, raregeno_workspace, &group_info_iter, &difflist_len);
@@ -3688,17 +3767,67 @@ PglErr CountparseDifflistSubset(const unsigned char* fread_end, const uintptr_t*
   }
   // Subsetted: test each entry's sample ID against sample_include without
   // branching, and count each raregeno word's included entries by popcount.
+  // When the subset includes all or none of a (non-last) group's sample range,
+  // up to the next group's first sample, the group's IDs are skipped instead,
+  // using its stored extra-byte count; this keeps long runs of kept or
+  // excluded samples cheap.  (As with unsubsetted counting, those IDs are then
+  // not checked individually.)
+  // (Falling back to the original branch-per-entry loop for groups with at
+  // most 1/16 of their range in the subset was 5-15% faster on Cascade Lake
+  // in some builds, and up to 1.3x slower in others, depending on code
+  // alignment.)
   const uint32_t sample_id_byte_ct = BytesToRepresentNzU32(raw_sample_ct);
+  const uint32_t group_ct = DivUp(difflist_len, kPglDifflistGroupSize);
+  const unsigned char* extra_byte_cts = &(group_info_iter[group_ct * sample_id_byte_ct]);
   const uintptr_t* raregeno_iter = raregeno_workspace;
   uint32_t sample_ids[kPglDifflistGroupSize];
   uint32_t included_ct = 0;
   uint32_t geno1_ct = 0;
   uint32_t geno2_ct = 0;
   uint32_t geno3_ct = 0;
-  for (uint32_t group_start = 0; group_start < difflist_len; group_start += kPglDifflistGroupSize) {
+  for (uint32_t group_idx = 0; group_idx != group_ct; ++group_idx) {
+    const uint32_t group_start = group_idx * kPglDifflistGroupSize;
     const uint32_t group_len = MINV(kPglDifflistGroupSize, difflist_len - group_start);
     const uint32_t first_id = SubU32Load(group_info_iter, sample_id_byte_ct);
     group_info_iter = &(group_info_iter[sample_id_byte_ct]);
+    if (unlikely(first_id >= raw_sample_ct)) {
+      return kPglRetMalformedInput;
+    }
+    uint32_t range_end_id = raw_sample_ct;
+    uint32_t range_end_sample_idx = sample_ct;
+    const uint32_t is_last_group = (group_idx + 1 == group_ct);
+    if (!is_last_group) {
+      const uint32_t next_first_id = SubU32Load(group_info_iter, sample_id_byte_ct);
+      if (next_first_id < raw_sample_ct) {
+        range_end_id = next_first_id;
+        range_end_sample_idx = RawToSubsettedPos(sample_include, sample_include_cumulative_popcounts, next_first_id);
+      }
+    }
+    // (A malformed next_first_id can make these differences meaningless; the
+    // skip requires a well-formed range, and otherwise every sample ID is
+    // validated.)
+    const uint32_t range_kept_ct = range_end_sample_idx - RawToSubsettedPos(sample_include, sample_include_cumulative_popcounts, first_id);
+    const uint32_t range_len = range_end_id - first_id;
+    if ((!is_last_group) && (range_end_id > first_id) && ((!range_kept_ct) || (range_kept_ct == range_len))) {
+      const uint32_t id_byte_ct = kPglDifflistGroupSize - 1 + extra_byte_cts[group_idx];
+      if (unlikely(S_CAST(uintptr_t, fread_end - (*fread_pp)) < id_byte_ct)) {
+        return kPglRetMalformedInput;
+      }
+      *fread_pp = &((*fread_pp)[id_byte_ct]);
+      if (range_kept_ct) {
+        for (uint32_t widx = 0; widx != kPglDifflistGroupSize / kBitsPerWordD2; ++widx) {
+          const uintptr_t raregeno_word = raregeno_iter[widx];
+          const uintptr_t lo_bits = raregeno_word & kMask5555;
+          const uintptr_t hi_bits = (raregeno_word >> 1) & kMask5555;
+          geno1_ct += PopcountWord(lo_bits & (~hi_bits));
+          geno2_ct += PopcountWord(hi_bits & (~lo_bits));
+          geno3_ct += PopcountWord(lo_bits & hi_bits);
+        }
+        included_ct += kPglDifflistGroupSize;
+      }
+      raregeno_iter = &(raregeno_iter[kPglDifflistGroupSize / kBitsPerWordD2]);
+      continue;
+    }
     if (unlikely(DecodeDifflistGroupIds(fread_end, first_id, group_len, raw_sample_ct, fread_pp, sample_ids))) {
       return kPglRetMalformedInput;
     }
@@ -3904,7 +4033,7 @@ PglErr GetBasicGenotypeCounts(const uintptr_t* __restrict sample_include, const 
     } else if (vrtype & 4) {
       const uint32_t vrtype_low2 = vrtype & 3;
       if (vrtype_low2 != 1) {
-        reterr = CountparseDifflistSubset(fread_end, sample_include, vrtype & 3, raw_sample_ct, sample_ct, &fread_ptr, genocounts, pgrp->workspace_raregeno_tmp_loadbuf);
+        reterr = CountparseDifflistSubset(fread_end, sample_include, sample_include_cumulative_popcounts, vrtype & 3, raw_sample_ct, sample_ct, &fread_ptr, genocounts, pgrp->workspace_raregeno_tmp_loadbuf);
       } else {
         genocounts[0] = sample_ct;
         genocounts[1] = 0;

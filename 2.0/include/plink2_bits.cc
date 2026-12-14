@@ -1519,6 +1519,18 @@ void ExpandThenSubsetBytearr(const void* __restrict compact_bitarr, const uintpt
   }
 }
 
+// Above this many kept bits in a word, ExpandThenSubsetBytearrNested() uses
+// the table-based PdepWord()/PextWord().  The tables cost relatively more on
+// x86 without BMI2: on Cascade Lake (SSE4.2 build), 8 made random-half and
+// every-third-sample PgrGetP() ~1.5x slower than not using them at all, while
+// 24 is within a few percent of the best value for random, contiguous and
+// block subsets alike.
+#if defined(__x86_64__) || defined(__i386__)
+static const uint32_t kExpandSubsetTableMinBits = 24;
+#else
+static const uint32_t kExpandSubsetTableMinBits = 8;
+#endif
+
 void ExpandThenSubsetBytearrNested(const void* __restrict compact_bitarr, const uintptr_t* __restrict mid_bitarr, const uintptr_t* __restrict top_expand_mask, const uintptr_t* __restrict subset_mask, uint32_t subset_size, uint32_t mid_popcount, uint32_t mid_start_bit, uintptr_t* __restrict mid_target, uintptr_t* __restrict compact_target) {
   assert(mid_popcount);
   const uint32_t leading_byte_ct = 1 + ((mid_popcount - 1) % kBitsPerWord) / CHAR_BIT;
@@ -1581,7 +1593,7 @@ void ExpandThenSubsetBytearrNested(const void* __restrict compact_bitarr, const 
         tmp_compact_read_word = bzhi_max(tmp_compact_read_word, mid_set_ct);
 
         uintptr_t cur_masked_top = subset_word & top_word;
-        if (PopcountWord(cur_masked_top) > 8) {
+        if (PopcountWord(cur_masked_top) > kExpandSubsetTableMinBits) {
           // Past a few bits, the table-based PdepWord() and PextWord() beat
           // stepping through them one at a time.  (Always using them slowed
           // sparse subsets down.)
