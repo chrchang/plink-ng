@@ -1610,7 +1610,7 @@ THREAD_FUNC_DECL GlmLinearThread(void* raw_arg) {
                 const double* xtx_inv_row = &(xtx_inv[pred_uidx * cur_predictor_ct]);
                 for (uint32_t pred_uidx2 = 0; pred_uidx2 != pred_uidx; ++pred_uidx2) {
                   if (xtx_inv_row[pred_uidx2] > cur_xtx_inv_diag_sqrt * dbl_2d_buf[pred_uidx2]) {
-                    glm_err = SetGlmErr0(kGlmErrcodeInvalidResult);
+                    glm_err = SetGlmErr0(kGlmErrcodeInvalidResultDesign);
                     goto GlmLinearThread_skip_regression;
                   }
                 }
@@ -1756,7 +1756,7 @@ THREAD_FUNC_DECL GlmLinearThread(void* raw_arg) {
   THREAD_RETURN;
 }
 
-PglErr GlmLinear(const char* cur_pheno_name, const char* const* test_names, const char* const* test_names_x, const char* const* test_names_y, const uint32_t* variant_bps, const char* const* variant_ids, const char* const* allele_storage, const GlmInfo* glm_info_ptr, const uint32_t* local_sample_uidx_order, const uintptr_t* local_variant_include, const char* outname, uint32_t raw_variant_ct, uint32_t variant_ct, uint32_t max_chr_blen, double ci_size, double ln_pfilter, double output_min_ln, uint32_t max_thread_ct, uintptr_t pgr_alloc_cacheline_ct, uintptr_t overflow_buf_size, uint32_t local_sample_ct, PgenFileInfo* pgfip, GlmLinearCtx* ctx, TextStream* local_covar_txsp, LlStr** outfnames_ll_ptr, uintptr_t* valid_variants, uintptr_t* valid_alleles, double* orig_ln_pvals, uintptr_t* valid_allele_ct_ptr) {
+PglErr GlmLinear(const char* cur_pheno_name, const char* const* test_names, const char* const* test_names_x, const char* const* test_names_y, const uint32_t* variant_bps, const char* const* variant_ids, const char* const* allele_storage, const GlmInfo* glm_info_ptr, const uint32_t* local_sample_uidx_order, const uintptr_t* local_variant_include, const char* outname, uint32_t raw_variant_ct, uint32_t variant_ct, uint32_t max_chr_blen, double ci_size, double ln_pfilter, double output_min_ln, uint32_t max_thread_ct, uintptr_t pgr_alloc_cacheline_ct, uintptr_t overflow_buf_size, uint32_t local_sample_ct, PgenFileInfo* pgfip, GlmLinearCtx* ctx, TextStream* local_covar_txsp, LlStr** outfnames_ll_ptr, uintptr_t* valid_variants, uintptr_t* valid_alleles, uintptr_t* maxt_variants, uintptr_t* maxt_alleles, double* orig_ln_pvals, uintptr_t* valid_allele_ct_ptr, uintptr_t* maxt_allele_ct_ptr) {
   unsigned char* bigstack_mark = g_bigstack_base;
   char* cswritep = nullptr;
   PglErr reterr = kPglRetSuccess;
@@ -2122,6 +2122,7 @@ PglErr GlmLinear(const char* cur_pheno_name, const char* const* test_names, cons
     uint32_t allele_ct = 2;
     uint32_t omitted_allele_idx = 0;
     uintptr_t valid_allele_ct = 0;
+    uintptr_t maxt_allele_ct = 0;
     logprintfww5("--glm linear regression on phenotype '%s': ", cur_pheno_name);
     fputs("0%", stdout);
     fflush(stdout);
@@ -2232,6 +2233,7 @@ PglErr GlmLinear(const char* cur_pheno_name, const char* const* test_names, cons
           }
           const char* const* cur_alleles = &(allele_storage[allele_idx_offset_base]);
           uint32_t variant_is_valid = 0;
+          uint32_t variant_in_maxt = 0;
           uint32_t a1_allele_idx = 0;
           for (uint32_t nonomitted_allele_idx = 0; nonomitted_allele_idx != allele_ct_m1; ++nonomitted_allele_idx, ++a1_allele_idx) {
             if (beta_se_multiallelic_fused) {
@@ -2531,6 +2533,23 @@ PglErr GlmLinear(const char* cur_pheno_name, const char* const* test_names, cons
             if (valid_alleles && allele_is_valid) {
               SetBit(allele_idx_offset_base + a1_allele_idx, valid_alleles);
             }
+            if (maxt_alleles) {
+              // max(T) also permutes alleles whose regression failed in a way
+              // that may not recur under other phenotype labelings: their
+              // permutations belong in every replicate's maximum, even though
+              // their own EMP1/EMP2 are undefined.
+              uint32_t allele_in_maxt = allele_is_valid;
+              if (!allele_is_valid) {
+                uint64_t glm_errcode;
+                memcpy(&glm_errcode, &primary_beta, 8);
+                allele_in_maxt = GlmErrIsLabelDependent(glm_errcode);
+              }
+              if (allele_in_maxt) {
+                SetBit(allele_idx_offset_base + a1_allele_idx, maxt_alleles);
+                ++maxt_allele_ct;
+                variant_in_maxt = 1;
+              }
+            }
             if (!beta_se_multiallelic_fused) {
               beta_se_iter = &(beta_se_iter[2 * max_reported_test_ct]);
             }
@@ -2540,6 +2559,9 @@ PglErr GlmLinear(const char* cur_pheno_name, const char* const* test_names, cons
           }
           if ((!variant_is_valid) && valid_alleles) {
             ClearBit(write_variant_uidx, valid_variants);
+          }
+          if ((!variant_in_maxt) && maxt_alleles) {
+            ClearBit(write_variant_uidx, maxt_variants);
           }
         }
       }
@@ -2572,6 +2594,9 @@ PglErr GlmLinear(const char* cur_pheno_name, const char* const* test_names, cons
     logputs("done.\n");
     logprintf("Results written to %s .\n", outname);
     *valid_allele_ct_ptr = valid_allele_ct;
+    if (maxt_allele_ct_ptr) {
+      *maxt_allele_ct_ptr = maxt_allele_ct;
+    }
   }
   while (0) {
   GlmLinear_ret_NOMEM:
@@ -3986,7 +4011,7 @@ THREAD_FUNC_DECL GlmLinearSubbatchThread(void* raw_arg) {
                   const double* xtx_inv2_row = &(xtx_inv2[pred_uidx * cur_predictor_ct]);
                   for (uint32_t pred_uidx2 = 0; pred_uidx2 != pred_uidx; ++pred_uidx2) {
                     if (xtx_inv2_row[pred_uidx2] > cur_xtx_inv2_diag_sqrt * dbl_2d_buf[pred_uidx2]) {
-                      glm_err = SetGlmErr0(kGlmErrcodeInvalidResult);
+                      glm_err = SetGlmErr0(kGlmErrcodeInvalidResultDesign);
                       goto GlmLinearSubbatchThread_skip_regression_for_one_pheno;
                     }
                   }
@@ -5149,7 +5174,7 @@ PglErr GlmLinearBatch(const uintptr_t* pheno_batch, const PhenoCol* pheno_cols, 
 }
 
 static_assert(kMaxLinearSubbatchSize * (12 + kMaxDoubleGSlen) <= kTextbufSize, "GlmLinearPerm() needs to be updated.");
-PglErr GlmLinearPerm(const char* cur_pheno_name, const double* orig_pheno_qt, const uint32_t* variant_bps, const char* const* variant_ids, const uintptr_t* valid_alleles, const char* const* allele_storage, const GlmInfo* glm_info_ptr, const PermConfig* perm_config_ptr, const uint32_t* local_sample_uidx_order, const uintptr_t* local_variant_include, const double* orig_ln_pvals, const PhenoCol* permute_within_phenocol, const uintptr_t* sex_male, const uintptr_t* orig_covar_include, const uintptr_t* orig_covar_include_x, const uintptr_t* orig_covar_include_y, const PhenoCol* covar_cols, const char* covar_names, uint32_t raw_sample_ct, uint32_t raw_variant_ct, uint32_t orig_variant_ct, uintptr_t orig_allele_ct, uintptr_t valid_allele_ct, uint32_t max_chr_blen, double ln_pfilter, uint32_t max_thread_ct, uintptr_t pgr_alloc_cacheline_ct, uintptr_t overflow_buf_size, uint32_t local_sample_ct, uint32_t orig_covar_ct, uint32_t orig_covar_ct_x, uint32_t orig_covar_ct_y, uint32_t covar_max_nonnull_cat_ct, uint32_t extra_cat_ct, uint32_t extra_cat_ct_x, uint32_t extra_cat_ct_y, uintptr_t max_covar_name_blen, PgenFileInfo* pgfip, GlmLinearCtx* ctx, sfmt_t* sfmtp, TextStream* local_covar_txsp, uintptr_t* remaining_variants, char* outname, char* outname_end) {
+PglErr GlmLinearPerm(const char* cur_pheno_name, const double* orig_pheno_qt, const uint32_t* variant_bps, const char* const* variant_ids, const uintptr_t* valid_alleles, const uintptr_t* maxt_alleles, const char* const* allele_storage, const GlmInfo* glm_info_ptr, const PermConfig* perm_config_ptr, const uint32_t* local_sample_uidx_order, const uintptr_t* local_variant_include, const double* orig_ln_pvals, const PhenoCol* permute_within_phenocol, const uintptr_t* sex_male, const uintptr_t* orig_covar_include, const uintptr_t* orig_covar_include_x, const uintptr_t* orig_covar_include_y, const PhenoCol* covar_cols, const char* covar_names, uint32_t raw_sample_ct, uint32_t raw_variant_ct, uint32_t orig_variant_ct, uintptr_t orig_allele_ct, uintptr_t valid_allele_ct, uintptr_t maxt_allele_ct, uint32_t max_chr_blen, double ln_pfilter, uint32_t max_thread_ct, uintptr_t pgr_alloc_cacheline_ct, uintptr_t overflow_buf_size, uint32_t local_sample_ct, uint32_t orig_covar_ct, uint32_t orig_covar_ct_x, uint32_t orig_covar_ct_y, uint32_t covar_max_nonnull_cat_ct, uint32_t extra_cat_ct, uint32_t extra_cat_ct_x, uint32_t extra_cat_ct_y, uintptr_t max_covar_name_blen, PgenFileInfo* pgfip, GlmLinearCtx* ctx, sfmt_t* sfmtp, TextStream* local_covar_txsp, uintptr_t* remaining_variants, char* outname, char* outname_end) {
   // This is based on GlmLinearSubbatchThread, so initialization is similar
   // to GlmLinearBatch().
   unsigned char* bigstack_mark = g_bigstack_base;
@@ -5313,6 +5338,23 @@ PglErr GlmLinearPerm(const char* cur_pheno_name, const double* orig_pheno_qt, co
     FillCumulativePopcountsW(valid_alleles, raw_allele_ctl, valid_alleles_cumulative_popcounts_w);
     if ((raw_allele_ct % kBitsPerWord) == 0) {
       valid_alleles_cumulative_popcounts_w[raw_allele_ctl] = valid_allele_ct;
+    }
+    // Under max(T), maxt_alleles is a superset of valid_alleles (it also has
+    // alleles whose observed regression failed in a label-dependent way; see
+    // GlmErrIsLabelDependent()); their permutation statistics count toward
+    // max(T), but their own EMP1/EMP2 stay NA.  Otherwise it's valid_alleles.
+    // .mperm.dump.all columns are indexed by maxt_alleles position.
+    const uintptr_t* maxt_alleles_cumulative_popcounts_w = valid_alleles_cumulative_popcounts_w;
+    if (maxt_alleles != valid_alleles) {
+      uintptr_t* maxt_cumulative_popcounts_tmp;
+      if (unlikely(bigstack_alloc_w(1 + (raw_allele_ct / kBitsPerWord), &maxt_cumulative_popcounts_tmp))) {
+        goto GlmLinearPerm_ret_NOMEM;
+      }
+      FillCumulativePopcountsW(maxt_alleles, raw_allele_ctl, maxt_cumulative_popcounts_tmp);
+      if ((raw_allele_ct % kBitsPerWord) == 0) {
+        maxt_cumulative_popcounts_tmp[raw_allele_ctl] = maxt_allele_ct;
+      }
+      maxt_alleles_cumulative_popcounts_w = maxt_cumulative_popcounts_tmp;
     }
 
     const uint32_t add_interactions = (glm_flags / kfGlmInteraction) & 1;
@@ -5499,7 +5541,7 @@ PglErr GlmLinearPerm(const char* cur_pheno_name, const double* orig_pheno_qt, co
     uint32_t omitted_allele_idx = 0;
     uint32_t allele_ct = 2;
     if (mperm_save_all) {
-      if ((valid_allele_ct + 1) * kMaxDoubleGSlen > kMaxLongLine) {
+      if ((maxt_allele_ct + 1) * kMaxDoubleGSlen > kMaxLongLine) {
         logerrputs("Error: Too many valid alleles for --mperm-save-all.\n");
         reterr = kPglRetNotYetSupported;
         goto GlmLinearPerm_ret_1;
@@ -5604,7 +5646,7 @@ PglErr GlmLinearPerm(const char* cur_pheno_name, const double* orig_pheno_qt, co
       }
       if (!perm_adapt) {
         if (mperm_save_all) {
-          if (bigstack_alloc_d(max_subbatch_size * valid_allele_ct, &mperm_all_stats)) {
+          if (bigstack_alloc_d(max_subbatch_size * maxt_allele_ct, &mperm_all_stats)) {
             continue;
           }
         }
@@ -5886,8 +5928,9 @@ PglErr GlmLinearPerm(const char* cur_pheno_name, const double* orig_pheno_qt, co
                   ++a1_allele_idx;
                 }
                 const uintptr_t allele_uidx = allele_idx_offset_base + a1_allele_idx;
-                if (IsSet(valid_alleles, allele_uidx)) {
-                  const uintptr_t valid_allele_idx = RawToSubsettedPosW(valid_alleles, valid_alleles_cumulative_popcounts_w, allele_uidx);
+                if (IsSet(maxt_alleles, allele_uidx)) {
+                  const uint32_t observed_valid = IsSet(valid_alleles, allele_uidx);
+                  const uintptr_t valid_allele_idx = observed_valid? RawToSubsettedPosW(valid_alleles, valid_alleles_cumulative_popcounts_w, allele_uidx) : 0;
                   if (perm_adapt) {
                     if (valid_allele_emp1_denoms[valid_allele_idx]) {
                       goto GlmLinearPerm_allele_iterate;
@@ -5911,8 +5954,10 @@ PglErr GlmLinearPerm(const char* cur_pheno_name, const double* orig_pheno_qt, co
                   } else {
                     primary_ln_pval = FstatToLnP(primary_se / u31tod(cur_constraint_ct), cur_constraint_ct, auxp->sample_obs_ct + auxp->const_allele_ct - cur_biallelic_predictor_ct - extra_allele_ct);
                   }
-                  const double orig_ln_pval = orig_ln_pvals[valid_allele_idx];
-                  valid_allele_emp1_ctx2s[valid_allele_idx] += PermstatEmp1Incr2(orig_ln_pval, primary_ln_pval, 1);
+                  if (observed_valid) {
+                    const double orig_ln_pval = orig_ln_pvals[valid_allele_idx];
+                    valid_allele_emp1_ctx2s[valid_allele_idx] += PermstatEmp1Incr2(orig_ln_pval, primary_ln_pval, 1);
+                  }
                   if (perm_adapt) {
                     if (pidx == adapt_check_pidx) {
                       const uint32_t perm_ct = perm_idx_start + pidx + 1;
@@ -5928,7 +5973,7 @@ PglErr GlmLinearPerm(const char* cur_pheno_name, const double* orig_pheno_qt, co
                       cur_mperm_best_stats[pidx] = primary_ln_pval;
                     }
                     if (mperm_all_stats) {
-                      mperm_all_stats[(pidx * valid_allele_ct) + valid_allele_idx] = primary_ln_pval;
+                      mperm_all_stats[(pidx * maxt_allele_ct) + RawToSubsettedPosW(maxt_alleles, maxt_alleles_cumulative_popcounts_w, allele_uidx)] = primary_ln_pval;
                     }
                   }
                 }
@@ -5985,8 +6030,8 @@ PglErr GlmLinearPerm(const char* cur_pheno_name, const double* orig_pheno_qt, co
         if (mperm_all_stats) {
           for (uint32_t pidx = 0; pidx != subbatch_size; ++pidx) {
             mperm_all_cswritep = u32toa(pidx + perm_idx_start + 1, mperm_all_cswritep);
-            const double* mperm_all_row = &(mperm_all_stats[pidx * valid_allele_ct]);
-            uintptr_t valid_allele_idx = 0;
+            const double* mperm_all_row = &(mperm_all_stats[pidx * maxt_allele_ct]);
+            uintptr_t maxt_allele_idx = 0;
             uintptr_t variant_uidx_base = 0;
             uintptr_t variant_uidx_bits = orig_variant_include[0];
             for (uint32_t variant_idx = 0; variant_idx != orig_variant_ct; ++variant_idx) {
@@ -6004,17 +6049,17 @@ PglErr GlmLinearPerm(const char* cur_pheno_name, const double* orig_pheno_qt, co
                   continue;
                 }
                 *mperm_all_cswritep++ = '\t';
-                if (!IsSet(valid_alleles, allele_idx_offset_base + aidx)) {
+                if (!IsSet(maxt_alleles, allele_idx_offset_base + aidx)) {
                   mperm_all_cswritep = strcpya_k(mperm_all_cswritep, "NA");
                   continue;
                 }
-                const double cur_ln_pval = mperm_all_row[valid_allele_idx];
+                const double cur_ln_pval = mperm_all_row[maxt_allele_idx];
                 if (cur_ln_pval == kLnPvalError) {
                   mperm_all_cswritep = strcpya_k(mperm_all_cswritep, "NA");
                 } else {
                   mperm_all_cswritep = dtoa_g(-cur_ln_pval, mperm_all_cswritep);
                 }
-                ++valid_allele_idx;
+                ++maxt_allele_idx;
               }
               if (unlikely(Cswrite(&mperm_all_css, &mperm_all_cswritep))) {
                 goto GlmLinearPerm_ret_WRITE_FAIL;
