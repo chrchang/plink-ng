@@ -172,4 +172,9 @@ cd TEST_19_CNV
 cd ..
 echo "TEST_19_CNV passed."
 
+cd TEST_19_LD_PRUNE_FIXES
+./run_tests.sh "$p19" > TEST_19_LD_PRUNE_FIXES.log
+cd ..
+echo "TEST_19_LD_PRUNE_FIXES passed."
+
 echo "All tests passed."
