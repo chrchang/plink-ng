@@ -7630,6 +7630,10 @@ int32_t main(int32_t argc, char** argv) {
 	if ((ld_info.modifier & LD_PRUNE_KB_WINDOW) && (ld_info.prune_window_incr > 1)) {
 	  LOGERRPRINTFWW("Warning: --%s step size should be 1 when window size is in kb units.\n", argptr);
 	}
+	if ((!(ld_info.modifier & LD_PRUNE_KB_WINDOW)) && (ld_info.prune_window_incr > ld_info.prune_window_size)) {
+	  snprintf(g_logbuf, LOGBUFLEN, "Error: --%s step size cannot be larger than window size.\n", argptr);
+	  goto main_ret_INVALID_CMDLINE_WWA;
+	}
 	if (scan_doublex(argv[cur_arg + param_ct], &ld_info.prune_last_param) || (ld_info.prune_last_param < 0.0) || (ld_info.prune_last_param >= 1.0)) {
 	  snprintf(g_logbuf, LOGBUFLEN, "Error: Invalid --%s r^2 threshold '%s'.\n", argptr, argv[cur_arg + param_ct]);
 	  goto main_ret_INVALID_CMDLINE_WWA;
@@ -7663,6 +7667,10 @@ int32_t main(int32_t argc, char** argv) {
 	if (scan_posint_defcapx(argv[cur_arg + param_ct - 1], &ld_info.prune_window_incr)) {
 	  snprintf(g_logbuf, LOGBUFLEN, "Error: Invalid increment '%s' for --indep.\n", argv[cur_arg + param_ct - 1]);
 	  goto main_ret_INVALID_CMDLINE_WWA;
+	}
+	if ((!(ld_info.modifier & LD_PRUNE_KB_WINDOW)) && (ld_info.prune_window_incr > ld_info.prune_window_size)) {
+	  logerrprint("Error: --indep step size cannot be larger than window size.\n");
+	  goto main_ret_INVALID_CMDLINE_A;
 	}
 	if (scan_doublex(argv[cur_arg + param_ct], &ld_info.prune_last_param)) {
 	  snprintf(g_logbuf, LOGBUFLEN, "Error: Invalid --indep VIF threshold '%s'.\n", argv[cur_arg + param_ct]);
