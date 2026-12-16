@@ -118,4 +118,25 @@ cmp -s tmp_bd.cmh.mperm tmp_dall_messy.cmh.mperm && [[ $pbd -ne 0 ]] && grep -q 
     [[ -s tmp_adj.cmh.adjusted ]] && [[ -s tmp_adj.cmh.perm ]] && cmp -s tmp_dep.cmh.mperm tmp_dall_messy.cmh.mperm
 check "--bd mperm, retired perm-bd, --adjust, deprecated --mperm" $?
 
+# Variants whose observed statistic is undefined must still take part in
+# max(T) when some relabeling makes them informative.  Cluster c1 holds 25
+# disjoint genotyped pairs (A/A, C/C) and one case, who is genotyped only at
+# v1: wherever a replicate puts the case on a genotyped sample, that pair's
+# statistic is 3, so every replicate's maximum is 3 and v1's EMP2 is 1.
+# (Skipping the undefined variants gave EMP2 = 0.042.)
+awk 'BEGIN { for (j = 1; j <= 25; j++) print 1, "v" j, 0, j }' > tmp_sparse.map
+awk 'BEGIN { for (i = 1; i <= 52; i++) {
+    printf "%d %d 0 0 1 %d", i, i, 1 + ((i == 1) || (i == 51))
+    for (j = 1; j <= 25; j++) printf " %s", (i == 2 * j - 1)? "A A" : (((i == 2 * j) || (i > 50))? "C C" : "0 0")
+    print ""
+} }' > tmp_sparse.ped
+awk '{ print $1, $2, ($1 > 50)? "c2" : "c1" }' tmp_sparse.ped > tmp_sparse.clst
+sp_ok=0
+for flag in mh bd; do
+    plink --file tmp_sparse --within tmp_sparse.clst --$flag mperm=2000 --mperm-save --seed 3 --out tmp_sparse_$flag > /dev/null || sp_ok=1
+    awk 'NR == 2 { exit !(($2 == "v1") && ($4 == 1)) }' tmp_sparse_$flag.cmh.mperm || sp_ok=1
+    awk '$2 != 3 { bad++ } END { exit (bad || (NR != 2001)) }' tmp_sparse_$flag.mperm.dump.best || sp_ok=1
+done
+check "--mh/--bd max(T) includes variants with an undefined observed statistic" $sp_ok
+
 exit $failed
