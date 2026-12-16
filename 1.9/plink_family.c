@@ -3367,8 +3367,11 @@ static int32_t tdt_mperm(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset
     g_perm_vec_ct = perm_vec_ct;
     perm_vec_ctcl = round_up_pow2(perm_vec_ct, CACHELINE_INT32);
     perm_vec_ctcl8m = round_up_pow2(perm_vec_ct, CACHELINE_DBL);
+    // parentdt1 only uses g_tdt_flipp, so g_tdt_flipa isn't allocated there
+    // (flip_ct must count exactly the arrays allocated here).
+    g_tdt_flipa = nullptr;
     g_tdt_flipp = nullptr;
-    if (bigstack_alloc_uc(chunk_ct * perm_vec_ct, &g_tdt_flipa) ||
+    if (((perm_mode != TDT_PMODE_PAR) && bigstack_alloc_uc(chunk_ct * perm_vec_ct, &g_tdt_flipa)) ||
         ((perm_mode >= TDT_PMODE_PAR) && bigstack_alloc_uc(chunk_ct * perm_vec_ct, &g_tdt_flipp)) ||
         bigstack_alloc_i(thread_ct * 2 * perm_vec_ctcl, &g_tdt_accs) ||
         bigstack_alloc_d(thread_ct * perm_vec_ctcl8m, &g_maxt_thread_results)) {

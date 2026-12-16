@@ -285,4 +285,48 @@ test "$(rc_of --cfile tmp_cnv --cnv-write --cnv-write-freq --cnv-freq-method2 0.
 test "$(rc_of --cfile tmp_cnv --cnv-write freq)" -eq 5 || cnv_ok=1
 check "--cnv-write freq is accepted with --cnv-freq-method2" $cnv_ok
 
+# --cnv-write compared its .cnv output name with the input name as strings,
+# so "--cfile ./x --out x" (or a link) truncated the input before reading it
+# back; the .fam output wasn't checked at all.  Both must now be rejected,
+# leaving the inputs unchanged.
+rm -rf tmp_alias_dir
+mkdir tmp_alias_dir
+cp tmp_cnv.cnv tmp_cnv.fam tmp_cnv.cnv.map tmp_alias_dir/
+alias_ok=0
+# (rc_of supplies its own --out, so plink is called directly here.)
+alias_rc() {
+    plink "$@" > tmp_out.txt 2>&1 < /dev/null
+    echo $?
+}
+test "$(alias_rc --cfile ./tmp_alias_dir/tmp_cnv --cnv-write --out tmp_alias_dir/tmp_cnv)" -eq 5 || alias_ok=1
+cp tmp_cnv.fam tmp_alias_fam.fam
+test "$(alias_rc --cnv-list tmp_cnv.cnv --fam tmp_alias_fam.fam --map tmp_cnv.cnv.map --cnv-write --out ./tmp_alias_fam)" -eq 5 || alias_ok=1
+ln tmp_alias_dir/tmp_cnv.cnv tmp_alias_dir/hardlink.cnv
+test "$(alias_rc --cfile tmp_alias_dir/tmp_cnv --cnv-write --out tmp_alias_dir/hardlink)" -eq 5 || alias_ok=1
+cmp -s tmp_cnv.cnv tmp_alias_dir/tmp_cnv.cnv || alias_ok=1
+cmp -s tmp_cnv.fam tmp_alias_dir/tmp_cnv.fam || alias_ok=1
+cmp -s tmp_cnv.fam tmp_alias_fam.fam || alias_ok=1
+test "$(alias_rc --cfile tmp_alias_dir/tmp_cnv --cnv-write --out tmp_alias_dir/out)" -eq 0 || alias_ok=1
+diff <(tr -s " \t" "  " < tmp_cnv.cnv) <(tr -s " \t" "  " < tmp_alias_dir/out.cnv) > /dev/null || alias_ok=1
+check "--cnv-write refuses to overwrite its input .cnv or .fam" $alias_ok
+
+# When every .fam sex was known, phenotypes of samples whose sex was set
+# missing by --update-sex weren't masked, since the ambiguous-sex count wasn't
+# recomputed after the update.  Checked on all three loaders.
+printf 'f1 i1 0\n' > tmp_usex0.txt
+usex_ok=0
+test "$(rc_of --cfile tmp_cnv --update-sex tmp_usex0.txt --must-have-sex --cnv-write)" -eq 0 || usex_ok=1
+test "$(awk 'NR == 1 { print $5, $6 }' tmp_out.fam)" = "0 -9" || usex_ok=1
+printf 'f1 i1 0 0 1 2 A A\nf2 i2 0 0 2 1 A C\nf3 i3 0 0 1 2 C C\nf4 i4 0 0 2 1 A C\n' > tmp_usex.ped
+printf '1 v1 0 100\n' > tmp_usex.map
+test "$(rc_of --file tmp_usex --update-sex tmp_usex0.txt --assoc)" -eq 0 || usex_ok=1
+grep -q '1 is a case and 2 are controls' tmp_out.log || usex_ok=1
+test "$(rc_of --file tmp_usex --update-sex tmp_usex0.txt --must-have-sex --make-just-fam)" -eq 0 || usex_ok=1
+test "$(awk 'NR == 1 { print $5, $6 }' tmp_out.fam)" = "0 -9" || usex_ok=1
+printf 'SNP A1 A2 f1 i1 f2 i2 f3 i3 f4 i4\nv1 A C 0.5 1 1.5 0\n' > tmp_usex.dose
+cut -d ' ' -f 1-6 tmp_usex.ped > tmp_usex.fam
+test "$(rc_of --dosage tmp_usex.dose format=1 --fam tmp_usex.fam --update-sex tmp_usex0.txt)" -eq 0 || usex_ok=1
+grep -q '1 is a case and 2 are controls' tmp_out.log || usex_ok=1
+check "--update-sex-introduced missing sexes mask phenotypes" $usex_ok
+
 exit $failed

@@ -1412,6 +1412,26 @@ static char* cnv_fid_iid_write(const char* sample_id, uint32_t plink_maxfid, uin
   return wptr;
 }
 
+// Returns 1 iff outname names the same (existing) file as in_fname.  On
+// Windows this compares full paths and clobbers the start of g_textbuf;
+// elsewhere it compares device/inode, so symlinks and hard links are caught.
+static uint32_t cnv_write_target_is_input(const char* in_fname, const char* outname) {
+#ifdef _WIN32
+  const uint32_t slen = GetFullPathName(in_fname, FNAMESIZE, g_textbuf, nullptr);
+  if ((!slen) || (slen > FNAMESIZE)) {
+    return 0;
+  }
+  return realpath_identical(outname, g_textbuf, &(g_textbuf[FNAMESIZE + 64]));
+#else
+  struct stat in_stat;
+  struct stat out_stat;
+  if (stat(in_fname, &in_stat) || stat(outname, &out_stat)) {
+    return 0;
+  }
+  return (in_stat.st_dev == out_stat.st_dev) && (in_stat.st_ino == out_stat.st_ino);
+#endif
+}
+
 int32_t plink_cnv(char* outname, char* outname_end, char* cnvname, char* mapname, char* famname, char* phenoname, char* keepname, char* removename, char* keepfamname, char* removefamname, char* filtername, char* makepheno_str, char* phenoname_str, char* update_ids_fname, char* update_parents_fname, char* update_sex_fname, char* filtervals_flattened, char* filter_attrib_sample_fname, char* filter_attrib_sample_liststr, uint32_t mfilter_col, uint32_t fam_cols, int32_t missing_pheno, char* output_missing_pheno, uint32_t mpheno_col, uint32_t pheno_modifier, double tail_bottom, double tail_top, uint64_t misc_flags, uint64_t filter_flags, uint32_t sex_missing_pheno, uint32_t update_sex_col, Cluster_info* cluster_ptr, uint32_t mwithin_col, uint32_t cnv_calc_type, uint32_t min_seglen, uint32_t max_seglen, double min_score, double max_score, uint32_t min_sites, uint32_t max_sites, uint32_t intersect_filter_type, char* intersect_filter_fname, char* subset_fname, uint32_t overlap_type, double overlap_val, uint32_t freq_type, uint32_t freq_val, double freq_val2, uint32_t test_window, uint32_t sample_mperms, uint32_t test_mperms, uint32_t test_region_mperms, int32_t marker_pos_start, int32_t marker_pos_end, Chrom_info* chrom_info_ptr) {
   unsigned char* bigstack_mark = g_bigstack_base;
   unsigned char* bigstack_end_mark = g_bigstack_end;
@@ -1716,6 +1736,9 @@ int32_t plink_cnv(char* outname, char* outname_end, char* cnvname, char* mapname
           if (retval) {
             goto plink_cnv_ret_1;
           }
+          uint32_t male_ct;
+          uint32_t female_ct;
+          count_genders(sex_nm, sex_male, sample_exclude, unfiltered_sample_ct, &male_ct, &female_ct, &gender_unk_ct);
         }
       }
       if (keepfamname) {
@@ -1962,11 +1985,19 @@ int32_t plink_cnv(char* outname, char* outname_end, char* cnvname, char* mapname
     if (cnv_calc_type & CNV_WRITE) {
       // Rewrite the kept .cnv lines (with possibly-updated sample IDs), and
       // write a matching .fam.
+      // Compare resolved paths, so that e.g. "--cfile ./x --out x" is caught.
+      // Both destinations are checked before either is opened.
       memcpy(outname_end, ".cnv", 5);
-      if (!strcmp(outname, cnvname)) {
+      if (cnv_write_target_is_input(cnvname, outname)) {
         logerrprint("Error: --cnv-write would overwrite the input .cnv file.  Use a different --out\nprefix.\n");
         goto plink_cnv_ret_INVALID_CMDLINE;
       }
+      memcpy(outname_end, ".fam", 5);
+      if (cnv_write_target_is_input(famname, outname)) {
+        logerrprint("Error: --cnv-write would overwrite the input .fam file.  Use a different --out\nprefix.\n");
+        goto plink_cnv_ret_INVALID_CMDLINE;
+      }
+      memcpy(outname_end, ".cnv", 5);
       if (fopen_checked(outname, "w", &outfile)) {
         goto plink_cnv_ret_OPEN_FAIL;
       }

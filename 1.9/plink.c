@@ -1075,6 +1075,9 @@ int32_t plink(char* outname, char* outname_end, char* bedname, char* bimname, ch
 	if (retval) {
 	  goto plink_ret_1;
 	}
+        // bugfix (15 Dec 2026): ambiguous-sex phenotype masking was skipped
+        // when --update-sex introduced the only missing sexes.
+        count_genders(sex_nm, sex_male, sample_exclude, unfiltered_sample_ct, &uii, &ujj, &gender_unk_ct);
       }
     }
     // sample_exclude_ct assumed to be 0 before this point

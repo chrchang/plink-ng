@@ -898,6 +898,7 @@ int32_t plink1_dosage(Dosage_info* doip, char* famname, char* mapname, char* out
 	if (retval) {
 	  goto plink1_dosage_ret_1;
 	}
+        count_genders(sex_nm, sex_male, sample_exclude, unfiltered_sample_ct, &uii, &ujj, &gender_unk_ct);
       }
     }
     if (keepfamname) {
