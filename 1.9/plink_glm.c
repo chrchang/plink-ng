@@ -7285,7 +7285,13 @@ int32_t glm_logistic_assoc(pthread_t* threads, FILE* bedfile, uintptr_t bed_offs
 	    }
 	  }
 	} else {
-	  if (!is_set_test) {
+	  // A failed observed regression makes this variant's EMP1/EMP2 NA.
+	  // Under max(T), its permutations can still succeed (e.g. the observed
+	  // phenotypes separate, but most permuted ones don't), and they count
+	  // toward every replicate's maximum, since this variant could have been
+	  // tested under another labeling.  (The threads overwrite the
+	  // .mperm.dump.all NAs below.)
+	  if ((!is_set_test) && (perm_adapt_nst || (cur_sample_valid_ct <= cur_param_ct))) {
 	    g_perm_adapt_stop[marker_idx3] = 1;
 	  }
 	  if (orig_pvals) {

@@ -205,4 +205,23 @@ sx_warns --logistic perm --xchr-model 0 && sx_ok=1
 sx_warns --assoc && sx_ok=1
 check "chrX/chrY unstratified permutation warning" $sx_ok
 
+# --logistic max(T): v1's 8 carriers are all cases, so its observed
+# regression fails (separation), but most permutations can fit it, and those
+# count toward every permutation's maximum.  v2 has 10 carriers, 7 of them
+# cases.  (Exact EMP2 for v2 is 0.4321, or 0.2729 if v1 were left out, but
+# single-precision fits break many of the ties between permutation maxima
+# and v2's statistic, so this compares the report with the dump instead.)
+awk 'BEGIN {
+  for (i = 0; i < 40; ++i) {
+    print "F" i, "I", 0, 0, 1, ((i < 15) || ((i >= 18) && (i < 23)))? 2 : 1, "A", (i < 8)? "C" : "A", "A", ((i >= 8) && (i < 18))? "C" : "A"
+  }
+  print "1 v1 0 1000\n1 v2 0 2000" > "tmp_ls.map"
+}' > tmp_ls.ped
+map_ids tmp_ls.map > tmp_ls_ids.txt
+perm_run --file tmp_ls --logistic mperm=2000 perm-count --mperm-save-all --out tmp_ls
+awk 'NR == 1 { if ($2 != "NA") exit 1; next } $2 != "NA" { ++fitted } END { exit (fitted < 1800) }' tmp_ls.mperm.dump.all &&
+    awk '$2 == "v1" { if (($3 != "NA") || ($4 != "NA")) exit 1 }' tmp_ls.assoc.logistic.mperm &&
+    awk -f check_mperm.awk tmp_ls_ids.txt tmp_ls.mperm.dump.all tmp_ls.assoc.logistic.mperm
+check "--logistic max(T) includes variants whose observed regression failed" $?
+
 exit $failed
