@@ -3774,21 +3774,17 @@ PglErr CountparseDifflistSubset(const unsigned char* fread_end, const uintptr_t*
   // not checked individually.)
   // Groups whose range is nearly all in the subset use the original
   // branch-per-entry loop instead, since its branch is then almost always
-  // predicted.  On Apple M2, that loop only wins when the range has almost no
-  // excluded samples (e.g. 'all but 10 samples' 2.13 -> 1.74us per record on
-  // 200k-sample sparse records; random 99% 9% slower).  On Cascade Lake
-  // without AVX2, the branch-free path was 1.1-1.17x slower than using that
-  // loop everywhere for random 97-99% subsets, so the cutoff is lower there.
-  // (Rosetta 2 disagrees, but it also mistuned the
-  // ParseAndApplyDifflistSubset() cutoff.)
+  // predicted.  That loop only wins when the range has almost no excluded
+  // samples: e.g. on 200k-sample sparse records, 'all but 10 samples' goes
+  // 2.13 -> 1.74us per record on Apple M2 and 2.90 -> 2.65us on Cascade Lake
+  // (SSE4.2), while a cutoff of 1/32 excluded made random 97-99.5% subsets
+  // 6-10% slower on Cascade Lake.  (The inner loop over each raregeno word
+  // matters on x86: checking entry_idx % kBitsPerWordD2 per entry instead was
+  // ~1us per record slower at random 99%.)
   // (Falling back to that loop for groups with at most 1/16 of their range
   // in the subset was 5-15% faster on Cascade Lake in some builds, and up to
   // 1.3x slower in others, depending on code alignment.)
-#if (defined(__x86_64__) || defined(__i386__)) && !defined(USE_AVX2)
-  const uint32_t fused_min_kept_frac_log2 = 5;
-#else
   const uint32_t fused_min_kept_frac_log2 = 10;
-#endif
   const uint32_t sample_id_byte_ct = BytesToRepresentNzU32(raw_sample_ct);
   const uint32_t group_ct = DivUp(difflist_len, kPglDifflistGroupSize);
   const unsigned char* extra_byte_cts = &(group_info_iter[group_ct * sample_id_byte_ct]);
@@ -3845,22 +3841,27 @@ PglErr CountparseDifflistSubset(const unsigned char* fread_end, const uintptr_t*
     if (S_CAST(uint64_t, range_len - range_kept_ct) << fused_min_kept_frac_log2 < range_len) {
       uint32_t kept_cts[4] = {0, 0, 0, 0};
       uintptr_t raw_sample_idx = first_id;
-      uintptr_t raregeno_word = 0;
-      for (uint32_t entry_idx = 0; ; ) {
-        if (!(entry_idx % kBitsPerWordD2)) {
-          raregeno_word = *raregeno_iter++;
+      for (uint32_t remaining_ct = group_len; ; ) {
+        uintptr_t raregeno_word = *raregeno_iter++;
+        const uint32_t word_entry_ct = MINV(remaining_ct, kBitsPerWordD2);
+        for (uint32_t entry_idx = 0; ; ) {
+          if (unlikely(raw_sample_idx >= raw_sample_ct)) {
+            return kPglRetMalformedInput;
+          }
+          if (IsSet(sample_include, raw_sample_idx)) {
+            kept_cts[raregeno_word & 3] += 1;
+          }
+          if (++entry_idx == word_entry_ct) {
+            break;
+          }
+          raw_sample_idx += GetVint31(fread_end, fread_pp);
+          raregeno_word >>= 2;
         }
-        if (unlikely(raw_sample_idx >= raw_sample_ct)) {
-          return kPglRetMalformedInput;
-        }
-        if (IsSet(sample_include, raw_sample_idx)) {
-          kept_cts[raregeno_word & 3] += 1;
-        }
-        if (++entry_idx == group_len) {
+        remaining_ct -= word_entry_ct;
+        if (!remaining_ct) {
           break;
         }
         raw_sample_idx += GetVint31(fread_end, fread_pp);
-        raregeno_word >>= 2;
       }
       included_ct += kept_cts[0] + kept_cts[1] + kept_cts[2] + kept_cts[3];
       geno1_ct += kept_cts[1];
