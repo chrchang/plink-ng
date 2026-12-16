@@ -19,6 +19,13 @@
 # EMP1 is compared against the exact mid-p value (PLINK 1.9 counts ties as
 # half-successes), and EMP2 against the exact P(max statistic >= observed).
 # Exits with status 1 on a mismatch.
+#
+# The positional and regional tests count samples, not segments: a position
+# is covered by a sample if any of its segments (extended by window bp on
+# each side of [BP1, BP2]) covers it, and a region is hit by a sample if any
+# of its segments intersects the region.  A QT position covered by every
+# sample or by none has no statistic: it must be reported as NA, and it
+# doesn't contribute to max(T).
 
 function abs(x) {
     return (x < 0)? -x : x
@@ -30,15 +37,11 @@ function cc_eval(store,   l, s, r, i, a, u, t, ta, tu, g, stat_ct) {
             A[l] = 0
             U[l] = 0
         }
-        for (s = 1; s <= seg_ct; s++) {
-            if (lab[seg_owner[s]]) {
-                for (l = seg_lo[s]; l <= seg_hi[s]; l++) {
-                    A[l]++
-                }
+        for (i = 1; i <= pair_ct; i++) {
+            if (lab[pair_samp[i]]) {
+                A[pair_pos[i]]++
             } else {
-                for (l = seg_lo[s]; l <= seg_hi[s]; l++) {
-                    U[l]++
-                }
+                U[pair_pos[i]]++
             }
         }
         for (l = 1; l <= marker_ct; l++) {
@@ -48,10 +51,10 @@ function cc_eval(store,   l, s, r, i, a, u, t, ta, tu, g, stat_ct) {
     } else if (mode == "region") {
         for (r = 1; r <= region_ct; r++) {
             a = 0
-            for (i = 1; i <= region_seg_ct[r]; i++) {
-                a += lab[seg_owner[region_seg[r, i]]]
+            for (i = 1; i <= region_samp_ct[r]; i++) {
+                a += lab[region_samp[r, i]]
             }
-            cur[r] = chisq(a, region_seg_ct[r] - a)
+            cur[r] = chisq(a, region_samp_ct[r] - a)
         }
         stat_ct = region_ct
     } else {
@@ -124,20 +127,21 @@ function chisq(a, u,   a0, u0, tot, ea, eu, ea0, eu0, x) {
     return x
 }
 
-function qt_eval(   l, s, m1, m0, k, x) {
+function qt_eval(   l, i, m1, m0, k, x) {
     for (l = 1; l <= marker_ct; l++) {
         psum[l] = 0
     }
-    for (s = 1; s <= seg_ct; s++) {
-        x = ph[seg_owner[s]]
-        for (l = seg_lo[s]; l <= seg_hi[s]; l++) {
-            psum[l] += x
-        }
+    for (i = 1; i <= pair_ct; i++) {
+        psum[pair_pos[i]] += ph[pair_samp[i]]
     }
     for (l = 1; l <= marker_ct; l++) {
-        m1 = cover[l]? (psum[l] / cover[l]) : 0
         k = test_ct - cover[l]
-        m0 = (k > 0)? ((pheno_tot - psum[l]) / k) : 0
+        if ((!cover[l]) || (!k)) {
+            cur[l] = 0
+            continue
+        }
+        m1 = psum[l] / cover[l]
+        m0 = (pheno_tot - psum[l]) / k
         x = m1 - m0
         if (sided == 1) {
             if (x < 0) {
@@ -300,38 +304,32 @@ BEGIN {
         if (!lo) {
             continue
         }
-        if (window) {
-            while ((lo > 1) && (mchr[lo - 1] == chr) && (mpos[lo] - mpos[lo - 1] <= window)) {
-                lo--
-            }
-            while ((hi < marker_ct) && (mchr[hi + 1] == chr) && (mpos[hi + 1] - mpos[hi] <= window)) {
-                hi++
-            }
-        }
         seg_ct++
         t = tidx[key]
-        seg_owner[seg_ct] = t
-        seg_lo[seg_ct] = lo
-        seg_hi[seg_ct] = hi
+        # (sample, position) coverage pairs, each recorded once
+        for (l = 1; l <= marker_ct; l++) {
+            if ((mchr[l] == chr) && (mpos[l] >= bp1 - window) && (mpos[l] <= bp2 + window) && (!((t, l) in covered))) {
+                covered[t, l] = 1
+                pair_ct++
+                pair_samp[pair_ct] = t
+                pair_pos[pair_ct] = l
+                cover[l]++
+            }
+        }
         samp_seg[t]++
         samp_kb[t] += (bp2 - bp1) / 1000
         for (r = 1; r <= region_ct; r++) {
             if ((rchr[r] == chr) && (rstart[r] <= bp2) && (rstop[r] >= bp1)) {
                 samp_gct[t]++
-                region_seg[r, ++region_seg_ct[r]] = seg_ct
+                if (!((r, t) in region_hit)) {
+                    region_hit[r, t] = 1
+                    region_samp[r, ++region_samp_ct[r]] = t
+                }
             }
         }
     }
     close(cnv)
     if (mode == "qtpos") {
-        for (l = 1; l <= marker_ct; l++) {
-            cover[l] = 0
-        }
-        for (s = 1; s <= seg_ct; s++) {
-            for (l = seg_lo[s]; l <= seg_hi[s]; l++) {
-                cover[l]++
-            }
-        }
         stat_ct = qt_eval()
         for (i = 1; i <= stat_ct; i++) {
             orig[i] = cur[i]
@@ -420,6 +418,15 @@ BEGIN {
             continue
         }
         row++
+        if ((mode == "qtpos") && ((!cover[row]) || (cover[row] == test_ct))) {
+            # undefined statistic
+            if ((f[emp1_col] != "NA") || (f[emp1_col + 1] != "NA")) {
+                bad++
+                print "row " row ": expected NA EMP1/EMP2 (position covered by every sample or none)" > "/dev/stderr"
+            }
+            undef_ct++
+            continue
+        }
         p1 = (gt[row] + 0.5 * tie[row]) / relabel_ct
         tol = z * sqrt(p1 * (1 - p1) / nperm) + 2 / (nperm + 1)
         d = abs(f[emp1_col] - p1)
@@ -449,6 +456,9 @@ BEGIN {
     # guard against vacuous checks
     nontrivial = 0
     for (i = 1; i <= stat_ct; i++) {
+        if ((mode == "qtpos") && ((!cover[i]) || (cover[i] == test_ct))) {
+            continue
+        }
         p1 = (gt[i] + 0.5 * tie[i]) / relabel_ct
         if ((p1 > 0.005) && (p1 < 0.95)) {
             nontrivial++
