@@ -6843,12 +6843,19 @@ int32_t make_pseudocontrols(FILE* bedfile, uintptr_t bed_offset, char* outname, 
 // and it's safe because no simulated configuration can be flagged.  On
 // chrX, Mendel errors that only show up jointly (daughters demanding
 // different alleles from a father with a missing call) are found by
-// genotype elimination over nuclear families.
+// genotype elimination over nuclear families.  A father named in the .fam
+// file but excluded from the analysis takes part when two or more samples
+// name him (as in populate_pedigree_rel_info()'s stray parents), so
+// excluding him doesn't hide the error.
 //
-// QT: gss * yss - gy * gy cancels catastrophically for near-perfect fits, so
-// mathematically tied statistics (a transmission pattern and its
-// complement) could compare unequal; those are recomputed with a two-pass
-// residual sum.
+// QT: the statistic is computed from per-genotype-class counts and sums of
+// phenotypes centered over the variant's analyzed samples, so a phenotype
+// mean far from theirs costs no precision.  yss - ess still cancels for
+// near-perfect fits, so mathematically tied statistics (a transmission
+// pattern and its complement) could compare unequal; fits with r^2 > 0.9999
+// are recomputed with a directly summed residual (within-class deviations,
+// plus deviation from linearity when all three classes are present), and
+// fits whose residual is below rounding noise count as perfect.
 //
 // max(T): independent draws across variants would break the LD between
 // them, so instead one fair coin is flipped per child per chromosome.  On
@@ -6878,8 +6885,7 @@ int32_t make_pseudocontrols(FILE* bedfile, uintptr_t bed_offset, char* outname, 
 // orig - EPSILON rounds back to orig for huge statistics.
 
 typedef struct gd_kid_struct {
-  double y; // QT phenotype (centered)
-  double dgg; // max(T): change in squared-genotype sum on complement
+  double y; // QT phenotype (centered over the variant's analyzed samples)
   uint32_t kid_idx; // for coin lookup
   uint32_t is_case;
   uint32_t cur_a; // observed A1 allele count
@@ -6890,7 +6896,7 @@ typedef struct gd_kid_struct {
 
 // adaptive permutation: one randomized child at one variant
 typedef struct gd_node_struct {
-  double y; // QT phenotype (centered)
+  double y; // QT phenotype (centered over the variant's analyzed samples)
   uint32_t slot;
   uint32_t fslot; // unused for chrX males
   uint32_t mslot;
@@ -6903,11 +6909,11 @@ typedef struct gd_node_struct {
 } Gd_node;
 
 typedef struct gd_tally_struct {
-  double sy;
-  double syy;
-  double sg;
-  double sgg;
-  double sgy;
+  // QT: per genotype class (0-2), sample count and sum of phenotypes
+  // centered over this variant's analyzed samples; total sum of squares
+  double nk[3];
+  double sk[3];
+  double tss;
   uint32_t case_a1;
   uint32_t case_obs;
   uint32_t ctrl_a1;
@@ -6943,14 +6949,22 @@ static const uint32_t* g_gd_node_pheno; // pheno_idx, or UINT32_MAX
 static unsigned char* g_gd_pedws;
 static Gd_node* g_gd_nodes;
 static unsigned char* g_gd_qt_gbuf; // QT: per-thread genotype values
+static double* g_gd_qt_yc; // QT: per-thread per-variant centered phenotypes
 static const uint32_t* g_gd_slot_comp; // connected-pedigree index
 static const uint32_t* g_gd_kid_comp; // max(T): each child's pedigree
 static uintptr_t* g_gd_mendel_ct; // per thread, cacheline-spaced
 static uintptr_t g_gd_pedws_stride;
 static uint32_t g_gd_comp_ct;
-// chrX nuclear families (Mendel-error detection): parents (father, mother;
-// UINT32_MAX = absent), children of known sex in [kid_start[f],
-// kid_start[f + 1])
+// chrX Mendel-error detection.  Entities: pedigree slots [0, slot_ct), then
+// "extra kids" (samples outside the pedigree whose father is a stray
+// father), then stray fathers (fathers named in the .fam file but absent
+// from the analyzed dataset, named by two or more samples of known sex).
+// Nuclear families: parents (father, mother entity; UINT32_MAX = absent),
+// children of known sex in [kid_start[f], kid_start[f + 1]).
+static const uint32_t* g_gd_extra_uidx;
+static const unsigned char* g_gd_extra_sex;
+static uint32_t g_gd_extra_ct;
+static uint32_t g_gd_elim_ct; // total entity count
 static const uint32_t* g_gd_xfam_parents;
 static const uint32_t* g_gd_xfam_kid_start;
 static const uint32_t* g_gd_xfam_kids;
@@ -6980,8 +6994,14 @@ static uint32_t g_gd_block_size;
 
 #define GD_QT_UNANALYZED 255
 
-// r^2 above which gd_qt_tsq() defers to gd_qt_tsq_stable()
-#define GD_QT_R2_STABLE_MAX 0.000001
+// r^2 above which gd_qt_tsq() defers to gd_qt_tsq_stable(): the fast
+// formula's relative error is ~1e-16 / (1 - r^2), which must stay well below
+// the tie tolerance (2^-30).
+#define GD_QT_R2_STABLE_MAX 0.9999
+
+// residual / explained sum of squares at or below which a fit is treated as
+// perfect (rounding noise is ~1e-30; real fits that good don't occur)
+#define GD_QT_PERFECT_FIT_RSS 1e-20
 
 #define GD_AUTOSOMAL 0
 #define GD_X_MALE 1
@@ -6995,21 +7015,19 @@ static uint32_t g_gd_block_size;
 
 static const uint32_t g_gd_a1_dosage[4] = {2, GD_MISSING, 1, 0};
 
-static void gd_scan_tally(const uintptr_t* loadbuf, uint32_t is_x, unsigned char* qt_gbuf, Gd_tally* tallyp) {
+static void gd_scan_tally(const uintptr_t* loadbuf, uint32_t is_x, unsigned char* qt_gbuf, double* qt_yc, Gd_tally* tallyp) {
   // Fills *tallyp with the observed statistic's components.  QT: also fills
   // qt_gbuf[] with each phenotyped sample's genotype value (0-2), or
-  // GD_QT_UNANALYZED.
+  // GD_QT_UNANALYZED, and qt_yc[] with the analyzed samples' phenotypes
+  // centered over the analyzed samples (two-pass, so a phenotype mean far
+  // from the analyzed samples' doesn't cost precision).
   const uint32_t pheno_ct = g_gd_pheno_ct;
   const uint32_t is_qt = g_gd_is_qt;
   const uint32_t* pheno_uidxs = g_gd_pheno_uidxs;
   const unsigned char* pheno_male = g_gd_pheno_male;
   const unsigned char* pheno_case = g_gd_pheno_case;
   const double* pheno_y = g_gd_pheno_y;
-  double sy = 0.0;
-  double syy = 0.0;
-  double sg = 0.0;
-  double sgg = 0.0;
-  double sgy = 0.0;
+  double ysum = 0.0;
   uint32_t case_a1 = 0;
   uint32_t case_obs = 0;
   uint32_t ctrl_a1 = 0;
@@ -7020,7 +7038,6 @@ static void gd_scan_tally(const uintptr_t* loadbuf, uint32_t is_x, unsigned char
   uint32_t code;
   uint32_t ploidy;
   uint32_t aa;
-  double gg;
   double yy;
   double y_first = 0.0;
   for (pheno_idx = 0; pheno_idx < pheno_ct; pheno_idx++) {
@@ -7044,7 +7061,6 @@ static void gd_scan_tally(const uintptr_t* loadbuf, uint32_t is_x, unsigned char
     }
     if (is_qt) {
       qt_gbuf[pheno_idx] = aa * (3 - ploidy);
-      gg = (double)((int32_t)(aa * (3 - ploidy)));
       yy = pheno_y[pheno_idx];
       if (!nanal) {
 	y_first = yy;
@@ -7052,11 +7068,7 @@ static void gd_scan_tally(const uintptr_t* loadbuf, uint32_t is_x, unsigned char
 	y_varies = 1;
       }
       nanal++;
-      sy += yy;
-      syy += yy * yy;
-      sg += gg;
-      sgg += gg * gg;
-      sgy += gg * yy;
+      ysum += yy;
     } else if (pheno_case[pheno_idx]) {
       case_a1 += aa;
       case_obs += ploidy;
@@ -7065,11 +7077,26 @@ static void gd_scan_tally(const uintptr_t* loadbuf, uint32_t is_x, unsigned char
       ctrl_obs += ploidy;
     }
   }
-  tallyp->sy = sy;
-  tallyp->syy = syy;
-  tallyp->sg = sg;
-  tallyp->sgg = sgg;
-  tallyp->sgy = sgy;
+  if (is_qt) {
+    double ymean = nanal? (ysum / ((double)((int32_t)nanal))) : 0.0;
+    double tss = 0.0;
+    uint32_t gg;
+    for (gg = 0; gg < 3; gg++) {
+      tallyp->nk[gg] = 0.0;
+      tallyp->sk[gg] = 0.0;
+    }
+    for (pheno_idx = 0; pheno_idx < pheno_ct; pheno_idx++) {
+      gg = qt_gbuf[pheno_idx];
+      if (gg != GD_QT_UNANALYZED) {
+	yy = pheno_y[pheno_idx] - ymean;
+	qt_yc[pheno_idx] = yy;
+	tallyp->nk[gg] += 1.0;
+	tallyp->sk[gg] += yy;
+	tss += yy * yy;
+      }
+    }
+    tallyp->tss = tss;
+  }
   tallyp->case_a1 = case_a1;
   tallyp->case_obs = case_obs;
   tallyp->ctrl_a1 = ctrl_a1;
@@ -7078,7 +7105,7 @@ static void gd_scan_tally(const uintptr_t* loadbuf, uint32_t is_x, unsigned char
   tallyp->y_varies = y_varies;
 }
 
-static uint32_t gd_scan_variant(const uintptr_t* loadbuf, uint32_t is_x, const unsigned char* comp_flag, Gd_kid* kids) {
+static uint32_t gd_scan_variant(const uintptr_t* loadbuf, uint32_t is_x, const unsigned char* comp_flag, const double* qt_yc, Gd_kid* kids) {
   // max(T): fills kids[] with the children whose genotype can change on
   // complement.  Returns the number of such children.  Children in a
   // pedigree with a Mendel error at this variant are held fixed.
@@ -7086,7 +7113,6 @@ static uint32_t gd_scan_variant(const uintptr_t* loadbuf, uint32_t is_x, const u
   const uint32_t is_qt = g_gd_is_qt;
   const unsigned char* pheno_male = g_gd_pheno_male;
   const unsigned char* pheno_case = g_gd_pheno_case;
-  const double* pheno_y = g_gd_pheno_y;
   const uint32_t* kid_info = g_gd_kid_info;
   const uint32_t* kid_comp = g_gd_kid_comp;
   const uintptr_t* sex_nm = g_gd_sex_nm;
@@ -7164,12 +7190,10 @@ static uint32_t gd_scan_variant(const uintptr_t* loadbuf, uint32_t is_x, const u
     kid_write->comp_a = comp;
     kid_write->scale = scale;
     if (is_qt) {
-      kid_write->y = pheno_y[pheno_idx];
-      kid_write->dgg = (double)(((int32_t)(scale * scale)) * (((int32_t)(comp * comp)) - ((int32_t)(aa * aa))));
+      kid_write->y = qt_yc[pheno_idx];
       kid_write->is_case = 0;
     } else {
       kid_write->y = 0.0;
-      kid_write->dgg = 0.0;
       kid_write->is_case = pheno_case[pheno_idx];
     }
     kid_write++;
@@ -7177,7 +7201,12 @@ static uint32_t gd_scan_variant(const uintptr_t* loadbuf, uint32_t is_x, const u
   return (uint32_t)(kid_write - kids);
 }
 
-static uint32_t gd_x_eliminate(const unsigned char* obs, unsigned char* comp_flag) {
+static inline uint32_t gd_elim_male(const unsigned char* slot_sex, const unsigned char* extra_sex, uint32_t slot_ct, uint32_t kid_entity) {
+  // chrX nuclear-family children always have known sex
+  return (kid_entity < slot_ct)? slot_sex[kid_entity] : extra_sex[kid_entity - slot_ct];
+}
+
+static uint32_t gd_x_eliminate(const uintptr_t* loadbuf, const unsigned char* obs, unsigned char* comp_flag) {
   // chrX: the per-child interval check above can't see that a male with a
   // missing call must transmit the *same* allele to all his daughters (also
   // through daughters with missing calls).  Genotype elimination (Lange &
@@ -7187,8 +7216,13 @@ static uint32_t gd_x_eliminate(const unsigned char* obs, unsigned char* comp_fla
   // has no consistent combination left.  This is exact for pedigrees
   // without loops; with loops it can miss an inconsistency, but it never
   // flags a Mendelian configuration.  Returns the number of newly flagged
-  // pedigrees.  dom[] and kid_poss[] are scratch, after comp_flag[].
+  // pedigrees.  dom[] and kid_poss[] are scratch, after comp_flag[], indexed
+  // by entity.
   const uint32_t slot_ct = g_gd_slot_ct;
+  const uint32_t extra_ct = g_gd_extra_ct;
+  const uint32_t elim_ct = g_gd_elim_ct;
+  const uint32_t* extra_uidx = g_gd_extra_uidx;
+  const unsigned char* extra_sex = g_gd_extra_sex;
   const uint32_t xfam_ct = g_gd_xfam_ct;
   const unsigned char* slot_sex = g_gd_slot_sex;
   const uint32_t* slot_comp = g_gd_slot_comp;
@@ -7196,11 +7230,12 @@ static uint32_t gd_x_eliminate(const unsigned char* obs, unsigned char* comp_fla
   const uint32_t* xfam_kid_start = g_gd_xfam_kid_start;
   const uint32_t* xfam_kids = g_gd_xfam_kids;
   unsigned char* dom = &(comp_flag[g_gd_comp_ct]);
-  unsigned char* kid_poss = &(dom[slot_ct]);
+  unsigned char* kid_poss = &(dom[elim_ct]);
   uint32_t flagged_ct = 0;
   uint32_t changed;
   uint32_t slot;
   uint32_t aa;
+  uint32_t code;
   for (slot = 0; slot < slot_ct; slot++) {
     aa = obs[slot];
     // bit v set = value v possible (allele count; males are haploid)
@@ -7209,6 +7244,18 @@ static uint32_t gd_x_eliminate(const unsigned char* obs, unsigned char* comp_fla
     } else {
       dom[slot] = (slot_sex[slot] == 1)? 3 : 7;
     }
+  }
+  for (uint32_t extra_idx = 0; extra_idx < extra_ct; extra_idx++) {
+    code = EXTRACT_2BIT_GENO(loadbuf, extra_uidx[extra_idx]);
+    if (extra_sex[extra_idx]) {
+      // heterozygous haploid call treated as missing
+      dom[slot_ct + extra_idx] = (code == 0)? 2 : ((code == 3)? 1 : 3);
+    } else {
+      dom[slot_ct + extra_idx] = (code == 1)? 7 : (1U << g_gd_a1_dosage[code]);
+    }
+  }
+  for (slot = slot_ct + extra_ct; slot < elim_ct; slot++) {
+    dom[slot] = 3;
   }
   do {
     changed = 0;
@@ -7243,7 +7290,7 @@ static uint32_t gd_x_eliminate(const unsigned char* obs, unsigned char* comp_fla
 	  const uint32_t mtrans = (mv == 0)? 1 : ((mv == 2)? 2 : 3);
 	  for (kid_idx = kid_start; kid_idx < kid_end; kid_idx++) {
 	    slot = xfam_kids[kid_idx];
-	    if (!(dom[slot] & (slot_sex[slot]? mtrans : (mtrans << fv)))) {
+	    if (!(dom[slot] & (gd_elim_male(slot_sex, extra_sex, slot_ct, slot)? mtrans : (mtrans << fv)))) {
 	      break;
 	    }
 	  }
@@ -7254,7 +7301,7 @@ static uint32_t gd_x_eliminate(const unsigned char* obs, unsigned char* comp_fla
 	  new_mdom |= 1U << mv;
 	  for (kid_idx = kid_start; kid_idx < kid_end; kid_idx++) {
 	    slot = xfam_kids[kid_idx];
-	    kid_poss[slot] |= dom[slot] & (slot_sex[slot]? mtrans : (mtrans << fv));
+	    kid_poss[slot] |= dom[slot] & (gd_elim_male(slot_sex, extra_sex, slot_ct, slot)? mtrans : (mtrans << fv));
 	  }
 	}
       }
@@ -7384,12 +7431,12 @@ static uint32_t gd_load_obs_and_flag_mendel(const uintptr_t* loadbuf, uint32_t i
     }
   }
   if (is_x) {
-    flagged_ct += gd_x_eliminate(obs, comp_flag);
+    flagged_ct += gd_x_eliminate(loadbuf, obs, comp_flag);
   }
   return flagged_ct;
 }
 
-static uint32_t gd_scan_ped(uint32_t is_x, unsigned char* ws, const unsigned char* comp_flag, Gd_node* nodes) {
+static uint32_t gd_scan_ped(uint32_t is_x, unsigned char* ws, const unsigned char* comp_flag, const double* qt_yc, Gd_node* nodes) {
   // Adaptive permutation: decides which children are randomized at this
   // variant, initializes ws's genotype array for the simulation, and fills
   // nodes[] (in topological order) with the randomized children that can
@@ -7403,7 +7450,6 @@ static uint32_t gd_scan_ped(uint32_t is_x, unsigned char* ws, const unsigned cha
   const uint32_t* node_parents = g_gd_node_parents;
   const uint32_t* node_pheno = g_gd_node_pheno;
   const unsigned char* pheno_case = g_gd_pheno_case;
-  const double* pheno_y = g_gd_pheno_y;
   // val[]: genotype used by the simulation (fixed and constant slots only;
   //   randomized slots are overwritten in each replicate)
   // olo[]/ohi[]: range of values consistent with the observed calls of the
@@ -7585,7 +7631,7 @@ static uint32_t gd_scan_ped(uint32_t is_x, unsigned char* ws, const unsigned cha
       node_write->y = 0.0;
       node_write->is_case = 0;
     } else if (is_qt) {
-      node_write->y = pheno_y[pheno_idx];
+      node_write->y = qt_yc[pheno_idx];
       node_write->is_case = 0;
     } else {
       node_write->y = 0.0;
@@ -7656,83 +7702,121 @@ static inline double gd_cc_stat(uint32_t case_a1, uint32_t case_obs, uint32_t ct
   return chi22_eval(case_a2, case_obs, case_a2 + ctrl_a2, case_obs + ctrl_obs);
 }
 
-static inline double gd_qt_tsq(uint32_t nanal, double sy, double syy, double sg, double sgg, double sgy) {
-  // Squared Wald t-statistic of the --assoc QT regression.  sg and sgg are
-  // exact integers, so the zero-variance check is exact.
+static inline double gd_qt_tsq(uint32_t nanal, const double* nk, const double* sk, double tss) {
+  // Squared Wald t-statistic of the --assoc QT regression, from the genotype
+  // class counts nk[] (exact integers, so the zero-variance check is exact)
+  // and the class sums sk[] of phenotypes centered over the analyzed
+  // samples, whose total sum of squares is tss.
+  // Returns -1 for near-perfect fits: yss - ess loses log10(1 / (1 - r^2))
+  // digits to cancellation, and mathematically equal statistics (e.g. a
+  // transmission pattern and its complement) must still compare as ties, so
+  // those are recomputed by gd_qt_tsq_stable().
   const double nn = (double)((int32_t)nanal);
-  const double gss_n = nn * sgg - sg * sg;
-  double gss;
-  double yss;
+  const double sg = nk[1] + 2 * nk[2];
+  const double gss_n = nn * (nk[1] + 4 * nk[2]) - sg * sg;
+  double gbar;
   double gy;
-  double denom;
+  double ysum;
+  double yss;
+  double ess;
   if (gss_n <= 0.0) {
     return 0.0;
   }
-  gss = gss_n / nn;
-  yss = syy - sy * sy / nn;
-  gy = sgy - sy * sg / nn;
-  // gss * yss - gy * gy loses log10(1 / (1 - r^2)) digits to cancellation.
-  // Mathematically equal statistics (e.g. a transmission pattern and its
-  // complement) must still compare as ties, so near-perfect fits are
-  // recomputed by gd_qt_tsq_stable().
-  if (!(gy * gy < (1 - GD_QT_R2_STABLE_MAX) * gss * yss)) {
+  gbar = sg / nn;
+  // weights sum to zero, so this doesn't depend on how well sk[] is centered
+  gy = (-gbar) * sk[0] + (1 - gbar) * sk[1] + (2 - gbar) * sk[2];
+  ysum = sk[0] + sk[1] + sk[2];
+  yss = tss - ysum * ysum / nn;
+  ess = gy * gy * nn / gss_n;
+  if (!(ess < GD_QT_R2_STABLE_MAX * yss)) {
     return -1.0;
   }
-  denom = gss * yss - gy * gy;
-  return (nn - 2) * gy * gy / denom;
+  return (nn - 2) * ess / (yss - ess);
 }
 
-static double gd_qt_tsq_stable(const unsigned char* qt_gbuf, const double* pheno_y, uint32_t pheno_ct) {
-  // Two-pass squared t-statistic from the per-sample genotype values (0-2),
-  // via genotype-class means: relative error ~1e-16 * |y| / |residual|
-  // instead of ~1e-16 / (1 - r^2).
+static inline void gd_qt_move(uint32_t old_g, uint32_t new_g, double yy, double* nk, double* sk) {
+  nk[old_g] -= 1.0;
+  sk[old_g] -= yy;
+  nk[new_g] += 1.0;
+  sk[new_g] += yy;
+}
+
+static double gd_qt_tsq_stable(const unsigned char* qt_gbuf, const double* qt_yc, uint32_t pheno_ct) {
+  // Squared t-statistic with the residual sum of squares computed directly:
+  // within-genotype-class deviations (from each class's first value, so a
+  // constant class contributes exactly zero) plus, when all three classes
+  // are present, the class means' weighted deviation from the fitted line.
+  // Fits whose residual sum is below rounding noise count as perfect.
   double nk[3] = {0.0, 0.0, 0.0};
-  double sk[3] = {0.0, 0.0, 0.0};
+  double dk[3] = {0.0, 0.0, 0.0};
+  double yref[3] = {0.0, 0.0, 0.0};
+  double mk[3];
   double nn;
-  double ybar;
+  double ybar = 0.0;
   double gbar;
   double gss = 0.0;
   double gy = 0.0;
   double beta;
-  double alpha;
+  double ess;
   double rss = 0.0;
   double dxx;
+  uint32_t class_ct = 0;
   uint32_t pheno_idx;
   uint32_t gg;
   uint32_t kk;
   for (pheno_idx = 0; pheno_idx < pheno_ct; pheno_idx++) {
     gg = qt_gbuf[pheno_idx];
     if (gg != GD_QT_UNANALYZED) {
+      if (nk[gg] == 0.0) {
+	yref[gg] = qt_yc[pheno_idx];
+      }
       nk[gg] += 1.0;
-      sk[gg] += pheno_y[pheno_idx];
+      dk[gg] += qt_yc[pheno_idx] - yref[gg];
     }
   }
   nn = nk[0] + nk[1] + nk[2];
-  ybar = (sk[0] + sk[1] + sk[2]) / nn;
+  for (kk = 0; kk < 3; kk++) {
+    if (nk[kk] != 0.0) {
+      class_ct++;
+      dk[kk] /= nk[kk];
+      mk[kk] = yref[kk] + dk[kk];
+      ybar += nk[kk] * mk[kk];
+    }
+  }
+  ybar /= nn;
   gbar = (nk[1] + 2 * nk[2]) / nn;
   for (kk = 0; kk < 3; kk++) {
     if (nk[kk] != 0.0) {
       dxx = ((double)((int32_t)kk)) - gbar;
       gss += nk[kk] * dxx * dxx;
-      gy += nk[kk] * dxx * (sk[kk] / nk[kk] - ybar);
+      gy += nk[kk] * dxx * (mk[kk] - ybar);
     }
   }
-  if (gss <= 0.0) {
+  if (class_ct < 2) {
     return 0.0;
   }
   beta = gy / gss;
-  alpha = ybar - beta * gbar;
+  ess = beta * gy;
   for (pheno_idx = 0; pheno_idx < pheno_ct; pheno_idx++) {
     gg = qt_gbuf[pheno_idx];
     if (gg != GD_QT_UNANALYZED) {
-      dxx = pheno_y[pheno_idx] - alpha - beta * ((double)((int32_t)gg));
+      dxx = qt_yc[pheno_idx] - yref[gg] - dk[gg];
       rss += dxx * dxx;
     }
   }
-  if (rss <= 0.0) {
-    return (gy != 0.0)? 1e300 : 0.0;
+  if (class_ct == 3) {
+    for (kk = 0; kk < 3; kk++) {
+      dxx = mk[kk] - ybar - beta * (((double)((int32_t)kk)) - gbar);
+      rss += nk[kk] * dxx * dxx;
+    }
   }
-  return (nn - 2) * beta * gy / rss;
+  if (!(ess > 0.0)) {
+    return 0.0;
+  }
+  if (rss <= ess * GD_QT_PERFECT_FIT_RSS) {
+    return 1e300;
+  }
+  return (nn - 2) * ess / rss;
 }
 
 THREAD_RET_TYPE gd_thread(void* arg) {
@@ -7748,6 +7832,7 @@ THREAD_RET_TYPE gd_thread(void* arg) {
   Gd_node* nodes = maxt? nullptr : (&(g_gd_nodes[tidx * ((uintptr_t)g_gd_node_ct)]));
   unsigned char* pedws = &(g_gd_pedws[tidx * g_gd_pedws_stride]);
   unsigned char* qt_gbuf = g_gd_qt_gbuf? (&(g_gd_qt_gbuf[tidx * round_up_pow2(g_gd_pheno_ct, CACHELINE)])) : nullptr;
+  double* qt_yc = g_gd_qt_yc? (&(g_gd_qt_yc[tidx * round_up_pow2(g_gd_pheno_ct, CACHELINE_DBL)])) : nullptr;
   unsigned char* comp_flag = &(pedws[10 * ((uintptr_t)g_gd_slot_ct)]);
   uintptr_t* mendel_ct_ptr = &(g_gd_mendel_ct[tidx * (CACHELINE / sizeof(intptr_t))]);
   double* orig_stat = g_gd_orig_stat;
@@ -7769,10 +7854,8 @@ THREAD_RET_TYPE gd_thread(void* arg) {
   double stat;
   double stat_high;
   double stat_low;
-  double d_sg;
-  double d_sgg;
-  double d_sgy;
-  double dgg;
+  double rep_nk[3];
+  double rep_sk[3];
   double pval;
   double dxx;
   uint32_t informative;
@@ -7799,13 +7882,13 @@ THREAD_RET_TYPE gd_thread(void* arg) {
       marker_idx = g_gd_block_start + marker_bidx;
       const uintptr_t* loadbuf = &(g_gd_loadbuf[marker_bidx * loadbuf_wct]);
       const uint32_t is_x = g_gd_block_is_x[marker_bidx];
-      gd_scan_tally(loadbuf, is_x, qt_gbuf, &tally);
+      gd_scan_tally(loadbuf, is_x, qt_gbuf, qt_yc, &tally);
       *mendel_ct_ptr += gd_load_obs_and_flag_mendel(loadbuf, is_x, pedws, comp_flag);
       if (maxt) {
-	rand_kid_ct = gd_scan_variant(loadbuf, is_x, comp_flag, kids);
+	rand_kid_ct = gd_scan_variant(loadbuf, is_x, comp_flag, qt_yc, kids);
 	kids_end = &(kids[rand_kid_ct]);
       } else {
-	rand_kid_ct = gd_scan_ped(is_x, pedws, comp_flag, nodes);
+	rand_kid_ct = gd_scan_ped(is_x, pedws, comp_flag, qt_yc, nodes);
 	nodes_end = &(nodes[rand_kid_ct]);
       }
       msa_ptr = g_gd_msa? (&(g_gd_msa[((uintptr_t)marker_idx) * perm_ct])) : nullptr;
@@ -7822,10 +7905,10 @@ THREAD_RET_TYPE gd_thread(void* arg) {
 	  // same in every replicate
 	  if ((tally.nanal > 2) && tally.y_varies) {
 	    informative = 1;
-	    if (((double)((int32_t)tally.nanal)) * tally.sgg - tally.sg * tally.sg > 0.0) {
-	      orig = gd_qt_tsq(tally.nanal, tally.sy, tally.syy, tally.sg, tally.sgg, tally.sgy);
+	    if (((tally.nk[0] != 0.0) + (tally.nk[1] != 0.0) + (tally.nk[2] != 0.0)) > 1) {
+	      orig = gd_qt_tsq(tally.nanal, tally.nk, tally.sk, tally.tss);
 	      if (orig < 0.0) {
-		orig = gd_qt_tsq_stable(qt_gbuf, g_gd_pheno_y, g_gd_pheno_ct);
+		orig = gd_qt_tsq_stable(qt_gbuf, qt_yc, g_gd_pheno_ct);
 	      }
 	    }
 	  }
@@ -7869,17 +7952,15 @@ THREAD_RET_TYPE gd_thread(void* arg) {
 	  cur_coins = &(coins[perm_idx * kid_ctl]);
 	  d_case = 0;
 	  d_ctrl = 0;
-	  d_sg = 0.0;
-	  d_sgg = 0.0;
-	  d_sgy = 0.0;
+	  if (is_qt) {
+	    memcpy(rep_nk, tally.nk, 3 * sizeof(double));
+	    memcpy(rep_sk, tally.sk, 3 * sizeof(double));
+	  }
 	  for (kid_ptr = kids; kid_ptr < kids_end; kid_ptr++) {
 	    if (IS_SET(cur_coins, kid_ptr->kid_idx)) {
 	      da = ((int32_t)kid_ptr->comp_a) - ((int32_t)kid_ptr->cur_a);
 	      if (is_qt) {
-		dxx = (double)(da * ((int32_t)kid_ptr->scale));
-		d_sg += dxx;
-		d_sgg += kid_ptr->dgg;
-		d_sgy += dxx * kid_ptr->y;
+		gd_qt_move(kid_ptr->scale * kid_ptr->cur_a, kid_ptr->scale * kid_ptr->comp_a, kid_ptr->y, rep_nk, rep_sk);
 	      } else if (kid_ptr->is_case) {
 		d_case += da;
 	      } else {
@@ -7888,14 +7969,14 @@ THREAD_RET_TYPE gd_thread(void* arg) {
 	    }
 	  }
 	  if (is_qt) {
-	    stat = gd_qt_tsq(tally.nanal, tally.sy, tally.syy, tally.sg + d_sg, tally.sgg + d_sgg, tally.sgy + d_sgy);
+	    stat = gd_qt_tsq(tally.nanal, rep_nk, rep_sk, tally.tss);
 	    if (stat < 0.0) {
 	      for (kid_ptr = kids; kid_ptr < kids_end; kid_ptr++) {
 		if (IS_SET(cur_coins, kid_ptr->kid_idx)) {
 		  qt_gbuf[kid_ptr->pheno_idx] = kid_ptr->scale * kid_ptr->comp_a;
 		}
 	      }
-	      stat = gd_qt_tsq_stable(qt_gbuf, g_gd_pheno_y, g_gd_pheno_ct);
+	      stat = gd_qt_tsq_stable(qt_gbuf, qt_yc, g_gd_pheno_ct);
 	      for (kid_ptr = kids; kid_ptr < kids_end; kid_ptr++) {
 		qt_gbuf[kid_ptr->pheno_idx] = kid_ptr->scale * kid_ptr->cur_a;
 	      }
@@ -7944,9 +8025,10 @@ THREAD_RET_TYPE gd_thread(void* arg) {
       for (perm_idx = 0; perm_idx < aperm_max;) {
 	d_case = 0;
 	d_ctrl = 0;
-	d_sg = 0.0;
-	d_sgg = 0.0;
-	d_sgy = 0.0;
+	if (is_qt) {
+	  memcpy(rep_nk, tally.nk, 3 * sizeof(double));
+	  memcpy(rep_sk, tally.sk, 3 * sizeof(double));
+	}
 	for (node_ptr = nodes; node_ptr < nodes_end; node_ptr++) {
 	  if (!rand_left) {
 	    rand_word = sfmt_genrand_uint32(sfmtp);
@@ -7973,11 +8055,7 @@ THREAD_RET_TYPE gd_thread(void* arg) {
 	    continue;
 	  }
 	  if (is_qt) {
-	    dxx = (double)(da * ((int32_t)node_ptr->scale));
-	    dgg = (double)(((int32_t)(node_ptr->scale * node_ptr->scale)) * (((int32_t)(new_a * new_a)) - ((int32_t)(node_ptr->cur_a * node_ptr->cur_a))));
-	    d_sg += dxx;
-	    d_sgg += dgg;
-	    d_sgy += dxx * node_ptr->y;
+	    gd_qt_move(node_ptr->scale * node_ptr->cur_a, node_ptr->scale * new_a, node_ptr->y, rep_nk, rep_sk);
 	  } else if (node_ptr->is_case) {
 	    d_case += da;
 	  } else {
@@ -7985,14 +8063,14 @@ THREAD_RET_TYPE gd_thread(void* arg) {
 	  }
 	}
 	if (is_qt) {
-	  stat = gd_qt_tsq(tally.nanal, tally.sy, tally.syy, tally.sg + d_sg, tally.sgg + d_sgg, tally.sgy + d_sgy);
+	  stat = gd_qt_tsq(tally.nanal, rep_nk, rep_sk, tally.tss);
 	  if (stat < 0.0) {
 	    for (node_ptr = nodes; node_ptr < nodes_end; node_ptr++) {
 	      if (node_ptr->contrib) {
 		qt_gbuf[node_ptr->pheno_idx] = node_ptr->scale * pedws[node_ptr->slot];
 	      }
 	    }
-	    stat = gd_qt_tsq_stable(qt_gbuf, g_gd_pheno_y, g_gd_pheno_ct);
+	    stat = gd_qt_tsq_stable(qt_gbuf, qt_yc, g_gd_pheno_ct);
 	    for (node_ptr = nodes; node_ptr < nodes_end; node_ptr++) {
 	      if (node_ptr->contrib) {
 		qt_gbuf[node_ptr->pheno_idx] = node_ptr->scale * node_ptr->cur_a;
@@ -8093,6 +8171,14 @@ int32_t assoc_genedrop(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, 
   uint32_t* xfam_kid_start = nullptr;
   uint32_t* xfam_kids = nullptr;
   uint32_t xfam_ct = 0;
+  uint32_t* extra_uidx = nullptr;
+  unsigned char* extra_sex = nullptr;
+  uint32_t* ent_stray = nullptr;
+  uint32_t extra_ct = 0;
+  uint32_t slot_comp_ct = 0;
+  uint32_t uomm;
+  uint32_t stray_ct = 0;
+  uint32_t elim_ct = 0;
   uint32_t ukk;
   uint32_t umm;
   uint32_t ped_slot_ct = 0;
@@ -8325,56 +8411,175 @@ int32_t assoc_genedrop(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, 
       sample_uidx = slot_uidx[uii];
       slot_sex[uii] = IS_SET(sex_nm, sample_uidx)? IS_SET(sex_male, sample_uidx) : 2;
     }
-    // Connected pedigrees (union-find over parent links), for the Mendel
-    // error rule.
-    if (bigstack_alloc_ui(ped_slot_ct, &slot_comp)) {
+    // Stray fathers (as in populate_pedigree_rel_info()): a father named in
+    // the .fam file but absent from the analyzed dataset still gives all his
+    // daughters the same chrX allele, so each one named by two or more
+    // samples of known sex becomes an entity for chrX Mendel-error
+    // detection, as do his children outside the pedigree.  (Mothers needn't
+    // be tracked: one with a missing call can always be heterozygous.)
+    // Entities: slots, then extra kids, then stray fathers.
+    {
+      const uintptr_t max_key_len = max_sample_id_len + max_paternal_id_len + sizeof(int32_t);
+      char* sorted_ids;
+      uint32_t* id_map;
+      char* stray_keys;
+      char* key_ptr;
+      const char* fid_end;
+      const char* pid;
+      uintptr_t fidlen;
+      uintptr_t plen;
+      uint32_t cand_ct = 0;
+      uint32_t group_end;
+      if (sort_item_ids(unfiltered_sample_ct, sample_exclude, unfiltered_sample_ct - sample_ct, sample_ids, max_sample_id_len, 0, 0, strcmp_deref, &sorted_ids, &id_map) ||
+	  bigstack_alloc_c(sample_ct * max_key_len, &stray_keys) ||
+	  bigstack_alloc_ui(sample_ct, &extra_uidx) ||
+	  bigstack_alloc_uc(sample_ct, &extra_sex) ||
+	  bigstack_alloc_ui(ped_slot_ct + sample_ct, &ent_stray)) {
+	goto assoc_genedrop_ret_NOMEM;
+      }
+      sample_uidx = 0;
+      for (uii = 0; uii < sample_ct; sample_uidx++, uii++) {
+	next_unset_ul_unsafe_ck(sample_exclude, &sample_uidx);
+	if (!IS_SET(sex_nm, sample_uidx)) {
+	  continue;
+	}
+	pid = &(paternal_ids[sample_uidx * max_paternal_id_len]);
+	if ((pid[0] == '0') && (!pid[1])) {
+	  continue;
+	}
+	fid_end = (const char*)memchr(&(sample_ids[sample_uidx * max_sample_id_len]), '\t', max_sample_id_len);
+	fidlen = 1 + (uintptr_t)(fid_end - (&(sample_ids[sample_uidx * max_sample_id_len])));
+	plen = strlen(pid);
+	key_ptr = memcpya(&(stray_keys[cand_ct * max_key_len]), &(sample_ids[sample_uidx * max_sample_id_len]), fidlen);
+	memcpy(key_ptr, pid, plen + 1);
+	if ((fidlen + plen < max_sample_id_len) && (bsearch_str(&(stray_keys[cand_ct * max_key_len]), fidlen + plen, sorted_ids, max_sample_id_len, sample_ct) != -1)) {
+	  // father is in the dataset
+	  continue;
+	}
+	umm = (uint32_t)sample_uidx;
+	memcpy(&(key_ptr[plen + 1]), &umm, sizeof(int32_t));
+	cand_ct++;
+      }
+      if (cand_ct) {
+	qsort(stray_keys, cand_ct, max_key_len, strcmp_casted);
+      }
+      fill_uint_one(ped_slot_ct + sample_ct, ent_stray);
+      for (uii = 0; uii < cand_ct; uii = group_end) {
+	key_ptr = &(stray_keys[uii * max_key_len]);
+	for (group_end = uii + 1; (group_end < cand_ct) && (!strcmp(key_ptr, &(stray_keys[group_end * max_key_len]))); group_end++);
+	if (group_end - uii < 2) {
+	  continue;
+	}
+	for (ujj = uii; ujj < group_end; ujj++) {
+	  key_ptr = &(stray_keys[ujj * max_key_len]);
+	  memcpy(&umm, &(key_ptr[strlen(key_ptr) + 1]), sizeof(int32_t));
+	  ukk = uidx_to_slot[umm];
+	  if (ukk == UINT32_MAX) {
+	    ukk = ped_slot_ct + extra_ct;
+	    extra_uidx[extra_ct] = umm;
+	    extra_sex[extra_ct++] = IS_SET(sex_male, umm);
+	  }
+	  ent_stray[ukk] = stray_ct;
+	}
+	stray_ct++;
+      }
+      elim_ct = ped_slot_ct + extra_ct + stray_ct;
+    }
+    // Connected pedigrees (union-find over parent links, stray fathers
+    // included), for the Mendel error rule.
+    if (bigstack_alloc_ui(elim_ct, &slot_comp)) {
       goto assoc_genedrop_ret_NOMEM;
     }
-    for (uii = 0; uii < ped_slot_ct; uii++) {
+    for (uii = 0; uii < elim_ct; uii++) {
       slot_comp[uii] = uii;
     }
-    for (uii = 0; uii < node_ct; uii++) {
+    for (uii = 0; uii < ped_slot_ct + extra_ct; uii++) {
       for (ujj = 0; ujj < 2; ujj++) {
-	ukk = node_parents[2 * uii + ujj];
-	if (ukk == UINT32_MAX) {
+	if (ujj) {
+	  if (ent_stray[uii] == UINT32_MAX) {
+	    continue;
+	  }
+	  ukk = ped_slot_ct + extra_ct + ent_stray[uii];
+	} else {
+	  if (uii >= node_ct) {
+	    continue;
+	  }
+	  for (umm = 0; umm < 2; umm++) {
+	    ukk = node_parents[2 * uii + umm];
+	    if (ukk == UINT32_MAX) {
+	      continue;
+	    }
+	    ukk = gd_uf_find(slot_comp, ukk);
+	    uomm = gd_uf_find(slot_comp, uii);
+	    if (ukk != uomm) {
+	      slot_comp[MAXV(ukk, uomm)] = MINV(ukk, uomm);
+	    }
+	  }
 	  continue;
 	}
 	ukk = gd_uf_find(slot_comp, ukk);
-	umm = gd_uf_find(slot_comp, uii);
-	if (ukk != umm) {
-	  slot_comp[MAXV(ukk, umm)] = MINV(ukk, umm);
+	uomm = gd_uf_find(slot_comp, uii);
+	if (ukk != uomm) {
+	  slot_comp[MAXV(ukk, uomm)] = MINV(ukk, uomm);
 	}
       }
     }
-    for (uii = 0; uii < ped_slot_ct; uii++) {
+    for (uii = 0; uii < elim_ct; uii++) {
       slot_comp[uii] = gd_uf_find(slot_comp, uii);
     }
     // each root is its set's smallest index, so it's relabeled before the
-    // rest of its set
+    // rest of its set; sets containing a pedigree slot are numbered first
     comp_ct = 0;
-    for (uii = 0; uii < ped_slot_ct; uii++) {
+    for (uii = 0; uii < elim_ct; uii++) {
       ukk = slot_comp[uii];
       slot_comp[uii] = (ukk == uii)? (comp_ct++) : slot_comp[ukk];
     }
+    // all slots belong to components [0, slot_comp_ct) since each set's
+    // root is its smallest entity
+    slot_comp_ct = 0;
+    for (uii = 0; uii < ped_slot_ct; uii++) {
+      if (slot_comp[uii] >= slot_comp_ct) {
+	slot_comp_ct = slot_comp[uii] + 1;
+      }
+    }
     // chrX nuclear families: children of known sex grouped by (father,
-    // mother); a child with an absent parent gets its own family.
-    if (bigstack_alloc_ull(2 * ((uintptr_t)node_ct), &xfam_pairs) ||
-	bigstack_alloc_ui(2 * node_ct, &xfam_parents) ||
-	bigstack_alloc_ui(node_ct + 1, &xfam_kid_start) ||
-	bigstack_alloc_ui(node_ct, &xfam_kids)) {
+    // mother); a child with no father entity gets its own family, and
+    // families in components without a pedigree slot are dropped.
+    if (bigstack_alloc_ull(2 * ((uintptr_t)(ped_slot_ct + extra_ct)), &xfam_pairs) ||
+	bigstack_alloc_ui(2 * (ped_slot_ct + extra_ct), &xfam_parents) ||
+	bigstack_alloc_ui(ped_slot_ct + extra_ct + 1, &xfam_kid_start) ||
+	bigstack_alloc_ui(ped_slot_ct + extra_ct, &xfam_kids)) {
       goto assoc_genedrop_ret_NOMEM;
     }
     ujj = 0;
-    for (uii = 0; uii < node_ct; uii++) {
-      if (slot_sex[uii] == 2) {
+    for (uii = 0; uii < ped_slot_ct + extra_ct; uii++) {
+      if (uii < ped_slot_ct) {
+	if (slot_sex[uii] == 2) {
+	  continue;
+	}
+      }
+      if (slot_comp[uii] >= slot_comp_ct) {
 	continue;
       }
-      ukk = node_parents[2 * uii];
-      umm = node_parents[2 * uii + 1];
-      if ((ukk == UINT32_MAX) || (umm == UINT32_MAX)) {
-	// unique family: high bit set, then the child's slot
+      if (uii < node_ct) {
+	ukk = node_parents[2 * uii];
+	umm = node_parents[2 * uii + 1];
+      } else {
+	ukk = UINT32_MAX;
+	umm = UINT32_MAX;
+      }
+      if ((ukk == UINT32_MAX) && (ent_stray[uii] != UINT32_MAX)) {
+	ukk = ped_slot_ct + extra_ct + ent_stray[uii];
+      }
+      if (ukk == UINT32_MAX) {
+	if (uii >= node_ct) {
+	  continue;
+	}
+	// unique family: high bit set, then the child's entity
 	xfam_pairs[2 * ujj] = (1LLU << 63) | uii;
       } else {
+	// an absent mother acts like a heterozygote independently for each
+	// child, so children with absent mothers can share a family
 	xfam_pairs[2 * ujj] = (((uint64_t)ukk) << 32) | umm;
       }
       xfam_pairs[2 * ujj + 1] = uii;
@@ -8387,8 +8592,13 @@ int32_t assoc_genedrop(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, 
     for (uii = 0; uii < ujj; uii++) {
       if ((!uii) || (xfam_pairs[2 * uii] != xfam_pairs[2 * uii - 2])) {
 	xfam_kid_start[xfam_ct] = uii;
-	xfam_parents[2 * xfam_ct] = node_parents[2 * xfam_pairs[2 * uii + 1]];
-	xfam_parents[2 * xfam_ct + 1] = node_parents[2 * xfam_pairs[2 * uii + 1] + 1];
+	if (xfam_pairs[2 * uii] >> 63) {
+	  xfam_parents[2 * xfam_ct] = node_parents[2 * xfam_pairs[2 * uii + 1]];
+	  xfam_parents[2 * xfam_ct + 1] = node_parents[2 * xfam_pairs[2 * uii + 1] + 1];
+	} else {
+	  xfam_parents[2 * xfam_ct] = (uint32_t)(xfam_pairs[2 * uii] >> 32);
+	  xfam_parents[2 * xfam_ct + 1] = (uint32_t)xfam_pairs[2 * uii];
+	}
 	xfam_ct++;
       }
       xfam_kids[uii] = (uint32_t)xfam_pairs[2 * uii + 1];
@@ -8460,11 +8670,13 @@ int32_t assoc_genedrop(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, 
       goto assoc_genedrop_ret_NOMEM;
     }
   }
-  // 10 per-slot arrays, comp_flag[], then gd_x_eliminate()'s 2 per-slot
+  // 10 per-slot arrays, comp_flag[], then gd_x_eliminate()'s 2 per-entity
   // arrays
-  g_gd_pedws_stride = round_up_pow2(12 * ((uintptr_t)ped_slot_ct) + comp_ct, CACHELINE);
+  g_gd_pedws_stride = round_up_pow2(10 * ((uintptr_t)ped_slot_ct) + comp_ct + 2 * ((uintptr_t)elim_ct), CACHELINE);
   g_gd_qt_gbuf = nullptr;
-  if (is_qt && bigstack_alloc_uc(thread_ct * round_up_pow2(pheno_ct, CACHELINE), &g_gd_qt_gbuf)) {
+  g_gd_qt_yc = nullptr;
+  if (is_qt && (bigstack_alloc_uc(thread_ct * round_up_pow2(pheno_ct, CACHELINE), &g_gd_qt_gbuf) ||
+                bigstack_alloc_d(thread_ct * round_up_pow2(pheno_ct, CACHELINE_DBL), &g_gd_qt_yc))) {
     goto assoc_genedrop_ret_NOMEM;
   }
   if (bigstack_alloc_uc(thread_ct * g_gd_pedws_stride, &g_gd_pedws) ||
@@ -8550,6 +8762,10 @@ int32_t assoc_genedrop(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, 
   g_gd_xfam_kid_start = xfam_kid_start;
   g_gd_xfam_kids = xfam_kids;
   g_gd_xfam_ct = xfam_ct;
+  g_gd_extra_uidx = extra_uidx;
+  g_gd_extra_sex = extra_sex;
+  g_gd_extra_ct = extra_ct;
+  g_gd_elim_ct = elim_ct;
   g_gd_node_ct = node_ct;
   g_gd_sex_nm = sex_nm;
   g_gd_block_is_x = block_is_x;

@@ -40,9 +40,22 @@
 #   3.00003, AA 3, AA 3, AC 7.  Of the 16 transmission patterns, the
 #   observed one and its complement give the same (maximal) statistic, so
 #   EMP1 = 0.5 * 2/16 = 0.0625 and EMP2 = 2/16 = 0.125.
+# {out}_qtperfect: same parents, three QT children AA 3, AC 7, AC 7.  The
+#   observed pattern and its complement are both perfect fits, so EMP1 =
+#   0.5 * 2/8 = 0.125 and EMP2 = 0.25.
+# {out}_qtshift: same parents, four QT children AA 3.00013, AA 3, AA 3,
+#   AC 3.1, plus an unrelated ungenotyped sample with phenotype 20 (which
+#   moves the phenotype mean far from the analyzed samples').  EMP1 =
+#   0.0625, EMP2 = 0.125.
 # {out}_xsibs: chrX, father with a missing call, AC mother, daughters AA and
 #   CC (the father can't give A to one and C to the other), and a son.  The
 #   pedigree has a Mendel error, so it's frozen: NA.
+# {out}_xstray: as xsibs, but the daughters' father F is excluded with
+#   --remove ({out}_xstray_rm.txt); the son's father G stays.  F is still
+#   named by both daughters, so they must share his allele: NA.
+# {out}_xstray2: daughter D2's mother M2 is excluded too, so D2 is outside
+#   the pedigree, linked to it only through F: NA.
+# {out}_xstray3: as xstray2, but D2 is AC (consistent): not frozen.
 # {out}_fisher0: 300 AA cases, 300 CC controls, and an AC case child of
 #   unphenotyped AC x AA parents.  Every Fisher p-value underflows to 0, so
 #   EMP2 = 1.
@@ -213,12 +226,42 @@ write('qtcancel', [
     ['T', 'K2', 'P', 'M', '1', '3', 'A A'],
     ['T', 'K3', 'P', 'M', '2', '3', 'A A'],
     ['T', 'K4', 'P', 'M', '2', '7', 'A C']], ['1'])
+write('qtperfect', [
+    ['T', 'P', '0', '0', '1', '-9', 'A C'],
+    ['T', 'M', '0', '0', '2', '-9', 'A A'],
+    ['T', 'K1', 'P', 'M', '1', '3', 'A A'],
+    ['T', 'K2', 'P', 'M', '1', '7', 'A C'],
+    ['T', 'K3', 'P', 'M', '2', '7', 'A C']], ['1'])
+write('qtshift', [
+    ['T', 'P', '0', '0', '1', '-9', 'A C'],
+    ['T', 'M', '0', '0', '2', '-9', 'A A'],
+    ['T', 'K1', 'P', 'M', '1', '3.00013', 'A A'],
+    ['T', 'K2', 'P', 'M', '1', '3', 'A A'],
+    ['T', 'K3', 'P', 'M', '2', '3', 'A A'],
+    ['T', 'K4', 'P', 'M', '2', '3.1', 'A C'],
+    ['U', 'U1', '0', '0', '1', '20', '0 0']], ['1'])
 write('xsibs', [
     ['X', 'P', '0', '0', '1', '-9', '0 0'],
     ['X', 'M', '0', '0', '2', '-9', 'A C'],
     ['X', 'D1', 'P', 'M', '2', '1', 'A A'],
     ['X', 'D2', 'P', 'M', '2', '1', 'C C'],
     ['X', 'S', 'P', 'M', '1', '2', 'A A']], ['23'])
+def xstray(d2, d2geno):
+    rows = [['X', 'F', '0', '0', '1', '-9', '0 0'],
+            ['X', 'G', '0', '0', '1', '-9', '0 0'],
+            ['X', 'M', '0', '0', '2', '-9', 'A C'],
+            ['X', 'M2', '0', '0', '2', '-9', 'A C'],
+            ['X', 'D1', 'F', 'M', '2', '1', 'A A'],
+            ['X', 'D2', 'F', d2, '2', '1', d2geno],
+            ['X', 'S', 'G', 'M', '1', '2', 'A A']]
+    return rows
+
+
+write('xstray', xstray('M', 'C C'), ['23'])
+write('xstray2', xstray('M2', 'C C'), ['23'])
+write('xstray3', xstray('M2', 'A C'), ['23'])
+with open('%s_xstray_rm.txt' % out, 'w') as f:
+    f.write('X F\nX M2\n')
 write('mendelped', [
     ['P', 'GF', '0', '0', '1', '-9', 'A A'],
     ['P', 'GM', '0', '0', '2', '-9', 'A C'],

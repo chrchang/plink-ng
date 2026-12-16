@@ -182,7 +182,7 @@ check "multigenerational adaptive results don't depend on thread count" $?
 
 # Regression cases (see make_review_cases.py)
 python3 make_review_cases.py tmp_rc || exit 1
-for c in fixdesc_full fixdesc_miss fixdesc_absent maxundef qtbig qtconst mendelped mendelsib xfreeze qtcancel xsibs fisher0; do
+for c in fixdesc_full fixdesc_miss fixdesc_absent maxundef qtbig qtconst mendelped mendelsib xfreeze qtcancel qtperfect qtshift xsibs xstray xstray2 xstray3 fisher0; do
     plink --file tmp_rc_$c --make-bed --out tmp_rc_$c > /dev/null 2>&1 || exit 1
 done
 
@@ -240,6 +240,18 @@ awk 'FNR == 2 { if (($3 < 0.058) || ($3 > 0.067)) exit 1 }' tmp_rc_qtcancel_a.qa
 awk 'NR == 2 { if (($4 < 0.119) || ($4 > 0.131)) exit 1 }' tmp_rc_qtcancel_m.qassoc.mperm || qc2_ok=1
 check "QT ties survive cancellation (EMP1 0.0625, EMP2 0.125)" $qc2_ok
 
+# Perfect fits tie exactly; per-variant centering keeps an ungenotyped
+# sample's phenotype from costing precision.
+for c in "qtperfect 0.117 0.133 0.237 0.263" "qtshift 0.058 0.067 0.119 0.131"; do
+    set -- $c
+    qc3_ok=0
+    plink --bfile tmp_rc_$1 --assoc genedrop $APERM --seed 1 --out tmp_rc_$1_a > /dev/null 2>&1 || qc3_ok=1
+    plink --bfile tmp_rc_$1 --assoc genedrop mperm=40000 --seed 1 --out tmp_rc_$1_m > /dev/null 2>&1 || qc3_ok=1
+    awk -v lo=$2 -v hi=$3 'FNR == 2 { if (($3 < lo) || ($3 > hi)) exit 1 }' tmp_rc_$1_a.qassoc.perm tmp_rc_$1_m.qassoc.mperm || qc3_ok=1
+    awk -v lo=$4 -v hi=$5 'NR == 2 { if (($4 < lo) || ($4 > hi)) exit 1 }' tmp_rc_$1_m.qassoc.mperm || qc3_ok=1
+    check "QT ties: $1" $qc3_ok
+done
+
 # Jointly impossible chrX sibling calls are a Mendel error
 xs_ok=0
 for mode in "perm" "mperm=100"; do
@@ -249,6 +261,19 @@ for mode in "perm" "mperm=100"; do
     rm -f tmp_rc_xsibs.assoc.*perm
 done
 check "jointly impossible chrX sibling calls freeze the pedigree" $xs_ok
+
+# ... also when their shared father is named but excluded from the analysis
+xst_ok=0
+for c in "xstray NA 1" "xstray2 NA 1" "xstray3 OK 0"; do
+    set -- $c
+    for mode in "perm" "mperm=100"; do
+        plink --bfile tmp_rc_$1 --remove tmp_rc_xstray_rm.txt --assoc genedrop $mode --seed 1 --out tmp_rc_$1 > /dev/null 2>&1 || xst_ok=1
+        awk -v want=$2 'NR == 2 { if ((want == "NA") != ($3 == "NA")) exit 1 }' tmp_rc_$1.assoc.*perm || xst_ok=1
+        [ "$(grep -c 'Mendel errors froze' tmp_rc_$1.log)" = "$3" ] || xst_ok=1
+        rm -f tmp_rc_$1.assoc.*perm
+    done
+done
+check "chrX: daughters of an excluded father share his allele" $xst_ok
 
 plink --bfile tmp_rc_fisher0 --assoc genedrop fisher mperm=1000 --seed 1 --out tmp_rc_fisher0 > /dev/null 2>&1 && \
     awk 'NR == 2 { if ($4 != 1) exit 1 }' tmp_rc_fisher0.assoc.fisher.mperm
