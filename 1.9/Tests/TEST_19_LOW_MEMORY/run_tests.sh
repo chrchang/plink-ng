@@ -234,6 +234,19 @@ for mem in 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24; do
 done
 check "windowed --meta-analysis with repeated IDs keeps each file's first usable row" $st
 
+# --- family-based tests ---
+
+# --tdt mperm= sizes its permutation batches to fit the workspace.
+# parentdt1 used to budget for one coin-flip array per permutation but
+# allocate two, so it ran out of memory where parentdt2 fit.  150 trios with
+# a discordant parent pair, and enough permutations to need batching.
+awk 'BEGIN { for (i = 1; i <= 150; i++) { print i, "D 0 0 1 2 A A"; print i, "M 0 0 2 1 C C"; print i, "K D M 2 2 A C" } }' > tmp_trio.ped
+echo "1 v1 0 10" > tmp_trio.map
+for mode in parentdt1 parentdt2; do
+    compare_mem 12 "$mode" --file tmp_trio --tdt mperm=400000 "$mode" --threads 1 --seed 3
+    check "--tdt $mode in a 12 MB workspace matches normal-memory run" $?
+done
+
 # --- set-based tests ---
 
 # construct_ld_map() (--set-test's within-set LD) runs in several blocks.
