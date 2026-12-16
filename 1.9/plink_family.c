@@ -3657,7 +3657,7 @@ static int32_t tdt_mperm(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset
 	wptr = dtoa_g_wxp4x(((double)g_perm_2success_ct[marker_idx]) * 0.5, 12, ' ', wptr);
       }
       if (perm_mode == TDT_PMODE_EXACT) {
-	uii = doublearr_greater_than(maxt_extreme_stat, perms_total, orig_stat[marker_idx] * (1.0 + EPSILON));
+	uii = doublearr_leq_ct(maxt_extreme_stat, perms_total, orig_stat[marker_idx] * (1.0 + EPSILON));
       } else {
 	uii = perms_total - doublearr_greater_than(maxt_extreme_stat, perms_total, orig_stat[marker_idx] - EPSILON);
       }
@@ -5627,7 +5627,12 @@ static inline uint32_t qfam_regress(uint32_t test_type, uint32_t nind, uint32_t 
   beta = qt_g_covar * dxx;
   dxx = qt_var * dxx - beta * beta;
   *beta_ptr = beta;
-  *tstat_ptr = beta * sqrt(((double)((int32_t)(nind - 2))) / dxx);
+  if (dxx <= 0.0) {
+    // perfect fit (the residual variance can round to zero or below)
+    *tstat_ptr = (beta < 0.0)? (-INFINITY) : INFINITY;
+  } else {
+    *tstat_ptr = beta * sqrt(((double)((int32_t)(nind - 2))) / dxx);
+  }
   return 0;
 }
 
@@ -5776,7 +5781,8 @@ THREAD_RET_TYPE qfam_thread(void* arg) {
 	  tstat = fabs(tstat);
 	  if (tstat > stat_high) {
 	    success_2incr += 2;
-	  } else if (tstat > stat_low) {
+	  } else if ((tstat > stat_low) || (tstat == stat_low)) {
+	    // second condition: perfect fits (infinite t) tie
 	    success_2incr++;
 	  }
 	} else {
@@ -6232,7 +6238,7 @@ int32_t qfam(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, char* outn
 	    bufptr = dtoa_g_wxp4x(tstat, 12, ' ', bufptr);
 	    // do not apply --output-min-p since only the empirical p-value is
 	    // supposed to be postprocessed here, not this one
-	    bufptr = dtoa_g_wxp4x(calc_tprob(tstat, nind - 2), 12, '\n', bufptr);
+	    bufptr = dtoa_g_wxp4x(isinf(tstat)? 0.0 : calc_tprob(tstat, nind - 2), 12, '\n', bufptr);
 	    if (emp_se) {
 	      orig_beta[marker_idx_base + block_idx] = beta;
 	    }

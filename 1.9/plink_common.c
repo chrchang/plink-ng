@@ -5672,6 +5672,10 @@ uintptr_t doublearr_greater_than(const double* sorted_dbl_arr, uintptr_t arr_len
   }
 }
 
+uintptr_t doublearr_leq_ct(const double* sorted_dbl_arr, uintptr_t arr_length, double dxx) {
+  return doublearr_greater_than(sorted_dbl_arr, arr_length, nextafter(dxx, INFINITY));
+}
+
 uintptr_t nonincr_doublearr_leq_stride(const double* nonincr_dbl_arr, uintptr_t arr_length, uintptr_t stride, double dxx) {
   // assumes relevant elements of array are sorted in nonincreasing order
   // instead, and they are spaced stride units apart

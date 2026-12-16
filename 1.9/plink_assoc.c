@@ -2187,6 +2187,27 @@ static double* g_thread_git_qbufs;
 static double* g_qresultbuf;
 static double g_pheno_sum;
 static double g_pheno_ssq;
+
+static uint32_t qassoc_pheno_constant(const uintptr_t* loadbuf, uint32_t pheno_nm_ct, const double* pheno_d2) {
+  // Whether every sample with a genotype call has the same phenotype.  (The
+  // --assoc QT regression is undefined then; it's checked exactly here only
+  // when the phenotype variance computed from running sums is tiny.)
+  uint32_t first = 1;
+  double y0 = 0.0;
+  uint32_t sample_idx;
+  for (sample_idx = 0; sample_idx < pheno_nm_ct; sample_idx++) {
+    if (EXTRACT_2BIT_GENO(loadbuf, sample_idx) == 1) {
+      continue;
+    }
+    if (first) {
+      y0 = pheno_d2[sample_idx];
+      first = 0;
+    } else if (pheno_d2[sample_idx] != y0) {
+      return 0;
+    }
+  }
+  return 1;
+}
 static uint16_t* g_ldrefs;
 static double* g_orig_linsq; // square of Lin t-statistic
 
@@ -2269,9 +2290,19 @@ static unsigned char* g_perm_adapt_stop;
 static uint32_t g_adapt_m_table[MODEL_BLOCKSIZE];
 static uintptr_t* g_sample_nonmale_include2;
 static uintptr_t* g_sample_male_include2;
-static uintptr_t* g_is_invalid_bitfield;
 static uint32_t g_model_fisher;
 static uint32_t g_fisher_midp;
+// --cell: as in PLINK 1.07, the genotypic, dominant and recessive tests are
+// invalid for any table, observed or permuted, with a cell count below
+// this.  An invalid permutation statistic is neither at least as extreme as
+// the observed one nor part of any max(T) maximum; and under max(T), a
+// variant whose observed test is invalid still contributes its valid
+// permutations to the maxima (its own EMP1/EMP2 are NA).
+static uint32_t g_model_cell_ct;
+
+static inline uint32_t model_perm_cells_invalid(uint32_t case_homcom_ct, uint32_t case_het_ct, uint32_t case_homrar_ct, uint32_t homcom_ct, uint32_t het_ct, uint32_t homrar_ct, uint32_t cell_ct) {
+  return (case_homcom_ct < cell_ct) || (case_het_ct < cell_ct) || (case_homrar_ct < cell_ct) || (homcom_ct - case_homcom_ct < cell_ct) || (het_ct - case_het_ct < cell_ct) || (homrar_ct - case_homrar_ct < cell_ct);
+}
 static uint32_t g_assoc_thread_ct;
 static uint32_t g_maxt_block_base;
 static uint32_t g_block_start;
@@ -2951,7 +2982,8 @@ THREAD_RET_TYPE qassoc_adapt_thread(void* arg) {
       homcom_ct = homcom_cts[marker_idx];
       het_ct = het_cts[marker_idx];
       homrar_ct = nanal - het_ct - homcom_ct;
-      if ((nanal < 3) || (homcom_ct == nanal) || (het_ct == nanal) || (homrar_ct == nanal)) {
+      // NaN orig_chiabs: phenotype constant among the analyzed samples
+      if ((nanal < 3) || (homcom_ct == nanal) || (het_ct == nanal) || (homrar_ct == nanal) || (orig_chiabs[marker_idx] != orig_chiabs[marker_idx])) {
 	// the current code might otherwise report a spurious association if
 	// geno_var is zero, so we explicitly check for it here.
 	perm_adapt_stop[marker_idx] = 1;
@@ -3715,6 +3747,7 @@ THREAD_RET_TYPE model_adapt_domrec_thread(void* arg) {
   uintptr_t perm_vec_ct = g_perm_vec_ct;
   uint32_t assoc_thread_ct = g_assoc_thread_ct;
   uint32_t pidx_offset = g_perms_done - perm_vec_ct;
+  uint32_t model_cell_ct = g_model_cell_ct;
   uint32_t model_fisher = g_model_fisher;
   uint32_t fisher_midp = g_fisher_midp;
   uint32_t precomp_width = g_precomp_width;
@@ -3811,6 +3844,9 @@ THREAD_RET_TYPE model_adapt_domrec_thread(void* arg) {
       success_2incr = 0;
       for (pidx = 0; pidx < perm_vec_ct;) {
 	genovec_3freq(&(loadbuf[marker_bidx * pheno_nm_ctv2]), &(perm_vecs[pidx * pheno_nm_ctv2]), pheno_nm_ctv2, &case_missing_ct, &uii, &case_homx_ct);
+	if (model_cell_ct && model_perm_cells_invalid(case_homx_ct, uii, case_ct - case_missing_ct - uii - case_homx_ct, homcom_cts[marker_idx], het_cts[marker_idx], tot_obs - homcom_cts[marker_idx] - het_cts[marker_idx], model_cell_ct)) {
+	  goto model_adapt_domrec_thread_perm_done;
+	}
 	if (is_model_prec) {
 	  case_homx_ct = case_ct - case_homx_ct - case_missing_ct - uii;
 	}
@@ -3850,6 +3886,7 @@ THREAD_RET_TYPE model_adapt_domrec_thread(void* arg) {
 	    }
 	  }
 	}
+      model_adapt_domrec_thread_perm_done:
 	if (++pidx == next_adapt_check - pidx_offset) {
 	  uii = success_2start + success_2incr;
 	  if (uii) {
@@ -3883,6 +3920,7 @@ THREAD_RET_TYPE model_maxt_domrec_thread(void* arg) {
   uintptr_t pheno_nm_ctv2 = QUATERCT_TO_ALIGNED_WORDCT(pheno_nm_ct);
   uint32_t assoc_thread_ct = g_assoc_thread_ct;
   uint32_t pidx_offset = g_perms_done - perm_vec_ct;
+  uint32_t model_cell_ct = g_model_cell_ct;
   uint32_t model_fisher = g_model_fisher;
   uint32_t fisher_midp = g_fisher_midp;
   uint32_t perm_ctvc = BITCT_TO_VECCT(perm_vec_ct);
@@ -3973,23 +4011,13 @@ THREAD_RET_TYPE model_maxt_domrec_thread(void* arg) {
       msa_ptr = &(mperm_save_all[marker_idx * perm_vec_ct]);
     }
     for (; marker_bidx < marker_bceil; marker_bidx++) {
+      // an observed -9 (cell count below --cell) makes this variant's own
+      // results NA, so these bounds don't matter; its permutations still
+      // count toward max(T)
       if (model_fisher) {
-	if (orig_pvals[marker_idx] == -9) {
-	model_maxt_domrec_thread_skip_marker:
-	  marker_idx++;
-	  if (msa_ptr) {
-	    for (pidx = 0; pidx < perm_vec_ct; pidx++) {
-	      *msa_ptr++ = -9;
-	    }
-	  }
-	  continue;
-	}
 	stat_high = orig_pvals[marker_idx] * (1.0 + EPSILON);
 	stat_low = orig_pvals[marker_idx] * (1.0 - EPSILON);
       } else {
-	if (orig_chisq[marker_idx] == -9) {
-	  goto model_maxt_domrec_thread_skip_marker;
-	}
 	stat_high = orig_chisq[marker_idx] + EPSILON;
 	stat_low = orig_chisq[marker_idx] - EPSILON;
       }
@@ -4030,6 +4058,12 @@ THREAD_RET_TYPE model_maxt_domrec_thread(void* arg) {
       }
       for (pidx = 0; pidx < perm_vec_ct; pidx++) {
 	case_missing_ct = git_missing_cts[pidx];
+	if (model_cell_ct && model_perm_cells_invalid(case_ct - case_missing_ct - git_homrar_cts[pidx] - git_het_cts[pidx], git_het_cts[pidx], git_homrar_cts[pidx], homcom_ct, het_ct, tot_obs - homcom_ct - het_ct, model_cell_ct)) {
+	  if (msa_ptr) {
+	    *msa_ptr++ = -9;
+	  }
+	  continue;
+	}
 	if (is_model_prec) {
 	  case_homx_ct = git_homrar_cts[pidx];
 	} else {
@@ -4610,6 +4644,7 @@ THREAD_RET_TYPE model_adapt_gen_thread(void* arg) {
   uintptr_t perm_vec_ct = g_perm_vec_ct;
   uint32_t assoc_thread_ct = g_assoc_thread_ct;
   uint32_t pidx_offset = g_perms_done - perm_vec_ct;
+  uint32_t model_cell_ct = g_model_cell_ct;
   uint32_t model_fisher = g_model_fisher;
   uint32_t fisher_midp = g_fisher_midp;
   uint32_t first_adapt_check = g_first_adapt_check;
@@ -4702,6 +4737,9 @@ THREAD_RET_TYPE model_adapt_gen_thread(void* arg) {
       success_2incr = 0;
       for (pidx = 0; pidx < perm_vec_ct;) {
 	genovec_3freq(&(loadbuf[marker_bidx * pheno_nm_ctv2]), &(perm_vecs[pidx * pheno_nm_ctv2]), pheno_nm_ctv2, &case_missing_ct, &case_het_ct, &case_homcom_ct);
+	if (model_cell_ct && model_perm_cells_invalid(case_homcom_ct, case_het_ct, case_ct - case_missing_ct - case_het_ct - case_homcom_ct, homcom_ct, het_ct, homrar_ct, model_cell_ct)) {
+	  goto model_adapt_gen_thread_perm_done;
+	}
 	if (model_fisher) {
 	  uii = case_ct - case_het_ct - case_homcom_ct - case_missing_ct;
 	  // this is very slow.  a precomputed 2-dimensional table could
@@ -4726,6 +4764,7 @@ THREAD_RET_TYPE model_adapt_gen_thread(void* arg) {
 	    success_2incr++;
 	  }
 	}
+      model_adapt_gen_thread_perm_done:
 	if (++pidx == next_adapt_check - pidx_offset) {
 	  uii = success_2start + success_2incr;
 	  if (uii) {
@@ -4759,6 +4798,7 @@ THREAD_RET_TYPE model_maxt_gen_thread(void* arg) {
   uintptr_t pheno_nm_ctv2 = QUATERCT_TO_ALIGNED_WORDCT(pheno_nm_ct);
   uint32_t assoc_thread_ct = g_assoc_thread_ct;
   uint32_t pidx_offset = g_perms_done - perm_vec_ct;
+  uint32_t model_cell_ct = g_model_cell_ct;
   uint32_t model_fisher = g_model_fisher;
   uint32_t fisher_midp = g_fisher_midp;
   uint32_t perm_ctvc = BITCT_TO_VECCT(perm_vec_ct);
@@ -4838,23 +4878,13 @@ THREAD_RET_TYPE model_maxt_gen_thread(void* arg) {
       msa_ptr = &(mperm_save_all[marker_idx * perm_vec_ct]);
     }
     for (; marker_bidx < marker_bceil; marker_bidx++) {
+      // an observed -9 (cell count below --cell) makes this variant's own
+      // results NA, so these bounds don't matter; its permutations still
+      // count toward max(T)
       if (model_fisher) {
-	if (orig_pvals[marker_idx] == -9) {
-	model_maxt_gen_thread_skip_marker:
-	  marker_idx++;
-	  if (msa_ptr) {
-	    for (pidx = 0; pidx < perm_vec_ct; ++pidx) {
-	      *msa_ptr++ = -9;
-	    }
-	  }
-	  continue;
-	}
 	stat_high = orig_pvals[marker_idx] * (1.0 + EPSILON);
 	stat_low = orig_pvals[marker_idx] * (1.0 - EPSILON);
       } else {
-	if (orig_chisq[marker_idx] == -9) {
-	  goto model_maxt_gen_thread_skip_marker;
-	}
 	stat_high = orig_chisq[marker_idx] + EPSILON;
 	stat_low = orig_chisq[marker_idx] - EPSILON;
       }
@@ -4895,6 +4925,12 @@ THREAD_RET_TYPE model_maxt_gen_thread(void* arg) {
 	case_missing_ct = git_missing_cts[pidx];
 	case_het_ct = git_het_cts[pidx];
 	case_homcom_ct = case_ct - case_missing_ct - case_het_ct - git_homrar_cts[pidx];
+	if (model_cell_ct && model_perm_cells_invalid(case_homcom_ct, case_het_ct, git_homrar_cts[pidx], homcom_ct, het_ct, homrar_ct, model_cell_ct)) {
+	  if (msa_ptr) {
+	    *msa_ptr++ = -9;
+	  }
+	  continue;
+	}
 	if (model_fisher) {
 	  uii = case_ct - case_het_ct - case_homcom_ct - case_missing_ct;
 	  sval = fisher23(case_homcom_ct, case_het_ct, uii, homcom_ct - case_homcom_ct, het_ct - case_het_ct, homrar_ct - uii, fisher_midp);
@@ -4944,6 +4980,7 @@ THREAD_RET_TYPE model_adapt_best_thread(void* arg) {
   uintptr_t perm_vec_ct = g_perm_vec_ct;
   uint32_t assoc_thread_ct = g_assoc_thread_ct;
   uint32_t pidx_offset = g_perms_done - perm_vec_ct;
+  uint32_t model_cell_ct = g_model_cell_ct;
   uint32_t model_fisher = g_model_fisher;
   uint32_t fisher_midp = g_fisher_midp;
   uint32_t precomp_width = g_precomp_width;
@@ -4958,7 +4995,6 @@ THREAD_RET_TYPE model_adapt_best_thread(void* arg) {
   double adaptive_ci_zt = g_adaptive_ci_zt;
   double aperm_alpha = g_aperm_alpha;
   uintptr_t* __restrict__ loadbuf;
-  uintptr_t* is_invalid;
   double* __restrict__ orig_pvals;
   double* __restrict__ orig_chisq;
   uint32_t* __restrict__ missing_cts;
@@ -5007,7 +5043,6 @@ THREAD_RET_TYPE model_adapt_best_thread(void* arg) {
       marker_bceil = g_block_start + (((uint64_t)tidx + 1) * g_block_diff) / assoc_thread_ct;
     }
     loadbuf = g_loadbuf;
-    is_invalid = g_is_invalid_bitfield;
     orig_pvals = g_orig_pvals;
     orig_chisq = g_orig_chisq;
     missing_cts = g_missing_cts;
@@ -5042,7 +5077,6 @@ THREAD_RET_TYPE model_adapt_best_thread(void* arg) {
       com_ct = homcom_ct * 2 + het_ct;
       homrar_ct = tot_obs - het_ct - homcom_ct;
       missing_start = precomp_start[marker_bidx];
-      skip_domrec = IS_SET(is_invalid, marker_idx);
       gpui = &(precomp_ui[12 * precomp_width * marker_bidx]);
       success_2start = perm_2success_ct[marker_idx];
       success_2incr = 0;
@@ -5050,6 +5084,8 @@ THREAD_RET_TYPE model_adapt_best_thread(void* arg) {
 	genovec_3freq(&(loadbuf[marker_bidx * pheno_nm_ctv2]), &(perm_vecs[pidx * pheno_nm_ctv2]), pheno_nm_ctv2, &case_missing_ct, &case_het_ct, &case_homcom_ct);
 	case_homrar_ct = case_ct - case_missing_ct - case_het_ct - case_homcom_ct;
 	case_com_ct = case_het_ct + 2 * case_homcom_ct;
+	// --cell applies to each permuted table, as in PLINK 1.07
+	skip_domrec = model_cell_ct && model_perm_cells_invalid(case_homcom_ct, case_het_ct, case_homrar_ct, homcom_ct, het_ct, homrar_ct, model_cell_ct);
 	ujj = 0; // best increment so far
 	// deliberate underflow
 	uii = (uint32_t)(case_missing_ct - missing_start);
@@ -5185,6 +5221,7 @@ THREAD_RET_TYPE model_maxt_best_thread(void* arg) {
   uintptr_t pheno_nm_ctv2 = QUATERCT_TO_ALIGNED_WORDCT(pheno_nm_ct);
   uint32_t assoc_thread_ct = g_assoc_thread_ct;
   uint32_t pidx_offset = g_perms_done - perm_vec_ct;
+  uint32_t model_cell_ct = g_model_cell_ct;
   uint32_t model_fisher = g_model_fisher;
   uint32_t fisher_midp = g_fisher_midp;
   uint32_t perm_ctvc = BITCT_TO_VECCT(perm_vec_ct);
@@ -5202,7 +5239,6 @@ THREAD_RET_TYPE model_maxt_best_thread(void* arg) {
   double* __restrict__ mperm_save_all = g_mperm_save_all;
   double* msa_ptr = nullptr;
   uintptr_t* __restrict__ loadbuf;
-  uintptr_t* is_invalid;
   uint32_t* __restrict__ missing_cts;
   uint32_t* __restrict__ het_cts;
   uint32_t* __restrict__ homcom_cts;
@@ -5268,7 +5304,6 @@ THREAD_RET_TYPE model_maxt_best_thread(void* arg) {
     marker_bidx = marker_bidx_start;
     marker_idx = maxt_block_base3;
     loadbuf = g_loadbuf;
-    is_invalid = g_is_invalid_bitfield;
     missing_cts = g_missing_cts;
     het_cts = g_het_cts;
     homcom_cts = g_homcom_cts;
@@ -5321,7 +5356,6 @@ THREAD_RET_TYPE model_maxt_best_thread(void* arg) {
       rar_ct = tot_obs * 2 - com_ct;
       homrar_ct = tot_obs - homcom_ct - het_ct;
       missing_start = precomp_start[marker_bidx];
-      skip_domrec = IS_SET(is_invalid, marker_idx);
       gpui = &(precomp_ui[18 * precomp_width * marker_bidx]);
       success_2incr = 0;
       loadbuf_cur = &(loadbuf[marker_bidx * pheno_nm_ctv2]);
@@ -5350,6 +5384,8 @@ THREAD_RET_TYPE model_maxt_best_thread(void* arg) {
 	case_homrar_ct = git_homrar_cts[pidx];
 	case_homcom_ct = case_ct - case_missing_ct - case_het_ct - case_homrar_ct;
 	case_com_ct = case_het_ct + 2 * case_homcom_ct;
+	// --cell applies to each permuted table, as in PLINK 1.07
+	skip_domrec = model_cell_ct && model_perm_cells_invalid(case_homcom_ct, case_het_ct, case_homrar_ct, homcom_ct, het_ct, homrar_ct, model_cell_ct);
 	cur_add = 0;
 	// deliberate underflow
 	uii = (uint32_t)(case_missing_ct - missing_start);
@@ -5531,12 +5567,12 @@ THREAD_RET_TYPE model_set_best_thread(void* arg) {
   uint32_t* git_het_cts = nullptr;
   uintptr_t perm_vec_ctcl4m = round_up_pow2(perm_vec_ct, CACHELINE_INT32);
   uint32_t* resultbuf = g_resultbuf;
+  uint32_t model_cell_ct = g_model_cell_ct;
   uint32_t case_ct = g_perm_case_ct;
   uint32_t* __restrict__ perm_vecst = g_perm_vecst;
   double* msa_ptr = nullptr;
   uintptr_t* loadbuf;
   uintptr_t* loadbuf_cur;
-  uintptr_t* is_invalid;
   uint32_t* __restrict__ missing_cts;
   uint32_t* __restrict__ het_cts;
   uint32_t* __restrict__ homcom_cts;
@@ -5575,7 +5611,6 @@ THREAD_RET_TYPE model_set_best_thread(void* arg) {
     }
     marker_bidx = marker_bidx_start;
     loadbuf = g_loadbuf;
-    is_invalid = g_is_invalid_bitfield;
     missing_cts = g_missing_cts;
     het_cts = g_het_cts;
     homcom_cts = g_homcom_cts;
@@ -5588,7 +5623,6 @@ THREAD_RET_TYPE model_set_best_thread(void* arg) {
       homcom_ct = homcom_cts[marker_idx];
       com_ct = 2 * homcom_ct + het_ct;
       homrar_ct = tot_obs - homcom_ct - het_ct;
-      skip_domrec = IS_SET(is_invalid, marker_idx);
       loadbuf_cur = &(loadbuf[marker_bidx * pheno_nm_ctv2]);
       git_homrar_cts = &(resultbuf[3 * marker_bidx * perm_vec_ctcl4m]);
       git_missing_cts = &(git_homrar_cts[perm_vec_ctcl4m]);
@@ -5602,6 +5636,8 @@ THREAD_RET_TYPE model_set_best_thread(void* arg) {
 	case_homrar_ct = git_homrar_cts[pidx];
 	case_homcom_ct = case_ct - case_missing_ct - case_het_ct - case_homrar_ct;
 	case_com_ct = case_het_ct + 2 * case_homcom_ct;
+	// --cell applies to each permuted table, as in PLINK 1.07
+	skip_domrec = model_cell_ct && model_perm_cells_invalid(case_homcom_ct, case_het_ct, case_homrar_ct, homcom_ct, het_ct, homrar_ct, model_cell_ct);
 	uii = case_ct - case_missing_ct;
 	best_stat = chi22_eval(case_com_ct, 2 * uii, com_ct, 2 * tot_obs);
 	if (!skip_domrec) {
@@ -5666,7 +5702,6 @@ int32_t model_assoc_set_test(pthread_t* threads, FILE* bedfile, uintptr_t bed_of
   double adaptive_ci_zt = 0.0;
   uint32_t model_assoc = model_modifier & MODEL_ASSOC;
   uint32_t perm_count = model_modifier & MODEL_PERM_COUNT;
-  uint32_t model_perm_best = !(model_modifier & MODEL_PMASK);
   uint32_t max_thread_ct = g_thread_ct;
   uint32_t perms_done = 0;
   int32_t x_code = chrom_info_ptr->xymt_codes[X_OFFSET];
@@ -5733,9 +5768,6 @@ int32_t model_assoc_set_test(pthread_t* threads, FILE* bedfile, uintptr_t bed_of
     } else {
       inplace_delta_collapse_arr((char*)g_het_cts, sizeof(int32_t), marker_ct_mid, marker_ct, marker_exclude_mid, marker_exclude);
       inplace_delta_collapse_arr((char*)g_homcom_cts, sizeof(int32_t), marker_ct_mid, marker_ct, marker_exclude_mid, marker_exclude);
-      if (model_perm_best) {
-	inplace_delta_collapse_bitfield(g_is_invalid_bitfield, marker_ct, marker_exclude_mid, marker_exclude);
-      }
     }
   }
 
@@ -6068,7 +6100,6 @@ int32_t model_assoc(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, cha
   uintptr_t* sample_male_include2 = nullptr;
   uintptr_t* cur_ctrl_include2 = nullptr;
   uintptr_t* cur_case_include2 = nullptr;
-  uintptr_t* is_invalid_bitfield = nullptr;
   uintptr_t* founder_pnm = nullptr;
   uint32_t* perm_2success_ct = nullptr;
   uint32_t* perm_attempt_ct = nullptr;
@@ -6155,7 +6186,6 @@ int32_t model_assoc(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, cha
   uint32_t urr;
   uint32_t uss;
   uint32_t is_invalid;
-  uint32_t marker_ctl;
   double pval;
   double dyy;
   double dzz;
@@ -6177,6 +6207,7 @@ int32_t model_assoc(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, cha
     }
   }
   g_model_fisher = model_fisher;
+  g_model_cell_ct = model_cell_ct;
   g_fisher_midp = fisher_midp;
   g_perm_pheno_nm_ct = pheno_nm_ct;
   perms_done = 0;
@@ -6321,7 +6352,6 @@ int32_t model_assoc(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, cha
       goto model_assoc_ret_WRITE_FAIL;
     }
   }
-  marker_ctl = BITCT_TO_WORDCT(marker_ct);
   g_adaptive_ci_zt = ltqnorm(1 - apip->beta / (2.0 * ((intptr_t)marker_ct)));
   if (bigstack_alloc_ul(MODEL_BLOCKSIZE * pheno_nm_ctv2, &loadbuf) ||
       bigstack_alloc_d(marker_ct, &orig_pvals) ||
@@ -6393,12 +6423,6 @@ int32_t model_assoc(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, cha
       if (bigstack_init_sfmtp(max_thread_ct)) {
 	goto model_assoc_ret_NOMEM;
       }
-    }
-    if (model_perm_best) {
-      if (bigstack_calloc_ul(marker_ctl, &is_invalid_bitfield)) {
-	goto model_assoc_ret_NOMEM;
-      }
-      g_is_invalid_bitfield = is_invalid_bitfield;
     }
 
     if (!is_set_test) {
@@ -7115,9 +7139,6 @@ int32_t model_assoc(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, cha
 		dxx = rec_p;
 	      }
 	    }
-	    if (model_perms && is_invalid) {
-	      set_bit_ul(marker_idx + marker_bidx, is_invalid_bitfield);
-	    }
 	    if (fill_orig_chisq) {
 	      if (dxx != -9) {
 		orig_chisq[marker_idx + marker_bidx] = inverse_chiprob(dxx, 1);
@@ -7256,7 +7277,9 @@ int32_t model_assoc(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, cha
 		uss += 2;
 	      }
 	    }
-	    if (!IS_SET(is_invalid_bitfield, urr)) {
+	    {
+	      // built even when the observed table fails --cell: permuted
+	      // tables are checked individually
 	      upp = pheno_nm_ct - upp;
 	      uoo = homcom_cts[urr];
 	      uqq = upp - uoo - het_cts[urr];
@@ -7297,7 +7320,9 @@ int32_t model_assoc(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, cha
 		uss += 2;
 	      }
 	    }
-	    if (!IS_SET(is_invalid_bitfield, urr)) {
+	    {
+	      // built even when the observed table fails --cell: permuted
+	      // tables are checked individually
 	      upp = pheno_nm_ct - upp;
 	      uoo = homcom_cts[urr];
 	      uqq = upp - uoo - het_cts[urr];
@@ -7763,7 +7788,7 @@ int32_t model_assoc(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, cha
 	    } else {
 	      if (model_fisherx) {
 		// minimum p-value
-		dzz = (int32_t)(doublearr_greater_than(maxt_extreme_stat, perms_total, orig_pvals[marker_idx] * (1.0 + EPSILON)) + 1);
+		dzz = (int32_t)(doublearr_leq_ct(maxt_extreme_stat, perms_total, orig_pvals[marker_idx] * (1.0 + EPSILON)) + 1);
 	      } else {
 		// maximum chisq
 		dzz = (int32_t)(perms_total - doublearr_greater_than(maxt_extreme_stat, perms_total, orig_chisq[marker_idx] - EPSILON) + 1);
@@ -8219,6 +8244,7 @@ int32_t qassoc(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, char* ou
   double vbeta_sqrt;
   double tstat;
   double tp;
+  uint32_t pheno_const;
   double rsq;
   double qt_het_sum;
   double qt_het_ssq;
@@ -8644,10 +8670,16 @@ int32_t qassoc(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, char* ou
 	beta = qt_g_covar * dxx;
 	vbeta_sqrt = sqrt((qt_var * dxx - beta * beta) / ((double)(nanal - 2)));
 	tstat = beta / vbeta_sqrt;
+	pheno_const = (nanal > 1) && (!(qt_var * ((double)(nanal - 1)) > 1e-9 * qt_ssq)) && qassoc_pheno_constant(loadbuf_ptr, pheno_nm_ct, g_perm_pheno_d2);
+	if (pheno_const) {
+	  // no test; permutations can still give this variant a nonconstant
+	  // phenotype, and under max(T) they count toward the maxima
+	  tstat = NAN;
+	}
 	if (fill_orig_chiabs) {
 	  g_orig_chisq[marker_idx + marker_bidx] = tstat;
 	  if (tcnt) {
-	    tcnt[marker_idx + marker_bidx] = (nanal > 2)? (nanal - 2) : 0;
+	    tcnt[marker_idx + marker_bidx] = ((nanal > 2) && (!pheno_const))? (nanal - 2) : 0;
 	  }
 	}
 	if (do_lin) {
@@ -8686,7 +8718,7 @@ int32_t qassoc(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, char* ou
 	  if ((pfilter != 2.0) && ((tp > pfilter) || (tp == -9))) {
 	    continue;
 	  }
-	  if (!realnum(beta)) {
+	  if ((!realnum(beta)) || pheno_const) {
 	    wptr = memcpya(wptr, "        NA         NA         NA ", 33);
 	  } else {
 	    wptr = dtoa_g_wxp4x(beta, 10, ' ', wptr);
@@ -9087,7 +9119,7 @@ int32_t qassoc(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, char* ou
         if (pval <= pfilter) {
 	  fw_strcpy(plink_maxsnp, &(marker_ids[marker_uidx * max_marker_id_len]), wptr_start);
 	  wptr = &(wptr_start[1 + plink_maxsnp]);
-	  if (perm_adapt_nst && (!g_perm_attempt_ct[marker_idx])) {
+	  if ((perm_adapt_nst && (!g_perm_attempt_ct[marker_idx])) || ((!do_lin) && (g_orig_chisq[marker_idx] != g_orig_chisq[marker_idx]))) {
 	    // invalid
             wptr = memcpya(wptr, "          NA           NA", 25);
 	  } else {
@@ -10770,7 +10802,7 @@ int32_t testmiss(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, char* 
 	    wptr = uint32toa_w10(g_perm_attempt_ct[marker_idx], wptr);
 	  } else {
 	    // minimum p-value
-	    dzz = (int32_t)(doublearr_greater_than(g_maxt_extreme_stat, perms_total, g_orig_pvals[marker_idx] * (1.0 + EPSILON)) + 1);
+	    dzz = (int32_t)(doublearr_leq_ct(g_maxt_extreme_stat, perms_total, g_orig_pvals[marker_idx] * (1.0 + EPSILON)) + 1);
 	    if (!perm_count) {
 	      wptr = dtoa_g_wxp4(dzz * dyy, 12, wptr);
 	    } else {
