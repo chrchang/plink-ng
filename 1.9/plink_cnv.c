@@ -1033,10 +1033,13 @@ static void cnv_cc_coverage(uint32_t test_seg_ct, const uint32_t* seg_test_idxs,
   }
 }
 
-// PLINK 1.07's QT segment statistic: mean phenotype over segments covering
-// the position, minus the mean phenotype of the remaining samples.  (Like
-// 1.07, this counts segments rather than samples, so a sample with multiple
-// segments covering the position contributes more than once.)
+// PLINK 1.07's QT segment statistic: mean phenotype of the samples covering
+// the position, minus the mean phenotype of the remaining samples.  (The
+// intervals are merged per sample beforehand, so each sample is counted at
+// most once; PLINK 1.07 counted segments.)  The statistic is undefined, and
+// set to zero so that it never affects max(T), when either group is empty;
+// since coverage doesn't depend on the phenotype permutation, that's the case
+// in every replicate.
 static void cnv_qt_stats(uint32_t test_seg_ct, const uint32_t* seg_test_idxs, const uint32_t* seg_lo, const uint32_t* seg_hi, const double* perm_pheno, uint32_t marker_ct, const uint32_t* cover_cts, double pheno_sum, uint32_t test_ct, uint32_t is_1sided, double* sum_buf, double* m1_buf, double* m0_buf, double* stats) {
   fill_double_zero(marker_ct + 1, sum_buf);
   for (uint32_t seg_idx = 0; seg_idx < test_seg_ct; seg_idx++) {
@@ -1055,7 +1058,7 @@ static void cnv_qt_stats(uint32_t test_seg_ct, const uint32_t* seg_test_idxs, co
     const int32_t other_ct = ((int32_t)test_ct) - ((int32_t)cover_ct);
     const double m1 = cover_ct? (running_sum / ((double)cover_ct)) : 0.0;
     const double m0 = (other_ct > 0)? ((pheno_sum - running_sum) / ((double)other_ct)) : 0.0;
-    double score = m1 - m0;
+    double score = (cover_ct && (other_ct > 0))? (m1 - m0) : 0.0;
     if (is_1sided) {
       if (score < 0) {
         score = 0;
@@ -1191,6 +1194,24 @@ static uint32_t cnv_freq_fails(uint32_t freq_type, uint32_t freq_val, uint32_t c
     return (ct < freq_val);
   }
   return (ct != freq_val);
+}
+
+typedef struct {
+  uint32_t test_idx;
+  uint32_t lo;
+  uint32_t hi;
+} Cnv_ival;
+
+static int32_t cnv_ival_cmp(const void* aa, const void* bb) {
+  const Cnv_ival* i1 = (const Cnv_ival*)aa;
+  const Cnv_ival* i2 = (const Cnv_ival*)bb;
+  if (i1->test_idx != i2->test_idx) {
+    return (i1->test_idx < i2->test_idx)? -1 : 1;
+  }
+  if (i1->lo != i2->lo) {
+    return (i1->lo < i2->lo)? -1 : 1;
+  }
+  return (i1->hi < i2->hi)? -1 : (i1->hi > i2->hi);
 }
 
 typedef struct {
@@ -2409,43 +2430,75 @@ int32_t plink_cnv(char* outname, char* outname_end, char* cnvname, char* mapname
       const double tot_aff = (double)case_ct;
       const double tot_unaff = (double)(test_ct - case_ct);
       if (cnv_calc_type & CNV_TEST) {
-        // --cnv-test: per-position test
+        // --cnv-test: per-position test.  Each test segment's marker interval
+        // (extended by --cnv-test-window) is computed, and then each sample's
+        // overlapping or adjacent intervals are merged, so that a sample is
+        // counted at most once at each position.  (PLINK 1.07 counted
+        // segments, which mixes segment counts with sample totals.)
         uint32_t* seg_lo;
         uint32_t* seg_hi;
+        uint32_t* pos_test_idxs;
         double* orig_stats;
         double* perm_stats;
         if (bigstack_alloc_ui(test_seg_ct + 1, &seg_lo) ||
             bigstack_alloc_ui(test_seg_ct + 1, &seg_hi) ||
-            bigstack_alloc_d(marker_ct, &orig_stats) ||
-            bigstack_alloc_d(marker_ct, &perm_stats)) {
+            bigstack_alloc_ui(test_seg_ct + 1, &pos_test_idxs)) {
           goto plink_cnv_ret_NOMEM;
         }
+        uint32_t pos_ival_ct = 0;
         {
-          // Marker intervals, extended by --cnv-test-window.
+          Cnv_ival* ivals;
+          if (bigstack_alloc_ui(3 * ((uintptr_t)test_seg_ct) + 3, (uint32_t**)(&ivals))) {
+            goto plink_cnv_ret_NOMEM;
+          }
           uint32_t test_seg_idx = 0;
           for (uintptr_t seg_idx = 0; seg_idx < seg_ct; seg_idx++) {
             const Cnv_seg* cur_seg = &(segs[seg_idx]);
-            if (uidx_to_test_idx[cur_seg->sample_uidx] == 0xffffffffU) {
+            const uint32_t test_idx = uidx_to_test_idx[cur_seg->sample_uidx];
+            if (test_idx == 0xffffffffU) {
               continue;
             }
             uint32_t lo = cur_seg->first_marker;
             uint32_t hi = cur_seg->last_marker;
             if (test_window) {
+              // every position within test_window bp of [BP1, BP2]
               const uint32_t chrom_marker_start = marker_chrom_start[cur_seg->chrom_idx];
               const uint32_t chrom_marker_end = marker_chrom_start[cur_seg->chrom_idx + 1];
-              const uint32_t lo_pos = marker_pos[lo];
-              while ((lo > chrom_marker_start) && (lo_pos - marker_pos[lo - 1] <= test_window)) {
+              const uint32_t bp_lo = (cur_seg->bp1 > test_window)? (cur_seg->bp1 - test_window) : 0;
+              const uint64_t bp_hi = ((uint64_t)cur_seg->bp2) + test_window;
+              while ((lo > chrom_marker_start) && (marker_pos[lo - 1] >= bp_lo)) {
                 --lo;
               }
-              const uint32_t hi_pos = marker_pos[hi];
-              while ((hi + 1 < chrom_marker_end) && (marker_pos[hi + 1] - hi_pos <= test_window)) {
+              while ((hi + 1 < chrom_marker_end) && (marker_pos[hi + 1] <= bp_hi)) {
                 ++hi;
               }
             }
-            seg_lo[test_seg_idx] = lo;
-            seg_hi[test_seg_idx] = hi;
+            ivals[test_seg_idx].test_idx = test_idx;
+            ivals[test_seg_idx].lo = lo;
+            ivals[test_seg_idx].hi = hi;
             ++test_seg_idx;
           }
+          if (test_seg_ct) {
+            qsort(ivals, test_seg_ct, sizeof(Cnv_ival), cnv_ival_cmp);
+          }
+          for (test_seg_idx = 0; test_seg_idx < test_seg_ct; test_seg_idx++) {
+            const Cnv_ival* cur_ival = &(ivals[test_seg_idx]);
+            if (pos_ival_ct && (pos_test_idxs[pos_ival_ct - 1] == cur_ival->test_idx) && (cur_ival->lo <= seg_hi[pos_ival_ct - 1] + 1)) {
+              if (cur_ival->hi > seg_hi[pos_ival_ct - 1]) {
+                seg_hi[pos_ival_ct - 1] = cur_ival->hi;
+              }
+              continue;
+            }
+            pos_test_idxs[pos_ival_ct] = cur_ival->test_idx;
+            seg_lo[pos_ival_ct] = cur_ival->lo;
+            seg_hi[pos_ival_ct] = cur_ival->hi;
+            ++pos_ival_ct;
+          }
+          bigstack_reset(ivals);
+        }
+        if (bigstack_alloc_d(marker_ct, &orig_stats) ||
+            bigstack_alloc_d(marker_ct, &perm_stats)) {
+          goto plink_cnv_ret_NOMEM;
         }
         if (test_window) {
           LOGPRINTF("--cnv-test-window: Extending segments by %g kb on each side.\n", ((double)test_window) * 0.001);
@@ -2464,22 +2517,22 @@ int32_t plink_cnv(char* outname, char* outname_end, char* cnvname, char* mapname
             goto plink_cnv_ret_NOMEM;
           }
           fill_uint_zero(marker_ct + 1, cover_cts);
-          for (uint32_t test_seg_idx = 0; test_seg_idx < test_seg_ct; test_seg_idx++) {
-            cover_cts[seg_lo[test_seg_idx]] += 1;
-            cover_cts[seg_hi[test_seg_idx] + 1] -= 1;
+          for (uint32_t ival_idx = 0; ival_idx < pos_ival_ct; ival_idx++) {
+            cover_cts[seg_lo[ival_idx]] += 1;
+            cover_cts[seg_hi[ival_idx] + 1] -= 1;
           }
           uint32_t running_ct = 0;
           for (uint32_t marker_idx = 0; marker_idx < marker_ct; marker_idx++) {
             running_ct += cover_cts[marker_idx];
             cover_cts[marker_idx] = running_ct;
           }
-          cnv_qt_stats(test_seg_ct, seg_test_idxs, seg_lo, seg_hi, orig_pheno, marker_ct, cover_cts, pheno_sum, test_ct, qt_is_1sided, sum_buf, m1_buf, m0_buf, orig_stats);
+          cnv_qt_stats(pos_ival_ct, pos_test_idxs, seg_lo, seg_hi, orig_pheno, marker_ct, cover_cts, pheno_sum, test_ct, qt_is_1sided, sum_buf, m1_buf, m0_buf, orig_stats);
         } else {
           if (bigstack_alloc_i(marker_ct + 1, &aff_cts) ||
               bigstack_alloc_i(marker_ct + 1, &unaff_cts)) {
             goto plink_cnv_ret_NOMEM;
           }
-          cnv_cc_coverage(test_seg_ct, seg_test_idxs, seg_lo, seg_hi, orig_is_case, marker_ct, aff_cts, unaff_cts);
+          cnv_cc_coverage(pos_ival_ct, pos_test_idxs, seg_lo, seg_hi, orig_is_case, marker_ct, aff_cts, unaff_cts);
           for (uint32_t marker_idx = 0; marker_idx < marker_ct; marker_idx++) {
             orig_stats[marker_idx] = cnv_cc_chisq((double)aff_cts[marker_idx], (double)unaff_cts[marker_idx], tot_aff, tot_unaff, cc_is_1sided);
           }
@@ -2522,7 +2575,11 @@ int32_t plink_cnv(char* outname, char* outname_end, char* cnvname, char* mapname
                 wptr = fw_strcpyn(12, 2, "NA", wptr);
               }
               *wptr++ = ' ';
-              wptr = dtoa_g_wxp4(m0_buf[marker_idx], 12, wptr);
+              if (cover_cts[marker_idx] != test_ct) {
+                wptr = dtoa_g_wxp4(m0_buf[marker_idx], 12, wptr);
+              } else {
+                wptr = fw_strcpyn(12, 2, "NA", wptr);
+              }
             } else {
               wptr = uint32toa_w8x((uint32_t)aff_cts[marker_idx], ' ', wptr);
               wptr = uint32toa_w8((uint32_t)unaff_cts[marker_idx], wptr);
@@ -2553,10 +2610,10 @@ int32_t plink_cnv(char* outname, char* outname_end, char* cnvname, char* mapname
           for (uint32_t perm_idx = 0; perm_idx < test_mperms; perm_idx++) {
             if (is_qt) {
               cnv_shuffle_qt(perm_cluster_ct, perm_cluster_starts, perm_cluster_members, perm_pheno);
-              cnv_qt_stats(test_seg_ct, seg_test_idxs, seg_lo, seg_hi, perm_pheno, marker_ct, cover_cts, pheno_sum, test_ct, qt_is_1sided, sum_buf, nullptr, nullptr, perm_stats);
+              cnv_qt_stats(pos_ival_ct, pos_test_idxs, seg_lo, seg_hi, perm_pheno, marker_ct, cover_cts, pheno_sum, test_ct, qt_is_1sided, sum_buf, nullptr, nullptr, perm_stats);
             } else {
               cnv_shuffle_cc(perm_cluster_ct, perm_cluster_starts, perm_cluster_members, perm_is_case);
-              cnv_cc_coverage(test_seg_ct, seg_test_idxs, seg_lo, seg_hi, perm_is_case, marker_ct, aff_cts, unaff_cts);
+              cnv_cc_coverage(pos_ival_ct, pos_test_idxs, seg_lo, seg_hi, perm_is_case, marker_ct, aff_cts, unaff_cts);
               for (uint32_t marker_idx = 0; marker_idx < marker_ct; marker_idx++) {
                 perm_stats[marker_idx] = cnv_cc_chisq((double)aff_cts[marker_idx], (double)unaff_cts[marker_idx], tot_aff, tot_unaff, cc_is_1sided);
               }
@@ -2591,9 +2648,16 @@ int32_t plink_cnv(char* outname, char* outname_end, char* cnvname, char* mapname
             *wptr++ = ' ';
             wptr = memseta(wptr, 32, 2);
             wptr = uint32toa_w10x(marker_pos[marker_idx], ' ', wptr);
-            wptr = cnv_emp1_write(perm_2success_cts[marker_idx], test_mperms, wptr);
-            *wptr++ = ' ';
-            wptr = cnv_emp2_write(max_stats, test_mperms, orig_stats[marker_idx], wptr);
+            if (is_qt && ((!cover_cts[marker_idx]) || (cover_cts[marker_idx] == test_ct))) {
+              // undefined statistic (see cnv_qt_stats())
+              wptr = fw_strcpyn(12, 2, "NA", wptr);
+              *wptr++ = ' ';
+              wptr = fw_strcpyn(12, 2, "NA", wptr);
+            } else {
+              wptr = cnv_emp1_write(perm_2success_cts[marker_idx], test_mperms, wptr);
+              *wptr++ = ' ';
+              wptr = cnv_emp2_write(max_stats, test_mperms, orig_stats[marker_idx], wptr);
+            }
             *wptr++ = '\n';
             if (fwrite_checked(g_textbuf, wptr - g_textbuf, outfile)) {
               goto plink_cnv_ret_WRITE_FAIL;
@@ -2618,8 +2682,11 @@ int32_t plink_cnv(char* outname, char* outname_end, char* cnvname, char* mapname
           goto plink_cnv_ret_NOMEM;
         }
         // Pass 1 counts each region's segments; pass 2 fills
-        // region_segs[region_seg_starts[r]..region_seg_starts[r + 1]) with
-        // test-segment indices.
+        // region_segs[region_seg_starts[r]..region_seg_starts[r + 1]) with the
+        // segments' test-sample indices.  Then each region's list is reduced
+        // to distinct samples, so that a sample with several segments
+        // intersecting a region is counted once.  (PLINK 1.07 counted
+        // segments, which mixes segment counts with sample totals.)
         uint32_t* region_segs = nullptr;
         for (uint32_t pass_idx = 0; pass_idx < 2; pass_idx++) {
           if (pass_idx) {
@@ -2647,11 +2714,29 @@ int32_t plink_cnv(char* outname, char* outname_end, char* cnvname, char* mapname
               if (!pass_idx) {
                 region_seg_starts[region_idx + 1] += 1;
               } else {
-                region_segs[region_write_idxs[region_idx]++] = test_seg_idx;
+                region_segs[region_write_idxs[region_idx]++] = seg_test_idxs[test_seg_idx];
               }
             }
             ++test_seg_idx;
           }
+        }
+        {
+          uint32_t write_pos = 0;
+          for (uint32_t region_idx = 0; region_idx < region_ct; region_idx++) {
+            const uint32_t read_start = region_seg_starts[region_idx];
+            const uint32_t read_end = region_seg_starts[region_idx + 1];
+            region_seg_starts[region_idx] = write_pos;
+            if (read_end - read_start > 1) {
+              qsort(&(region_segs[read_start]), read_end - read_start, sizeof(int32_t), uintcmp);
+            }
+            for (uint32_t pos = read_start; pos < read_end; pos++) {
+              const uint32_t cur_test_idx = region_segs[pos];
+              if ((pos == read_start) || (cur_test_idx != region_segs[pos - 1])) {
+                region_segs[write_pos++] = cur_test_idx;
+              }
+            }
+          }
+          region_seg_starts[region_ct] = write_pos;
         }
         uint32_t* region_aff_cts;
         uint32_t* region_unaff_cts;
@@ -2666,7 +2751,7 @@ int32_t plink_cnv(char* outname, char* outname_end, char* cnvname, char* mapname
         for (uint32_t region_idx = 0; region_idx < region_ct; region_idx++) {
           uint32_t aff_ct = 0;
           for (uint32_t pos = region_seg_starts[region_idx]; pos < region_seg_starts[region_idx + 1]; pos++) {
-            aff_ct += orig_is_case[seg_test_idxs[region_segs[pos]]];
+            aff_ct += orig_is_case[region_segs[pos]];
           }
           region_aff_cts[region_idx] = aff_ct;
           region_unaff_cts[region_idx] = region_seg_starts[region_idx + 1] - region_seg_starts[region_idx] - aff_ct;
@@ -2726,7 +2811,7 @@ int32_t plink_cnv(char* outname, char* outname_end, char* cnvname, char* mapname
               uint32_t aff_ct = 0;
               const uint32_t region_seg_ct = region_seg_starts[region_idx + 1] - region_seg_starts[region_idx];
               for (uint32_t pos = region_seg_starts[region_idx]; pos < region_seg_starts[region_idx + 1]; pos++) {
-                aff_ct += perm_is_case[seg_test_idxs[region_segs[pos]]];
+                aff_ct += perm_is_case[region_segs[pos]];
               }
               perm_stats[region_idx] = cnv_cc_chisq((double)aff_ct, (double)(region_seg_ct - aff_ct), tot_aff, tot_unaff, cc_is_1sided);
             }
