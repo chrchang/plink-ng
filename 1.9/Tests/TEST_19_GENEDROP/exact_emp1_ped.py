@@ -11,8 +11,15 @@
 #   - a needed parent is held fixed with a missing call,
 #   - (chrX daughters) her father is randomized, has a missing call, and has
 #     more than one possible value, or
-#   - its observed call is impossible given the observed calls of its
-#     randomized ancestors (found by brute force over the hidden genotypes).
+#   - its pedigree (connected through parent links, duos included) has a
+#     Mendel error at the variant: some child's observed call is impossible
+#     given its ancestors' observed calls (found by brute force, with
+#     missing calls and absent parents unconstrained), or
+#   - it is frozen: some fixed child of it (duo children included; on chrX,
+#     not a son) is informative, i.e. has an observed call or an
+#     informative fixed child of its own.  Freezing repeats until nothing
+#     changes, and skips children whose simulated value is already
+#     determined.
 # Otherwise it's randomized: its genotype is redrawn from its parents'
 # current genotypes in every replicate, and enters the statistic when it's
 # phenotyped and its call is observed.  After these decisions, the script
@@ -48,9 +55,18 @@ else:
 case = [r[5] == '2' for r in fam]
 geno = [[None if v == 'NA' else int(v) for v in r[6:]] for r in raw]
 parents = [None] * nsamp
+# link_parents: (father or None, mother or None), duos included
+link_parents = [None] * nsamp
+link_kids = [[] for _ in range(nsamp)]
 for i, r in enumerate(fam):
-    if ((r[0], r[2]) in idx) and ((r[0], r[3]) in idx):
-        parents[i] = (idx[(r[0], r[2])], idx[(r[0], r[3])])
+    fa = idx.get((r[0], r[2]))
+    mo = idx.get((r[0], r[3]))
+    link_parents[i] = (fa, mo)
+    for p in (fa, mo):
+        if p is not None:
+            link_kids[p].append(i)
+    if (fa is not None) and (mo is not None):
+        parents[i] = (fa, mo)
 order = []
 seen = [False] * nsamp
 
@@ -67,7 +83,39 @@ def visit(i):
 
 for i in range(nsamp):
     visit(i)
-EPS = 1.0 / 2**20  # plink 1.9's EPSILON
+# pedigrees: connected components of the parent links
+comp = list(range(nsamp))
+
+
+def root(x):
+    while comp[x] != x:
+        x = comp[x]
+    return x
+
+
+for i in range(nsamp):
+    for p in link_parents[i]:
+        if p is not None:
+            a, b = root(i), root(p)
+            comp[max(a, b)] = min(a, b)
+comp = [root(i) for i in range(nsamp)]
+# all samples, parents first (duo children included)
+all_order = []
+seen2 = [False] * nsamp
+
+
+def visit2(i):
+    if not seen2[i]:
+        seen2[i] = True
+        for p in link_parents[i]:
+            if p is not None:
+                visit2(p)
+        all_order.append(i)
+
+
+for i in range(nsamp):
+    visit2(i)
+EPS = 1.0 / 2**30  # plink 1.9's EPSILON
 
 
 def trans(d):
@@ -165,44 +213,136 @@ for v, b in enumerate(bim):
         else:
             ua1 += a
             uobs += p
-    # randomization decisions
-    rand = [False] * nsamp
-    fixed_val = {}
-    for i in range(nsamp):
-        if (not parents[i]) and (obs[i] is not None):
-            fixed_val[i] = obs[i]
-    support = {}
-    for c in order:
-        f, m = parents[c]
-        ok = not (is_x and (sex[c] == 0))
-        needed_parents = (m,) if (is_x and (sex[c] == 1)) else (f, m)
-        for p in needed_parents:
-            if (not rand[p]) and (obs[p] is None):
+    def domain(x):
+        return (0, 1) if (is_x and (sex[x] == 1)) else (0, 1, 2)
+
+    def possible(c):
+        # values of c consistent with its ancestors' observed calls
+        anc = set()
+        stack = [c]
+        while stack:
+            x = stack.pop()
+            for p in link_parents[x]:
+                if (p is not None) and (p not in anc):
+                    anc.add(p)
+                    stack.append(p)
+        asg = [dict()]
+        for x in [y for y in all_order if y in anc] + [c]:
+            nasg = []
+            for a in asg:
+                fa, mo = link_parents[x]
+                if (fa is None) and (mo is None):
+                    cands = domain(x)
+                else:
+                    tm = (0, 1) if mo is None else trans(a[mo])
+                    if is_x and (sex[x] == 1):
+                        cands = set(tm)
+                    else:
+                        if fa is None:
+                            tf = (0, 1)
+                        elif is_x:
+                            tf = (a[fa],)
+                        else:
+                            tf = trans(a[fa])
+                        cands = set(u + w for u in tf for w in tm)
+                for val in cands:
+                    if (x == c) or (obs[x] is None) or (obs[x] == val):
+                        na = dict(a)
+                        na[x] = val
+                        nasg.append(na)
+            asg = nasg
+        return set(a[c] for a in asg)
+
+    flagged = set()
+    for c in range(nsamp):
+        if (link_parents[c] == (None, None)) or (obs[c] is None) or (is_x and (sex[c] == 0)):
+            continue
+        if obs[c] not in possible(c):
+            flagged.add(comp[c])
+
+    def decide(frozen):
+        # randomization decisions, given the set of frozen samples
+        rand = [False] * nsamp
+        fixed_val = {}
+        for i in range(nsamp):
+            if (not parents[i]) and (obs[i] is not None):
+                fixed_val[i] = obs[i]
+        support = {}
+        for c in order:
+            f, m = parents[c]
+            ok = (c not in frozen) and (comp[c] not in flagged) and (not (is_x and (sex[c] == 0)))
+            needed_parents = (m,) if (is_x and (sex[c] == 1)) else (f, m)
+            for p in needed_parents:
+                if (not rand[p]) and (obs[p] is None):
+                    ok = False
+            if ok and is_x and (sex[c] == 2) and rand[f] and (obs[f] is None) and (len(support[f]) > 1):
                 ok = False
-        if ok and is_x and (sex[c] == 2) and rand[f] and (obs[f] is None) and (len(support[f]) > 1):
-            ok = False
-        if ok:
-            # randomized ancestors, in topological order
-            anc = set()
-            stack = [c]
-            while stack:
-                x = stack.pop()
-                for p in parents[x]:
-                    if rand[p] and (p not in anc):
-                        anc.add(p)
-                        stack.append(p)
-            members = [x for x in order if x in anc]
-            obs_c = dict((x, obs[x]) for x in members)
-            obs_c[c] = None
-            asg = consistent(members + [c], fixed_val, obs_c, is_x)
-            vals = set(a[c] for a in asg)
-            if (obs[c] is not None) and (obs[c] not in vals):
-                ok = False
-        if ok:
-            rand[c] = True
-            support[c] = vals if obs[c] is None else set([obs[c]])
-        elif obs[c] is not None:
-            fixed_val[c] = obs[c]
+            if ok:
+                # randomized ancestors, in topological order
+                anc = set()
+                stack = [c]
+                while stack:
+                    x = stack.pop()
+                    for p in parents[x]:
+                        if rand[p] and (p not in anc):
+                            anc.add(p)
+                            stack.append(p)
+                members = [x for x in order if x in anc]
+                obs_c = dict((x, obs[x]) for x in members)
+                obs_c[c] = None
+                asg = consistent(members + [c], fixed_val, obs_c, is_x)
+                vals = set(a[c] for a in asg)
+                if (obs[c] is not None) and (obs[c] not in vals):
+                    # impossible outside a flagged pedigree
+                    sys.stderr.write('unflagged Mendel error at %s\n' % b[1])
+                    sys.exit(1)
+            if ok:
+                rand[c] = True
+                support[c] = vals if obs[c] is None else set([obs[c]])
+            elif obs[c] is not None:
+                fixed_val[c] = obs[c]
+        return rand, fixed_val
+
+    def depends(k, p):
+        # does child k's genotype depend on parent p's?
+        return not (is_x and (sex[k] == 1) and (p == link_parents[k][0]))
+
+    # Freeze every randomized parent (with more than one possible simulated
+    # value) of an informative fixed child,
+    # until nothing changes.  Informative: observed call, or an informative
+    # dependent fixed child.
+    frozen = set()
+    while True:
+        rand, fixed_val = decide(frozen)
+        simvals = {}
+        for x in range(nsamp):
+            if not rand[x]:
+                simvals[x] = set([obs[x]])
+        for c in order:
+            if rand[c]:
+                res = set()
+                for fv in simvals[parents[c][0]]:
+                    for mv in simvals[parents[c][1]]:
+                        vals = {parents[c][0]: fv, parents[c][1]: mv}
+                        res |= set(outcomes(c, vals, is_x))
+                simvals[c] = res
+        memo = {}
+
+        def informative(x):
+            if x not in memo:
+                memo[x] = (obs[x] is not None) or any(informative(k) for k in link_kids[x] if (not rand[k]) and depends(k, x))
+            return memo[x]
+
+        new = set()
+        for k in range(nsamp):
+            if rand[k] or (not informative(k)):
+                continue
+            for p in link_parents[k]:
+                if (p is not None) and depends(k, p) and rand[p] and (len(simvals[p]) > 1):
+                    new.add(p)
+        if not new:
+            break
+        frozen |= new
     # the observed calls must be jointly possible
     members = [x for x in order if rand[x]]
     if not consistent(members, fixed_val, obs, is_x):
@@ -275,6 +415,7 @@ for v, b in enumerate(bim):
             continue
         orig = tsq(n, sy, syy, sg, sgg, sgy)
         stats = [(tsq(n, sy, syy, sg + dg, sgg + dgg, sgy + dgy), pr) for (dg, dgg, dgy), pr in total.items()]
-    gt = sum(pr for s, pr in stats if s > orig + EPS)
-    tie = sum(pr for s, pr in stats if orig - EPS < s <= orig + EPS)
+    tol = EPS * max(1.0, orig)  # ties are recognized with relative tolerance
+    gt = sum(pr for s, pr in stats if s > orig + tol)
+    tie = sum(pr for s, pr in stats if orig - tol <= s <= orig + tol)
     print(b[1], '%.6f' % (gt + 0.5 * tie))

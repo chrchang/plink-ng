@@ -7,8 +7,10 @@
 #   parent.
 # maxt: each child's transmissions are complemented with probability 1/2.
 # Children (phenotyped, both parents present) whose genotype can't change, or
-# that have missing data or a Mendel error at the variant, keep their
-# observed genotype; male chrX heterozygous calls are treated as missing.
+# that have missing data at the variant, keep their observed genotype; so do
+# all children of a pedigree (connected through parent links, duos
+# included) with a Mendel error at the variant.  Male chrX heterozygous
+# calls are treated as missing.  Every parent must be a founder.
 # All samples are assumed to keep their phenotypes (--allow-no-sex).
 # Prints "{variant ID} {expected EMP1}", NA when no child can change, or
 # SKIP for QT variants with too many children to enumerate.
@@ -42,7 +44,29 @@ kids = []
 for i, r in enumerate(fam):
     if has_pheno[i] and ((r[0], r[2]) in idx) and ((r[0], r[3]) in idx):
         kids.append((i, idx[(r[0], r[2])], idx[(r[0], r[3])]))
-EPS = 1.0 / 2**20  # plink 1.9's EPSILON
+# pedigrees: connected components of the parent links
+links = []
+ped_comp = list(range(len(fam)))
+
+
+def root(x):
+    while ped_comp[x] != x:
+        x = ped_comp[x]
+    return x
+
+
+for i, r in enumerate(fam):
+    pa = [idx.get((r[0], r[2])), idx.get((r[0], r[3]))]
+    links.append(pa)
+    for p in pa:
+        if p is not None:
+            if (fam[p][2], fam[p][3]) != ('0', '0') and (((fam[p][0], fam[p][2]) in idx) or ((fam[p][0], fam[p][3]) in idx)):
+                sys.stderr.write('exact_emp1.py: parents must be founders\n')
+                sys.exit(1)
+            a, b = root(i), root(p)
+            ped_comp[max(a, b)] = min(a, b)
+ped_comp = [root(i) for i in range(len(fam))]
+EPS = 1.0 / 2**30  # plink 1.9's EPSILON
 BINOM = {0: [(0, 1.0)], 1: [(0, 0.5), (1, 0.5)], 2: [(0, 0.25), (1, 0.5), (2, 0.25)]}
 
 
@@ -100,8 +124,41 @@ for v, b in enumerate(bim):
         else:
             ua1 += a
             uobs += p
+    # pedigrees with a Mendel error: a child whose call is impossible given
+    # its parents' calls (missing calls and absent parents unconstrained)
+    def vals(i):
+        g = geno[i][v]
+        hap = is_x and (sex[i] == 1)
+        if (g is None) or (hap and (g == 1)):
+            return (0, 1) if hap else (0, 1, 2)
+        return (g // 2,) if hap else (g,)
+
+    def trans(i):
+        if i is None:
+            return set([0, 1])
+        return set(t for d in vals(i) for t in ((0,) if d == 0 else ((1,) if d == 2 else (0, 1))))
+
+    flagged = set()
+    for i in range(len(fam)):
+        f, mo = links[i]
+        if ((f is None) and (mo is None)) or (is_x and (sex[i] == 0)):
+            continue
+        if is_x and (sex[i] == 1):
+            poss = trans(mo)
+        elif is_x:
+            fa = set([0, 1]) if f is None else set(vals(f))
+            poss = set(a + b for a in fa for b in trans(mo))
+        else:
+            poss = set(a + b for a in trans(f) for b in trans(mo))
+        g = geno[i][v]
+        if (g is not None) and is_x and (sex[i] == 1):
+            g = None if g == 1 else g // 2
+        if (g is not None) and (g not in poss):
+            flagged.add(ped_comp[i])
     kl = []
     for (c, f, mo) in kids:
+        if ped_comp[c] in flagged:
+            continue
         cg = geno[c][v]
         md = geno[mo][v]
         if (cg is None) or (md is None):
@@ -177,6 +234,7 @@ for v, b in enumerate(bim):
                 dgy += sc * (na - a) * y[c]
                 pr *= q
             stats.append((tsq(n, sy, syy, sg + dg, sgg + dgg, sgy + dgy), pr))
-    gt = sum(pr for s, pr in stats if s > orig + EPS)
-    tie = sum(pr for s, pr in stats if orig - EPS < s <= orig + EPS)
+    tol = EPS * max(1.0, orig)  # ties are recognized with relative tolerance
+    gt = sum(pr for s, pr in stats if s > orig + tol)
+    tie = sum(pr for s, pr in stats if orig - tol <= s <= orig + tol)
     print(b[1], '%.6f' % (gt + 0.5 * tie))

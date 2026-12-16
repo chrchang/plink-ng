@@ -6803,12 +6803,27 @@ int32_t make_pseudocontrols(FILE* bedfile, uintptr_t bed_offset, char* outname, 
 // a child is randomized unless
 //   - a parent is held fixed with a missing genotype (an unknown founder
 //     genotype can't be simulated without a population model), or
-//   - the child's observed genotype is impossible given what is known about
-//     its ancestors (a Mendel error).  The incoming inheritance edges are
-//     then cut: the child is held fixed, as if it were a founder.
+//   - its connected pedigree (parent links, duos included) has a Mendel
+//     error at the variant: some child's observed call is impossible given
+//     its ancestors' observed calls, with missing calls and absent parents
+//     unconstrained.  We can't tell which call is wrong, and cutting only
+//     the child's incoming edges would make the set of cut edges depend on
+//     the observed transmissions (a randomizable parent's observed call can
+//     be what exposes the error), so the whole pedigree is held fixed.
+//     This depends only on the data, and a simulated configuration is never
+//     flagged.  The cost in power can be large for big pedigrees, so the
+//     help text recommends --set-me-missing.
 // A randomized child whose own call is missing still gets a hidden genotype,
 // which is passed on to its children; the call stays missing in the
 // statistic, so allele-observation counts never change.
+//
+// A child held fixed (including a child with only one parent present)
+// still depends on its parents: if it, or a fixed descendant through it,
+// has an observed call, a randomized parent would lose its real correlation
+// with that call in the replicates only, inflating the false-positive rate
+// when relatives share phenotypes.  Such parents are frozen (held fixed)
+// too, which can cascade up the pedigree; this repeats until nothing
+// changes.  (On chrX, a son doesn't depend on his father.)
 //
 // "Known about its ancestors" is tracked as an interval of possible values
 // per sample (a single value when the call is observed), propagated from
@@ -6827,8 +6842,10 @@ int32_t make_pseudocontrols(FILE* bedfile, uintptr_t bed_offset, char* outname, 
 // This works even when all three are heterozygous (the dosage then can't
 // change), at the cost of fewer possible randomizations.  The complement
 // rule needs fixed parental genotypes, so max(T) rejects multigenerational
-// pedigrees, and only randomizes children whose call and parents' calls are
-// all nonmissing and Mendel-consistent.
+// pedigrees (any randomized child with a child of its own in the dataset,
+// even with the other parent absent), and only randomizes children whose
+// call and parents' calls are all nonmissing; the Mendel-error rule is the
+// same as above.
 //
 // chrX: a male child's only X comes from his mother (dosage' = mother -
 // child, in allele units); a female child's paternal allele is her father's
@@ -6836,8 +6853,13 @@ int32_t make_pseudocontrols(FILE* bedfile, uintptr_t bed_offset, char* outname, 
 // and other haploid chromosomes have no random transmission, so they are
 // excluded.
 //
-// Variants where no phenotyped child's genotype can change are reported as
-// NA, and are excluded from max(T).
+// Variants where no phenotyped child's genotype can change, or (QT) where
+// the analyzed phenotypes are constant, are reported as NA and excluded
+// from max(T).  A variant whose observed statistic is undefined but whose
+// replicates can have a defined one (e.g. monomorphic among phenotyped
+// samples only before gene-dropping) is reported as NA but still takes part
+// in max(T).  Ties are recognized with a relative tolerance, since
+// orig - EPSILON rounds back to orig for huge statistics.
 
 typedef struct gd_kid_struct {
   double y; // QT phenotype (centered)
@@ -6873,6 +6895,7 @@ typedef struct gd_tally_struct {
   uint32_t ctrl_a1;
   uint32_t ctrl_obs;
   uint32_t nanal;
+  uint32_t y_varies; // QT: analyzed phenotypes not all identical
 } Gd_tally;
 
 static uintptr_t* g_gd_loadbuf;
@@ -6901,7 +6924,11 @@ static const uint32_t* g_gd_node_parents; // father slot, mother slot
 static const uint32_t* g_gd_node_pheno; // pheno_idx, or UINT32_MAX
 static unsigned char* g_gd_pedws;
 static Gd_node* g_gd_nodes;
+static const uint32_t* g_gd_slot_comp; // connected-pedigree index
+static const uint32_t* g_gd_kid_comp; // max(T): each child's pedigree
+static uintptr_t* g_gd_mendel_ct; // per thread, cacheline-spaced
 static uintptr_t g_gd_pedws_stride;
+static uint32_t g_gd_comp_ct;
 static uint32_t g_gd_slot_ct;
 static uint32_t g_gd_node_ct;
 static uintptr_t g_gd_perm_ct;
@@ -6955,12 +6982,14 @@ static void gd_scan_tally(const uintptr_t* loadbuf, uint32_t is_x, Gd_tally* tal
   uint32_t ctrl_a1 = 0;
   uint32_t ctrl_obs = 0;
   uint32_t nanal = 0;
+  uint32_t y_varies = 0;
   uint32_t pheno_idx;
   uint32_t code;
   uint32_t ploidy;
   uint32_t aa;
   double gg;
   double yy;
+  double y_first = 0.0;
   for (pheno_idx = 0; pheno_idx < pheno_ct; pheno_idx++) {
     code = EXTRACT_2BIT_GENO(loadbuf, pheno_uidxs[pheno_idx]);
     if (code == 1) {
@@ -6980,6 +7009,11 @@ static void gd_scan_tally(const uintptr_t* loadbuf, uint32_t is_x, Gd_tally* tal
     if (is_qt) {
       gg = (double)((int32_t)(aa * (3 - ploidy)));
       yy = pheno_y[pheno_idx];
+      if (!nanal) {
+	y_first = yy;
+      } else if (yy != y_first) {
+	y_varies = 1;
+      }
       nanal++;
       sy += yy;
       syy += yy * yy;
@@ -7004,17 +7038,20 @@ static void gd_scan_tally(const uintptr_t* loadbuf, uint32_t is_x, Gd_tally* tal
   tallyp->ctrl_a1 = ctrl_a1;
   tallyp->ctrl_obs = ctrl_obs;
   tallyp->nanal = nanal;
+  tallyp->y_varies = y_varies;
 }
 
-static uint32_t gd_scan_variant(const uintptr_t* loadbuf, uint32_t is_x, Gd_kid* kids) {
+static uint32_t gd_scan_variant(const uintptr_t* loadbuf, uint32_t is_x, const unsigned char* comp_flag, Gd_kid* kids) {
   // max(T): fills kids[] with the children whose genotype can change on
-  // complement.  Returns the number of such children.
+  // complement.  Returns the number of such children.  Children in a
+  // pedigree with a Mendel error at this variant are held fixed.
   const uint32_t kid_ct = g_gd_kid_ct;
   const uint32_t is_qt = g_gd_is_qt;
   const unsigned char* pheno_male = g_gd_pheno_male;
   const unsigned char* pheno_case = g_gd_pheno_case;
   const double* pheno_y = g_gd_pheno_y;
   const uint32_t* kid_info = g_gd_kid_info;
+  const uint32_t* kid_comp = g_gd_kid_comp;
   const uintptr_t* sex_nm = g_gd_sex_nm;
   Gd_kid* kid_write = kids;
   uint32_t pheno_idx;
@@ -7028,6 +7065,9 @@ static uint32_t gd_scan_variant(const uintptr_t* loadbuf, uint32_t is_x, Gd_kid*
   uint32_t comp;
   uint32_t scale;
   for (kid_idx = 0; kid_idx < kid_ct; kid_idx++) {
+    if (comp_flag[kid_comp[kid_idx]]) {
+      continue;
+    }
     const uint32_t* cur_info = &(kid_info[4 * kid_idx]);
     const uint32_t child_code = EXTRACT_2BIT_GENO(loadbuf, cur_info[0]);
     const uint32_t mother_code = EXTRACT_2BIT_GENO(loadbuf, cur_info[2]);
@@ -7099,15 +7139,119 @@ static uint32_t gd_scan_variant(const uintptr_t* loadbuf, uint32_t is_x, Gd_kid*
   return (uint32_t)(kid_write - kids);
 }
 
-static uint32_t gd_scan_ped(const uintptr_t* loadbuf, uint32_t is_x, unsigned char* ws, Gd_node* nodes) {
+static uint32_t gd_load_obs_and_flag_mendel(const uintptr_t* loadbuf, uint32_t is_x, unsigned char* ws, unsigned char* comp_flag) {
+  // Loads each pedigree slot's observed call into ws[slot_ct..2*slot_ct),
+  // and sets comp_flag[] for the connected pedigrees with a Mendel error at
+  // this variant: a child (one or both parents present) whose observed call
+  // is impossible given its ancestors' observed calls, with missing calls
+  // and absent parents unconstrained.  This depends only on the data, never
+  // on which transmissions are randomized; and since every simulated
+  // configuration is Mendelian, a replicate could never be flagged.  Returns
+  // the number of flagged pedigrees.
+  const uint32_t slot_ct = g_gd_slot_ct;
+  const uint32_t node_ct = g_gd_node_ct;
+  const uint32_t comp_ct = g_gd_comp_ct;
+  const uint32_t* slot_uidx = g_gd_slot_uidx;
+  const unsigned char* slot_sex = g_gd_slot_sex;
+  const uint32_t* node_parents = g_gd_node_parents;
+  const uint32_t* slot_comp = g_gd_slot_comp;
+  unsigned char* obs = &(ws[slot_ct]);
+  // scratch ranges; gd_scan_ped() overwrites these afterward
+  unsigned char* lo = &(ws[5 * slot_ct]);
+  unsigned char* hi = &(ws[6 * slot_ct]);
+  uint32_t flagged_ct = 0;
+  uint32_t slot;
+  uint32_t code;
+  uint32_t aa;
+  uint32_t fslot;
+  uint32_t mslot;
+  uint32_t sex;
+  uint32_t ll;
+  uint32_t hh;
+  memset(comp_flag, 0, comp_ct);
+  for (slot = 0; slot < slot_ct; slot++) {
+    code = EXTRACT_2BIT_GENO(loadbuf, slot_uidx[slot]);
+    sex = slot_sex[slot];
+    if (code == 1) {
+      aa = GD_MISSING;
+    } else if (is_x && (sex == 1)) {
+      // heterozygous haploid call treated as missing, as in --assoc
+      aa = (code == 2)? GD_MISSING : (code == 0);
+    } else {
+      aa = g_gd_a1_dosage[code];
+    }
+    obs[slot] = aa;
+    if (slot >= node_ct) {
+      // founder
+      if (aa == GD_MISSING) {
+	lo[slot] = 0;
+	hi[slot] = (is_x && (sex == 1))? 1 : 2;
+      } else {
+	lo[slot] = aa;
+	hi[slot] = aa;
+      }
+    }
+  }
+  for (slot = 0; slot < node_ct; slot++) {
+    aa = obs[slot];
+    fslot = node_parents[2 * slot];
+    mslot = node_parents[2 * slot + 1];
+    sex = slot_sex[slot];
+    if (is_x && (sex == 2)) {
+      // ploidy unknown: no check (such a sample can't be a parent)
+      lo[slot] = 0;
+      hi[slot] = 2;
+      continue;
+    }
+    // maternal transmission
+    if (mslot == UINT32_MAX) {
+      ll = 0;
+      hh = 1;
+    } else {
+      ll = (lo[mslot] == 2);
+      hh = (hi[mslot] != 0);
+    }
+    if (!is_x) {
+      if (fslot == UINT32_MAX) {
+	hh += 1;
+      } else {
+	ll += (lo[fslot] == 2);
+	hh += (hi[fslot] != 0);
+      }
+    } else if (!sex) {
+      // a daughter's paternal allele is her father's only allele
+      if (fslot == UINT32_MAX) {
+	hh += 1;
+      } else {
+	ll += lo[fslot];
+	hh += hi[fslot];
+      }
+    }
+    if (aa == GD_MISSING) {
+      lo[slot] = ll;
+      hi[slot] = hh;
+    } else {
+      if (((aa < ll) || (aa > hh)) && (!comp_flag[slot_comp[slot]])) {
+	comp_flag[slot_comp[slot]] = 1;
+	flagged_ct++;
+      }
+      lo[slot] = aa;
+      hi[slot] = aa;
+    }
+  }
+  return flagged_ct;
+}
+
+static uint32_t gd_scan_ped(uint32_t is_x, unsigned char* ws, const unsigned char* comp_flag, Gd_node* nodes) {
   // Adaptive permutation: decides which children are randomized at this
   // variant, initializes ws's genotype array for the simulation, and fills
   // nodes[] (in topological order) with the randomized children that can
-  // affect the statistic.  Returns the number of such children.
+  // affect the statistic.  Returns the number of such children.  Requires
+  // gd_load_obs_and_flag_mendel() to have been called.
   const uint32_t slot_ct = g_gd_slot_ct;
   const uint32_t node_ct = g_gd_node_ct;
   const uint32_t is_qt = g_gd_is_qt;
-  const uint32_t* slot_uidx = g_gd_slot_uidx;
+  const uint32_t* slot_comp = g_gd_slot_comp;
   const unsigned char* slot_sex = g_gd_slot_sex;
   const uint32_t* node_parents = g_gd_node_parents;
   const uint32_t* node_pheno = g_gd_node_pheno;
@@ -7126,9 +7270,10 @@ static uint32_t gd_scan_ped(const uintptr_t* loadbuf, uint32_t is_x, unsigned ch
   unsigned char* slo = &(ws[5 * slot_ct]);
   unsigned char* shi = &(ws[6 * slot_ct]);
   unsigned char* needed = &(ws[7 * slot_ct]);
+  unsigned char* frozen = &(ws[8 * slot_ct]);
+  unsigned char* info = &(ws[9 * slot_ct]);
   Gd_node* node_write = nodes;
   uint32_t slot;
-  uint32_t code;
   uint32_t aa;
   uint32_t fslot;
   uint32_t mslot;
@@ -7139,90 +7284,116 @@ static uint32_t gd_scan_ped(const uintptr_t* loadbuf, uint32_t is_x, unsigned ch
   uint32_t sh;
   uint32_t pheno_idx;
   uint32_t contrib;
-  for (slot = 0; slot < slot_ct; slot++) {
-    code = EXTRACT_2BIT_GENO(loadbuf, slot_uidx[slot]);
-    if (code == 1) {
-      aa = GD_MISSING;
-    } else if (is_x && (slot_sex[slot] == 1)) {
-      // heterozygous haploid call treated as missing, as in --assoc
-      aa = (code == 2)? GD_MISSING : (code == 0);
-    } else {
-      aa = g_gd_a1_dosage[code];
-    }
-    obs[slot] = aa;
+  uint32_t changed;
+  // A Mendel error freezes its entire connected pedigree: we can't tell
+  // which call is wrong, and cutting only the child's incoming edges would
+  // make the set of cut edges depend on the observed transmissions.
+  for (slot = 0; slot < node_ct; slot++) {
+    frozen[slot] = comp_flag[slot_comp[slot]];
   }
-  // founders (parent-only slots) first, then the children in topological
-  // order
-  for (uint32_t slot_ii = 0; slot_ii < slot_ct; slot_ii++) {
-    slot = slot_ii + node_ct;
-    if (slot >= slot_ct) {
-      slot -= slot_ct;
-    }
-    aa = obs[slot];
-    if (slot < node_ct) {
-      fslot = node_parents[2 * slot];
-      mslot = node_parents[2 * slot + 1];
-      sex = slot_sex[slot];
-      if ((is_x && (sex == 2)) || (state[mslot] == GD_FIXED_MISSING)) {
-	goto gd_scan_ped_fixed;
+  while (1) {
+    // Decide who is randomized, given the frozen set.  Founders
+    // (parent-only slots) first, then the children in topological order.
+    for (uint32_t slot_ii = 0; slot_ii < slot_ct; slot_ii++) {
+      slot = slot_ii + node_ct;
+      if (slot >= slot_ct) {
+	slot -= slot_ct;
       }
-      // possible maternal transmissions
-      ol = (olo[mslot] == 2);
-      oh = (ohi[mslot] != 0);
-      sl = (slo[mslot] == 2);
-      sh = (shi[mslot] != 0);
-      if ((!is_x) || (!sex)) {
-	if (state[fslot] == GD_FIXED_MISSING) {
+      aa = obs[slot];
+      if (slot < node_ct) {
+	fslot = node_parents[2 * slot];
+	mslot = node_parents[2 * slot + 1];
+	sex = slot_sex[slot];
+	if (frozen[slot] || (fslot == UINT32_MAX) || (mslot == UINT32_MAX) || (is_x && (sex == 2)) || (state[mslot] == GD_FIXED_MISSING)) {
 	  goto gd_scan_ped_fixed;
 	}
-	if (!is_x) {
-	  ol += (olo[fslot] == 2);
-	  oh += (ohi[fslot] != 0);
-	  sl += (slo[fslot] == 2);
-	  sh += (shi[fslot] != 0);
-	} else {
-	  if (olo[fslot] != ohi[fslot]) {
-	    // randomized father with a missing call
+	// possible maternal transmissions
+	ol = (olo[mslot] == 2);
+	oh = (ohi[mslot] != 0);
+	sl = (slo[mslot] == 2);
+	sh = (shi[mslot] != 0);
+	if ((!is_x) || (!sex)) {
+	  if (state[fslot] == GD_FIXED_MISSING) {
 	    goto gd_scan_ped_fixed;
 	  }
-	  ol += olo[fslot];
-	  oh += olo[fslot];
-	  sl += slo[fslot];
-	  sh += shi[fslot];
+	  if (!is_x) {
+	    ol += (olo[fslot] == 2);
+	    oh += (ohi[fslot] != 0);
+	    sl += (slo[fslot] == 2);
+	    sh += (shi[fslot] != 0);
+	  } else {
+	    if (olo[fslot] != ohi[fslot]) {
+	      // randomized father with a missing call
+	      goto gd_scan_ped_fixed;
+	    }
+	    ol += olo[fslot];
+	    oh += olo[fslot];
+	    sl += slo[fslot];
+	    sh += shi[fslot];
+	  }
 	}
-      }
-      if (aa != GD_MISSING) {
-	if ((aa < ol) || (aa > oh)) {
-	  // Mendel error: cut the incoming edges
-	  goto gd_scan_ped_fixed;
+	if (aa != GD_MISSING) {
+	  if ((aa < ol) || (aa > oh)) {
+	    // can't happen outside a flagged pedigree (these ranges are never
+	    // wider than the flagging pass's), but hold it fixed if it does
+	    goto gd_scan_ped_fixed;
+	  }
+	  ol = aa;
+	  oh = aa;
 	}
-	ol = aa;
-	oh = aa;
+	olo[slot] = ol;
+	ohi[slot] = oh;
+	slo[slot] = sl;
+	shi[slot] = sh;
+	if (sl == sh) {
+	  // if the call is observed, it must be this value
+	  state[slot] = GD_CONST;
+	  val[slot] = sl;
+	} else {
+	  state[slot] = GD_RANDOM;
+	  needed[slot] = 0;
+	}
+	continue;
       }
-      olo[slot] = ol;
-      ohi[slot] = oh;
-      slo[slot] = sl;
-      shi[slot] = sh;
-      if (sl == sh) {
-	// if the call is observed, it must be this value
-	state[slot] = GD_CONST;
-	val[slot] = sl;
+    gd_scan_ped_fixed:
+      info[slot] = (aa != GD_MISSING);
+      if (aa == GD_MISSING) {
+	state[slot] = GD_FIXED_MISSING;
       } else {
-	state[slot] = GD_RANDOM;
-	needed[slot] = 0;
+	state[slot] = GD_FIXED;
+	val[slot] = aa;
+	olo[slot] = aa;
+	ohi[slot] = aa;
+	slo[slot] = aa;
+	shi[slot] = aa;
       }
-      continue;
     }
-  gd_scan_ped_fixed:
-    if (aa == GD_MISSING) {
-      state[slot] = GD_FIXED_MISSING;
-    } else {
-      state[slot] = GD_FIXED;
-      val[slot] = aa;
-      olo[slot] = aa;
-      ohi[slot] = aa;
-      slo[slot] = aa;
-      shi[slot] = aa;
+    // A fixed child whose genotype is (or whose fixed descendants' genotypes
+    // are) observed carries information about its parents, so a randomized
+    // parent of one would lose its real correlation with the child in the
+    // replicates.  Freeze such parents, and repeat until nothing changes.
+    // (On chrX, a son doesn't depend on his father.)
+    changed = 0;
+    for (slot = node_ct; slot;) {
+      slot--;
+      if ((state[slot] >= GD_CONST) || (!info[slot])) {
+	continue;
+      }
+      for (uint32_t parent_idx = (is_x && (slot_sex[slot] == 1)); parent_idx < 2; parent_idx++) {
+	const uint32_t pslot = node_parents[2 * slot + parent_idx];
+	if (pslot == UINT32_MAX) {
+	  continue;
+	}
+	if (state[pslot] == GD_RANDOM) {
+	  frozen[pslot] = 1;
+	  changed = 1;
+	} else {
+	  info[pslot] = 1;
+	}
+      }
+    }
+    if (!changed) {
+      break;
     }
   }
   // Only simulate randomized children whose call enters the statistic, and
@@ -7270,6 +7441,36 @@ static uint32_t gd_scan_ped(const uintptr_t* loadbuf, uint32_t is_x, unsigned ch
     node_write++;
   }
   return (uint32_t)(node_write - nodes);
+}
+
+static inline double gd_tie_tol(double orig) {
+  // chi-square / squared t tie tolerance
+  return (orig > 1.0)? (orig * EPSILON) : EPSILON;
+}
+
+static uintptr_t gd_doublearr_leq_ct(const double* sorted_dbl_arr, uintptr_t arr_length, double dxx) {
+  // number of elements <= dxx in a nondecreasing array
+  uintptr_t lo = 0;
+  uintptr_t hi = arr_length;
+  uintptr_t mid;
+  while (lo < hi) {
+    mid = (lo + hi) / 2;
+    if (sorted_dbl_arr[mid] <= dxx) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
+}
+
+static uint32_t gd_uf_find(uint32_t* parent, uint32_t xx) {
+  // union-find root, with path halving
+  while (parent[xx] != xx) {
+    parent[xx] = parent[parent[xx]];
+    xx = parent[xx];
+  }
+  return xx;
 }
 
 static void gd_copy_sample_id(const char* sample_ids, uintptr_t max_sample_id_len, uintptr_t sample_uidx) {
@@ -7325,7 +7526,9 @@ THREAD_RET_TYPE gd_thread(void* arg) {
   const uint32_t kid_ctl = g_gd_kid_ctl;
   Gd_kid* kids = maxt? (&(g_gd_kids[tidx * ((uintptr_t)g_gd_kid_ct)])) : nullptr;
   Gd_node* nodes = maxt? nullptr : (&(g_gd_nodes[tidx * ((uintptr_t)g_gd_node_ct)]));
-  unsigned char* pedws = maxt? nullptr : (&(g_gd_pedws[tidx * g_gd_pedws_stride]));
+  unsigned char* pedws = &(g_gd_pedws[tidx * g_gd_pedws_stride]);
+  unsigned char* comp_flag = &(pedws[10 * ((uintptr_t)g_gd_slot_ct)]);
+  uintptr_t* mendel_ct_ptr = &(g_gd_mendel_ct[tidx * (CACHELINE / sizeof(intptr_t))]);
   double* orig_stat = g_gd_orig_stat;
   uint32_t* success_2ct = g_gd_2success;
   uint32_t* attempt_ct = g_gd_attempt;
@@ -7351,6 +7554,7 @@ THREAD_RET_TYPE gd_thread(void* arg) {
   double dgg;
   double pval;
   double dxx;
+  uint32_t informative;
   uint32_t init_key[5];
   uint32_t marker_bidx;
   uint32_t marker_bceil;
@@ -7375,26 +7579,41 @@ THREAD_RET_TYPE gd_thread(void* arg) {
       const uintptr_t* loadbuf = &(g_gd_loadbuf[marker_bidx * loadbuf_wct]);
       const uint32_t is_x = g_gd_block_is_x[marker_bidx];
       gd_scan_tally(loadbuf, is_x, &tally);
+      *mendel_ct_ptr += gd_load_obs_and_flag_mendel(loadbuf, is_x, pedws, comp_flag);
       if (maxt) {
-	rand_kid_ct = gd_scan_variant(loadbuf, is_x, kids);
+	rand_kid_ct = gd_scan_variant(loadbuf, is_x, comp_flag, kids);
 	kids_end = &(kids[rand_kid_ct]);
       } else {
-	rand_kid_ct = gd_scan_ped(loadbuf, is_x, pedws, nodes);
+	rand_kid_ct = gd_scan_ped(is_x, pedws, comp_flag, nodes);
 	nodes_end = &(nodes[rand_kid_ct]);
       }
       msa_ptr = g_gd_msa? (&(g_gd_msa[((uintptr_t)marker_idx) * perm_ct])) : nullptr;
+      // A variant is informative if some replicate can have a defined
+      // statistic.  The observed statistic may still be undefined (e.g. the
+      // variant is monomorphic among phenotyped samples, but not after
+      // gene-dropping); such a variant has no EMP1, but must still take part
+      // in max(T).
       orig = -9;
+      informative = 0;
       if (rand_kid_ct) {
 	if (is_qt) {
-	  if ((tally.nanal > 2) && (((double)((int32_t)tally.nanal)) * tally.sgg - tally.sg * tally.sg > 0.0)) {
-	    orig = gd_qt_tsq(tally.nanal, tally.sy, tally.syy, tally.sg, tally.sgg, tally.sgy);
+	  // the analyzed samples, and therefore their phenotypes, are the
+	  // same in every replicate
+	  if ((tally.nanal > 2) && tally.y_varies) {
+	    informative = 1;
+	    if (((double)((int32_t)tally.nanal)) * tally.sgg - tally.sg * tally.sg > 0.0) {
+	      orig = gd_qt_tsq(tally.nanal, tally.sy, tally.syy, tally.sg, tally.sgg, tally.sgy);
+	    }
 	  }
-	} else if ((tally.case_a1 + tally.ctrl_a1) && (tally.case_obs + tally.ctrl_obs - tally.case_a1 - tally.ctrl_a1)) {
-	  orig = gd_cc_stat(tally.case_a1, tally.case_obs, tally.ctrl_a1, tally.ctrl_obs, fisher, midp);
+	} else if (tally.case_obs && tally.ctrl_obs) {
+	  informative = 1;
+	  if ((tally.case_a1 + tally.ctrl_a1) && (tally.case_obs + tally.ctrl_obs - tally.case_a1 - tally.ctrl_a1)) {
+	    orig = gd_cc_stat(tally.case_a1, tally.case_obs, tally.ctrl_a1, tally.ctrl_obs, fisher, midp);
+	  }
 	}
       }
       orig_stat[marker_idx] = orig;
-      if (orig < 0) {
+      if ((!informative) || ((orig < 0) && (!maxt))) {
 	if (!maxt) {
 	  attempt_ct[marker_idx] = 0;
 	}
@@ -7405,12 +7624,19 @@ THREAD_RET_TYPE gd_thread(void* arg) {
 	}
 	continue;
       }
-      if (fisher) {
+      if (orig < 0) {
+	// no EMP1; nothing is counted
+	stat_high = fisher? -1.0 : DBL_MAX;
+	stat_low = stat_high;
+      } else if (fisher) {
 	stat_high = orig * (1.0 + EPSILON);
 	stat_low = orig * (1.0 - EPSILON);
       } else {
-	stat_high = orig + EPSILON;
-	stat_low = orig - EPSILON;
+	// relative tolerance, so that exact ties are still recognized when
+	// orig - EPSILON would round back to orig
+	dxx = gd_tie_tol(orig);
+	stat_high = orig + dxx;
+	stat_low = orig - dxx;
       }
       success_2incr = 0;
       if (maxt) {
@@ -7454,7 +7680,7 @@ THREAD_RET_TYPE gd_thread(void* arg) {
 	  } else {
 	    if (stat > stat_high) {
 	      success_2incr += 2;
-	    } else if (stat > stat_low) {
+	    } else if (stat >= stat_low) {
 	      success_2incr++;
 	    }
 	    if (maxt_results[perm_idx] < stat) {
@@ -7537,7 +7763,7 @@ THREAD_RET_TYPE gd_thread(void* arg) {
 	} else {
 	  if (stat > stat_high) {
 	    success_2incr += 2;
-	  } else if (stat > stat_low) {
+	  } else if (stat >= stat_low) {
 	    success_2incr++;
 	  }
 	}
@@ -7610,6 +7836,12 @@ int32_t assoc_genedrop(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, 
   uint32_t* node_parents = nullptr;
   uint32_t* node_pheno = nullptr;
   uint32_t node_ct = 0;
+  uint32_t full_trio_ct;
+  uint32_t* slot_comp = nullptr;
+  uint32_t* kid_comp = nullptr;
+  uint32_t comp_ct = 0;
+  uint32_t ukk;
+  uint32_t umm;
   uint32_t ped_slot_ct = 0;
   uint32_t* chrom_slots;
   unsigned char* block_is_x;
@@ -7653,21 +7885,29 @@ int32_t assoc_genedrop(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, 
   if (perms_total < 1) {
     goto assoc_genedrop_ret_1;
   }
-  retval = get_trios_and_families(unfiltered_sample_ct, sample_exclude, sample_ct, founder_info, sex_nm, sex_male, sample_ids, max_sample_id_len, paternal_ids, max_paternal_id_len, maternal_ids, max_maternal_id_len, nullptr, nullptr, nullptr, nullptr, &family_list, &family_ct, &trio_list, &trio_ct, &trio_lookup, 0, 0);
+  retval = get_trios_and_families(unfiltered_sample_ct, sample_exclude, sample_ct, founder_info, sex_nm, sex_male, sample_ids, max_sample_id_len, paternal_ids, max_paternal_id_len, maternal_ids, max_maternal_id_len, nullptr, nullptr, nullptr, nullptr, &family_list, &family_ct, &trio_list, &trio_ct, &trio_lookup, 1, 0);
   if (retval) {
     goto assoc_genedrop_ret_1;
   }
+  // trio_lookup includes duos (absent parent = unfiltered_sample_ct): a
+  // child held fixed for lack of a second parent still depends on the
+  // parent that is present.  is_child marks children with both parents
+  // present.
   if (bigstack_calloc_ul(unfiltered_sample_ctl, &is_child)) {
     goto assoc_genedrop_ret_NOMEM;
   }
+  full_trio_ct = 0;
   for (trio_idx = 0; trio_idx < trio_ct; trio_idx++) {
-    SET_BIT(trio_lookup[3 * trio_idx], is_child);
+    if ((trio_lookup[3 * trio_idx + 1] != unfiltered_sample_ct) && (trio_lookup[3 * trio_idx + 2] != unfiltered_sample_ct)) {
+      SET_BIT(trio_lookup[3 * trio_idx], is_child);
+      full_trio_ct++;
+    }
   }
   if (maxt) {
     for (trio_idx = 0; trio_idx < trio_ct; trio_idx++) {
       for (uii = 1; uii < 3; uii++) {
 	sample_uidx = trio_lookup[3 * trio_idx + uii];
-	if (IS_SET(is_child, sample_uidx)) {
+	if ((sample_uidx != unfiltered_sample_ct) && IS_SET(is_child, sample_uidx)) {
 	  gd_copy_sample_id(sample_ids, max_sample_id_len, sample_uidx);
 	  LOGERRPRINTFWW("Error: %s max(T) permutation does not support multigenerational pedigrees ('%s' has a parent and a child in the dataset); use adaptive permutation instead.\n", flag_str, g_textbuf);
 	  goto assoc_genedrop_ret_INVALID_CMDLINE;
@@ -7721,6 +7961,9 @@ int32_t assoc_genedrop(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, 
     if (!IS_SET(pheno_nm, sample_uidx)) {
       continue;
     }
+    if (!IS_SET(is_child, sample_uidx)) {
+      continue;
+    }
     memcpy(&(kid_info[4 * kid_ct]), &(trio_lookup[3 * trio_idx]), 3 * sizeof(int32_t));
     kid_info[4 * kid_ct + 3] = uidx_to_pheno[sample_uidx];
     kid_ct++;
@@ -7730,12 +7973,11 @@ int32_t assoc_genedrop(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, 
     goto assoc_genedrop_ret_1;
   }
   kid_ctl = BITCT_TO_WORDCT(kid_ct);
-  if (maxt) {
-    LOGPRINTFWW("%s: Randomizing transmissions to %u sample%s with a phenotype and both parents present; all other genotypes are held fixed.\n", flag_str, kid_ct, (kid_ct == 1)? "" : "s");
-  } else {
-    // Sort the children topologically (Kahn's algorithm), then assign
-    // slots: children first, in that order, then the remaining parents.
-    if (bigstack_alloc_ui(unfiltered_sample_ct, &uidx_to_slot) ||
+  {
+    // Sort the children (including duo children, who are always held
+    // fixed) topologically (Kahn's algorithm), then assign slots: children
+    // first, in that order, then the remaining parents.
+    if (bigstack_alloc_ui(unfiltered_sample_ct + 1, &uidx_to_slot) ||
 	bigstack_alloc_ui(trio_ct, &indeg) ||
 	bigstack_calloc_ui(trio_ct + 1, &edge_start) ||
 	bigstack_alloc_ui(2 * trio_ct, &edges) ||
@@ -7746,7 +7988,8 @@ int32_t assoc_genedrop(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, 
 	bigstack_alloc_ui(trio_ct, &node_pheno)) {
       goto assoc_genedrop_ret_NOMEM;
     }
-    fill_uint_one(unfiltered_sample_ct, uidx_to_slot);
+    // uidx_to_slot[unfiltered_sample_ct] (absent parent) stays UINT32_MAX
+    fill_uint_one(unfiltered_sample_ct + 1, uidx_to_slot);
     for (trio_idx = 0; trio_idx < trio_ct; trio_idx++) {
       uidx_to_slot[trio_lookup[3 * trio_idx]] = trio_idx;
     }
@@ -7814,6 +8057,10 @@ int32_t assoc_genedrop(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, 
     for (uii = 0; uii < node_ct; uii++) {
       for (ujj = 1; ujj < 3; ujj++) {
 	sample_uidx = trio_lookup[3 * topo_order[uii] + ujj];
+	if (sample_uidx == unfiltered_sample_ct) {
+	  node_parents[2 * uii + ujj - 1] = UINT32_MAX;
+	  continue;
+	}
 	if (uidx_to_slot[sample_uidx] == UINT32_MAX) {
 	  uidx_to_slot[sample_uidx] = ped_slot_ct;
 	  slot_uidx[ped_slot_ct++] = sample_uidx;
@@ -7825,7 +8072,48 @@ int32_t assoc_genedrop(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, 
       sample_uidx = slot_uidx[uii];
       slot_sex[uii] = IS_SET(sex_nm, sample_uidx)? IS_SET(sex_male, sample_uidx) : 2;
     }
-    LOGPRINTFWW("%s: Randomizing transmissions to %u sample%s with both parents present (%u with a phenotype); founder genotypes are held fixed.\n", flag_str, node_ct, (node_ct == 1)? "" : "s", kid_ct);
+    // Connected pedigrees (union-find over parent links), for the Mendel
+    // error rule.
+    if (bigstack_alloc_ui(ped_slot_ct, &slot_comp)) {
+      goto assoc_genedrop_ret_NOMEM;
+    }
+    for (uii = 0; uii < ped_slot_ct; uii++) {
+      slot_comp[uii] = uii;
+    }
+    for (uii = 0; uii < node_ct; uii++) {
+      for (ujj = 0; ujj < 2; ujj++) {
+	ukk = node_parents[2 * uii + ujj];
+	if (ukk == UINT32_MAX) {
+	  continue;
+	}
+	ukk = gd_uf_find(slot_comp, ukk);
+	umm = gd_uf_find(slot_comp, uii);
+	if (ukk != umm) {
+	  slot_comp[MAXV(ukk, umm)] = MINV(ukk, umm);
+	}
+      }
+    }
+    for (uii = 0; uii < ped_slot_ct; uii++) {
+      slot_comp[uii] = gd_uf_find(slot_comp, uii);
+    }
+    // each root is its set's smallest index, so it's relabeled before the
+    // rest of its set
+    comp_ct = 0;
+    for (uii = 0; uii < ped_slot_ct; uii++) {
+      ukk = slot_comp[uii];
+      slot_comp[uii] = (ukk == uii)? (comp_ct++) : slot_comp[ukk];
+    }
+    if (maxt) {
+      if (bigstack_alloc_ui(kid_ct, &kid_comp)) {
+	goto assoc_genedrop_ret_NOMEM;
+      }
+      for (uii = 0; uii < kid_ct; uii++) {
+	kid_comp[uii] = slot_comp[uidx_to_slot[kid_info[4 * uii]]];
+      }
+      LOGPRINTFWW("%s: Randomizing transmissions to %u sample%s with a phenotype and both parents present; all other genotypes are held fixed.\n", flag_str, kid_ct, (kid_ct == 1)? "" : "s");
+    } else {
+      LOGPRINTFWW("%s: Randomizing transmissions to %u sample%s with both parents present (%u with a phenotype); founder genotypes are held fixed.\n", flag_str, full_trio_ct, (full_trio_ct == 1)? "" : "s", kid_ct);
+    }
   }
 
   if (bigstack_alloc_ul(unfiltered_marker_ctl, &marker_exclude_gd) ||
@@ -7877,10 +8165,14 @@ int32_t assoc_genedrop(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, 
     }
   } else {
     g_gd_nodes = (Gd_node*)bigstack_alloc(((uintptr_t)thread_ct) * node_ct * sizeof(Gd_node));
-    g_gd_pedws_stride = round_up_pow2(8 * ((uintptr_t)ped_slot_ct), CACHELINE);
-    if ((!g_gd_nodes) || bigstack_alloc_uc(thread_ct * g_gd_pedws_stride, &g_gd_pedws)) {
+    if (!g_gd_nodes) {
       goto assoc_genedrop_ret_NOMEM;
     }
+  }
+  g_gd_pedws_stride = round_up_pow2(10 * ((uintptr_t)ped_slot_ct) + comp_ct, CACHELINE);
+  if (bigstack_alloc_uc(thread_ct * g_gd_pedws_stride, &g_gd_pedws) ||
+      bigstack_calloc_ul(thread_ct * (CACHELINE / sizeof(intptr_t)), &g_gd_mendel_ct)) {
+    goto assoc_genedrop_ret_NOMEM;
   }
   g_gd_attempt = nullptr;
   g_gd_sfmts = nullptr;
@@ -7954,6 +8246,9 @@ int32_t assoc_genedrop(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, 
   g_gd_node_parents = node_parents;
   g_gd_node_pheno = node_pheno;
   g_gd_slot_ct = ped_slot_ct;
+  g_gd_slot_comp = slot_comp;
+  g_gd_kid_comp = kid_comp;
+  g_gd_comp_ct = comp_ct;
   g_gd_node_ct = node_ct;
   g_gd_sex_nm = sex_nm;
   g_gd_block_is_x = block_is_x;
@@ -8107,12 +8402,21 @@ int32_t assoc_genedrop(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, 
     }
   }
   LOGPRINTF("%s: %u %s permutation%s complete.\n", flag_str, perms_done, maxt? "max(T)" : "(adaptive)", (perms_done == 1)? "" : "s");
+  ulii = 0;
+  for (uii = 0; uii < thread_ct; uii++) {
+    ulii += g_gd_mendel_ct[uii * (CACHELINE / sizeof(intptr_t))];
+  }
+  // max(T) rescans every variant in each pass
+  ulii /= pass_ct;
+  if (ulii) {
+    LOGERRPRINTFWW("Warning: %s: Mendel errors froze %" PRIuPTR " (pedigree, variant) pair%s; all transmissions in a pedigree are held fixed at a variant where it has a Mendel error.  If this costs too much power, consider setting Mendel errors to missing first (--make-bed --set-me-missing).\n", flag_str, ulii, (ulii == 1)? "" : "s");
+  }
   na_ct = 0;
   for (marker_idx = 0; marker_idx < marker_ct; marker_idx++) {
     na_ct += (orig_stat[marker_idx] < 0);
   }
   if (na_ct) {
-    LOGPRINTFWW("%s: %u variant%s had no child genotype the permutation could change (or no valid test statistic); %s reported as NA%s.\n", flag_str, na_ct, (na_ct == 1)? "" : "s", (na_ct == 1)? "it is" : "they are", maxt? ", and excluded from max(T)" : "");
+    LOGPRINTFWW("%s: %u variant%s had no valid observed test statistic, or no child genotype the permutation could change; %s reported as NA.\n", flag_str, na_ct, (na_ct == 1)? "" : "s", (na_ct == 1)? "it is" : "they are");
   }
   if (outfile_msa && fclose_null(&outfile_msa)) {
     goto assoc_genedrop_ret_WRITE_FAIL;
@@ -8208,10 +8512,12 @@ int32_t assoc_genedrop(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, 
 	wptr = dtoa_g_wxp4x(((double)g_gd_2success[marker_idx]) * 0.5, 12, ' ', wptr);
       }
       if (maxt) {
+	// replicates whose best statistic is at least as extreme, ties
+	// included (an underflowed Fisher p-value of 0 ties with 0)
 	if (fisher) {
-	  uii = doublearr_greater_than(maxt_extreme_stat, perms_total, orig_stat[marker_idx] * (1.0 + EPSILON));
+	  uii = gd_doublearr_leq_ct(maxt_extreme_stat, perms_total, orig_stat[marker_idx] * (1.0 + EPSILON));
 	} else {
-	  uii = perms_total - doublearr_greater_than(maxt_extreme_stat, perms_total, orig_stat[marker_idx] - EPSILON);
+	  uii = perms_total - doublearr_greater_than(maxt_extreme_stat, perms_total, orig_stat[marker_idx] - gd_tie_tol(orig_stat[marker_idx]));
 	}
 	if (!perm_count) {
 	  wptr = dtoa_g_wxp4(((double)(uii + 1)) * dyy, 12, wptr);

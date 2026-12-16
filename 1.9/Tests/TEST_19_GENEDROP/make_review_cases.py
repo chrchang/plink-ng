@@ -1,0 +1,155 @@
+# Writes small datasets for --assoc genedrop regression cases.  Each case is
+# checked against an expectation derived by hand, not from plink's output.
+#
+# Usage: python3 make_review_cases.py {out prefix}
+#
+# {out}_fixdesc_{full,miss,absent}: 200 three-generation families on a null
+#   (chr1 and chrX).  Grandparents GP x GM have a son F and two other
+#   children; F x M have a daughter D.  F and D share a random case/control
+#   status; everyone else is unphenotyped.  20 unrelated trios with a
+#   phenotyped child keep every variant testable.  In 'miss', M's genotypes are all missing; in 'absent', M
+#   isn't in the dataset.  If F were randomized while D is held fixed, the
+#   F-D genotype correlation would be broken in the replicates only.
+# {out}_maxundef: two trios with unphenotyped AB x AA parents; the case child
+#   is AA at both variants, the control child is AB at v1 and AA at v2.
+#   Under every pair of complement coins exactly one variant has discordant
+#   children, so every replicate's max chi-square equals v1's observed
+#   statistic: EMP2(v1) = 1.
+# {out}_qtbig: one QT trio (AB father y=4, AA mother y=3, AB child y=4.0001):
+#   the observed squared t-statistic is huge, half the redraws reproduce it,
+#   and half give a smaller one, so EMP1 is about 0.25.
+# {out}_qtconst: QT, all genotyped samples have y=3; one ungenotyped sample
+#   has y=20.  The statistic is undefined: NA.
+# {out}_mendelped: the pedigree from the Mendel-error discussion: paternal
+#   grandparents AA x AB, father AA, mother AB, child CC (impossible).  The
+#   father and child are phenotyped.  The whole connected pedigree is frozen
+#   at the variant, so no genotype can change: NA.  (Cutting only the
+#   child's incoming edges would randomize the father.)
+# {out}_mendelsib: AC x AA parents with a CC case child (impossible) and an
+#   AC control child.  The sibling is held fixed too, so max(T) gives NA.
+# {out}_fisher0: 300 AA cases, 300 CC controls, and an AC case child of
+#   unphenotyped AC x AA parents.  Every Fisher p-value underflows to 0, so
+#   EMP2 = 1.
+import random
+import sys
+
+out = sys.argv[1]
+
+
+def write(name, rows, chroms):
+    with open('%s_%s.ped' % (out, name), 'w') as f:
+        for r in rows:
+            f.write(' '.join(r) + '\n')
+    with open('%s_%s.map' % (out, name), 'w') as f:
+        for v, c in enumerate(chroms):
+            f.write('%s v%d 0 %d\n' % (c, v + 1, 1000 * (v + 1)))
+
+
+def fixdesc():
+    rng = random.Random(5)
+    nauto = 1500
+    nx = 1500
+    chroms = ['1'] * nauto + ['23'] * nx
+    freqs = [rng.uniform(0.2, 0.5) for _ in chroms]
+
+    def founder(sex):
+        g = []
+        for c, fr in zip(chroms, freqs):
+            if (c == '23') and (sex == 1):
+                a = rng.random() < fr
+                g.append((a, a))
+            else:
+                g.append((rng.random() < fr, rng.random() < fr))
+        return g
+
+    def child(fg, mg, sex):
+        g = []
+        for c, a, b in zip(chroms, fg, mg):
+            if c == '1':
+                g.append((rng.choice(a), rng.choice(b)))
+            elif sex == 1:
+                x = rng.choice(b)
+                g.append((x, x))
+            else:
+                g.append((a[0], rng.choice(b)))
+        return g
+
+    fams = []
+    for fi in range(200):
+        fid = 'F%d' % fi
+        gp = founder(1)
+        gm = founder(2)
+        f = child(gp, gm, 1)
+        sibs = [child(gp, gm, s) for s in (1, 2)]
+        m = founder(2)
+        d = child(f, m, 2)
+        st = rng.choice('12')
+        fams.append((fid, gp, gm, f, sibs, m, d, st))
+    trios = []
+    for ti in range(20):
+        p = founder(1)
+        q = founder(2)
+        sex = rng.choice([1, 2])
+        trios.append(('T%d' % ti, p, q, child(p, q, sex), sex, rng.choice('12')))
+
+    def gstr(g):
+        return ['%s %s' % ('A' if a else 'C', 'A' if b else 'C') for a, b in g]
+
+    for mode in ('full', 'miss', 'absent'):
+        rows = []
+        for fid, gp, gm, f, sibs, m, d, st in fams:
+            rows.append([fid, 'GP', '0', '0', '1', '-9'] + gstr(gp))
+            rows.append([fid, 'GM', '0', '0', '2', '-9'] + gstr(gm))
+            rows.append([fid, 'F', 'GP', 'GM', '1', st] + gstr(f))
+            for j, s in enumerate(sibs):
+                rows.append([fid, 'S%d' % j, 'GP', 'GM', str(j + 1), '-9'] + gstr(s))
+            if mode == 'full':
+                rows.append([fid, 'M', '0', '0', '2', '-9'] + gstr(m))
+            elif mode == 'miss':
+                rows.append([fid, 'M', '0', '0', '2', '-9'] + ['0 0'] * len(chroms))
+            rows.append([fid, 'D', 'F', 'M', '2', st] + gstr(d))
+        for tid, p, q, k, sex, st in trios:
+            rows.append([tid, 'P', '0', '0', '1', '-9'] + gstr(p))
+            rows.append([tid, 'M', '0', '0', '2', '-9'] + gstr(q))
+            rows.append([tid, 'K', 'P', 'M', str(sex), st] + gstr(k))
+        write('fixdesc_' + mode, rows, chroms)
+
+
+fixdesc()
+write('maxundef', [
+    ['T1', 'P', '0', '0', '1', '-9', 'A C', 'A C'],
+    ['T1', 'M', '0', '0', '2', '-9', 'A A', 'A A'],
+    ['T1', 'K', 'P', 'M', '1', '2', 'A A', 'A A'],
+    ['T2', 'P', '0', '0', '1', '-9', 'A C', 'A C'],
+    ['T2', 'M', '0', '0', '2', '-9', 'A A', 'A A'],
+    ['T2', 'K', 'P', 'M', '1', '1', 'A C', 'A A']], ['1', '1'])
+write('qtbig', [
+    ['T', 'P', '0', '0', '1', '4', 'A C'],
+    ['T', 'M', '0', '0', '2', '3', 'A A'],
+    ['T', 'K', 'P', 'M', '1', '4.0001', 'A C']], ['1'])
+write('qtconst', [
+    ['T', 'P', '0', '0', '1', '3', 'A C'],
+    ['T', 'M', '0', '0', '2', '3', 'A A'],
+    ['T', 'K', 'P', 'M', '1', '3', 'A C'],
+    ['U1', 'U', '0', '0', '1', '3', 'A C'],
+    ['U2', 'U', '0', '0', '2', '3', 'C C'],
+    ['U3', 'U', '0', '0', '1', '3', 'A A'],
+    ['U4', 'U', '0', '0', '2', '20', '0 0']], ['1'])
+write('mendelped', [
+    ['P', 'GF', '0', '0', '1', '-9', 'A A'],
+    ['P', 'GM', '0', '0', '2', '-9', 'A C'],
+    ['P', 'F', 'GF', 'GM', '1', '2', 'A A'],
+    ['P', 'M', '0', '0', '2', '-9', 'A C'],
+    ['P', 'K', 'F', 'M', '2', '1', 'C C']], ['1'])
+write('mendelsib', [
+    ['T', 'P', '0', '0', '1', '-9', 'A C'],
+    ['T', 'M', '0', '0', '2', '-9', 'A A'],
+    ['T', 'K1', 'P', 'M', '1', '2', 'C C'],
+    ['T', 'K2', 'P', 'M', '2', '1', 'A C']], ['1'])
+rows = [['T', 'P', '0', '0', '1', '-9', 'A C'],
+        ['T', 'M', '0', '0', '2', '-9', 'A A'],
+        ['T', 'K', 'P', 'M', '1', '2', 'A C']]
+for i in range(300):
+    rows.append(['A%d' % i, 'U', '0', '0', '1', '2', 'A A'])
+    rows.append(['C%d' % i, 'U', '0', '0', '1', '1', 'C C'])
+write('fisher0', rows, ['1'])

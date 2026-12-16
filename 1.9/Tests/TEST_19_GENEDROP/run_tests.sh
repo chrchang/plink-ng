@@ -9,7 +9,11 @@
 # genotypes of ungenotyped parents, Mendel errors (including ones only
 # visible through a hidden parent), and pedigree loops.  Results must not
 # depend on the thread count or on the number of permutation passes, and
-# EMP2 must agree with the --mperm-save dumps.
+# EMP2 must agree with the --mperm-save dumps.  make_review_cases.py adds
+# regression cases whose expectations are derived by hand: fixed children
+# of randomized parents, max(T) with an undefined observed statistic, ties
+# at huge QT statistics, constant QT phenotypes, and underflowed Fisher
+# p-values.
 #
 # Usage: ./run_tests.sh {plink 1.9 dir}
 # plink (1.9) is taken from {plink 1.9 dir}, or from the system PATH if that
@@ -175,6 +179,56 @@ plink --bfile tmp_ped --assoc genedrop --seed 3 --threads 1 --out tmp_ped_a1 > /
     plink --bfile tmp_ped --assoc genedrop --seed 3 --threads 4 --out tmp_ped_a4 > /dev/null 2>&1 && \
     cmp -s tmp_ped_a1.assoc.perm tmp_ped_a4.assoc.perm
 check "multigenerational adaptive results don't depend on thread count" $?
+
+# Regression cases (see make_review_cases.py)
+python3 make_review_cases.py tmp_rc || exit 1
+for c in fixdesc_full fixdesc_miss fixdesc_absent maxundef qtbig qtconst mendelped mendelsib fisher0; do
+    plink --file tmp_rc_$c --make-bed --out tmp_rc_$c > /dev/null 2>&1 || exit 1
+done
+
+# A randomized father whose daughter is held fixed (her mother's genotypes
+# missing, or her mother absent) must be frozen; otherwise the null
+# father-daughter genotype correlation, which the shared phenotype turns
+# into extra variance, exists only in the observed data.  (Before the fix:
+# 7.2% of 3000 null variants had EMP1 < 0.05.)
+fd_ok=0
+for m in full miss absent; do
+    plink --bfile tmp_rc_fixdesc_$m --assoc genedrop --aperm 998 1000 1e-300 --seed 3 --out tmp_rc_fd_$m > /dev/null 2>&1 || fd_ok=1
+    awk 'NR > 1 && ($3 != "NA") { n++; if ($3 < 0.05) a++ } END { if ((n != 3000) || (a / n > 0.06)) { print "fixed descendants: " a / n; exit 1 } }' tmp_rc_fd_$m.assoc.perm || fd_ok=1
+done
+! plink --bfile tmp_rc_fixdesc_absent --assoc genedrop mperm=100 --out tmp_rc_fd_m > /dev/null 2>&1 || fd_ok=1
+grep -q "does not support multigenerational" tmp_rc_fd_m.log || fd_ok=1
+check "randomized parents of fixed children are frozen (duo children too)" $fd_ok
+
+plink --bfile tmp_rc_maxundef --assoc genedrop mperm=10000 --seed 1 --out tmp_rc_maxundef > /dev/null 2>&1 && \
+    awk 'NR == 2 { if (($2 != "v1") || ($3 > 0.3) || ($3 < 0.2) || ($4 != 1)) exit 1 } NR == 3 { if (($3 != "NA") || ($4 != "NA")) exit 1 }' tmp_rc_maxundef.assoc.mperm
+check "max(T) includes variants with an undefined observed statistic" $?
+
+qb_ok=0
+plink --bfile tmp_rc_qtbig --assoc genedrop mperm=10000 --seed 1 --out tmp_rc_qtbig_m > /dev/null 2>&1 || qb_ok=1
+plink --bfile tmp_rc_qtbig --assoc genedrop $APERM --seed 1 --out tmp_rc_qtbig_a > /dev/null 2>&1 || qb_ok=1
+awk 'FNR == 2 { if (($3 < 0.23) || ($3 > 0.27)) exit 1 }' tmp_rc_qtbig_m.qassoc.mperm tmp_rc_qtbig_a.qassoc.perm || qb_ok=1
+check "ties are recognized at huge QT statistics" $qb_ok
+
+qc_ok=0
+for mode in "mperm=1000" "perm"; do
+    plink --bfile tmp_rc_qtconst --assoc genedrop $mode --seed 1 --out tmp_rc_qtconst > /dev/null 2>&1 || qc_ok=1
+    awk 'NR == 2 { if ($3 != "NA") exit 1 }' tmp_rc_qtconst.qassoc.*perm || qc_ok=1
+    rm -f tmp_rc_qtconst.qassoc.*perm
+done
+check "constant QT phenotypes give NA" $qc_ok
+
+# A Mendel error freezes its entire connected pedigree at the variant
+plink --bfile tmp_rc_mendelped --assoc genedrop --seed 1 --out tmp_rc_mendelped > /dev/null 2>&1 && \
+    awk 'NR == 2 { if ($3 != "NA") exit 1 }' tmp_rc_mendelped.assoc.perm && \
+    grep -q "Mendel errors froze 1 (pedigree, variant) pair;" tmp_rc_mendelped.log && \
+    plink --bfile tmp_rc_mendelsib --assoc genedrop mperm=100 --seed 1 --out tmp_rc_mendelsib > /dev/null 2>&1 && \
+    awk 'NR == 2 { if ($3 != "NA") exit 1 }' tmp_rc_mendelsib.assoc.mperm
+check "a Mendel error freezes its whole pedigree" $?
+
+plink --bfile tmp_rc_fisher0 --assoc genedrop fisher mperm=1000 --seed 1 --out tmp_rc_fisher0 > /dev/null 2>&1 && \
+    awk 'NR == 2 { if ($4 != 1) exit 1 }' tmp_rc_fisher0.assoc.fisher.mperm
+check "Fisher EMP2 counts underflowed ties" $?
 
 # Error cases
 ! plink --bfile tmp_ped --assoc genedrop mperm=100 --out tmp_mg_gd > /dev/null 2>&1 && \
