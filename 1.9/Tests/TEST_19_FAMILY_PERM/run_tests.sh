@@ -192,14 +192,15 @@ plink --bfile tmp_df --dfam mperm=100 --adjust --seed 1 --out tmp_dfam_adj > /de
     test -s tmp_dfam_adj.dfam.adjusted && test -s tmp_dfam_adj.dfam.mperm
 check "--dfam mperm --adjust" $?
 
-# Gene-dropping isn't supported (1.07's implementation was invalid, and 1.9
-# used to silently run a label-swapping permutation test instead).
+# Gene-dropping is only implemented for --assoc (see TEST_19_GENEDROP); the
+# other entry points must error out rather than silently run a
+# label-swapping permutation test.
 gd_ok=0
-for mods in "--assoc genedrop" "--model genedrop" "--linear genedrop" "--logistic genedrop" "--assoc --genedrop"; do
+for mods in "--model genedrop" "--linear genedrop" "--logistic genedrop" "--assoc --genedrop"; do
     plink --bfile tmp_fam $mods --out tmp_gd > tmp_gd.out 2>&1 && gd_ok=1
     grep -q "Gene-dropping permutation" tmp_gd.out || gd_ok=1
 done
-check "genedrop modifiers and --genedrop are rejected" $gd_ok
+check "genedrop outside --assoc is rejected" $gd_ok
 
 # Variants whose observed statistic is undefined must still take part in
 # max(T) when some relabeling makes them informative.  Cluster c1 holds 25

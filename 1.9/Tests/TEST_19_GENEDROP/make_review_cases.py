@@ -1,0 +1,313 @@
+# Writes small datasets for --assoc genedrop regression cases.  Each case is
+# checked against an expectation derived by hand, not from plink's output.
+#
+# Usage: python3 make_review_cases.py {out prefix}
+#
+# {out}_fixdesc_{full,miss,absent}: 200 three-generation families on a null
+#   (chr1 and chrX).  Grandparents GP x GM have a son F and two other
+#   children; F x M have a daughter D.  F and D share a random case/control
+#   status; everyone else is unphenotyped.  20 unrelated trios with a
+#   phenotyped child keep every variant testable.  In 'miss', M's genotypes are all missing; in 'absent', M
+#   isn't in the dataset.  If F were randomized while D is held fixed, the
+#   F-D genotype correlation would be broken in the replicates only.
+# {out}_maxundef: two trios with unphenotyped AB x AA parents; the case child
+#   is AA at both variants, the control child is AB at v1 and AA at v2.
+#   Under every pair of complement coins exactly one variant has discordant
+#   children, so every replicate's max chi-square equals v1's observed
+#   statistic: EMP2(v1) = 1.
+# {out}_qtbig: one QT trio (AB father y=4, AA mother y=3, AB child y=4.0001):
+#   the observed squared t-statistic is huge, half the redraws reproduce it,
+#   and half give a smaller one, so EMP1 is about 0.25.
+# {out}_qtconst: QT, all genotyped samples have y=3; one ungenotyped sample
+#   has y=20.  The statistic is undefined: NA.
+# {out}_mendelped: the pedigree from the Mendel-error discussion: paternal
+#   grandparents AA x AB, father AA, mother AB, child CC (impossible).  The
+#   father and child are phenotyped.  The whole connected pedigree is frozen
+#   at the variant, so no genotype can change: NA.  (Cutting only the
+#   child's incoming edges would randomize the father.)
+# {out}_mendelsib: AC x AA parents with a CC case child (impossible) and an
+#   AC control child.  The sibling is held fixed too, so max(T) gives NA.
+# {out}_xfreeze: 100 four-generation chrX families on a stratified null
+#   (1000 variants; allele frequencies differ by family stratum, and the
+#   phenotyped grandmother's case/control status is her stratum).
+#   Great-grandparents GGF x GGM have a daughter GM; GM x GF have a son S
+#   with all calls missing; S x W have an observed daughter D.  20
+#   independent trios with random phenotypes are added.  Whether S's
+#   daughter is held fixed must not depend on GM's observed call (which is
+#   being randomized); otherwise observed homozygotes are preferentially
+#   randomized, and nearly every variant looks significant.
+# {out}_qtcancel: AC x AA parents (unphenotyped) and four QT children: AA
+#   3.00003, AA 3, AA 3, AC 7.  Of the 16 transmission patterns, the
+#   observed one and its complement give the same (maximal) statistic, so
+#   EMP1 = 0.5 * 2/16 = 0.0625 and EMP2 = 2/16 = 0.125.
+# {out}_qtperfect: same parents, three QT children AA 3, AC 7, AC 7.  The
+#   observed pattern and its complement are both perfect fits, so EMP1 =
+#   0.5 * 2/8 = 0.125 and EMP2 = 0.25.
+# {out}_qtshift: same parents, four QT children AA 3.00013, AA 3, AA 3,
+#   AC 3.1, plus an unrelated ungenotyped sample with phenotype 20 (which
+#   moves the phenotype mean far from the analyzed samples').  EMP1 =
+#   0.0625, EMP2 = 0.125.
+# {out}_xsibs: chrX, father with a missing call, AC mother, daughters AA and
+#   CC (the father can't give A to one and C to the other), and a son.  The
+#   pedigree has a Mendel error, so it's frozen: NA.
+# {out}_xstray: as xsibs, but the daughters' father F is excluded with
+#   --remove ({out}_xstray_rm.txt); the son's father G stays.  F is still
+#   named by both daughters, so they must share his allele: NA.
+# {out}_xstray2: daughter D2's mother M2 is excluded too, so D2 is outside
+#   the pedigree, linked to it only through F: NA.
+# {out}_xstray3: as xstray2, but D2 is AC (consistent): not frozen.
+# {out}_autostray: chr1.  Excluded father F (same removal list) has
+#   daughter D1 by AA mother M1, with D1 CC (an autosomal Mendel error),
+#   and AC daughter M2 by excluded mother GM; M2 has four phenotyped
+#   children by AA father P.  On autosomes, F
+#   doesn't connect the two families, so the second isn't frozen; the
+#   result must not change when D1's sex is unknown ({out}_autostray0).
+# {out}_qttiny: AC x AA parents (unphenotyped), QT children AA 0, AC 1e-6,
+#   AC 2e-6, plus an unrelated ungenotyped sample with phenotype 10.
+#   EMP1 = 0.5 * 4/8 = 0.25, EMP2 = 0.5.
+# {out}_fisher0: 300 AA cases, 300 CC controls, and an AC case child of
+#   unphenotyped AC x AA parents.  Every Fisher p-value underflows to 0, so
+#   EMP2 = 1.
+import random
+import sys
+
+out = sys.argv[1]
+
+
+def write(name, rows, chroms):
+    with open('%s_%s.ped' % (out, name), 'w') as f:
+        for r in rows:
+            f.write(' '.join(r) + '\n')
+    with open('%s_%s.map' % (out, name), 'w') as f:
+        for v, c in enumerate(chroms):
+            f.write('%s v%d 0 %d\n' % (c, v + 1, 1000 * (v + 1)))
+
+
+def fixdesc():
+    rng = random.Random(5)
+    nauto = 1500
+    nx = 1500
+    chroms = ['1'] * nauto + ['23'] * nx
+    freqs = [rng.uniform(0.2, 0.5) for _ in chroms]
+
+    def founder(sex):
+        g = []
+        for c, fr in zip(chroms, freqs):
+            if (c == '23') and (sex == 1):
+                a = rng.random() < fr
+                g.append((a, a))
+            else:
+                g.append((rng.random() < fr, rng.random() < fr))
+        return g
+
+    def child(fg, mg, sex):
+        g = []
+        for c, a, b in zip(chroms, fg, mg):
+            if c == '1':
+                g.append((rng.choice(a), rng.choice(b)))
+            elif sex == 1:
+                x = rng.choice(b)
+                g.append((x, x))
+            else:
+                g.append((a[0], rng.choice(b)))
+        return g
+
+    fams = []
+    for fi in range(200):
+        fid = 'F%d' % fi
+        gp = founder(1)
+        gm = founder(2)
+        f = child(gp, gm, 1)
+        sibs = [child(gp, gm, s) for s in (1, 2)]
+        m = founder(2)
+        d = child(f, m, 2)
+        st = rng.choice('12')
+        fams.append((fid, gp, gm, f, sibs, m, d, st))
+    trios = []
+    for ti in range(20):
+        p = founder(1)
+        q = founder(2)
+        sex = rng.choice([1, 2])
+        trios.append(('T%d' % ti, p, q, child(p, q, sex), sex, rng.choice('12')))
+
+    def gstr(g):
+        return ['%s %s' % ('A' if a else 'C', 'A' if b else 'C') for a, b in g]
+
+    for mode in ('full', 'miss', 'absent'):
+        rows = []
+        for fid, gp, gm, f, sibs, m, d, st in fams:
+            rows.append([fid, 'GP', '0', '0', '1', '-9'] + gstr(gp))
+            rows.append([fid, 'GM', '0', '0', '2', '-9'] + gstr(gm))
+            rows.append([fid, 'F', 'GP', 'GM', '1', st] + gstr(f))
+            for j, s in enumerate(sibs):
+                rows.append([fid, 'S%d' % j, 'GP', 'GM', str(j + 1), '-9'] + gstr(s))
+            if mode == 'full':
+                rows.append([fid, 'M', '0', '0', '2', '-9'] + gstr(m))
+            elif mode == 'miss':
+                rows.append([fid, 'M', '0', '0', '2', '-9'] + ['0 0'] * len(chroms))
+            rows.append([fid, 'D', 'F', 'M', '2', st] + gstr(d))
+        for tid, p, q, k, sex, st in trios:
+            rows.append([tid, 'P', '0', '0', '1', '-9'] + gstr(p))
+            rows.append([tid, 'M', '0', '0', '2', '-9'] + gstr(q))
+            rows.append([tid, 'K', 'P', 'M', str(sex), st] + gstr(k))
+        write('fixdesc_' + mode, rows, chroms)
+
+
+fixdesc()
+write('maxundef', [
+    ['T1', 'P', '0', '0', '1', '-9', 'A C', 'A C'],
+    ['T1', 'M', '0', '0', '2', '-9', 'A A', 'A A'],
+    ['T1', 'K', 'P', 'M', '1', '2', 'A A', 'A A'],
+    ['T2', 'P', '0', '0', '1', '-9', 'A C', 'A C'],
+    ['T2', 'M', '0', '0', '2', '-9', 'A A', 'A A'],
+    ['T2', 'K', 'P', 'M', '1', '1', 'A C', 'A A']], ['1', '1'])
+write('qtbig', [
+    ['T', 'P', '0', '0', '1', '4', 'A C'],
+    ['T', 'M', '0', '0', '2', '3', 'A A'],
+    ['T', 'K', 'P', 'M', '1', '4.0001', 'A C']], ['1'])
+write('qtconst', [
+    ['T', 'P', '0', '0', '1', '3', 'A C'],
+    ['T', 'M', '0', '0', '2', '3', 'A A'],
+    ['T', 'K', 'P', 'M', '1', '3', 'A C'],
+    ['U1', 'U', '0', '0', '1', '3', 'A C'],
+    ['U2', 'U', '0', '0', '2', '3', 'C C'],
+    ['U3', 'U', '0', '0', '1', '3', 'A A'],
+    ['U4', 'U', '0', '0', '2', '20', '0 0']], ['1'])
+def xfreeze():
+    rng = random.Random(9)
+    nvar = 1000
+    fr = [[rng.uniform(0.05, 0.3) for _ in range(nvar)]]
+    fr.append([min(0.95, f + rng.uniform(0.4, 0.6)) for f in fr[0]])
+
+    def founder(sex, st):
+        g = []
+        for f in fr[st]:
+            if sex == 1:
+                a = rng.random() < f
+                g.append((a, a))
+            else:
+                g.append((rng.random() < f, rng.random() < f))
+        return g
+
+    def child(fg, mg, sex):
+        g = []
+        for a, b in zip(fg, mg):
+            x = rng.choice(b)
+            g.append((x, x) if sex == 1 else (a[0], x))
+        return g
+
+    def gstr(g):
+        return ['%s %s' % ('A' if a else 'C', 'A' if b else 'C') for a, b in g]
+
+    rows = []
+    for fi in range(100):
+        st = fi % 2
+        fid = 'F%d' % fi
+        ggf = founder(1, st)
+        ggm = founder(2, st)
+        gm = child(ggf, ggm, 2)
+        gf = founder(1, st)
+        son = child(gf, gm, 1)
+        w = founder(2, st)
+        d = child(son, w, 2)
+        rows.append([fid, 'GGF', '0', '0', '1', '-9'] + gstr(ggf))
+        rows.append([fid, 'GGM', '0', '0', '2', '-9'] + gstr(ggm))
+        rows.append([fid, 'GM', 'GGF', 'GGM', '2', '2' if st else '1'] + gstr(gm))
+        rows.append([fid, 'GF', '0', '0', '1', '-9'] + gstr(gf))
+        rows.append([fid, 'S', 'GF', 'GM', '1', '-9'] + ['0 0'] * nvar)
+        rows.append([fid, 'W', '0', '0', '2', '-9'] + gstr(w))
+        rows.append([fid, 'D', 'S', 'W', '2', '-9'] + gstr(d))
+    for ti in range(20):
+        p = founder(1, 0)
+        q = founder(2, 0)
+        sex = rng.choice([1, 2])
+        rows.append(['T%d' % ti, 'P', '0', '0', '1', '-9'] + gstr(p))
+        rows.append(['T%d' % ti, 'M', '0', '0', '2', '-9'] + gstr(q))
+        rows.append(['T%d' % ti, 'K', 'P', 'M', str(sex), rng.choice('12')] + gstr(child(p, q, sex)))
+    write('xfreeze', rows, ['23'] * nvar)
+
+
+xfreeze()
+write('qtcancel', [
+    ['T', 'P', '0', '0', '1', '-9', 'A C'],
+    ['T', 'M', '0', '0', '2', '-9', 'A A'],
+    ['T', 'K1', 'P', 'M', '1', '3.00003', 'A A'],
+    ['T', 'K2', 'P', 'M', '1', '3', 'A A'],
+    ['T', 'K3', 'P', 'M', '2', '3', 'A A'],
+    ['T', 'K4', 'P', 'M', '2', '7', 'A C']], ['1'])
+write('qtperfect', [
+    ['T', 'P', '0', '0', '1', '-9', 'A C'],
+    ['T', 'M', '0', '0', '2', '-9', 'A A'],
+    ['T', 'K1', 'P', 'M', '1', '3', 'A A'],
+    ['T', 'K2', 'P', 'M', '1', '7', 'A C'],
+    ['T', 'K3', 'P', 'M', '2', '7', 'A C']], ['1'])
+write('qtshift', [
+    ['T', 'P', '0', '0', '1', '-9', 'A C'],
+    ['T', 'M', '0', '0', '2', '-9', 'A A'],
+    ['T', 'K1', 'P', 'M', '1', '3.00013', 'A A'],
+    ['T', 'K2', 'P', 'M', '1', '3', 'A A'],
+    ['T', 'K3', 'P', 'M', '2', '3', 'A A'],
+    ['T', 'K4', 'P', 'M', '2', '3.1', 'A C'],
+    ['U', 'U1', '0', '0', '1', '20', '0 0']], ['1'])
+write('xsibs', [
+    ['X', 'P', '0', '0', '1', '-9', '0 0'],
+    ['X', 'M', '0', '0', '2', '-9', 'A C'],
+    ['X', 'D1', 'P', 'M', '2', '1', 'A A'],
+    ['X', 'D2', 'P', 'M', '2', '1', 'C C'],
+    ['X', 'S', 'P', 'M', '1', '2', 'A A']], ['23'])
+def xstray(d2, d2geno):
+    rows = [['X', 'F', '0', '0', '1', '-9', '0 0'],
+            ['X', 'G', '0', '0', '1', '-9', '0 0'],
+            ['X', 'M', '0', '0', '2', '-9', 'A C'],
+            ['X', 'M2', '0', '0', '2', '-9', 'A C'],
+            ['X', 'D1', 'F', 'M', '2', '1', 'A A'],
+            ['X', 'D2', 'F', d2, '2', '1', d2geno],
+            ['X', 'S', 'G', 'M', '1', '2', 'A A']]
+    return rows
+
+
+write('xstray', xstray('M', 'C C'), ['23'])
+write('xstray2', xstray('M2', 'C C'), ['23'])
+write('xstray3', xstray('M2', 'A C'), ['23'])
+def autostray(d1sex):
+    return [['A', 'F', '0', '0', '1', '-9', 'A A'],
+            ['A', 'GM', '0', '0', '2', '-9', 'A A'],
+            ['A', 'M1', '0', '0', '2', '-9', 'A A'],
+            ['A', 'D1', 'F', 'M1', d1sex, '-9', 'C C'],
+            ['A', 'M2', 'F', 'GM', '2', '-9', 'A C'],
+            ['A', 'P', '0', '0', '1', '-9', 'A A'],
+            ['A', 'K1', 'P', 'M2', '1', '2', 'A C'],
+            ['A', 'K2', 'P', 'M2', '2', '2', 'A C'],
+            ['A', 'K3', 'P', 'M2', '1', '1', 'A A'],
+            ['A', 'K4', 'P', 'M2', '2', '1', 'A A']]
+
+
+write('autostray', autostray('2'), ['1'])
+write('autostray0', autostray('0'), ['1'])
+write('qttiny', [
+    ['T', 'P', '0', '0', '1', '-9', 'A C'],
+    ['T', 'M', '0', '0', '2', '-9', 'A A'],
+    ['T', 'K1', 'P', 'M', '1', '0', 'A A'],
+    ['T', 'K2', 'P', 'M', '1', '0.000001', 'A C'],
+    ['T', 'K3', 'P', 'M', '2', '0.000002', 'A C'],
+    ['U', 'U1', '0', '0', '1', '10', '0 0']], ['1'])
+with open('%s_xstray_rm.txt' % out, 'w') as f:
+    f.write('X F\nX M2\nA F\nA GM\n')
+write('mendelped', [
+    ['P', 'GF', '0', '0', '1', '-9', 'A A'],
+    ['P', 'GM', '0', '0', '2', '-9', 'A C'],
+    ['P', 'F', 'GF', 'GM', '1', '2', 'A A'],
+    ['P', 'M', '0', '0', '2', '-9', 'A C'],
+    ['P', 'K', 'F', 'M', '2', '1', 'C C']], ['1'])
+write('mendelsib', [
+    ['T', 'P', '0', '0', '1', '-9', 'A C'],
+    ['T', 'M', '0', '0', '2', '-9', 'A A'],
+    ['T', 'K1', 'P', 'M', '1', '2', 'C C'],
+    ['T', 'K2', 'P', 'M', '2', '1', 'A C']], ['1'])
+rows = [['T', 'P', '0', '0', '1', '-9', 'A C'],
+        ['T', 'M', '0', '0', '2', '-9', 'A A'],
+        ['T', 'K', 'P', 'M', '1', '2', 'A C']]
+for i in range(300):
+    rows.append(['A%d' % i, 'U', '0', '0', '1', '2', 'A A'])
+    rows.append(['C%d' % i, 'U', '0', '0', '1', '1', 'C C'])
+write('fisher0', rows, ['1'])
