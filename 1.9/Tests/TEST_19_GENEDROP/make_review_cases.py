@@ -64,8 +64,7 @@
 #   result must not change when D1's sex is unknown ({out}_autostray0).
 # {out}_qttiny: AC x AA parents (unphenotyped), QT children AA 0, AC 1e-6,
 #   AC 2e-6, plus an unrelated ungenotyped sample with phenotype 10.
-#   EMP1 = 0.5 * 4/8 = 0.25 (the observed pattern and its complement are
-#   the two highest of 8, tied with nothing else), EMP2 = 0.5.
+#   EMP1 = 0.5 * 4/8 = 0.25, EMP2 = 0.5.
 # {out}_fisher0: 300 AA cases, 300 CC controls, and an AC case child of
 #   unphenotyped AC x AA parents.  Every Fisher p-value underflows to 0, so
 #   EMP2 = 1.
