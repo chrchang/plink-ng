@@ -1082,13 +1082,8 @@ void fisher22_precomp_pval_bounds(double pval, uint32_t midp, uint32_t row1_sum,
       uint32_t lo;
       uint32_t hi;
       uint32_t mid;
-      if (total >= row1_sum + col1_sum) {
-	m11_min = 0;
-	m11_end = MINV(row1_sum, col1_sum) + 1;
-      } else {
-	m11_min = row1_sum + col1_sum - total;
-	m11_end = total - MAXV(row1_sum, col1_sum) + 1;
-      }
+      m11_min = (total >= row1_sum + col1_sum)? 0 : (row1_sum + col1_sum - total);
+      m11_end = MINV(row1_sum, col1_sum) + 1;
       bounds[2] = m11_min;
       bounds[3] = m11_end;
       // the mode is floor((row1_sum + 1)(col1_sum + 1) / (total + 2))

@@ -3166,7 +3166,8 @@ THREAD_RET_TYPE qassoc_adapt_lin_thread(void* arg) {
       nanal = pheno_nm_ct - missing_ct;
       homcom_ct = homcom_cts[marker_idx];
       het_ct = het_cts[marker_idx];
-      if ((nanal < 3) || (homcom_ct == nanal) || (het_ct == nanal)) {
+      // NaN orig_linsq: phenotype constant among the analyzed samples
+      if ((nanal < 3) || (homcom_ct == nanal) || (het_ct == nanal) || (orig_linsq[marker_idx] != orig_linsq[marker_idx])) {
 	perm_adapt_stop[marker_idx] = 1;
 	perm_attempt_ct[marker_idx] = 0;
 	continue;
@@ -4158,6 +4159,7 @@ THREAD_RET_TYPE model_set_domrec_thread(void* arg) {
   uint32_t* resultbuf = g_resultbuf;
   uint32_t case_ct = g_perm_case_ct;
   int32_t is_model_prec = g_is_model_prec;
+  uint32_t model_cell_ct = g_model_cell_ct;
   uint32_t* __restrict__ perm_vecst = g_perm_vecst;
   double* msa_ptr = nullptr;
   uintptr_t* loadbuf;
@@ -4178,6 +4180,8 @@ THREAD_RET_TYPE model_set_domrec_thread(void* arg) {
   uint32_t missing_ct;
   uint32_t het_ct;
   uint32_t homcom_ct;
+  uint32_t homrar_ct;
+  uint32_t case_homcom_ct;
   while (1) {
     block_start = g_block_start;
     if (g_block_diff <= assoc_thread_ct) {
@@ -4202,6 +4206,7 @@ THREAD_RET_TYPE model_set_domrec_thread(void* arg) {
       het_ct = het_cts[marker_idx];
       homcom_ct = homcom_cts[marker_idx];
       tot_obs = pheno_nm_ct - missing_ct;
+      homrar_ct = tot_obs - homcom_ct - het_ct;
       if (is_model_prec) {
 	col1_sum = tot_obs - homcom_ct - het_ct;
       } else {
@@ -4216,10 +4221,16 @@ THREAD_RET_TYPE model_set_domrec_thread(void* arg) {
       fill_uint_zero(perm_ctvc * 72 * BYTECT4, thread_git_wkspace);
       for (pidx = 0; pidx < perm_vec_ct; pidx++) {
 	case_missing_ct = git_missing_cts[pidx];
+	case_homcom_ct = case_ct - case_missing_ct - git_homrar_cts[pidx] - git_het_cts[pidx];
+	if (model_cell_ct && model_perm_cells_invalid(case_homcom_ct, git_het_cts[pidx], git_homrar_cts[pidx], homcom_ct, het_ct, homrar_ct, model_cell_ct)) {
+	  // no test: below every set-test threshold
+	  *msa_ptr++ = 0;
+	  continue;
+	}
         if (is_model_prec) {
 	  case_homx_ct = git_homrar_cts[pidx];
 	} else {
-	  case_homx_ct = case_ct - case_missing_ct - git_homrar_cts[pidx] - git_het_cts[pidx];
+	  case_homx_ct = case_homcom_ct;
 	}
 	*msa_ptr++ = chi22_eval(case_homx_ct, case_ct - case_missing_ct, col1_sum, tot_obs);
       }
@@ -6211,7 +6222,7 @@ int32_t model_assoc(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, cha
   g_fisher_midp = fisher_midp;
   g_perm_pheno_nm_ct = pheno_nm_ct;
   perms_done = 0;
-  g_is_model_prec = model_modifier / MODEL_PREC;
+  g_is_model_prec = (model_modifier / MODEL_PREC) & 1;
   g_perm_is_1bit = 0;
   g_mperm_save_all = nullptr;
   g_sample_male_include2 = nullptr;
@@ -8670,7 +8681,9 @@ int32_t qassoc(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, char* ou
 	beta = qt_g_covar * dxx;
 	vbeta_sqrt = sqrt((qt_var * dxx - beta * beta) / ((double)(nanal - 2)));
 	tstat = beta / vbeta_sqrt;
-	pheno_const = (nanal > 1) && (!(qt_var * ((double)(nanal - 1)) > 1e-9 * qt_ssq)) && qassoc_pheno_constant(loadbuf_ptr, pheno_nm_ct, g_perm_pheno_d2);
+	// qt_ssq has had the ungenotyped samples' squared phenotypes subtracted,
+	// so cancellation error scales with g_pheno_ssq
+	pheno_const = (nanal > 1) && (!(qt_var * ((double)(nanal - 1)) > 1e-9 * g_pheno_ssq)) && qassoc_pheno_constant(loadbuf_ptr, pheno_nm_ct, g_perm_pheno_d2);
 	if (pheno_const) {
 	  // no test; permutations can still give this variant a nonconstant
 	  // phenotype, and under max(T) they count toward the maxima
@@ -8693,6 +8706,9 @@ int32_t qassoc(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, char* ou
 	  // can be computed from the partial sums/sums-of-squares we already
 	  // have.
 	  g_orig_linsq[marker_idx + marker_bidx] = qt_g_prod_centered * qt_g_prod_centered / (geno_mean * geno_mean * (qt_ssq - 2 * qt_sum + qt_mean * qt_sum) + (1 - 2 * geno_mean) * (qt_het_ssq - 2 * qt_het_sum * qt_mean + qt_mean * qt_mean * ((intptr_t)het_ct)) + (4 - 4 * geno_mean) * (qt_homrar_ssq - 2 * qt_homrar_sum * qt_mean + qt_mean * qt_mean * ((intptr_t)homrar_ct)));
+	  if (pheno_const) {
+	    g_orig_linsq[marker_idx + marker_bidx] = NAN;
+	  }
 	}
 	if (nanal > 1) {
 	  tp = calc_tprob(tstat, nanal - 2);
@@ -9119,7 +9135,7 @@ int32_t qassoc(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, char* ou
         if (pval <= pfilter) {
 	  fw_strcpy(plink_maxsnp, &(marker_ids[marker_uidx * max_marker_id_len]), wptr_start);
 	  wptr = &(wptr_start[1 + plink_maxsnp]);
-	  if ((perm_adapt_nst && (!g_perm_attempt_ct[marker_idx])) || ((!do_lin) && (g_orig_chisq[marker_idx] != g_orig_chisq[marker_idx]))) {
+	  if ((perm_adapt_nst && (!g_perm_attempt_ct[marker_idx])) || (do_lin? (g_orig_linsq[marker_idx] != g_orig_linsq[marker_idx]) : (g_orig_chisq[marker_idx] != g_orig_chisq[marker_idx]))) {
 	    // invalid
             wptr = memcpya(wptr, "          NA           NA", 25);
 	  } else {

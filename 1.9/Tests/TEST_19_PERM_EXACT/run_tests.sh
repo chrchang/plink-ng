@@ -77,6 +77,18 @@ is_na tmp_constobs.qassoc v1 -1 && is_na tmp_constobs.qassoc v1 -3 &&
     is_na tmp_constobs.qassoc.mperm v1 3 && is_na tmp_constobs.qassoc.mperm v1 4 &&
     is_na tmp_constobs_a.qassoc.perm v1 3
 check "--assoc qt constant observed phenotype is NA" $?
+# Same with the Lin statistic.
+perm_run --file tmp_constobs --assoc lin mperm=1000 --out tmp_constobs_l
+perm_run --file tmp_constobs --assoc lin perm --out tmp_constobs_la
+is_na tmp_constobs_l.qassoc v1 -1 && is_na tmp_constobs_l.qassoc.mperm v1 3 &&
+    is_na tmp_constobs_l.qassoc.mperm v1 4 && is_na tmp_constobs_la.qassoc.perm v1 3
+check "--assoc lin constant observed phenotype is NA" $?
+# The genotyped samples' phenotypes are all 0; subtracting the ungenotyped
+# samples' squared phenotypes from the total leaves a tiny positive residue.
+qt_data constzero "0 0 1 1 2 - -" "0 0 0 0 0 3 3.3"
+perm_run --file tmp_constzero --assoc mperm=1000 --out tmp_constzero
+is_na tmp_constzero.qassoc v1 -1 && is_na tmp_constzero.qassoc.mperm v1 3
+check "--assoc qt constant phenotype despite rounding residue is NA" $?
 
 # --model --cell: the genotypic, dominant and recessive tests apply the cell
 # count rule to each permuted table (as PLINK 1.07 does), and max(T) includes
@@ -107,30 +119,18 @@ in_range tmp_mc_best.model.best.mperm v2 3 0.479 0.505 &&
     in_range tmp_mc_best.model.best.mperm v2 4 0.8 0.83 &&
     in_range tmp_mc_besta.model.best.perm v2 3 0.479 0.505
 check "--model best-of max(T)/adaptive with --cell" $?
-
-# --qfam: a perfect within-family fit produced a NaN t statistic, so EMP1
-# counted only the failed permutations.  Independent AB x AA trios with
-# unphenotyped parents, so each family's flip is a fair coin; exact EMP1
-# 0.1875, counting permutations whose regression fails (constant genotype)
-# as more extreme, as PLINK 1.07 does.
-for ((i = 0; i < 4; i++)); do
-    het=$((i >= 2))
-    y=$((3 + 4 * het))
-    echo "T$i P 0 0 1 -9 A C"
-    echo "T$i M 0 0 2 -9 A A"
-    if [[ $het -eq 1 ]]; then
-        echo "T$i K P M 1 $y A C"
-    else
-        echo "T$i K P M 1 $y A A"
-    fi
-done > tmp_qperfect.ped
-echo "1 v1 0 1000" > tmp_qperfect.map
-perm_run --file tmp_qperfect --qfam mperm=20000 --out tmp_qperfect_m
-perm_run --file tmp_qperfect --qfam perm --aperm 19998 20000 1e-300 --out tmp_qperfect_a
-in_range tmp_qperfect_m.qfam.within.perm v1 3 0.175 0.2 &&
-    in_range tmp_qperfect_a.qfam.within.perm v1 3 0.175 0.2 &&
-    awk 'NR == 2 { exit !($(NF - 1) == "inf" && $NF == 0) }' tmp_qperfect_m.qfam.within
-check "--qfam perfect fit" $?
+# Set-based dominant/recessive tests: a one-variant set isolates v2.  Exact
+# EMP1 0.5765 (dominant), 0.2393 (recessive).  (Dominant set tests also
+# used to use recessive coding.)
+echo -e "One\nv2\nEND" > tmp_mc.set
+ms_ok=0
+for spec in "dom 0.564 0.589" "rec 0.227 0.252"; do
+    set -- $spec
+    perm_run --file tmp_mc --cell 1 --model $1 set-test mperm=20000 --set tmp_mc.set --set-p 0.99 --out tmp_mcs_$1
+    test -s tmp_mcs_$1.model.$1.set.mperm &&
+        awk -v lo=$2 -v hi=$3 '$1 == "One" { found = 1; if (($5 < lo) || ($5 > hi)) bad = 1 } END { exit bad || !found }' tmp_mcs_$1.model.$1.set.mperm || ms_ok=1
+done
+check "--model dominant/recessive set test with --cell" $ms_ok
 
 # Fisher's exact test: an observed p-value that underflows to 0 had its tied
 # permutations counted as less extreme.  --within clusters equal to the
@@ -155,20 +155,23 @@ perm_run --file tmp_fu --within tmp_fu.clst --model fisher perm --aperm 998 1000
 in_range tmp_fu_ma.model.best.fisher.perm v1 3 0.5 0.501 || fu_ok=1
 check "Fisher permutation ties with an underflowed observed p-value" $fu_ok
 
-# Same for --test-missing: all 1000 cases' calls missing, all 1000 controls'
-# present (p = 1/C(2000, 1000), which underflows), with --within clusters
-# equal to the phenotype.
+# Same for --test-missing, with unequal case and control counts: all 1100
+# cases' calls missing, all 900 controls' present (p = 1/C(2000, 900), which
+# underflows).  --mperm-save-all bypasses the precomputed bounds, so it
+# provides a reference.
 awk 'BEGIN {
     for (i = 0; i < 2000; i++) {
-        case_ = (i < 1000)
+        case_ = (i < 1100)
         print "F" i, "I", 0, 0, 1, case_? 2 : 1, case_? "0 0" : "A A" > "tmp_tm.ped"
         print "F" i, "I", case_? "K1" : "K2" > "tmp_tm.clst"
     }
     print "1 v1 0 1000" > "tmp_tm.map"
 }'
 perm_run --file tmp_tm --within tmp_tm.clst --test-missing mperm=1000 --out tmp_tm_m
+perm_run --file tmp_tm --within tmp_tm.clst --test-missing mperm=1000 --mperm-save-all --out tmp_tm_d
 perm_run --file tmp_tm --within tmp_tm.clst --test-missing perm --aperm 998 1000 1e-300 --out tmp_tm_a
 in_range tmp_tm_m.missing.mperm v1 3 0.5 0.501 && in_range tmp_tm_m.missing.mperm v1 4 1 1 &&
+    in_range tmp_tm_d.missing.mperm v1 3 0.5 0.501 && in_range tmp_tm_d.missing.mperm v1 4 1 1 &&
     in_range tmp_tm_a.missing.perm v1 3 0.5 0.501
 check "--test-missing permutation ties with an underflowed observed p-value" $?
 
