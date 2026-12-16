@@ -10798,7 +10798,9 @@ int32_t indep_pairphase(Ld_info* ldip, FILE* bedfile, uintptr_t bed_offset, uint
 	}
 	ulii++;
       }
-      clear_bits(ulii, window_max, zmiss);
+      if (ulii < window_max) {
+	clear_bits(ulii, window_max - ulii, zmiss);
+      }
 
       prev_end = ulii;
       cur_window_size = ulii;
