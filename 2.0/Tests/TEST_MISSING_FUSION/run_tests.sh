@@ -136,7 +136,10 @@ awk 'NR > 1 && NR % 20 != 0 {print $1, $2}' tmp_sb.psam > tmp_sbkeep95.txt
 # reading and counting both shortcut.
 awk 'NR > 1 && NR <= 3301 {print $1, $2}' tmp_sb.psam > tmp_sbkeep_head.txt
 awk 'NR > 3001 {print $1, $2}' tmp_sb.psam > tmp_sbkeep_tail.txt
-for keep in tmp_sbkeep3.txt tmp_sbkeep_rand.txt tmp_sbkeep95.txt tmp_sbkeep_head.txt tmp_sbkeep_tail.txt; do
+# All but three scattered samples: groups whose range holds one of them are
+# counted with the branch-per-entry loop.
+awk 'NR > 1 && NR != 1001 && NR != 2002 && NR != 3003 {print $1, $2}' tmp_sb.psam > tmp_sbkeep_drop3.txt
+for keep in tmp_sbkeep3.txt tmp_sbkeep_rand.txt tmp_sbkeep95.txt tmp_sbkeep_head.txt tmp_sbkeep_tail.txt tmp_sbkeep_drop3.txt; do
   $BUILD/plink2 $EXTRA1 $EXTRA2 --pfile tmp_sb --keep $keep --export A-transpose --make-bed --out tmp_sbk_p
   $BUILD/plink2 $EXTRA1 $EXTRA2 --bfile tmp_sb_b --keep $keep --export A-transpose --make-bed --out tmp_sbk_b
   diff -q tmp_sbk_p.bed tmp_sbk_b.bed
