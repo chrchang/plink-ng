@@ -11308,9 +11308,9 @@ THREAD_RET_TYPE cmh_perm_thread(void* arg) {
 	    }
 	  }
 	}
-	// A cluster with fewer than two nonmissing calls never has both case
-	// and control alleles.
-	if ((!a1_ct) || (a1_ct == allele_ct) || (nm_ct < 2)) {
+	// A cluster with fewer than two nonmissing calls, or without both cases
+	// and controls, never has both case and control alleles.
+	if ((!a1_ct) || (a1_ct == allele_ct) || (nm_ct < 2) || (!cluster_case_cts[cluster_idx]) || (cluster_case_cts[cluster_idx] == member_ct)) {
 	  continue;
 	}
 	bit_idx = cluster_bit_starts[cluster_idx];
@@ -11349,7 +11349,13 @@ THREAD_RET_TYPE cmh_perm_thread(void* arg) {
       // observed statistic, computed the same way as the permuted ones so
       // that ties are recognized
       stat = cmh_perm_stat(orig_case_words, a1_lo, a1_hi, tot_lo, tot_hi, fixed_mask, fixed_wstart, fixed_wend, fixed_expected, fixed_var, active, active_ct);
-      if (stat < 0.0) {
+      // A variant whose observed statistic is undefined (no cases genotyped in
+      // any active cluster, say) can still have a defined statistic under
+      // some relabelings, so it must still take part in max(T).  Only
+      // variants that are uninformative under every replicate (no fixed
+      // variance and no active clusters, which depends only on the genotypes)
+      // are skipped.
+      if ((stat < 0.0) && (is_adaptive || ((fixed_var == 0.0) && (!active_ct)))) {
 	perm_orig[marker_idx] = -9;
 	if (is_adaptive) {
 	  g_cmh_perm_adapt_stop[marker_idx] = 1;
@@ -11361,9 +11367,16 @@ THREAD_RET_TYPE cmh_perm_thread(void* arg) {
 	}
 	continue;
       }
-      perm_orig[marker_idx] = stat;
-      stat_high = stat + EPSILON;
-      stat_low = stat - EPSILON;
+      if (stat < 0.0) {
+	// no EMP1 for this variant; nothing exceeds DBL_MAX
+	perm_orig[marker_idx] = -9;
+	stat_high = DBL_MAX;
+	stat_low = DBL_MAX;
+      } else {
+	perm_orig[marker_idx] = stat;
+	stat_high = stat + EPSILON;
+	stat_low = stat - EPSILON;
+      }
       success_2incr = 0;
       next_adapt_check = g_cmh_first_adapt_check;
       for (perm_idx = 0; perm_idx < perm_ct; perm_idx++) {

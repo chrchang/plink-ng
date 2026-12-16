@@ -201,4 +201,37 @@ for mods in "--assoc genedrop" "--model genedrop" "--linear genedrop" "--logisti
 done
 check "genedrop modifiers and --genedrop are rejected" $gd_ok
 
+# Variants whose observed statistic is undefined must still take part in
+# max(T) when some relabeling makes them informative.  Cluster c1 holds 25
+# disjoint genotyped pairs (A/A, C/C) and one case, who is genotyped only at
+# v1: wherever a replicate puts the case on a genotyped sample, that pair's
+# statistic is 3, so every replicate's maximum is 3 and v1's EMP2 is 1.
+# (Skipping the undefined variants gave EMP2 = 0.042.)
+awk 'BEGIN { for (j = 1; j <= 25; j++) print 1, "v" j, 0, j }' > tmp_sparse.map
+awk 'BEGIN { for (i = 1; i <= 52; i++) {
+    printf "%d %d 0 0 1 %d", i, i, 1 + ((i == 1) || (i == 51))
+    for (j = 1; j <= 25; j++) printf " %s", (i == 2 * j - 1)? "A A" : (((i == 2 * j) || (i > 50))? "C C" : "0 0")
+    print ""
+} }' > tmp_sparse.ped
+awk '{ print $1, $2, ($1 > 50)? "c2" : "c1" }' tmp_sparse.ped > tmp_sparse.clst
+plink --file tmp_sparse --within tmp_sparse.clst --dfam mperm=2000 --mperm-save --seed 3 --out tmp_sparse > /dev/null
+r=$?
+awk 'NR == 2 { exit !(($2 == "v1") && ($5 == 1)) }' tmp_sparse.dfam.mperm || r=1
+awk '$2 != 3 { bad++ } END { exit (bad || (NR != 2001)) }' tmp_sparse.mperm.dump.best || r=1
+check "--dfam max(T) includes variants with an undefined observed statistic" $r
+
+# parentdt1/parentdt2 swap the case and control parents' labels.  An affected
+# father with two unaffected partners belongs to two such families, so their
+# swaps must be linked: with one variant (father A/A, mothers C/C), every
+# replicate then has the observed statistic, while independent swaps
+# cancelled out in half of them.
+printf 'F D 0 0 1 2 A A\nF M1 0 0 2 1 C C\nF M2 0 0 2 1 C C\nF K1 D M1 2 2 A C\nF K2 D M2 2 2 A C\n' > tmp_half.ped
+echo "1 v1 0 10" > tmp_half.map
+r=0
+for mode in parentdt1 parentdt2; do
+    plink --file tmp_half --tdt mperm=2000 $mode --mperm-save-all --seed 3 --out tmp_half_$mode > /dev/null || r=1
+    awk 'NR == 1 { obs = $2 } $2 != obs { bad++ } END { exit (bad || (NR != 2001)) }' tmp_half_$mode.mperm.dump.all || r=1
+done
+check "--tdt parentdt1/parentdt2 swap a shared parent's label consistently" $r
+
 exit $failed
