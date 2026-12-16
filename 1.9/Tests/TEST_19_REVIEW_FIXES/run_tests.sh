@@ -329,4 +329,30 @@ test "$(rc_of --dosage tmp_usex.dose format=1 --fam tmp_usex.fam --update-sex tm
 grep -q '1 is a case and 2 are controls' tmp_out.log || usex_ok=1
 check "--update-sex-introduced missing sexes mask phenotypes" $usex_ok
 
+# A --within file naming none of the remaining samples was dropped, so
+# permutation tests silently shuffled across all samples.  They must now
+# error out, while tests that don't permute still run.
+echo "nobody here c1" > tmp_within_none.txt
+within_ok=0
+for args in "--assoc mperm=20" "--model perm" "--logistic mperm=20" "--make-perm-pheno 2"; do
+    # shellcheck disable=SC2086
+    test "$(rc_of --bfile tmp_data --seed 1 --within tmp_within_none.txt $args)" -ne 0 || within_ok=1
+done
+grep -qi 'no size 2+ clusters' tmp_out.log || within_ok=1
+awk '{ print $1, $2, NR / 2 }' tmp_data.fam > tmp_within_qt.txt
+test "$(rc_of --bfile tmp_data --pheno tmp_within_qt.txt --seed 1 --within tmp_within_none.txt --linear mperm=20)" -ne 0 || within_ok=1
+grep -qi 'no size 2+ clusters' tmp_out.log || within_ok=1
+test "$(rc_of --bfile tmp_data --pheno tmp_within_qt.txt --seed 1 --within tmp_within_none.txt --assoc mperm=20)" -ne 0 || within_ok=1
+test "$(rc_of --bfile tmp_data --within tmp_within_none.txt --assoc)" -eq 0 || within_ok=1
+test "$(rc_of --bfile tmp_data --within tmp_within_none.txt --freq)" -eq 0 || within_ok=1
+check "--within matching no samples makes permutation tests fail" $within_ok
+
+cnv_within_rc=$(rc_of --cfile tmp_cnv --cnv-test --mperm 20 --seed 1 --within tmp_within_none.txt)
+if grep -q 'is either unfinished' tmp_out.txt; then
+    echo "skipped: --cnv-test --within check (stable build)"
+else
+    test "$cnv_within_rc" -ne 0 && grep -q 'No size 2+ clusters' tmp_out.log
+    check "--cnv-test --mperm with --within matching no samples fails" $?
+fi
+
 exit $failed
