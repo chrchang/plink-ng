@@ -372,23 +372,31 @@ static inline int32_t relationship_or_ibc_req(uint64_t calculation_type) {
 //
 // With that said, Google search on gene-dropping points to PLINK 1.x as I
 // write this.  So I think it is still best to provide a serviceable
-// implementation in a future 1.9 build.  Opus 5.5 notes for when that happens:
+// implementation in a future 1.9 build.  Notes for when that happens:
 //
 //   The niche gene-dropping still fills is a stratification-robust empirical
 //   p-value for an arbitrary population-based statistic, with founders held
 //   fixed.
 //
-//   If it were implemented properly, it would:
-//   - randomise transmitted vs untransmitted alleles per meiosis, using the
-//     child's genotype to determine the transmitted allele (and a coin flip
-//     only where all three are heterozygous);
-//   - draw independent indicators per chromosome, ideally with recombination
-//     along a cM map;
-//   - process the pedigree in topological order;
-//   - handle haploid chromosomes correctly.
+//   Single-variant gene dropping needs no phase or cM map.  Process parents
+//   before children.  At each autosomal variant, independently draw one
+//   allele for each child from each parent's genotype in this replicate.
+//   This suffices for EMP1, but independent draws across variants lose the
+//   dependence needed for max(T).
 //
-// (It will be worth getting a second opinion on the cM map bit, that's the
-// main difference from PLINK 1.x's other permutations.)
+//   For max(T) with unphased nuclear families, consider preserving the
+//   crossovers implicit in the observed transmissions.  Flip one fair coin
+//   per child per autosome.  On heads, complement both transmissions across
+//   the whole chromosome (dosages count copies of the same allele):
+//     child_dosage' = father_dosage + mother_dosage - child_dosage
+//   This works even when all three are heterozygous, at the cost of fewer
+//   possible randomizations.  Don't superimpose simulated crossovers on
+//   observed transmissions.  A cM map belongs in a forward simulation from
+//   phased founder haplotypes.
+//
+//   The complement rule assumes fixed parental genotypes.  It can't just
+//   be applied recursively when a parent is also a randomized child.
+//   Handle haploid inheritance separately.
 
 static const char g_genedrop_errstr[] = "Error: Gene-dropping permutation ('genedrop', --genedrop) is not yet supported.\n(PLINK 1.07's implementation was invalid.)  For family-based association\ntesting, consider --tdt, --dfam, or --qfam with permutation, or a mixed-model\nassociation tool.\n";
 
