@@ -2225,12 +2225,13 @@ int32_t plink_cnv(char* outname, char* outname_end, char* cnvname, char* mapname
 
     // Permutation clusters: lists of test-sample indices.  Without
     // --within/--family, everyone is in one cluster; with them, samples not
-    // assigned to a cluster are not permuted.
+    // assigned to a cluster are not permuted.  (cluster_starts is non-null,
+    // possibly with cluster_ct == 0, whenever --within/--family was given.)
     uint32_t* test_cluster_idxs = nullptr;
     uint32_t perm_cluster_ct = 0;
     uint32_t* perm_cluster_starts;
     uint32_t* perm_cluster_members;
-    if (cluster_ct) {
+    if (cluster_starts) {
       if (bigstack_alloc_ui(test_ct, &test_cluster_idxs) ||
           bigstack_alloc_ui(cluster_ct + 1, &perm_cluster_starts) ||
           bigstack_alloc_ui(test_ct, &perm_cluster_members)) {
@@ -2267,7 +2268,11 @@ int32_t plink_cnv(char* outname, char* outname_end, char* cnvname, char* mapname
         perm_cluster_members[test_idx] = test_idx;
       }
     }
-    if ((sample_mperms || test_mperms || test_region_mperms) && cluster_ct) {
+    if ((sample_mperms || test_mperms || test_region_mperms) && cluster_starts) {
+      if (!perm_cluster_ct) {
+        logerrprint("Error: No size 2+ clusters for permutation test.\n");
+        goto plink_cnv_ret_INVALID_CMDLINE;
+      }
       LOGPRINTF("Permuting within %u cluster%s.\n", perm_cluster_ct, (perm_cluster_ct == 1)? "" : "s");
     }
 

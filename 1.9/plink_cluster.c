@@ -462,6 +462,14 @@ int32_t load_clusters(char* fname, uintptr_t unfiltered_sample_ct, uintptr_t* sa
       }
       logerrprint("Warning: No samples named in --within file remain in the current analysis.\n");
       if (!sorted_keep_ids) {
+        // Return an empty (rather than absent) cluster list, so that
+        // permutation tests error out instead of silently permuting across
+        // all samples.  (PLINK 1.07 held every unassigned sample fixed, so
+        // every empirical p-value was 1.)
+        if (bigstack_alloc_ui(1, cluster_starts_ptr)) {
+          goto load_clusters_ret_NOMEM;
+        }
+        (*cluster_starts_ptr)[0] = 0;
         goto load_clusters_ret_1;
       }
     }
