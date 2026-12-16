@@ -77,6 +77,11 @@
 #   full-rank genotypic regression, so every successful replicate ties:
 #   EMP1 ~= 0.5, EMP2 = 1 (replicates whose regressions all fail don't
 #   count).
+# {out}_glmgtyp2: the same, plus variant v2 on chromosome 2 whose genotypic
+#   regression always succeeds, with statistic 9 or 1.5.  v1's EMP2 is
+#   conditioned on v1's regression succeeding, so it stays 1 (without that
+#   conditioning, it would be ~0.61: the replicates where only v2 reaches 9
+#   would count).
 # {out}_glmqsep: AB x AA parents, 11 male children; cases 7 AB 0 AA,
 #   controls 3 AB 1 AA: quasi-separated, so the observed logistic
 #   regression fails (NA).  (In this sample order, Newton's coefficient
@@ -86,6 +91,13 @@
 #   case AA, control AB, two controls AA) in two orders.  Every replicate
 #   regression that has a finite MLE ties the observed one, so EMP1 ~= 0.5
 #   and EMP2 = 1 in both orders.
+# {out}_glmout: logistic with a covariate ({out}_glmout.cov).  One
+#   randomized child (AB x AA parents; AB case, covariate 1), and fixed
+#   samples: AA/cov 0 (1 case, 3 controls), AA/cov 1 (3, 1), AB/cov 0 (1, 3),
+#   AB/cov 1 (5, 1), and an AA case with covariate 12, whose fitted
+#   probability is within ~1e-13 of 1.  Both transmissions have a finite
+#   MLE (Wald 0.098184 observed, 0.010580 otherwise), so EMP1 = 0.25 with
+#   every replicate counted, and EMP2 = 0.5.
 # {out}_fisher0: 300 AA cases, 300 CC controls, and an AC case child of
 #   unphenotyped AC x AA parents.  Every Fisher p-value underflows to 0, so
 #   EMP2 = 1.
@@ -344,9 +356,37 @@ def sibs(children):
     return rows
 
 
+write('glmgtyp2', [
+    ['G1', 'P', '0', '0', '1', '-9', 'A C', 'A C'],
+    ['G1', 'M', '0', '0', '2', '-9', 'A A', 'A A'],
+    ['G1', 'K', 'P', 'M', '1', '4', 'A A', 'A C'],
+    ['G2', 'P', '0', '0', '1', '-9', 'A C', 'A A'],
+    ['G2', 'M', '0', '0', '2', '-9', 'C C', 'C C'],
+    ['G2', 'K', 'P', 'M', '1', '5', 'C C', 'A C'],
+    ['F1', 'I', '0', '0', '2', '2', 'A C', 'A A'],
+    ['F2', 'I', '0', '0', '2', '3', 'A C', 'C C']], ['1', '2'])
 write('glmqsep', sibs('2B 2B 1A 1B 2B 2B 1B 2B 1B 2B 2B'), ['1'])
 write('glmord0', sibs('2B 2A 1B 1A 1A'), ['1'])
 write('glmord1', sibs('2B 2A 1A 1B 1A'), ['1'])
+def glmout():
+    rows = [['K', 'dad', '0', '0', '1', '-9', 'A B'],
+            ['K', 'mom', '0', '0', '2', '-9', 'A A'],
+            ['K', 'kid', 'dad', 'mom', '1', '2', 'A B']]
+    covs = [('K', 'kid', 1)]
+    idx = 0
+    for geno, cov, ncase, nctrl in [('A A', 0, 1, 3), ('A A', 1, 3, 1), ('A B', 0, 1, 3), ('A B', 1, 5, 1), ('A A', 12, 1, 0)]:
+        for ph in ['2'] * ncase + ['1'] * nctrl:
+            fid = 'U%d' % idx
+            idx += 1
+            rows.append([fid, 'I', '0', '0', '1', ph, geno])
+            covs.append((fid, 'I', cov))
+    with open('%s_glmout.cov' % out, 'w') as f:
+        for fid, iid, cov in covs:
+            f.write('%s %s %d\n' % (fid, iid, cov))
+    return rows
+
+
+write('glmout', glmout(), ['1'])
 write('mendelped', [
     ['P', 'GF', '0', '0', '1', '-9', 'A A'],
     ['P', 'GM', '0', '0', '2', '-9', 'A C'],

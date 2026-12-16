@@ -3613,12 +3613,6 @@ static double* g_gdg_lbufs; // per-thread workspace
 static uintptr_t g_gdg_lbuf_stride;
 static MATRIX_INVERT_BUF1_TYPE* g_gdg_mi_bufs;
 static uintptr_t g_gdg_mi_buf_stride;
-// per thread: observed fit's coefficients, the starting point for the
-// variant's replicates (which differ from the observed data at only a few
-// children); [0] = 0 before the observed fit, 1 after a successful one,
-// 2 after a failed one
-static double* g_gdg_warm;
-static uintptr_t g_gdg_warm_stride;
 
 static uintptr_t* gdg_collapsed_buf(uintptr_t tidx) {
   return &(g_gdg_cbufs[tidx * g_gdg_cbuf_wct]);
@@ -3627,10 +3621,6 @@ static uintptr_t* gdg_collapsed_buf(uintptr_t tidx) {
 static void gdg_load(uintptr_t tidx, const uintptr_t* raw_loadbuf, uint32_t is_x) {
   uintptr_t* cbuf = gdg_collapsed_buf(tidx);
   copy_quaterarr_nonempty_subset(raw_loadbuf, g_gdg_load_mask, g_gdg_unfiltered_sample_ct, g_gdg_sample_valid_ct, cbuf);
-  if (g_gdg_warm) {
-    // the next fit is the observed one
-    g_gdg_warm[tidx * g_gdg_warm_stride] = 0;
-  }
   if (is_x && g_gdg_hh_or_mt_exists) {
     haploid_fix(g_gdg_hh_or_mt_exists, g_gdg_sample_include2, g_gdg_sample_male_include2, g_gdg_sample_valid_ct, 1, 0, (unsigned char*)cbuf);
   }
@@ -3785,8 +3775,13 @@ static void gdg_cholesky_solve(const double* ll, const double* bb, double* xx, u
   }
 }
 
-// largest |linear predictor| accepted in a genedrop logistic fit
-#define GDG_LOGISTIC_MAX_ETA 30.0
+// A genedrop logistic fit is treated as (quasi-)separated when some
+// coefficient's information, relative to what it would be with unit
+// weights, falls below this.  A finite MLE keeps the ratio near the
+// samples' average p(1-p) weight; under separation, the samples carrying
+// that coefficient's information have fitted probabilities ~0 or 1, so it
+// collapses toward the rounding floor (~1e-13).
+#define GDG_LOGISTIC_MIN_INFO_RATIO 1e-8
 
 static double gdg_logistic_stat(uintptr_t tidx, uint32_t is_x) {
   // Double-precision Newton-Raphson fit.  (The main --logistic report uses
@@ -3812,8 +3807,6 @@ static double gdg_logistic_stat(uintptr_t tidx, uint32_t is_x) {
   double* df_buf = &(df_df_buf[g_gdg_constraint_ct_max * g_gdg_constraint_ct_max]);
   double* inv_2d_buf = &(df_buf[g_gdg_constraint_ct_max]);
   MATRIX_INVERT_BUF1_TYPE* mi_buf = &(g_gdg_mi_bufs[tidx * g_gdg_mi_buf_stride]);
-  double* warm = &(g_gdg_warm[tidx * g_gdg_warm_stride]);
-  const uint32_t is_orig = (warm[0] == 0);
   uintptr_t missing_ct;
   uintptr_t cur_sample_valid_ct;
   uintptr_t sample_idx;
@@ -3822,15 +3815,10 @@ static double gdg_logistic_stat(uintptr_t tidx, uint32_t is_x) {
   uintptr_t param_idx2;
   uint32_t iter;
   uint32_t converged;
-  uint32_t warm_start;
-  double max_abs_eta;
   double delta;
   double coef_abs_sum;
   double dxx;
   double dyy;
-  if (is_orig) {
-    warm[0] = 2;
-  }
   missing_ct = glm_fill_design(cbuf, g_gdg_fixed_covars, sample_valid_ct, param_ct, g_gdg_coding_flags, g_gdg_condition_list_start_idx, g_gdg_interaction_start_idx, g_gdg_sex_start_idx, g_gdg_active_params, g_gdg_haploid_params, g_gdg_include_sex[is_x], g_gdg_male_x_01[is_x], g_gdg_sex_male_collapsed, 0, xx, xx_sample_major, 0);
   cur_sample_valid_ct = sample_valid_ct - missing_ct;
   if (cur_sample_valid_ct <= param_ct) {
@@ -3843,29 +3831,16 @@ static double gdg_logistic_stat(uintptr_t tidx, uint32_t is_x) {
     }
     yy[sample_idx++] = (double)((int32_t)is_set_ul(g_gdg_pheno_c_collapsed, sample_uidx));
   }
-  // Undamped Newton can diverge from the warm start when the replicate's
-  // genotypes differ enough from the observed ones, even though a finite MLE
-  // exists; such fits are retried from zero (PLINK's usual starting point),
-  // so that failures don't depend on the starting point.
-  warm_start = (warm[0] == 1);
- gdg_logistic_stat_restart:
-  if (warm_start) {
-    memcpy(coef, &(warm[1]), param_ct * sizeof(double));
-  } else {
-    fill_double_zero(param_ct, coef);
-  }
+  // As in the main pass, every fit (observed or replicate) starts from zero.
+  fill_double_zero(param_ct, coef);
   converged = 0;
   for (iter = 0; iter < 40; iter++) {
     fill_double_zero(param_ct * param_ct, hh);
     fill_double_zero(param_ct, grad);
-    max_abs_eta = 0.0;
     for (sample_idx = 0; sample_idx < cur_sample_valid_ct; sample_idx++) {
       dxx = 0.0;
       for (param_idx = 0; param_idx < param_ct; param_idx++) {
 	dxx += xx[param_idx * cur_sample_valid_ct + sample_idx] * coef[param_idx];
-      }
-      if (fabs(dxx) > max_abs_eta) {
-	max_abs_eta = fabs(dxx);
       }
       dxx = 1.0 / (1.0 + exp(-dxx));
       pp[sample_idx] = dxx;
@@ -3906,26 +3881,48 @@ static double gdg_logistic_stat(uintptr_t tidx, uint32_t is_x) {
       break;
     }
   }
-  // Under (quasi-)separation, the coefficient updates can spuriously vanish
-  // once the separated samples' fitted probabilities round to 0 or 1; the
-  // fit is treated as failed when any fitted probability is within ~1e-13
-  // of 0 or 1.
-  if ((!converged) || (max_abs_eta > GDG_LOGISTIC_MAX_ETA)) {
-    if (warm_start) {
-      warm_start = 0;
-      goto gdg_logistic_stat_restart;
-    }
-    return -9;
+  if (!converged) {
+    goto gdg_logistic_stat_fail;
   }
   // covariance matrix = inverse Hessian
   if (invert_matrix((uint32_t)param_ct, hh, mi_buf, inv_2d_buf)) {
-    return -9;
+    goto gdg_logistic_stat_fail;
+  }
+  // (Quasi-)separation check.  The coefficient updates can vanish
+  // spuriously once the separated samples' fitted probabilities round to 0
+  // or 1, so convergence alone doesn't rule it out; but then the information
+  // about the separating direction is lost, and
+  // [(X^T X)^{-1}]_jj / [(X^T W X)^{-1}]_jj is tiny for some j.  A single
+  // outlying sample with a fitted probability near 0 or 1 doesn't do this
+  // (only all the samples informative about a coefficient can).  ll[] holds
+  // (X^T X)^{-1}.
+  fill_double_zero(param_ct * param_ct, ll);
+  for (sample_idx = 0; sample_idx < cur_sample_valid_ct; sample_idx++) {
+    for (param_idx = 0; param_idx < param_ct; param_idx++) {
+      const double xval = xx[param_idx * cur_sample_valid_ct + sample_idx];
+      for (param_idx2 = 0; param_idx2 <= param_idx; param_idx2++) {
+	ll[param_idx * param_ct + param_idx2] += xval * xx[param_idx2 * cur_sample_valid_ct + sample_idx];
+      }
+    }
+  }
+  for (param_idx = 0; param_idx < param_ct; param_idx++) {
+    for (param_idx2 = 0; param_idx2 < param_idx; param_idx2++) {
+      ll[param_idx2 * param_ct + param_idx] = ll[param_idx * param_ct + param_idx2];
+    }
+  }
+  if (invert_matrix((uint32_t)param_ct, ll, mi_buf, inv_2d_buf)) {
+    goto gdg_logistic_stat_fail;
+  }
+  for (param_idx = 1; param_idx < param_ct; param_idx++) {
+    if (!(ll[param_idx * param_ct + param_idx] >= GDG_LOGISTIC_MIN_INFO_RATIO * hh[param_idx * param_ct + param_idx])) {
+      goto gdg_logistic_stat_fail;
+    }
   }
   // validParameters() check, as in glm_logistic()
   for (param_idx = 1; param_idx < param_ct; param_idx++) {
     dxx = hh[param_idx * param_ct + param_idx];
     if ((dxx < 1e-20) || (!realnum(dxx))) {
-      return -9;
+      goto gdg_logistic_stat_fail;
     }
     ll[param_idx] = sqrt(dxx);
   }
@@ -3934,13 +3931,9 @@ static double gdg_logistic_stat(uintptr_t tidx, uint32_t is_x) {
     dxx = 0.99999 * ll[param_idx];
     for (param_idx2 = 0; param_idx2 < param_idx; param_idx2++) {
       if (hh[param_idx * param_ct + param_idx2] > dxx * ll[param_idx2]) {
-	return -9;
+	goto gdg_logistic_stat_fail;
       }
     }
-  }
-  if (is_orig) {
-    warm[0] = 1;
-    memcpy(&(warm[1]), coef, param_ct * sizeof(double));
   }
   if (constraint_ct) {
     if (linear_hypothesis_chisq(constraint_ct, param_ct, g_gdg_constraints[is_x], coef, hh, param_df_buf, param_df_buf2, df_df_buf, mi_buf, df_buf, &dxx)) {
@@ -3949,6 +3942,8 @@ static double gdg_logistic_stat(uintptr_t tidx, uint32_t is_x) {
     return dxx;
   }
   return gdg_stat_from_results(coef[1], hh[param_ct + 1], constraint_ct, 0);
+ gdg_logistic_stat_fail:
+  return -9;
 }
 
 static int32_t gdg_run(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, char* outname, char* outname_end, uint32_t glm_modifier, uint32_t is_logistic, uint32_t glm_xchr_model, uint32_t glm_mperm_val, double glm_vif_thresh, double pfilter, uintptr_t unfiltered_marker_ct, uintptr_t* marker_exclude, uintptr_t marker_ct, char* marker_ids, uintptr_t max_marker_id_len, uint32_t plink_maxsnp, uintptr_t* marker_reverse, Chrom_info* chrom_info_ptr, uintptr_t unfiltered_sample_ct, uintptr_t sample_ct, uintptr_t* sample_exclude, Aperm_info* apip, uint32_t mperm_save, uintptr_t* founder_info, uintptr_t* sex_nm, uintptr_t* sex_male, const Gd_ped_ids* gd_ped_ids, uintptr_t* load_mask, uintptr_t sample_valid_ct, uintptr_t* sample_include2, uintptr_t* sample_male_include2, uint32_t hh_or_mt_exists, uintptr_t param_ct_max, uintptr_t constraint_ct_max, uintptr_t np_base, uintptr_t np_diploid, uintptr_t np_sex, uint32_t sex_covar_everywhere, uintptr_t condition_list_start_idx, uintptr_t interaction_start_idx, uintptr_t sex_start_idx, uintptr_t* active_params, uintptr_t* haploid_params, uintptr_t* sex_male_collapsed, double* fixed_covars_d, const float* fixed_covars_f, uintptr_t fixed_covar_ct, uintptr_t* pheno_c_collapsed) {
@@ -3962,7 +3957,6 @@ static int32_t gdg_run(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, 
   uint32_t tidx;
   int32_t retval;
   g_gdg_cbuf_wct = QUATERCT_TO_ALIGNED_WORDCT(sample_valid_ct);
-  g_gdg_warm = nullptr;
   if (bigstack_calloc_ul(thread_ct * g_gdg_cbuf_wct, &g_gdg_cbufs) ||
       bigstack_alloc_d(2 * MAXV(constraint_ct_max, 1) * param_ct_max, &constraints_buf)) {
     goto gdg_run_ret_NOMEM;
@@ -3983,8 +3977,7 @@ static int32_t gdg_run(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, 
       goto gdg_run_ret_NOMEM;
     }
     g_gdg_mi_bufs = (MATRIX_INVERT_BUF1_TYPE*)bigstack_alloc(thread_ct * g_gdg_mi_buf_stride * MATRIX_INVERT_BUF1_ELEM_ALLOC);
-    g_gdg_warm_stride = round_up_pow2(param_ct_max + 1, CACHELINE_DBL);
-    if ((!g_gdg_mi_bufs) || bigstack_alloc_d(thread_ct * g_gdg_warm_stride, &g_gdg_warm)) {
+    if (!g_gdg_mi_bufs) {
       goto gdg_run_ret_NOMEM;
     }
   }
