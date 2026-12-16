@@ -3241,6 +3241,10 @@ static int32_t tdt_mperm(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset
   uint32_t uii;
   uint32_t ujj;
   uint32_t x_ct;
+  // (family, root family) pairs for discordant-parent families sharing a
+  // parent with a lower-indexed one; see below
+  uint32_t* par_links = nullptr;
+  uint32_t par_link_ct = 0;
   if (tdt_modifier & TDT_PARENPERM1) {
     perm_mode = TDT_PMODE_PAR;
     stat_name = "   CHISQ_PAR";
@@ -3320,6 +3324,74 @@ static int32_t tdt_mperm(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset
       goto tdt_mperm_ret_NOMEM;
     }
   }
+  if (perm_mode >= TDT_PMODE_PAR) {
+    // A parent can belong to several nuclear families with discordant
+    // parents (e.g. an affected father with two unaffected partners).
+    // Swapping the parental labels independently in each would give that
+    // parent conflicting labels, so the families connected by shared parents
+    // are swapped together: each such family copies the coin flip of the
+    // lowest-indexed family in its component.  (Families sharing no parent
+    // are unaffected, so the random stream is the same as before.)
+    uint32_t* family_root;
+    uint32_t* parent_owner;
+    if (bigstack_alloc_ui(family_ct, &family_root) ||
+        bigstack_alloc_ui(unfiltered_sample_ct, &parent_owner)) {
+      goto tdt_mperm_ret_NOMEM;
+    }
+    fill_uint_one(unfiltered_sample_ct, parent_owner);
+    lookup_ptr = trio_nuclear_lookup;
+    for (family_idx = 0; family_idx < family_ct; family_idx++) {
+      family_root[family_idx] = family_idx;
+      uii = lookup_ptr[2];
+      if (uii & 0x80000000U) {
+        for (ujj = 0; ujj < 2; ujj++) {
+          const uint32_t parent_idx = lookup_ptr[ujj];
+          const uint32_t owner = parent_owner[parent_idx];
+          if (owner == 0xffffffffU) {
+            parent_owner[parent_idx] = family_idx;
+            continue;
+          }
+          // union, keeping the lower root
+          uint32_t root1 = owner;
+          while (family_root[root1] != root1) {
+            root1 = family_root[root1];
+          }
+          uint32_t root2 = family_idx;
+          while (family_root[root2] != root2) {
+            root2 = family_root[root2];
+          }
+          if (root1 < root2) {
+            family_root[root2] = root1;
+          } else {
+            family_root[root1] = root2;
+          }
+        }
+      }
+      lookup_ptr = &(lookup_ptr[3 + (uii & 0x7fffffff)]);
+    }
+    // Every root is lower than the families pointing to it, so one ascending
+    // pass resolves each family to its final root.
+    for (family_idx = 0; family_idx < family_ct; family_idx++) {
+      uii = family_root[family_root[family_idx]];
+      family_root[family_idx] = uii;
+      par_link_ct += (uii != family_idx);
+    }
+    bigstack_reset(parent_owner);
+    if (par_link_ct) {
+      if (bigstack_alloc_ui(2 * par_link_ct, &par_links)) {
+        goto tdt_mperm_ret_NOMEM;
+      }
+      ujj = 0;
+      for (family_idx = 0; family_idx < family_ct; family_idx++) {
+        uii = family_root[family_idx];
+        if (uii != family_idx) {
+          par_links[ujj++] = family_idx;
+          par_links[ujj++] = uii;
+        }
+      }
+      LOGPRINTF("--tdt %s: %u famil%s share%s a parent with another discordant-parent family;\nparental labels are swapped jointly within each connected group.\n", (perm_mode == TDT_PMODE_PAR)? "parentdt1" : "parentdt2", par_link_ct, (par_link_ct == 1)? "y" : "ies", (par_link_ct == 1)? "s" : "");
+    }
+  }
   g_orig_stat = orig_stat;
   loadbuf_raw[unfiltered_sample_ctl2 - 1] = 0;
   workbuf[unfiltered_sample_ctp1l2 - 1] = 0;
@@ -3396,6 +3468,14 @@ static int32_t tdt_mperm(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset
 	  flip_write[uii * perm_vec_ct] = (unsigned char)rand_word;
 	  rand_word >>= 8;
 	}
+      }
+      for (uii = 0; uii < par_link_ct; uii++) {
+	// copy the root family's flip
+	const uint32_t cur_fam = par_links[2 * uii];
+	const uint32_t root_fam = par_links[2 * uii + 1];
+	const uint32_t root_bit = (g_tdt_flipp[(root_fam / 8) * perm_vec_ct + perm_idx] >> (root_fam % 8)) & 1;
+	unsigned char* cur_flip_ptr = &(g_tdt_flipp[(cur_fam / 8) * perm_vec_ct + perm_idx]);
+	*cur_flip_ptr = (*cur_flip_ptr & (~(1U << (cur_fam % 8)))) | (root_bit << (cur_fam % 8));
       }
     }
     dyy = (perm_mode == TDT_PMODE_EXACT)? 1.0 : 0.0;
@@ -3924,7 +4004,12 @@ THREAD_RET_TYPE dfam_perm_thread(void* arg) {
       for (uii = 0; uii < active_ct; uii++) {
 	dfam_cluster_add(&(active[uii]), orig_case_words, hom_a1_mask, het_mask, missing_mask, &numer, &denom);
       }
-      if (denom == 0.0) {
+      // A variant whose observed statistic is undefined (no cases genotyped in
+      // any active cluster, say) can still have a defined statistic under
+      // some relabelings, so it must still take part in max(T).  Only
+      // variants that are uninformative under every replicate, which depends
+      // only on the genotypes, are skipped.
+      if ((denom == 0.0) && (is_adaptive || ((!quad_denom) && (!active_ct)))) {
 	perm_orig[marker_idx] = -9;
 	if (is_adaptive) {
 	  g_perm_adapt_stop[marker_idx] = 1;
@@ -3936,10 +4021,17 @@ THREAD_RET_TYPE dfam_perm_thread(void* arg) {
 	}
 	continue;
       }
-      stat = numer * numer / denom;
-      perm_orig[marker_idx] = stat;
-      stat_high = stat + EPSILON;
-      stat_low = stat - EPSILON;
+      if (denom == 0.0) {
+	// no EMP1 for this variant; nothing exceeds DBL_MAX
+	perm_orig[marker_idx] = -9;
+	stat_high = DBL_MAX;
+	stat_low = DBL_MAX;
+      } else {
+	stat = numer * numer / denom;
+	perm_orig[marker_idx] = stat;
+	stat_high = stat + EPSILON;
+	stat_low = stat - EPSILON;
+      }
       tdt_flip_sums(deltas, flips, chunk_ct, perm_ct, acc);
       success_2incr = 0;
       next_adapt_check = g_first_adapt_check;
