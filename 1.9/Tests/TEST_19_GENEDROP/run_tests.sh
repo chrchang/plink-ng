@@ -182,7 +182,7 @@ check "multigenerational adaptive results don't depend on thread count" $?
 
 # Regression cases (see make_review_cases.py)
 python3 make_review_cases.py tmp_rc || exit 1
-for c in fixdesc_full fixdesc_miss fixdesc_absent maxundef qtbig qtconst mendelped mendelsib fisher0; do
+for c in fixdesc_full fixdesc_miss fixdesc_absent maxundef qtbig qtconst mendelped mendelsib xfreeze qtcancel xsibs fisher0; do
     plink --file tmp_rc_$c --make-bed --out tmp_rc_$c > /dev/null 2>&1 || exit 1
 done
 
@@ -225,6 +225,30 @@ plink --bfile tmp_rc_mendelped --assoc genedrop --seed 1 --out tmp_rc_mendelped 
     plink --bfile tmp_rc_mendelsib --assoc genedrop mperm=100 --seed 1 --out tmp_rc_mendelsib > /dev/null 2>&1 && \
     awk 'NR == 2 { if ($3 != "NA") exit 1 }' tmp_rc_mendelsib.assoc.mperm
 check "a Mendel error freezes its whole pedigree" $?
+
+# What gets randomized must not depend on a randomized sample's observed
+# call.  (Before the fix: 50% of variants had EMP1 < 0.05.)
+plink --bfile tmp_rc_xfreeze --assoc genedrop --aperm 998 1000 1e-300 --seed 3 --out tmp_rc_xfreeze > /dev/null 2>&1 && \
+    awk 'NR > 1 && ($3 != "NA") { n++; if ($3 < 0.05) a++ } END { if ((n < 900) || (a / n > 0.06)) { print "xfreeze: " n " " a / n; exit 1 } }' tmp_rc_xfreeze.assoc.perm
+check "chrX daughter freezing doesn't depend on randomized calls" $?
+
+# Mathematically tied QT statistics must tie despite cancellation
+qc2_ok=0
+plink --bfile tmp_rc_qtcancel --assoc genedrop $APERM --seed 1 --out tmp_rc_qtcancel_a > /dev/null 2>&1 || qc2_ok=1
+plink --bfile tmp_rc_qtcancel --assoc genedrop mperm=40000 --seed 1 --out tmp_rc_qtcancel_m > /dev/null 2>&1 || qc2_ok=1
+awk 'FNR == 2 { if (($3 < 0.058) || ($3 > 0.067)) exit 1 }' tmp_rc_qtcancel_a.qassoc.perm tmp_rc_qtcancel_m.qassoc.mperm || qc2_ok=1
+awk 'NR == 2 { if (($4 < 0.119) || ($4 > 0.131)) exit 1 }' tmp_rc_qtcancel_m.qassoc.mperm || qc2_ok=1
+check "QT ties survive cancellation (EMP1 0.0625, EMP2 0.125)" $qc2_ok
+
+# Jointly impossible chrX sibling calls are a Mendel error
+xs_ok=0
+for mode in "perm" "mperm=100"; do
+    plink --bfile tmp_rc_xsibs --assoc genedrop $mode --seed 1 --out tmp_rc_xsibs > /dev/null 2>&1 || xs_ok=1
+    awk 'NR == 2 { if ($3 != "NA") exit 1 }' tmp_rc_xsibs.assoc.*perm || xs_ok=1
+    grep -q "Mendel errors froze 1 (pedigree, variant) pair;" tmp_rc_xsibs.log || xs_ok=1
+    rm -f tmp_rc_xsibs.assoc.*perm
+done
+check "jointly impossible chrX sibling calls freeze the pedigree" $xs_ok
 
 plink --bfile tmp_rc_fisher0 --assoc genedrop fisher mperm=1000 --seed 1 --out tmp_rc_fisher0 > /dev/null 2>&1 && \
     awk 'NR == 2 { if ($4 != 1) exit 1 }' tmp_rc_fisher0.assoc.fisher.mperm

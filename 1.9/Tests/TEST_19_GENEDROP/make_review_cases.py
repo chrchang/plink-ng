@@ -27,6 +27,22 @@
 #   child's incoming edges would randomize the father.)
 # {out}_mendelsib: AC x AA parents with a CC case child (impossible) and an
 #   AC control child.  The sibling is held fixed too, so max(T) gives NA.
+# {out}_xfreeze: 100 four-generation chrX families on a stratified null
+#   (1000 variants; allele frequencies differ by family stratum, and the
+#   phenotyped grandmother's case/control status is her stratum).
+#   Great-grandparents GGF x GGM have a daughter GM; GM x GF have a son S
+#   with all calls missing; S x W have an observed daughter D.  20
+#   independent trios with random phenotypes are added.  Whether S's
+#   daughter is held fixed must not depend on GM's observed call (which is
+#   being randomized); otherwise observed homozygotes are preferentially
+#   randomized, and nearly every variant looks significant.
+# {out}_qtcancel: AC x AA parents (unphenotyped) and four QT children: AA
+#   3.00003, AA 3, AA 3, AC 7.  Of the 16 transmission patterns, the
+#   observed one and its complement give the same (maximal) statistic, so
+#   EMP1 = 0.5 * 2/16 = 0.0625 and EMP2 = 2/16 = 0.125.
+# {out}_xsibs: chrX, father with a missing call, AC mother, daughters AA and
+#   CC (the father can't give A to one and C to the other), and a son.  The
+#   pedigree has a Mendel error, so it's frozen: NA.
 # {out}_fisher0: 300 AA cases, 300 CC controls, and an AC case child of
 #   unphenotyped AC x AA parents.  Every Fisher p-value underflows to 0, so
 #   EMP2 = 1.
@@ -135,6 +151,74 @@ write('qtconst', [
     ['U2', 'U', '0', '0', '2', '3', 'C C'],
     ['U3', 'U', '0', '0', '1', '3', 'A A'],
     ['U4', 'U', '0', '0', '2', '20', '0 0']], ['1'])
+def xfreeze():
+    rng = random.Random(9)
+    nvar = 1000
+    fr = [[rng.uniform(0.05, 0.3) for _ in range(nvar)]]
+    fr.append([min(0.95, f + rng.uniform(0.4, 0.6)) for f in fr[0]])
+
+    def founder(sex, st):
+        g = []
+        for f in fr[st]:
+            if sex == 1:
+                a = rng.random() < f
+                g.append((a, a))
+            else:
+                g.append((rng.random() < f, rng.random() < f))
+        return g
+
+    def child(fg, mg, sex):
+        g = []
+        for a, b in zip(fg, mg):
+            x = rng.choice(b)
+            g.append((x, x) if sex == 1 else (a[0], x))
+        return g
+
+    def gstr(g):
+        return ['%s %s' % ('A' if a else 'C', 'A' if b else 'C') for a, b in g]
+
+    rows = []
+    for fi in range(100):
+        st = fi % 2
+        fid = 'F%d' % fi
+        ggf = founder(1, st)
+        ggm = founder(2, st)
+        gm = child(ggf, ggm, 2)
+        gf = founder(1, st)
+        son = child(gf, gm, 1)
+        w = founder(2, st)
+        d = child(son, w, 2)
+        rows.append([fid, 'GGF', '0', '0', '1', '-9'] + gstr(ggf))
+        rows.append([fid, 'GGM', '0', '0', '2', '-9'] + gstr(ggm))
+        rows.append([fid, 'GM', 'GGF', 'GGM', '2', '2' if st else '1'] + gstr(gm))
+        rows.append([fid, 'GF', '0', '0', '1', '-9'] + gstr(gf))
+        rows.append([fid, 'S', 'GF', 'GM', '1', '-9'] + ['0 0'] * nvar)
+        rows.append([fid, 'W', '0', '0', '2', '-9'] + gstr(w))
+        rows.append([fid, 'D', 'S', 'W', '2', '-9'] + gstr(d))
+    for ti in range(20):
+        p = founder(1, 0)
+        q = founder(2, 0)
+        sex = rng.choice([1, 2])
+        rows.append(['T%d' % ti, 'P', '0', '0', '1', '-9'] + gstr(p))
+        rows.append(['T%d' % ti, 'M', '0', '0', '2', '-9'] + gstr(q))
+        rows.append(['T%d' % ti, 'K', 'P', 'M', str(sex), rng.choice('12')] + gstr(child(p, q, sex)))
+    write('xfreeze', rows, ['23'] * nvar)
+
+
+xfreeze()
+write('qtcancel', [
+    ['T', 'P', '0', '0', '1', '-9', 'A C'],
+    ['T', 'M', '0', '0', '2', '-9', 'A A'],
+    ['T', 'K1', 'P', 'M', '1', '3.00003', 'A A'],
+    ['T', 'K2', 'P', 'M', '1', '3', 'A A'],
+    ['T', 'K3', 'P', 'M', '2', '3', 'A A'],
+    ['T', 'K4', 'P', 'M', '2', '7', 'A C']], ['1'])
+write('xsibs', [
+    ['X', 'P', '0', '0', '1', '-9', '0 0'],
+    ['X', 'M', '0', '0', '2', '-9', 'A C'],
+    ['X', 'D1', 'P', 'M', '2', '1', 'A A'],
+    ['X', 'D2', 'P', 'M', '2', '1', 'C C'],
+    ['X', 'S', 'P', 'M', '1', '2', 'A A']], ['23'])
 write('mendelped', [
     ['P', 'GF', '0', '0', '1', '-9', 'A A'],
     ['P', 'GM', '0', '0', '2', '-9', 'A C'],

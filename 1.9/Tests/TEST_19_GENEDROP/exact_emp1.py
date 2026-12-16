@@ -124,37 +124,53 @@ for v, b in enumerate(bim):
         else:
             ua1 += a
             uobs += p
-    # pedigrees with a Mendel error: a child whose call is impossible given
-    # its parents' calls (missing calls and absent parents unconstrained)
-    def vals(i):
+    # pedigrees with a Mendel error: no assignment of values to the
+    # pedigree's founders (observed calls fixed, missing calls free) makes
+    # every child's observed call possible (absent parents unconstrained)
+    def dom(i):
         g = geno[i][v]
         hap = is_x and (sex[i] == 1)
         if (g is None) or (hap and (g == 1)):
             return (0, 1) if hap else (0, 1, 2)
         return (g // 2,) if hap else (g,)
 
-    def trans(i):
-        if i is None:
-            return set([0, 1])
-        return set(t for d in vals(i) for t in ((0,) if d == 0 else ((1,) if d == 2 else (0, 1))))
+    def trans1(d):
+        return (0,) if d == 0 else ((1,) if d == 2 else (0, 1))
 
-    flagged = set()
+    pedigrees = {}
     for i in range(len(fam)):
-        f, mo = links[i]
-        if ((f is None) and (mo is None)) or (is_x and (sex[i] == 0)):
+        pedigrees.setdefault(ped_comp[i], []).append(i)
+    flagged = set()
+    for cid, members in pedigrees.items():
+        founders = [i for i in members if links[i] == [None, None]]
+        kids_here = [i for i in members if links[i] != [None, None] and not (is_x and (sex[i] == 0))]
+        if not kids_here:
             continue
-        if is_x and (sex[i] == 1):
-            poss = trans(mo)
-        elif is_x:
-            fa = set([0, 1]) if f is None else set(vals(f))
-            poss = set(a + b for a in fa for b in trans(mo))
-        else:
-            poss = set(a + b for a in trans(f) for b in trans(mo))
-        g = geno[i][v]
-        if (g is not None) and is_x and (sex[i] == 1):
-            g = None if g == 1 else g // 2
-        if (g is not None) and (g not in poss):
-            flagged.add(ped_comp[i])
+        ok_any = False
+        for vals_f in itertools.product(*[dom(i) for i in founders]):
+            a = dict(zip(founders, vals_f))
+            ok = True
+            for i in kids_here:
+                f, mo = links[i]
+                tm = (0, 1) if mo is None else trans1(a[mo])
+                if is_x and (sex[i] == 1):
+                    poss = set(tm)
+                else:
+                    if f is None:
+                        tf = (0, 1)
+                    elif is_x:
+                        tf = (a[f],)
+                    else:
+                        tf = trans1(a[f])
+                    poss = set(x + y2 for x in tf for y2 in tm)
+                if not (set(dom(i)) & poss):
+                    ok = False
+                    break
+            if ok:
+                ok_any = True
+                break
+        if not ok_any:
+            flagged.add(cid)
     kl = []
     for (c, f, mo) in kids:
         if ped_comp[c] in flagged:

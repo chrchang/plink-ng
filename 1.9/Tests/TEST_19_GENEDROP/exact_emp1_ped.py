@@ -9,12 +9,12 @@
 # call, and is a founder for its own children) when
 #   - it has unknown sex and the variant is on chrX,
 #   - a needed parent is held fixed with a missing call,
-#   - (chrX daughters) her father is randomized, has a missing call, and has
-#     more than one possible value, or
+#   - (chrX daughters) her father is randomized, has a missing call, and
+#     his simulated allele isn't determined,
 #   - its pedigree (connected through parent links, duos included) has a
-#     Mendel error at the variant: some child's observed call is impossible
-#     given its ancestors' observed calls (found by brute force, with
-#     missing calls and absent parents unconstrained), or
+#     Mendel error at the variant: its observed calls can't all be true at
+#     once (found by brute force, with missing calls and absent parents
+#     unconstrained), or
 #   - it is frozen: some fixed child of it (duo children included; on chrX,
 #     not a son) is informative, i.e. has an observed call or an
 #     informative fixed child of its own.  Freezing repeats until nothing
@@ -216,20 +216,23 @@ for v, b in enumerate(bim):
     def domain(x):
         return (0, 1) if (is_x and (sex[x] == 1)) else (0, 1, 2)
 
-    def possible(c):
-        # values of c consistent with its ancestors' observed calls
-        anc = set()
-        stack = [c]
-        while stack:
-            x = stack.pop()
+    def feasible(members):
+        # can the observed calls of these samples (a whole pedigree, in
+        # parents-first order) all be true at once?  Missing calls and
+        # absent parents are unconstrained; samples of unknown sex are
+        # skipped on chrX.  Only values still needed by unvisited children
+        # are kept.
+        members = [x for x in members if not (is_x and (sex[x] == 0))]
+        last = {}
+        for pos, x in enumerate(members):
             for p in link_parents[x]:
-                if (p is not None) and (p not in anc):
-                    anc.add(p)
-                    stack.append(p)
-        asg = [dict()]
-        for x in [y for y in all_order if y in anc] + [c]:
-            nasg = []
-            for a in asg:
+                if p is not None:
+                    last[p] = pos
+        states = set([()])
+        for pos, x in enumerate(members):
+            nstates = set()
+            for st in states:
+                a = dict(st)
                 fa, mo = link_parents[x]
                 if (fa is None) and (mo is None):
                     cands = domain(x)
@@ -246,19 +249,22 @@ for v, b in enumerate(bim):
                             tf = trans(a[fa])
                         cands = set(u + w for u in tf for w in tm)
                 for val in cands:
-                    if (x == c) or (obs[x] is None) or (obs[x] == val):
+                    if (obs[x] is None) or (obs[x] == val):
                         na = dict(a)
                         na[x] = val
-                        nasg.append(na)
-            asg = nasg
-        return set(a[c] for a in asg)
+                        nstates.add(tuple(sorted((k, w) for k, w in na.items() if last.get(k, -1) > pos)))
+            states = nstates
+            if not states:
+                return False
+        return True
 
     flagged = set()
-    for c in range(nsamp):
-        if (link_parents[c] == (None, None)) or (obs[c] is None) or (is_x and (sex[c] == 0)):
-            continue
-        if obs[c] not in possible(c):
-            flagged.add(comp[c])
+    pedigrees = {}
+    for x in all_order:
+        pedigrees.setdefault(comp[x], []).append(x)
+    for cid, members in pedigrees.items():
+        if (len(members) > 1) and (not feasible(members)):
+            flagged.add(cid)
 
     def decide(frozen):
         # randomization decisions, given the set of frozen samples
@@ -268,6 +274,8 @@ for v, b in enumerate(bim):
             if (not parents[i]) and (obs[i] is not None):
                 fixed_val[i] = obs[i]
         support = {}
+        # values the simulation can give each sample
+        simv = dict((i, set([obs[i]])) for i in range(nsamp))
         for c in order:
             f, m = parents[c]
             ok = (c not in frozen) and (comp[c] not in flagged) and (not (is_x and (sex[c] == 0)))
@@ -275,7 +283,7 @@ for v, b in enumerate(bim):
             for p in needed_parents:
                 if (not rand[p]) and (obs[p] is None):
                     ok = False
-            if ok and is_x and (sex[c] == 2) and rand[f] and (obs[f] is None) and (len(support[f]) > 1):
+            if ok and is_x and (sex[c] == 2) and rand[f] and (obs[f] is None) and (len(simv[f]) > 1):
                 ok = False
             if ok:
                 # randomized ancestors, in topological order
@@ -299,6 +307,10 @@ for v, b in enumerate(bim):
             if ok:
                 rand[c] = True
                 support[c] = vals if obs[c] is None else set([obs[c]])
+                simv[c] = set()
+                for fv in simv[f]:
+                    for mv in simv[m]:
+                        simv[c] |= set(outcomes(c, {f: fv, m: mv}, is_x))
             elif obs[c] is not None:
                 fixed_val[c] = obs[c]
         return rand, fixed_val
