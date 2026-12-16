@@ -4508,6 +4508,9 @@ PglErr GlmMain(const uintptr_t* orig_sample_include, const SampleIdInfo* siip, c
       }
       if (perms_total) {
         if (!valid_allele_ct) {
+          // There are no empirical p-values to report.  (Permutations of
+          // alleles in maxt_alleles could still be dumped with
+          // --mperm-save-all; not supported for now.)
           logerrprintfww("Warning: Skipping permutation test for phenotype '%s' since initial regression had no valid results.\n", cur_pheno_name);
         } else {
           // only need to 'report' main result
