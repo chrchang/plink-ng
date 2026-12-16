@@ -15,6 +15,13 @@
 # at huge QT statistics, constant QT phenotypes, and underflowed Fisher
 # p-values.
 #
+# --linear/--logistic genedrop share the engine: without covariates (and
+# with --xchr-model 2 and no chrX sex covariate), --linear's |t| ranks
+# replicates exactly as --assoc's QT statistic does, so its reports must
+# match --assoc's exactly.  exact_emp1_glm.py checks --linear and
+# --logistic EMP1, with and without a covariate, against the exact
+# gene-dropping distribution of the regression statistic.
+#
 # Usage: ./run_tests.sh {plink 1.9 dir}
 # plink (1.9) is taken from {plink 1.9 dir}, or from the system PATH if that
 # is empty or omitted.
@@ -36,6 +43,31 @@ check() {
         echo "FAILED: $1"
         failed=1
     fi
+}
+
+# check_emp2 {.mperm.dump.all} {.mperm.dump.best} {.mperm} {perm ct}
+check_emp2() {
+    awk -v N="$4" 'FILENAME == ARGV[1] {
+  if (!$1) { for (i = 2; i <= NF; i++) obs[i] = $i; nf = NF; next }
+  b = 0; for (i = 2; i <= NF; i++) if (($i != "NA") && ($i > b)) b = $i;
+  rbest[$1] = b; m++; next
+}
+FILENAME == ARGV[2] {
+  if (!$1) next;
+  if (($2 - rbest[$1] > 1e-5 * ($2 + 1)) || (rbest[$1] - $2 > 1e-5 * ($2 + 1))) { print "best mismatch: " $1; bad++ }
+  next
+}
+FNR == 1 { next }
+{
+  col = FNR;
+  if ($3 == "NA") { if (obs[col] != "NA") bad++; next }
+  c = obs[col]; k = 0;
+  for (r = 1; r <= m; r++) if (rbest[r] >= c - 1e-5 * (c + 1)) k++;
+  e = (k + 1) / (m + 1);
+  if ((e - $4 > 1e-3 * e) || ($4 - e > 1e-3 * e)) { print "EMP2 mismatch: " $2 " " $4 " " e; bad++ }
+  ct++
+}
+END { if (bad || (m != N) || (ct < 20)) exit 1 }' "$1" "$2" "$3"
 }
 
 # compare_emp1 {exact_emp1.py output} {.perm/.mperm} {perm ct, or 0 to use
@@ -119,27 +151,7 @@ check "Fisher max(T) and adaptive results don't depend on thread count" $?
 plink --bfile tmp_gd --assoc genedrop mperm=1000 --mperm-save --seed 4 --out tmp_best > /dev/null && \
     plink --bfile tmp_gd --assoc genedrop mperm=1000 --mperm-save-all --seed 4 --out tmp_all > /dev/null && \
     cmp -s tmp_best.assoc.mperm tmp_all.assoc.mperm && \
-    awk 'FILENAME == ARGV[1] {
-  if (!$1) { for (i = 2; i <= NF; i++) obs[i] = $i; nf = NF; next }
-  b = 0; for (i = 2; i <= NF; i++) if (($i != "NA") && ($i > b)) b = $i;
-  rbest[$1] = b; m++; next
-}
-FILENAME == ARGV[2] {
-  if (!$1) next;
-  if (($2 - rbest[$1] > 1e-5 * ($2 + 1)) || (rbest[$1] - $2 > 1e-5 * ($2 + 1))) { print "best mismatch: " $1; bad++ }
-  next
-}
-FNR == 1 { next }
-{
-  col = FNR;
-  if ($3 == "NA") { if (obs[col] != "NA") bad++; next }
-  c = obs[col]; k = 0;
-  for (r = 1; r <= m; r++) if (rbest[r] >= c - 1e-5 * (c + 1)) k++;
-  e = (k + 1) / (m + 1);
-  if ((e - $4 > 1e-3 * e) || ($4 - e > 1e-3 * e)) { print "EMP2 mismatch: " $2 " " $4 " " e; bad++ }
-  ct++
-}
-END { if (bad || (m != 1000) || (ct < 20)) exit 1 }' tmp_all.mperm.dump.all tmp_best.mperm.dump.best tmp_best.assoc.mperm
+    check_emp2 tmp_all.mperm.dump.all tmp_best.mperm.dump.best tmp_best.assoc.mperm 1000
 check "max(T) EMP2 agrees with --mperm-save and --mperm-save-all" $?
 
 # perm-count reports the EMP1 numerator (as printed, to 4 significant digits),
@@ -313,6 +325,66 @@ awk '{print $1, $2, $1}' tmp_gd.fam > tmp_gd.clst
 plink --bfile tmp_gd --assoc genedrop --within tmp_gd.clst --out tmp_e2 > /dev/null 2>&1 && err_ok=1
 grep -q "cannot be used with --within" tmp_e2.log || err_ok=1
 check "genedrop + lin / --within are rejected" $err_ok
+
+# --linear genedrop vs. --assoc genedrop (QT): identical reports
+lin_ok=0
+for spec in "tmp_gd|--pheno tmp_gd.qt|--aperm 998 2000 1e-300" "tmp_gd|--pheno tmp_gd.qt|mperm=2000" "tmp_ped|--pheno tmp_ped.qt|--aperm 998 2000 1e-300"; do
+    IFS='|' read -r bf ph mo <<< "$spec"
+    plink --bfile $bf $ph --assoc genedrop $mo --seed 5 --out tmp_la > /dev/null 2>&1 || lin_ok=1
+    plink --bfile $bf $ph --linear genedrop no-x-sex $mo --xchr-model 2 --seed 5 --out tmp_ll > /dev/null 2>&1 || lin_ok=1
+    paste <(awk '{print $2, $3, $4}' tmp_la.qassoc.*perm) <(awk '{print $2, $3, $4}' tmp_ll.assoc.linear.*perm) | \
+        awk '($1 != $4) || ($2 != $5) || ($3 != $6) { bad++ } END { if (bad || (NR < 30)) exit 1 }' || lin_ok=1
+    rm -f tmp_la.* tmp_ll.*
+done
+check "--linear genedrop matches --assoc genedrop (no covariates)" $lin_ok
+
+# --linear/--logistic genedrop vs. the exact distribution
+python3 make_glm_data.py 3 24 tmp_glm || exit 1
+plink --file tmp_glm --make-bed --out tmp_glm > /dev/null || exit 1
+plink --bfile tmp_glm --recode A --out tmp_glm > /dev/null || exit 1
+for model in linear logistic; do
+    if [[ $model == linear ]]; then ph=tmp_glm.qt; else ph=tmp_glm.cc; fi
+    for cv in "" tmp_glm.cov; do
+        cov_flag=""
+        cov_desc="no covariates"
+        if [[ -n $cv ]]; then cov_flag="--covar $cv"; cov_desc="covariate"; fi
+        python3 exact_emp1_glm.py tmp_glm adapt $model $ph $cv > tmp_glm_exact_a.txt || exit 1
+        python3 exact_emp1_glm.py tmp_glm maxt $model $ph $cv > tmp_glm_exact_m.txt || exit 1
+        plink --bfile tmp_glm --pheno $ph $cov_flag --$model genedrop $APERM --seed 1 --out tmp_glm_a > /dev/null 2>&1 && \
+            compare_emp1 tmp_glm_exact_a.txt tmp_glm_a.assoc.$model.perm 0
+        check "--$model adaptive EMP1 matches the exact value ($cov_desc)" $?
+        plink --bfile tmp_glm --pheno $ph $cov_flag --$model genedrop mperm=40000 --seed 1 --out tmp_glm_m > /dev/null 2>&1 && \
+            compare_emp1 tmp_glm_exact_m.txt tmp_glm_m.assoc.$model.mperm 40000
+        check "--$model max(T) EMP1 matches the exact value ($cov_desc)" $?
+    done
+done
+
+glt_ok=0
+for spec in "logistic|tmp_gd||mperm=700" "logistic|tmp_gd||" "linear|tmp_ped|--pheno tmp_ped.qt|" "logistic|tmp_ped||"; do
+    IFS='|' read -r model bf ph mo <<< "$spec"
+    plink --bfile $bf $ph --$model genedrop $mo --seed 4 --threads 1 --out tmp_gt1 > /dev/null 2>&1 || glt_ok=1
+    plink --bfile $bf $ph --$model genedrop $mo --seed 4 --threads 7 --out tmp_gt7 > /dev/null 2>&1 || glt_ok=1
+    for f in tmp_gt1.assoc.$model.*perm; do
+        cmp -s "$f" "tmp_gt7${f#tmp_gt1}" || glt_ok=1
+    done
+    rm -f tmp_gt1.* tmp_gt7.*
+done
+check "--linear/--logistic genedrop results don't depend on thread count" $glt_ok
+
+plink --bfile tmp_gd --logistic genedrop mperm=1000 --mperm-save --seed 4 --out tmp_lbest > /dev/null 2>&1 && \
+    plink --bfile tmp_gd --logistic genedrop mperm=1000 --mperm-save-all --seed 4 --out tmp_lall > /dev/null 2>&1 && \
+    cmp -s tmp_lbest.assoc.logistic.mperm tmp_lall.assoc.logistic.mperm && \
+    check_emp2 tmp_lall.mperm.dump.all tmp_lbest.mperm.dump.best tmp_lbest.assoc.logistic.mperm 1000
+check "--logistic max(T) EMP2 agrees with --mperm-save and --mperm-save-all" $?
+
+gle_ok=0
+plink --bfile tmp_ped --linear genedrop mperm=100 --pheno tmp_ped.qt --out tmp_ge1 > /dev/null 2>&1 && gle_ok=1
+grep -q "max(T) permutation does not support multigenerational" tmp_ge1.log || gle_ok=1
+plink --bfile tmp_gd --logistic genedrop --within tmp_gd.clst --out tmp_ge2 > /dev/null 2>&1 && gle_ok=1
+grep -q "cannot be used with --within" tmp_ge2.log || gle_ok=1
+plink --bfile tmp_gd --logistic genedrop no-snp --out tmp_ge3 > /dev/null 2>&1 && gle_ok=1
+grep -q "'genedrop' and 'no-snp'" tmp_ge3.log || gle_ok=1
+check "--linear/--logistic genedrop: max(T) multigen, --within, no-snp rejected" $gle_ok
 
 if [[ $failed -ne 0 ]]; then
     exit 1

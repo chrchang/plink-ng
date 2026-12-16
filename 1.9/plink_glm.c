@@ -19,6 +19,7 @@
 
 #include "plink_assoc.h"
 #include "plink_cluster.h"
+#include "plink_family.h"
 #include "plink_common.h"
 #include "plink_ld.h"
 #include "plink_matrix.h"
@@ -3577,6 +3578,436 @@ THREAD_RET_TYPE glm_logistic_set_thread(void* arg) {
   THREAD_RETURN;
 }
 
+// ----- genedrop permutation backend (see glm_genedrop() in plink_family.c)
+//
+// The engine redraws children's genotypes; each replicate's statistic is
+// recomputed from scratch with the same model, phenotype, and covariates.
+// Index 0 of the per-configuration arrays is for autosomes, index 1 for chrX.
+
+static uintptr_t* g_gdg_cbufs; // per-thread collapsed genotypes
+static uintptr_t g_gdg_cbuf_wct;
+static uintptr_t* g_gdg_load_mask;
+static uintptr_t* g_gdg_sample_include2;
+static uintptr_t* g_gdg_sample_male_include2;
+static uintptr_t g_gdg_unfiltered_sample_ct;
+static uintptr_t g_gdg_sample_valid_ct;
+static uint32_t g_gdg_hh_or_mt_exists;
+static uintptr_t g_gdg_param_ct[2];
+static uintptr_t g_gdg_constraint_ct[2];
+static uint32_t g_gdg_include_sex[2];
+static uint32_t g_gdg_male_x_01[2];
+static double* g_gdg_constraints[2];
+static uintptr_t g_gdg_constraint_ct_max;
+static double* g_gdg_fixed_covars; // double, covariate-major
+static uint32_t g_gdg_coding_flags;
+static uintptr_t g_gdg_condition_list_start_idx;
+static uintptr_t g_gdg_interaction_start_idx;
+static uintptr_t g_gdg_sex_start_idx;
+static uintptr_t* g_gdg_active_params;
+static uintptr_t* g_gdg_haploid_params;
+static uintptr_t* g_gdg_sex_male_collapsed;
+static double g_gdg_vif_thresh;
+// logistic
+static uintptr_t* g_gdg_pheno_c_collapsed;
+static double* g_gdg_lbufs; // per-thread workspace
+static uintptr_t g_gdg_lbuf_stride;
+static MATRIX_INVERT_BUF1_TYPE* g_gdg_mi_bufs;
+static uintptr_t g_gdg_mi_buf_stride;
+// per thread: observed fit's coefficients, the starting point for the
+// variant's replicates (which differ from the observed data at only a few
+// children); [0] = 0 before the observed fit, 1 after a successful one,
+// 2 after a failed one
+static double* g_gdg_warm;
+static uintptr_t g_gdg_warm_stride;
+
+static uintptr_t* gdg_collapsed_buf(uintptr_t tidx) {
+  return &(g_gdg_cbufs[tidx * g_gdg_cbuf_wct]);
+}
+
+static void gdg_load(uintptr_t tidx, const uintptr_t* raw_loadbuf, uint32_t is_x) {
+  uintptr_t* cbuf = gdg_collapsed_buf(tidx);
+  copy_quaterarr_nonempty_subset(raw_loadbuf, g_gdg_load_mask, g_gdg_unfiltered_sample_ct, g_gdg_sample_valid_ct, cbuf);
+  if (g_gdg_warm) {
+    // the next fit is the observed one
+    g_gdg_warm[tidx * g_gdg_warm_stride] = 0;
+  }
+  if (is_x && g_gdg_hh_or_mt_exists) {
+    haploid_fix(g_gdg_hh_or_mt_exists, g_gdg_sample_include2, g_gdg_sample_male_include2, g_gdg_sample_valid_ct, 1, 0, (unsigned char*)cbuf);
+  }
+}
+
+static void gdg_init_configs(uintptr_t param_ct_max, uintptr_t constraint_ct_max, uintptr_t np_base, uintptr_t np_diploid, uintptr_t np_sex, uint32_t sex_covar_everywhere, uint32_t glm_xchr_model, double* constraints_buf) {
+  // Mirrors the per-chromosome setup in glm_linear_assoc() and
+  // glm_logistic_assoc().  constraints_buf must have room for
+  // 2 * constraint_ct_max * param_ct_max values.
+  uint32_t cfg;
+  uintptr_t constraint_idx;
+  uintptr_t ulii;
+  g_gdg_param_ct[0] = np_base + np_diploid;
+  g_gdg_param_ct[1] = param_ct_max;
+  g_gdg_constraint_ct[0] = constraint_ct_max? popcount_bit_idx(g_joint_test_params, 0, g_gdg_param_ct[0] - 1) : 0;
+  g_gdg_constraint_ct[1] = constraint_ct_max;
+  g_gdg_include_sex[0] = sex_covar_everywhere;
+  g_gdg_include_sex[1] = sex_covar_everywhere || np_sex;
+  g_gdg_male_x_01[0] = 0;
+  g_gdg_male_x_01[1] = (glm_xchr_model != 2);
+  g_gdg_constraint_ct_max = constraint_ct_max;
+  for (cfg = 0; cfg < 2; cfg++) {
+    g_gdg_constraints[cfg] = &(constraints_buf[cfg * constraint_ct_max * param_ct_max]);
+    fill_double_zero(constraint_ct_max * param_ct_max, g_gdg_constraints[cfg]);
+    ulii = 0;
+    for (constraint_idx = 0; constraint_idx < g_gdg_constraint_ct[cfg]; ulii++, constraint_idx++) {
+      next_set_ul_unsafe_ck(g_joint_test_params, &ulii);
+      g_gdg_constraints[cfg][constraint_idx * g_gdg_param_ct[cfg] + ulii + 1] = 1;
+    }
+  }
+}
+
+static inline double gdg_stat_from_results(double coef1, double var1_or_joint, uintptr_t constraint_ct, uint32_t is_linear) {
+  // Statistic used by --linear/--logistic permutation tests: |t| (linear) or
+  // Wald chi-square (logistic) of the first parameter, or the joint test's
+  // chi-square.
+  if (g_gdg_constraint_ct_max) {
+    if (!constraint_ct) {
+      return -9;
+    }
+    return var1_or_joint;
+  }
+  if (is_linear) {
+    return fabs(coef1 / sqrt(var1_or_joint));
+  }
+  return coef1 * coef1 / var1_or_joint;
+}
+
+#ifndef NOLAPACK
+static double gdg_linear_stat(uintptr_t tidx, uint32_t is_x) {
+  uintptr_t* cbuf = gdg_collapsed_buf(tidx);
+  Linear_multithread* mtp = &(g_linear_mt[tidx]);
+  const uintptr_t sample_valid_ct = g_gdg_sample_valid_ct;
+  const uintptr_t param_ct = g_gdg_param_ct[is_x];
+  const uintptr_t constraint_ct = g_gdg_constraint_ct[is_x];
+  const uint32_t standard_beta = g_standard_beta;
+  char dgels_trans = 'N';
+  __CLPK_integer dgels_m;
+  __CLPK_integer dgels_n = (int32_t)((uint32_t)param_ct);
+  __CLPK_integer dgels_nrhs = 1;
+  __CLPK_integer dgels_info;
+  __CLPK_integer dgels_lwork = g_dgels_lwork;
+  uint32_t perm_fail_ct = 0;
+  uintptr_t missing_ct;
+  uintptr_t cur_sample_valid_ct;
+  uintptr_t sample_idx;
+  uintptr_t cur_word;
+  double* dptr;
+  double dxx;
+  double dyy;
+  double dzz;
+  missing_ct = glm_fill_design(cbuf, g_gdg_fixed_covars, sample_valid_ct, param_ct, g_gdg_coding_flags, g_gdg_condition_list_start_idx, g_gdg_interaction_start_idx, g_gdg_sex_start_idx, g_gdg_active_params, g_gdg_haploid_params, g_gdg_include_sex[is_x], g_gdg_male_x_01[is_x], g_gdg_sex_male_collapsed, 0, mtp->cur_covars_cov_major, mtp->cur_covars_sample_major, standard_beta);
+  cur_sample_valid_ct = sample_valid_ct - missing_ct;
+  if ((cur_sample_valid_ct <= param_ct) || glm_check_vif(g_gdg_vif_thresh, param_ct, cur_sample_valid_ct, mtp->cur_covars_cov_major, mtp->param_2d_buf, mtp->mi_buf, mtp->param_2d_buf2)) {
+    return -9;
+  }
+  memcpy(mtp->dgels_a, mtp->cur_covars_cov_major, param_ct * cur_sample_valid_ct * sizeof(double));
+  copy_when_nonmissing(cbuf, (char*)g_perm_pheno_d2, sizeof(double), sample_valid_ct, missing_ct, (char*)(mtp->dgels_b));
+  if (standard_beta && missing_ct) {
+    dxx = g_pheno_sum;
+    dyy = g_pheno_ssq;
+    for (sample_idx = 0; sample_idx < sample_valid_ct; sample_idx += BITCT2) {
+      cur_word = cbuf[sample_idx / BITCT2];
+      cur_word = cur_word & (~(cur_word >> 1)) & FIVEMASK;
+      while (cur_word) {
+	dzz = g_perm_pheno_d2[sample_idx + (CTZLU(cur_word) / 2)];
+	dxx -= dzz;
+	dyy -= dzz * dzz;
+	cur_word &= cur_word - 1;
+      }
+    }
+    dzz = dxx / ((double)((intptr_t)cur_sample_valid_ct));
+    dyy = sqrt(((double)((intptr_t)(cur_sample_valid_ct - 1))) / (dyy - dxx * dzz));
+    dptr = mtp->dgels_b;
+    for (sample_idx = 0; sample_idx < cur_sample_valid_ct; sample_idx++) {
+      *dptr = ((*dptr) - dzz) * dyy;
+      dptr++;
+    }
+  }
+  dgels_m = (int32_t)((uint32_t)cur_sample_valid_ct);
+  dgels_wrap(&dgels_trans, &dgels_m, &dgels_n, &dgels_nrhs, mtp->dgels_a, &dgels_m, mtp->dgels_b, &dgels_m, mtp->dgels_work, &dgels_lwork, &dgels_info);
+  if (glm_linear(1, param_ct, cur_sample_valid_ct, missing_ct, cbuf, standard_beta, g_pheno_sum, g_pheno_ssq, mtp->cur_covars_cov_major, mtp->cur_covars_sample_major, g_perm_pheno_d2, mtp->dgels_b, mtp->param_2d_buf, mtp->mi_buf, mtp->param_2d_buf2, mtp->regression_results, constraint_ct, constraint_ct? g_gdg_constraints[is_x] : nullptr, mtp->param_df_buf, mtp->param_df_buf2, mtp->df_df_buf, mtp->df_buf, &perm_fail_ct, mtp->perm_fails) || perm_fail_ct) {
+    return -9;
+  }
+  return gdg_stat_from_results(mtp->dgels_b[1], constraint_ct? mtp->regression_results[param_ct - 1] : mtp->regression_results[0], constraint_ct, 1);
+}
+#endif
+
+static uint32_t gdg_cholesky(const double* aa, double* ll, uint32_t dd) {
+  // Lower-triangular ll with aa = ll * ll^T; returns 1 if aa isn't (numerically)
+  // positive definite.
+  uint32_t row_idx;
+  uint32_t col_idx;
+  uint32_t kk;
+  double dxx;
+  for (row_idx = 0; row_idx < dd; row_idx++) {
+    for (col_idx = 0; col_idx <= row_idx; col_idx++) {
+      dxx = aa[row_idx * dd + col_idx];
+      for (kk = 0; kk < col_idx; kk++) {
+	dxx -= ll[row_idx * dd + kk] * ll[col_idx * dd + kk];
+      }
+      if (row_idx == col_idx) {
+	if (!(dxx > 0.0)) {
+	  return 1;
+	}
+	ll[row_idx * dd + row_idx] = sqrt(dxx);
+      } else {
+	ll[row_idx * dd + col_idx] = dxx / ll[col_idx * dd + col_idx];
+      }
+    }
+  }
+  return 0;
+}
+
+static void gdg_cholesky_solve(const double* ll, const double* bb, double* xx, uint32_t dd) {
+  uint32_t row_idx;
+  uint32_t kk;
+  double dxx;
+  for (row_idx = 0; row_idx < dd; row_idx++) {
+    dxx = bb[row_idx];
+    for (kk = 0; kk < row_idx; kk++) {
+      dxx -= ll[row_idx * dd + kk] * xx[kk];
+    }
+    xx[row_idx] = dxx / ll[row_idx * dd + row_idx];
+  }
+  for (row_idx = dd; row_idx--;) {
+    dxx = xx[row_idx];
+    for (kk = row_idx + 1; kk < dd; kk++) {
+      dxx -= ll[kk * dd + row_idx] * xx[kk];
+    }
+    xx[row_idx] = dxx / ll[row_idx * dd + row_idx];
+  }
+}
+
+static double gdg_logistic_stat(uintptr_t tidx, uint32_t is_x) {
+  // Double-precision Newton-Raphson fit.  (The main --logistic report uses
+  // single precision, whose ~1e-4 convergence tolerance would keep
+  // mathematically tied replicates from comparing as ties.)
+  uintptr_t* cbuf = gdg_collapsed_buf(tidx);
+  const uintptr_t sample_valid_ct = g_gdg_sample_valid_ct;
+  const uintptr_t param_ct = g_gdg_param_ct[is_x];
+  const uintptr_t constraint_ct = g_gdg_constraint_ct[is_x];
+  const uintptr_t param_ct_max = g_gdg_param_ct[1];
+  double* xx = &(g_gdg_lbufs[tidx * g_gdg_lbuf_stride]);
+  double* xx_sample_major = &(xx[param_ct_max * sample_valid_ct]);
+  double* yy = &(xx_sample_major[param_ct_max * sample_valid_ct]);
+  double* pp = &(yy[sample_valid_ct]);
+  double* coef = &(pp[sample_valid_ct]);
+  double* grad = &(coef[param_ct_max]);
+  double* dcoef = &(grad[param_ct_max]);
+  double* hh = &(dcoef[param_ct_max]);
+  double* ll = &(hh[param_ct_max * param_ct_max]);
+  double* param_df_buf = &(ll[param_ct_max * param_ct_max]);
+  double* param_df_buf2 = &(param_df_buf[param_ct_max * g_gdg_constraint_ct_max]);
+  double* df_df_buf = &(param_df_buf2[param_ct_max * g_gdg_constraint_ct_max]);
+  double* df_buf = &(df_df_buf[g_gdg_constraint_ct_max * g_gdg_constraint_ct_max]);
+  double* inv_2d_buf = &(df_buf[g_gdg_constraint_ct_max]);
+  MATRIX_INVERT_BUF1_TYPE* mi_buf = &(g_gdg_mi_bufs[tidx * g_gdg_mi_buf_stride]);
+  double* warm = &(g_gdg_warm[tidx * g_gdg_warm_stride]);
+  const uint32_t is_orig = (warm[0] == 0);
+  uintptr_t missing_ct;
+  uintptr_t cur_sample_valid_ct;
+  uintptr_t sample_idx;
+  uintptr_t sample_uidx;
+  uintptr_t param_idx;
+  uintptr_t param_idx2;
+  uint32_t iter;
+  uint32_t converged = 0;
+  double delta;
+  double coef_abs_sum;
+  double dxx;
+  double dyy;
+  if (is_orig) {
+    warm[0] = 2;
+  }
+  missing_ct = glm_fill_design(cbuf, g_gdg_fixed_covars, sample_valid_ct, param_ct, g_gdg_coding_flags, g_gdg_condition_list_start_idx, g_gdg_interaction_start_idx, g_gdg_sex_start_idx, g_gdg_active_params, g_gdg_haploid_params, g_gdg_include_sex[is_x], g_gdg_male_x_01[is_x], g_gdg_sex_male_collapsed, 0, xx, xx_sample_major, 0);
+  cur_sample_valid_ct = sample_valid_ct - missing_ct;
+  if (cur_sample_valid_ct <= param_ct) {
+    return -9;
+  }
+  sample_idx = 0;
+  for (sample_uidx = 0; sample_uidx < sample_valid_ct; sample_uidx++) {
+    if (((cbuf[sample_uidx / BITCT2] >> (2 * (sample_uidx % BITCT2))) & 3) == 1) {
+      continue;
+    }
+    yy[sample_idx++] = (double)((int32_t)is_set_ul(g_gdg_pheno_c_collapsed, sample_uidx));
+  }
+  if (warm[0] == 1) {
+    memcpy(coef, &(warm[1]), param_ct * sizeof(double));
+  } else {
+    fill_double_zero(param_ct, coef);
+  }
+  for (iter = 0; iter < 40; iter++) {
+    fill_double_zero(param_ct * param_ct, hh);
+    fill_double_zero(param_ct, grad);
+    for (sample_idx = 0; sample_idx < cur_sample_valid_ct; sample_idx++) {
+      dxx = 0.0;
+      for (param_idx = 0; param_idx < param_ct; param_idx++) {
+	dxx += xx[param_idx * cur_sample_valid_ct + sample_idx] * coef[param_idx];
+      }
+      dxx = 1.0 / (1.0 + exp(-dxx));
+      pp[sample_idx] = dxx;
+      dyy = dxx * (1.0 - dxx);
+      dxx = yy[sample_idx] - dxx;
+      for (param_idx = 0; param_idx < param_ct; param_idx++) {
+	const double xval = xx[param_idx * cur_sample_valid_ct + sample_idx];
+	grad[param_idx] += xval * dxx;
+	const double wx = xval * dyy;
+	for (param_idx2 = 0; param_idx2 <= param_idx; param_idx2++) {
+	  hh[param_idx * param_ct + param_idx2] += wx * xx[param_idx2 * cur_sample_valid_ct + sample_idx];
+	}
+      }
+    }
+    for (param_idx = 0; param_idx < param_ct; param_idx++) {
+      for (param_idx2 = 0; param_idx2 < param_idx; param_idx2++) {
+	hh[param_idx2 * param_ct + param_idx] = hh[param_idx * param_ct + param_idx2];
+      }
+    }
+    if (gdg_cholesky(hh, ll, param_ct)) {
+      return -9;
+    }
+    gdg_cholesky_solve(ll, grad, dcoef, param_ct);
+    delta = 0.0;
+    coef_abs_sum = 0.0;
+    for (param_idx = 0; param_idx < param_ct; param_idx++) {
+      coef[param_idx] += dcoef[param_idx];
+      delta += fabs(dcoef[param_idx]);
+      coef_abs_sum += fabs(coef[param_idx]);
+    }
+    if (!(delta == delta)) {
+      return -9;
+    }
+    // The Hessian was computed before this step; at this size, the
+    // difference is far below the tie tolerance.
+    if (delta <= 1e-11 * (1.0 + coef_abs_sum)) {
+      converged = 1;
+      break;
+    }
+  }
+  if (!converged) {
+    // (quasi-)separation, or no convergence
+    return -9;
+  }
+  // covariance matrix = inverse Hessian
+  if (invert_matrix((uint32_t)param_ct, hh, mi_buf, inv_2d_buf)) {
+    return -9;
+  }
+  // validParameters() check, as in glm_logistic()
+  for (param_idx = 1; param_idx < param_ct; param_idx++) {
+    dxx = hh[param_idx * param_ct + param_idx];
+    if ((dxx < 1e-20) || (!realnum(dxx))) {
+      return -9;
+    }
+    ll[param_idx] = sqrt(dxx);
+  }
+  ll[0] = sqrt(hh[0]);
+  for (param_idx = 1; param_idx < param_ct; param_idx++) {
+    dxx = 0.99999 * ll[param_idx];
+    for (param_idx2 = 0; param_idx2 < param_idx; param_idx2++) {
+      if (hh[param_idx * param_ct + param_idx2] > dxx * ll[param_idx2]) {
+	return -9;
+      }
+    }
+  }
+  if (is_orig) {
+    warm[0] = 1;
+    memcpy(&(warm[1]), coef, param_ct * sizeof(double));
+  }
+  if (constraint_ct) {
+    if (linear_hypothesis_chisq(constraint_ct, param_ct, g_gdg_constraints[is_x], coef, hh, param_df_buf, param_df_buf2, df_df_buf, mi_buf, df_buf, &dxx)) {
+      return -9;
+    }
+    return dxx;
+  }
+  return gdg_stat_from_results(coef[1], hh[param_ct + 1], constraint_ct, 0);
+}
+
+static int32_t gdg_run(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, char* outname, char* outname_end, uint32_t glm_modifier, uint32_t is_logistic, uint32_t glm_xchr_model, uint32_t glm_mperm_val, double glm_vif_thresh, double pfilter, uintptr_t unfiltered_marker_ct, uintptr_t* marker_exclude, uintptr_t marker_ct, char* marker_ids, uintptr_t max_marker_id_len, uint32_t plink_maxsnp, uintptr_t* marker_reverse, Chrom_info* chrom_info_ptr, uintptr_t unfiltered_sample_ct, uintptr_t sample_ct, uintptr_t* sample_exclude, Aperm_info* apip, uint32_t mperm_save, uintptr_t* founder_info, uintptr_t* sex_nm, uintptr_t* sex_male, const Gd_ped_ids* gd_ped_ids, uintptr_t* load_mask, uintptr_t sample_valid_ct, uintptr_t* sample_include2, uintptr_t* sample_male_include2, uint32_t hh_or_mt_exists, uintptr_t param_ct_max, uintptr_t constraint_ct_max, uintptr_t np_base, uintptr_t np_diploid, uintptr_t np_sex, uint32_t sex_covar_everywhere, uintptr_t condition_list_start_idx, uintptr_t interaction_start_idx, uintptr_t sex_start_idx, uintptr_t* active_params, uintptr_t* haploid_params, uintptr_t* sex_male_collapsed, double* fixed_covars_d, const float* fixed_covars_f, uintptr_t fixed_covar_ct, uintptr_t* pheno_c_collapsed) {
+  // Sets up the genedrop backend after the main --linear/--logistic report
+  // has been written, and runs the genedrop permutation test.
+  unsigned char* bigstack_mark = g_bigstack_base;
+  const uint32_t thread_ct = g_thread_ct;
+  Gd_glm_backend backend;
+  double* constraints_buf;
+  uintptr_t ulii;
+  uint32_t tidx;
+  int32_t retval;
+  g_gdg_cbuf_wct = QUATERCT_TO_ALIGNED_WORDCT(sample_valid_ct);
+  g_gdg_warm = nullptr;
+  if (bigstack_calloc_ul(thread_ct * g_gdg_cbuf_wct, &g_gdg_cbufs) ||
+      bigstack_alloc_d(2 * MAXV(constraint_ct_max, 1) * param_ct_max, &constraints_buf)) {
+    goto gdg_run_ret_NOMEM;
+  }
+  if (!fixed_covars_d) {
+    if (bigstack_alloc_d(MAXV(fixed_covar_ct, 1) * sample_valid_ct, &fixed_covars_d)) {
+      goto gdg_run_ret_NOMEM;
+    }
+    for (ulii = 0; ulii < fixed_covar_ct * sample_valid_ct; ulii++) {
+      fixed_covars_d[ulii] = (double)fixed_covars_f[ulii];
+    }
+  }
+  if (is_logistic) {
+    // see gdg_logistic_stat() for the layout
+    g_gdg_lbuf_stride = round_up_pow2(2 * param_ct_max * sample_valid_ct + 2 * sample_valid_ct + 3 * param_ct_max + 3 * param_ct_max * param_ct_max + 2 * param_ct_max * constraint_ct_max + constraint_ct_max * constraint_ct_max + constraint_ct_max, CACHELINE_DBL);
+    g_gdg_mi_buf_stride = MAXV(param_ct_max, constraint_ct_max);
+    if (bigstack_alloc_d(thread_ct * g_gdg_lbuf_stride, &g_gdg_lbufs)) {
+      goto gdg_run_ret_NOMEM;
+    }
+    g_gdg_mi_bufs = (MATRIX_INVERT_BUF1_TYPE*)bigstack_alloc(thread_ct * g_gdg_mi_buf_stride * MATRIX_INVERT_BUF1_ELEM_ALLOC);
+    g_gdg_warm_stride = round_up_pow2(param_ct_max + 1, CACHELINE_DBL);
+    if ((!g_gdg_mi_bufs) || bigstack_alloc_d(thread_ct * g_gdg_warm_stride, &g_gdg_warm)) {
+      goto gdg_run_ret_NOMEM;
+    }
+  }
+  gdg_init_configs(param_ct_max, constraint_ct_max, np_base, np_diploid, np_sex, sex_covar_everywhere, glm_xchr_model, constraints_buf);
+  g_gdg_load_mask = load_mask;
+  g_gdg_sample_include2 = sample_include2;
+  g_gdg_sample_male_include2 = sample_male_include2;
+  g_gdg_unfiltered_sample_ct = unfiltered_sample_ct;
+  g_gdg_sample_valid_ct = sample_valid_ct;
+  g_gdg_hh_or_mt_exists = hh_or_mt_exists;
+  g_gdg_fixed_covars = fixed_covars_d;
+  g_gdg_coding_flags = glm_modifier & (GLM_HETHOM | GLM_DOMINANT | GLM_RECESSIVE);
+  g_gdg_condition_list_start_idx = condition_list_start_idx;
+  g_gdg_interaction_start_idx = interaction_start_idx;
+  g_gdg_sex_start_idx = sex_start_idx;
+  g_gdg_active_params = active_params;
+  g_gdg_haploid_params = haploid_params;
+  g_gdg_sex_male_collapsed = sex_male_collapsed;
+  g_gdg_vif_thresh = glm_vif_thresh;
+  g_gdg_pheno_c_collapsed = pheno_c_collapsed;
+  for (tidx = 0; tidx < thread_ct; tidx++) {
+    // trailing genotype bits stay zero
+    fill_ulong_zero(g_gdg_cbuf_wct, &(g_gdg_cbufs[tidx * g_gdg_cbuf_wct]));
+  }
+  backend.load_mask = load_mask;
+  backend.exclude_x = (glm_xchr_model == 0);
+  backend.perm_count = (glm_modifier & GLM_PERM_COUNT)? 1 : 0;
+  backend.flag_str = is_logistic? "--logistic genedrop" : "--linear genedrop";
+  backend.out_suffix = is_logistic? ".assoc.logistic" : ".assoc.linear";
+  backend.stat_desc = constraint_ct_max? "chi-square values" : (is_logistic? "Wald chi-square values" : "absolute t-stats");
+  backend.collapsed_buf = gdg_collapsed_buf;
+  backend.load = gdg_load;
+#ifndef NOLAPACK
+  backend.stat = is_logistic? gdg_logistic_stat : gdg_linear_stat;
+#else
+  backend.stat = gdg_logistic_stat;
+#endif
+  retval = glm_genedrop(threads, bedfile, bed_offset, outname, outname_end, (glm_modifier & GLM_GENEDROP_MAXT)? 1 : 0, glm_mperm_val, pfilter, unfiltered_marker_ct, marker_exclude, marker_ct, marker_ids, max_marker_id_len, plink_maxsnp, marker_reverse, chrom_info_ptr, unfiltered_sample_ct, sample_exclude, sample_ct, apip, mperm_save, founder_info, sex_nm, sex_male, gd_ped_ids, &backend);
+  while (0) {
+  gdg_run_ret_NOMEM:
+    retval = RET_NOMEM;
+  }
+  bigstack_reset(bigstack_mark);
+  return retval;
+}
+
 int32_t glm_common_init(FILE* bedfile, uintptr_t bed_offset, uint32_t glm_modifier, uint32_t standard_beta, uint32_t glm_xchr_model, Range_list* parameters_range_list_ptr, Range_list* tests_range_list_ptr, uint32_t mtest_adjust, uintptr_t unfiltered_marker_ct, uintptr_t* marker_exclude, uintptr_t marker_ct, char* marker_ids, uintptr_t max_marker_id_len, uintptr_t max_marker_allele_len, uintptr_t* marker_reverse, char* condition_mname, char* condition_fname, Chrom_info* chrom_info_ptr, uintptr_t unfiltered_sample_ct, uintptr_t sample_ct, uintptr_t* sample_exclude, uint32_t pheno_nm_ct, uintptr_t* pheno_nm, uintptr_t covar_ct, char* covar_names, uintptr_t max_covar_name_len, uintptr_t* covar_nm, double* covar_d, uintptr_t* sex_nm, uintptr_t* sex_male, uint32_t hh_or_mt_exists, uint32_t do_perms, uint32_t is_set_test, uint32_t* perm_batch_size_ptr, uintptr_t* max_param_name_len_ptr, uintptr_t* np_diploid_ptr, uintptr_t* condition_ct_ptr, uintptr_t* np_sex_ptr, uint32_t* marker_initial_ct_ptr, uint32_t* sex_covar_everywhere_ptr, uint32_t* variation_in_sex_ptr, uint32_t* x_sex_interaction_ptr, uintptr_t* constraint_ct_max_ptr, uintptr_t* param_idx_end_ptr, uintptr_t** loadbuf_raw_ptr, uintptr_t** load_mask_ptr, uintptr_t** sex_male_collapsed_ptr, uintptr_t** sample_include2_ptr, uintptr_t** sample_male_include2_ptr, uintptr_t** active_params_ptr, uintptr_t** haploid_params_ptr, uint32_t** condition_uidxs_ptr, char** writebuf_ptr, uintptr_t* sample_valid_ct_ptr, uintptr_t* param_ctx_max_ptr, uintptr_t* param_ctl_max_ptr, uintptr_t* condition_list_start_idx_ptr, uintptr_t* covar_start_idx_ptr, uintptr_t* interaction_start_idx_ptr, uintptr_t* sex_start_idx_ptr, uintptr_t* np_base_ptr, uintptr_t* param_ct_max_ptr) {
   unsigned char* bigstack_end_mark = g_bigstack_end;
   uintptr_t unfiltered_sample_ctl = BITCT_TO_WORDCT(unfiltered_sample_ct);
@@ -4391,9 +4822,10 @@ int32_t glm_linear_assoc_set_test(pthread_t* threads, FILE* bedfile, uintptr_t b
   return retval;
 }
 
-int32_t glm_linear_assoc(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, char* outname, char* outname_end, uint32_t glm_modifier, double glm_vif_thresh, uint32_t glm_xchr_model, uint32_t glm_mperm_val, Range_list* parameters_range_list_ptr, Range_list* tests_range_list_ptr, double ci_size, double ci_zt, double pfilter, double output_min_p, uint32_t mtest_adjust, double adjust_lambda, uintptr_t unfiltered_marker_ct, uintptr_t* marker_exclude_orig, uintptr_t marker_ct_orig, char* marker_ids, uintptr_t max_marker_id_len, uint32_t plink_maxsnp, uint32_t* marker_pos, char** marker_allele_ptrs, uintptr_t max_marker_allele_len, uintptr_t* marker_reverse, char* condition_mname, char* condition_fname, Chrom_info* chrom_info_ptr, uintptr_t unfiltered_sample_ct, uintptr_t sample_ct, uintptr_t* sample_exclude, uint32_t cluster_ct, uint32_t* cluster_map, uint32_t* cluster_starts, Aperm_info* apip, uint32_t mperm_save, uint32_t pheno_nm_ct, uintptr_t* pheno_nm, double* pheno_d, uintptr_t covar_ct, char* covar_names, uintptr_t max_covar_name_len, uintptr_t* covar_nm, double* covar_d, uintptr_t* founder_info, uintptr_t* sex_nm, uintptr_t* sex_male, uint32_t ld_ignore_x, uint32_t hh_exists, uint32_t orig_perm_batch_size, Set_info* sip) {
+int32_t glm_linear_assoc(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, char* outname, char* outname_end, uint32_t glm_modifier, double glm_vif_thresh, uint32_t glm_xchr_model, uint32_t glm_mperm_val, Range_list* parameters_range_list_ptr, Range_list* tests_range_list_ptr, double ci_size, double ci_zt, double pfilter, double output_min_p, uint32_t mtest_adjust, double adjust_lambda, uintptr_t unfiltered_marker_ct, uintptr_t* marker_exclude_orig, uintptr_t marker_ct_orig, char* marker_ids, uintptr_t max_marker_id_len, uint32_t plink_maxsnp, uint32_t* marker_pos, char** marker_allele_ptrs, uintptr_t max_marker_allele_len, uintptr_t* marker_reverse, char* condition_mname, char* condition_fname, Chrom_info* chrom_info_ptr, uintptr_t unfiltered_sample_ct, uintptr_t sample_ct, uintptr_t* sample_exclude, uint32_t cluster_ct, uint32_t* cluster_map, uint32_t* cluster_starts, Aperm_info* apip, uint32_t mperm_save, uint32_t pheno_nm_ct, uintptr_t* pheno_nm, double* pheno_d, uintptr_t covar_ct, char* covar_names, uintptr_t max_covar_name_len, uintptr_t* covar_nm, double* covar_d, uintptr_t* founder_info, uintptr_t* sex_nm, uintptr_t* sex_male, uint32_t ld_ignore_x, uint32_t hh_exists, uint32_t orig_perm_batch_size, Set_info* sip, const Gd_ped_ids* gd_ped_ids) {
   // todo: investigate pre-orthogonalization of covariates
   unsigned char* bigstack_mark = g_bigstack_base;
+  const uint32_t gd_mperm_save = mperm_save;
   uintptr_t unfiltered_sample_ct4 = (unfiltered_sample_ct + 3) / 4;
   uintptr_t unfiltered_sample_ctl = BITCT_TO_WORDCT(unfiltered_sample_ct);
   FILE* outfile = nullptr;
@@ -4555,7 +4987,7 @@ int32_t glm_linear_assoc(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset
       }
     }
   }
-  retval = glm_common_init(bedfile, bed_offset, glm_modifier, standard_beta, glm_xchr_model, parameters_range_list_ptr, tests_range_list_ptr, mtest_adjust, unfiltered_marker_ct, marker_exclude, marker_ct, marker_ids, max_marker_id_len, max_marker_allele_len, marker_reverse, condition_mname, condition_fname, chrom_info_ptr, unfiltered_sample_ct, sample_ct, sample_exclude, pheno_nm_ct, pheno_nm, covar_ct, covar_names, max_covar_name_len, covar_nm, covar_d, sex_nm, sex_male, hh_or_mt_exists, do_perms, is_set_test, &perm_batch_size, &max_param_name_len, &np_diploid, &condition_ct, &np_sex, &marker_initial_ct, &sex_covar_everywhere, &variation_in_sex, &x_sex_interaction, &constraint_ct_max, &param_idx_end, &loadbuf_raw, &load_mask, &sex_male_collapsed, &sample_include2, &sample_male_include2, &active_params, &haploid_params, &condition_uidxs, &writebuf, &sample_valid_ct, &param_ctx_max, &param_ctl_max, &condition_list_start_idx, &covar_start_idx, &interaction_start_idx, &sex_start_idx, &np_base, &param_ct_max);
+  retval = glm_common_init(bedfile, bed_offset, glm_modifier, standard_beta, glm_xchr_model, parameters_range_list_ptr, tests_range_list_ptr, mtest_adjust, unfiltered_marker_ct, marker_exclude, marker_ct, marker_ids, max_marker_id_len, max_marker_allele_len, marker_reverse, condition_mname, condition_fname, chrom_info_ptr, unfiltered_sample_ct, sample_ct, sample_exclude, pheno_nm_ct, pheno_nm, covar_ct, covar_names, max_covar_name_len, covar_nm, covar_d, sex_nm, sex_male, hh_or_mt_exists, do_perms || (glm_modifier & GLM_GENEDROP), is_set_test, &perm_batch_size, &max_param_name_len, &np_diploid, &condition_ct, &np_sex, &marker_initial_ct, &sex_covar_everywhere, &variation_in_sex, &x_sex_interaction, &constraint_ct_max, &param_idx_end, &loadbuf_raw, &load_mask, &sex_male_collapsed, &sample_include2, &sample_male_include2, &active_params, &haploid_params, &condition_uidxs, &writebuf, &sample_valid_ct, &param_ctx_max, &param_ctl_max, &condition_list_start_idx, &covar_start_idx, &interaction_start_idx, &sex_start_idx, &np_base, &param_ct_max);
   if (retval) {
     goto glm_linear_assoc_ret_1;
   }
@@ -5649,6 +6081,9 @@ int32_t glm_linear_assoc(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset
     LOGPRINTFWW("Permutation test report written to %s .\n", outname);
   }
 
+  if (glm_modifier & GLM_GENEDROP) {
+    retval = gdg_run(threads, bedfile, bed_offset, outname, outname_end, glm_modifier, 0, glm_xchr_model, glm_mperm_val, glm_vif_thresh, pfilter, unfiltered_marker_ct, marker_exclude, marker_ct, marker_ids, max_marker_id_len, plink_maxsnp, marker_reverse, chrom_info_ptr, unfiltered_sample_ct, sample_ct, sample_exclude, apip, gd_mperm_save, founder_info, sex_nm, sex_male, gd_ped_ids, load_mask, sample_valid_ct, sample_include2, sample_male_include2, hh_or_mt_exists, param_ct_max, constraint_ct_max, np_base, np_diploid, np_sex, sex_covar_everywhere, condition_list_start_idx, interaction_start_idx, sex_start_idx, active_params, haploid_params, sex_male_collapsed, g_fixed_covars_cov_major, nullptr, variation_in_sex + interaction_start_idx - condition_list_start_idx, nullptr);
+  }
   while (0) {
   glm_linear_assoc_ret_NOMEM:
     retval = RET_NOMEM;
@@ -5962,7 +6397,8 @@ int32_t glm_logistic_assoc_set_test(pthread_t* threads, FILE* bedfile, uintptr_t
   return retval;
 }
 
-int32_t glm_logistic_assoc(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, char* outname, char* outname_end, uint32_t glm_modifier, double glm_vif_thresh, uint32_t glm_xchr_model, uint32_t glm_mperm_val, Range_list* parameters_range_list_ptr, Range_list* tests_range_list_ptr, double ci_size, double ci_zt, double pfilter, double output_min_p, uint32_t mtest_adjust, double adjust_lambda, uintptr_t unfiltered_marker_ct, uintptr_t* marker_exclude_orig, uintptr_t marker_ct_orig, char* marker_ids, uintptr_t max_marker_id_len, uint32_t plink_maxsnp, uint32_t* marker_pos, char** marker_allele_ptrs, uintptr_t max_marker_allele_len, uintptr_t* marker_reverse, char* condition_mname, char* condition_fname, Chrom_info* chrom_info_ptr, uintptr_t unfiltered_sample_ct, uintptr_t sample_ct, uintptr_t* sample_exclude, uint32_t cluster_ct, uint32_t* cluster_map, uint32_t* cluster_starts, Aperm_info* apip, uint32_t mperm_save, uint32_t pheno_nm_ct, uintptr_t* pheno_nm, uintptr_t* pheno_c, uintptr_t covar_ct, char* covar_names, uintptr_t max_covar_name_len, uintptr_t* covar_nm, double* covar_d, uintptr_t* founder_info, uintptr_t* sex_nm, uintptr_t* sex_male, uint32_t ld_ignore_x, uint32_t hh_exists, uint32_t orig_perm_batch_size, Set_info* sip) {
+int32_t glm_logistic_assoc(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, char* outname, char* outname_end, uint32_t glm_modifier, double glm_vif_thresh, uint32_t glm_xchr_model, uint32_t glm_mperm_val, Range_list* parameters_range_list_ptr, Range_list* tests_range_list_ptr, double ci_size, double ci_zt, double pfilter, double output_min_p, uint32_t mtest_adjust, double adjust_lambda, uintptr_t unfiltered_marker_ct, uintptr_t* marker_exclude_orig, uintptr_t marker_ct_orig, char* marker_ids, uintptr_t max_marker_id_len, uint32_t plink_maxsnp, uint32_t* marker_pos, char** marker_allele_ptrs, uintptr_t max_marker_allele_len, uintptr_t* marker_reverse, char* condition_mname, char* condition_fname, Chrom_info* chrom_info_ptr, uintptr_t unfiltered_sample_ct, uintptr_t sample_ct, uintptr_t* sample_exclude, uint32_t cluster_ct, uint32_t* cluster_map, uint32_t* cluster_starts, Aperm_info* apip, uint32_t mperm_save, uint32_t pheno_nm_ct, uintptr_t* pheno_nm, uintptr_t* pheno_c, uintptr_t covar_ct, char* covar_names, uintptr_t max_covar_name_len, uintptr_t* covar_nm, double* covar_d, uintptr_t* founder_info, uintptr_t* sex_nm, uintptr_t* sex_male, uint32_t ld_ignore_x, uint32_t hh_exists, uint32_t orig_perm_batch_size, Set_info* sip, const Gd_ped_ids* gd_ped_ids) {
+  const uint32_t gd_mperm_save = mperm_save;
   unsigned char* bigstack_mark = g_bigstack_base;
   uintptr_t unfiltered_sample_ct4 = (unfiltered_sample_ct + 3) / 4;
   uintptr_t unfiltered_sample_ctl = BITCT_TO_WORDCT(unfiltered_sample_ct);
@@ -6119,7 +6555,7 @@ int32_t glm_logistic_assoc(pthread_t* threads, FILE* bedfile, uintptr_t bed_offs
       }
     }
   }
-  retval = glm_common_init(bedfile, bed_offset, glm_modifier, 0, glm_xchr_model, parameters_range_list_ptr, tests_range_list_ptr, mtest_adjust, unfiltered_marker_ct, marker_exclude, marker_ct, marker_ids, max_marker_id_len, max_marker_allele_len, marker_reverse, condition_mname, condition_fname, chrom_info_ptr, unfiltered_sample_ct, sample_ct, sample_exclude, pheno_nm_ct, pheno_nm, covar_ct, covar_names, max_covar_name_len, covar_nm, covar_d, sex_nm, sex_male, hh_or_mt_exists, do_perms, is_set_test, &perm_batch_size, &max_param_name_len, &np_diploid, &condition_ct, &np_sex, &marker_initial_ct, &sex_covar_everywhere, &variation_in_sex, &x_sex_interaction, &constraint_ct_max, &param_idx_end, &loadbuf_raw, &load_mask, &sex_male_collapsed, &sample_include2, &sample_male_include2, &active_params, &haploid_params, &condition_uidxs, &writebuf, &sample_valid_ct, &param_ctx_max, &param_ctl_max, &condition_list_start_idx, &covar_start_idx, &interaction_start_idx, &sex_start_idx, &np_base, &param_ct_max);
+  retval = glm_common_init(bedfile, bed_offset, glm_modifier, 0, glm_xchr_model, parameters_range_list_ptr, tests_range_list_ptr, mtest_adjust, unfiltered_marker_ct, marker_exclude, marker_ct, marker_ids, max_marker_id_len, max_marker_allele_len, marker_reverse, condition_mname, condition_fname, chrom_info_ptr, unfiltered_sample_ct, sample_ct, sample_exclude, pheno_nm_ct, pheno_nm, covar_ct, covar_names, max_covar_name_len, covar_nm, covar_d, sex_nm, sex_male, hh_or_mt_exists, do_perms || (glm_modifier & GLM_GENEDROP), is_set_test, &perm_batch_size, &max_param_name_len, &np_diploid, &condition_ct, &np_sex, &marker_initial_ct, &sex_covar_everywhere, &variation_in_sex, &x_sex_interaction, &constraint_ct_max, &param_idx_end, &loadbuf_raw, &load_mask, &sex_male_collapsed, &sample_include2, &sample_male_include2, &active_params, &haploid_params, &condition_uidxs, &writebuf, &sample_valid_ct, &param_ctx_max, &param_ctl_max, &condition_list_start_idx, &covar_start_idx, &interaction_start_idx, &sex_start_idx, &np_base, &param_ct_max);
   if (retval) {
     goto glm_logistic_assoc_ret_1;
   }
@@ -7124,6 +7560,9 @@ int32_t glm_logistic_assoc(pthread_t* threads, FILE* bedfile, uintptr_t bed_offs
     LOGPRINTF("Permutation test report written to %s .\n", outname);
   }
 
+  if (glm_modifier & GLM_GENEDROP) {
+    retval = gdg_run(threads, bedfile, bed_offset, outname, outname_end, glm_modifier, 1, glm_xchr_model, glm_mperm_val, glm_vif_thresh, pfilter, unfiltered_marker_ct, marker_exclude, marker_ct, marker_ids, max_marker_id_len, plink_maxsnp, marker_reverse, chrom_info_ptr, unfiltered_sample_ct, sample_ct, sample_exclude, apip, gd_mperm_save, founder_info, sex_nm, sex_male, gd_ped_ids, load_mask, sample_valid_ct, sample_include2, sample_male_include2, hh_or_mt_exists, param_ct_max, constraint_ct_max, np_base, np_diploid, np_sex, sex_covar_everywhere, condition_list_start_idx, interaction_start_idx, sex_start_idx, active_params, haploid_params, sex_male_collapsed, nullptr, g_fixed_covars_cov_major_f, variation_in_sex + interaction_start_idx - condition_list_start_idx, pheno_c_collapsed);
+  }
   while (0) {
   glm_logistic_assoc_ret_NOMEM:
     retval = RET_NOMEM;

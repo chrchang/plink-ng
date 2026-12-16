@@ -6886,6 +6886,15 @@ int32_t make_pseudocontrols(FILE* bedfile, uintptr_t bed_offset, char* outname, 
 // samples only before gene-dropping) is reported as NA but still takes part
 // in max(T).  Ties are recognized with a relative tolerance, since
 // orig - EPSILON rounds back to orig for huge statistics.
+//
+// --linear/--logistic genedrop (glm_genedrop()) reuse all of the above with
+// a regression statistic supplied by plink_glm.c: the "phenotyped" samples
+// are the regression's analyzed samples (phenotype and covariates present),
+// and each replicate's genotypes are written into a collapsed .bed-encoded
+// buffer that the backend refits from scratch.  A replicate whose regression
+// fails doesn't count as a replicate (as with label-swapping permutation);
+// a variant whose observed regression fails is NA, but still takes part in
+// max(T) when a child's genotype can change.
 
 typedef struct gd_kid_struct {
   double y; // QT phenotype (centered over the variant's analyzed samples)
@@ -6951,6 +6960,8 @@ static const uint32_t* g_gd_node_parents; // father slot, mother slot
 static const uint32_t* g_gd_node_pheno; // pheno_idx, or UINT32_MAX
 static unsigned char* g_gd_pedws;
 static Gd_node* g_gd_nodes;
+static const Gd_glm_backend* g_gd_glm; // --linear/--logistic statistic
+static uint32_t* g_gd_fail; // regression failures per variant (glm only)
 static unsigned char* g_gd_qt_gbuf; // QT: per-thread genotype values
 static double* g_gd_qt_yc; // QT: per-thread per-variant centered phenotypes
 static const uint32_t* g_gd_slot_comp; // connected-pedigree index
@@ -7848,6 +7859,15 @@ static double gd_qt_tsq_stable(const unsigned char* qt_gbuf, const double* qt_yc
   return (nn - 2) * ess / rss;
 }
 
+static inline void gd_glm_set_geno(uintptr_t* cbuf, uint32_t idx, uint32_t aa, uint32_t scale) {
+  // writes allele count aa (A1 count; haploid when scale == 2) to position
+  // idx of a collapsed 2-bit genotype buffer, in .bed encoding
+  const uintptr_t code = (scale == 2)? (aa? 0 : 3) : ((aa == 2)? 0 : ((aa == 1)? 2 : 3));
+  const uint32_t shift = 2 * (idx % BITCT2);
+  uintptr_t* wptr = &(cbuf[idx / BITCT2]);
+  *wptr = ((*wptr) & (~(((uintptr_t)3) << shift))) | (code << shift);
+}
+
 THREAD_RET_TYPE gd_thread(void* arg) {
   const uintptr_t tidx = (uintptr_t)arg;
   const uintptr_t loadbuf_wct = g_gd_loadbuf_wct;
@@ -7857,6 +7877,10 @@ THREAD_RET_TYPE gd_thread(void* arg) {
   const uint32_t midp = g_gd_midp;
   const uint32_t maxt = g_gd_maxt;
   const uint32_t kid_ctl = g_gd_kid_ctl;
+  const Gd_glm_backend* glmp = g_gd_glm;
+  uintptr_t* cbuf = glmp? glmp->collapsed_buf(tidx) : nullptr;
+  uint32_t fail_ct;
+  uint32_t changed;
   Gd_kid* kids = maxt? (&(g_gd_kids[tidx * ((uintptr_t)g_gd_kid_ct)])) : nullptr;
   Gd_node* nodes = maxt? nullptr : (&(g_gd_nodes[tidx * ((uintptr_t)g_gd_node_ct)]));
   unsigned char* pedws = &(g_gd_pedws[tidx * g_gd_pedws_stride]);
@@ -7911,7 +7935,11 @@ THREAD_RET_TYPE gd_thread(void* arg) {
       marker_idx = g_gd_block_start + marker_bidx;
       const uintptr_t* loadbuf = &(g_gd_loadbuf[marker_bidx * loadbuf_wct]);
       const uint32_t is_x = g_gd_block_is_x[marker_bidx];
-      gd_scan_tally(loadbuf, is_x, qt_gbuf, qt_yc, &tally);
+      if (glmp) {
+	glmp->load(tidx, loadbuf, is_x);
+      } else {
+	gd_scan_tally(loadbuf, is_x, qt_gbuf, qt_yc, &tally);
+      }
       *mendel_ct_ptr += gd_load_obs_and_flag_mendel(loadbuf, is_x, pedws, comp_flag);
       if (maxt) {
 	rand_kid_ct = gd_scan_variant(loadbuf, is_x, comp_flag, qt_yc, kids);
@@ -7929,7 +7957,16 @@ THREAD_RET_TYPE gd_thread(void* arg) {
       orig = -9;
       informative = 0;
       if (rand_kid_ct) {
-	if (is_qt) {
+	if (glmp) {
+	  // the analyzed samples, phenotypes, and covariates are the same in
+	  // every replicate; whether a replicate's regression is defined is
+	  // only known by trying
+	  informative = 1;
+	  orig = glmp->stat(tidx, is_x);
+	  if (orig < 0) {
+	    orig = -9;
+	  }
+	} else if (is_qt) {
 	  // the analyzed samples, and therefore their phenotypes, are the
 	  // same in every replicate
 	  if ((tally.nanal > 2) && tally.y_varies) {
@@ -7977,8 +8014,30 @@ THREAD_RET_TYPE gd_thread(void* arg) {
       success_2incr = 0;
       if (maxt) {
 	coins = &(g_gd_coins[((uintptr_t)g_gd_block_slot[marker_bidx]) * perm_ct * kid_ctl]);
+	fail_ct = 0;
 	for (perm_idx = 0; perm_idx < perm_ct; perm_idx++) {
 	  cur_coins = &(coins[perm_idx * kid_ctl]);
+	  if (glmp) {
+	    for (kid_ptr = kids; kid_ptr < kids_end; kid_ptr++) {
+	      if (IS_SET(cur_coins, kid_ptr->kid_idx)) {
+		gd_glm_set_geno(cbuf, kid_ptr->pheno_idx, kid_ptr->comp_a, kid_ptr->scale);
+	      }
+	    }
+	    stat = glmp->stat(tidx, is_x);
+	    for (kid_ptr = kids; kid_ptr < kids_end; kid_ptr++) {
+	      if (IS_SET(cur_coins, kid_ptr->kid_idx)) {
+		gd_glm_set_geno(cbuf, kid_ptr->pheno_idx, kid_ptr->cur_a, kid_ptr->scale);
+	      }
+	    }
+	    if (stat < 0) {
+	      fail_ct++;
+	      if (msa_ptr) {
+		msa_ptr[perm_idx] = -9;
+	      }
+	      continue;
+	    }
+	    goto gd_thread_maxt_count;
+	  }
 	  d_case = 0;
 	  d_ctrl = 0;
 	  if (is_qt) {
@@ -8013,6 +8072,7 @@ THREAD_RET_TYPE gd_thread(void* arg) {
 	  } else {
 	    stat = gd_cc_stat(tally.case_a1 + d_case, tally.case_obs, tally.ctrl_a1 + d_ctrl, tally.ctrl_obs, fisher, midp);
 	  }
+	gd_thread_maxt_count:
 	  if (fisher) {
 	    if (stat < stat_low) {
 	      success_2incr += 2;
@@ -8037,6 +8097,9 @@ THREAD_RET_TYPE gd_thread(void* arg) {
 	  }
 	}
 	success_2ct[marker_idx] += success_2incr;
+	if (g_gd_fail) {
+	  g_gd_fail[marker_idx] += fail_ct;
+	}
 	continue;
       }
       // adaptive
@@ -8048,9 +8111,9 @@ THREAD_RET_TYPE gd_thread(void* arg) {
       sfmt_init_by_array(sfmtp, init_key, 5);
       aperm_max = g_gd_aperm_max;
       next_check = g_gd_aperm_first;
-      attempt_ct[marker_idx] = aperm_max;
       rand_word = 0;
       rand_left = 0;
+      fail_ct = 0;
       for (perm_idx = 0; perm_idx < aperm_max;) {
 	d_case = 0;
 	d_ctrl = 0;
@@ -8079,6 +8142,9 @@ THREAD_RET_TYPE gd_thread(void* arg) {
 	  if (!node_ptr->contrib) {
 	    continue;
 	  }
+	  if (glmp) {
+	    continue;
+	  }
 	  da = ((int32_t)new_a) - ((int32_t)node_ptr->cur_a);
 	  if (!da) {
 	    continue;
@@ -8091,7 +8157,24 @@ THREAD_RET_TYPE gd_thread(void* arg) {
 	    d_ctrl += da;
 	  }
 	}
-	if (is_qt) {
+	if (glmp) {
+	  // every contributing child's genotype is rewritten in each
+	  // replicate, so nothing needs to be restored afterward (the buffer is
+	  // reloaded for the next variant)
+	  changed = 0;
+	  for (node_ptr = nodes; node_ptr < nodes_end; node_ptr++) {
+	    if (node_ptr->contrib) {
+	      new_a = pedws[node_ptr->slot];
+	      gd_glm_set_geno(cbuf, node_ptr->pheno_idx, new_a, node_ptr->scale);
+	      changed |= (new_a != node_ptr->cur_a);
+	    }
+	  }
+	  stat = changed? glmp->stat(tidx, is_x) : orig;
+	  if (stat < 0) {
+	    fail_ct++;
+	    goto gd_thread_adapt_check;
+	  }
+	} else if (is_qt) {
 	  stat = gd_qt_tsq(tally.nanal, rep_nk, rep_sk, tally.tss);
 	  if (stat < 0.0) {
 	    for (node_ptr = nodes; node_ptr < nodes_end; node_ptr++) {
@@ -8122,18 +8205,20 @@ THREAD_RET_TYPE gd_thread(void* arg) {
 	    success_2incr++;
 	  }
 	}
+      gd_thread_adapt_check:
 	if (++perm_idx == next_check) {
-	  if (success_2incr) {
-	    pval = ((double)((int32_t)success_2incr + 2)) / ((double)(2 * ((int32_t)next_check + 1)));
-	    dxx = g_gd_aperm_ci_zt * sqrt(pval * (1 - pval) / ((int32_t)next_check));
+	  // regression failures (glm only) don't count as replicates
+	  if (success_2incr && (next_check > fail_ct)) {
+	    pval = ((double)((int32_t)success_2incr + 2)) / ((double)(2 * ((int32_t)(next_check - fail_ct) + 1)));
+	    dxx = g_gd_aperm_ci_zt * sqrt(pval * (1 - pval) / ((int32_t)(next_check - fail_ct)));
 	    if ((pval - dxx > g_gd_aperm_alpha) || (pval + dxx < g_gd_aperm_alpha)) {
-	      attempt_ct[marker_idx] = next_check;
 	      break;
 	    }
 	  }
 	  next_check += (int32_t)(g_gd_aperm_intercept + ((int32_t)next_check) * g_gd_aperm_slope);
 	}
       }
+      attempt_ct[marker_idx] = perm_idx - fail_ct;
       success_2ct[marker_idx] = success_2incr;
     }
     if ((!tidx) || g_is_last_thread_block) {
@@ -8143,7 +8228,10 @@ THREAD_RET_TYPE gd_thread(void* arg) {
   }
 }
 
-int32_t assoc_genedrop(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, char* outname, char* outname_end, uint32_t model_modifier, uint32_t model_mperm_val, double pfilter, uintptr_t unfiltered_marker_ct, uintptr_t* marker_exclude, uintptr_t marker_ct, char* marker_ids, uintptr_t max_marker_id_len, uint32_t plink_maxsnp, uintptr_t* marker_reverse, Chrom_info* chrom_info_ptr, uintptr_t unfiltered_sample_ct, uintptr_t* sample_exclude, uintptr_t sample_ct, Aperm_info* apip, uint32_t mperm_save, uintptr_t* pheno_nm, uintptr_t* pheno_c, double* pheno_d, uintptr_t* founder_info, uintptr_t* sex_nm, uintptr_t* sex_male, char* sample_ids, uintptr_t max_sample_id_len, char* paternal_ids, uintptr_t max_paternal_id_len, char* maternal_ids, uintptr_t max_maternal_id_len) {
+static int32_t genedrop_run(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, char* outname, char* outname_end, uint32_t model_modifier, uint32_t model_mperm_val, double pfilter, uintptr_t unfiltered_marker_ct, uintptr_t* marker_exclude, uintptr_t marker_ct, char* marker_ids, uintptr_t max_marker_id_len, uint32_t plink_maxsnp, uintptr_t* marker_reverse, Chrom_info* chrom_info_ptr, uintptr_t unfiltered_sample_ct, uintptr_t* sample_exclude, uintptr_t sample_ct, Aperm_info* apip, uint32_t mperm_save, uintptr_t* pheno_nm, uintptr_t* pheno_c, double* pheno_d, uintptr_t* founder_info, uintptr_t* sex_nm, uintptr_t* sex_male, char* sample_ids, uintptr_t max_sample_id_len, char* paternal_ids, uintptr_t max_paternal_id_len, char* maternal_ids, uintptr_t max_maternal_id_len, const Gd_glm_backend* glmp) {
+  // Genedrop permutation engine.  With glmp == nullptr, the statistic is
+  // --assoc's (pheno_d nullptr: case/control); otherwise glmp's regression
+  // statistic, with pheno_nm = the regression's analyzed samples.
   unsigned char* bigstack_mark = g_bigstack_base;
   FILE* outfile = nullptr;
   FILE* outfile_msa = nullptr;
@@ -8153,14 +8241,14 @@ int32_t assoc_genedrop(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, 
   const uintptr_t unfiltered_sample_ctl2 = QUATERCT_TO_WORDCT(unfiltered_sample_ct);
   const uintptr_t final_mask = get_final_mask(unfiltered_sample_ct);
   const uint32_t unfiltered_sample_ctl2m1 = (unfiltered_sample_ct - 1) / BITCT2;
-  const uint32_t is_qt = (pheno_d != nullptr);
+  const uint32_t is_qt = (pheno_d != nullptr) && (!glmp);
   const uint32_t fisher = (!is_qt) && (model_modifier & MODEL_FISHER);
   const uint32_t maxt = (model_modifier & MODEL_MPERM)? 1 : 0;
   const uint32_t perm_count = model_modifier & MODEL_PERM_COUNT;
   const uint32_t perms_total = maxt? model_mperm_val : apip->max;
   const int32_t x_code = chrom_info_ptr->xymt_codes[X_OFFSET];
   const int32_t mt_code = chrom_info_ptr->xymt_codes[MT_OFFSET];
-  const char flag_str[] = "--assoc genedrop";
+  const char* flag_str = glmp? glmp->flag_str : "--assoc genedrop";
   uint32_t thread_ct = MINV(g_thread_ct, MODEL_BLOCKSIZE);
   uint32_t perms_done = 0;
   uint32_t pass_ct = 1;
@@ -8315,7 +8403,7 @@ int32_t assoc_genedrop(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, 
       // raw: gd_scan_tally() centers over each variant's analyzed samples
       pheno_y[pheno_idx] = pheno_d[sample_uidx];
     } else {
-      pheno_case[pheno_idx] = IS_SET(pheno_c, sample_uidx);
+      pheno_case[pheno_idx] = pheno_c? IS_SET(pheno_c, sample_uidx) : 0;
     }
   }
   if (bigstack_alloc_ui(4 * trio_ct, &kid_info)) {
@@ -8700,6 +8788,9 @@ int32_t assoc_genedrop(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, 
     if ((is_set(chrom_info_ptr->haploid_mask, chrom_idx) && (!is_x)) || ((int32_t)chrom_idx == mt_code)) {
       ujj += (chrom_end - uii) - popcount_bit_idx(marker_exclude_gd, uii, chrom_end);
       fill_bits(uii, chrom_end - uii, marker_exclude_gd);
+    } else if (is_x && glmp && glmp->exclude_x) {
+      // not part of the regression analysis either
+      fill_bits(uii, chrom_end - uii, marker_exclude_gd);
     }
     if (popcount_bit_idx(marker_exclude_gd, uii, chrom_end) < chrom_end - uii) {
       chrom_slots[chrom_fo_idx] = slot_ct++;
@@ -8717,6 +8808,10 @@ int32_t assoc_genedrop(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, 
   }
   if (thread_ct > marker_ct) {
     thread_ct = marker_ct;
+  }
+  g_gd_fail = nullptr;
+  if (glmp && bigstack_calloc_ui(marker_ct, &g_gd_fail)) {
+    goto assoc_genedrop_ret_NOMEM;
   }
   if (bigstack_alloc_d(marker_ct, &orig_stat) ||
       bigstack_calloc_ui(marker_ct, &g_gd_2success) ||
@@ -8770,7 +8865,7 @@ int32_t assoc_genedrop(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, 
       if (fopen_checked(outname, "w", &outfile_msa)) {
 	goto assoc_genedrop_ret_OPEN_FAIL;
       }
-      LOGPRINTFWW("Dumping all permutation %svalues to %s .\n", fisher? "p-" : (is_qt? "squared t-statistic " : "chi-square "), outname);
+      LOGPRINTFWW("Dumping all permutation %s to %s .\n", glmp? glmp->stat_desc : (fisher? "p-values" : (is_qt? "squared t-statistic values" : "chi-square values")), outname);
     }
     // Size permutation batches to fit in the remaining workspace.  The coins
     // are drawn in permutation order, so results don't depend on the batch
@@ -8851,6 +8946,7 @@ int32_t assoc_genedrop(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, 
   g_gd_fisher = fisher;
   g_gd_midp = (model_modifier & MODEL_FISHER_MIDP)? 1 : 0;
   g_gd_maxt = maxt;
+  g_gd_glm = glmp;
   g_gd_perm_ct = 0;
 
   fputs("0%", stdout);
@@ -9012,7 +9108,7 @@ int32_t assoc_genedrop(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, 
   }
   if (maxt && (mperm_save & MPERM_DUMP_BEST)) {
     memcpy(outname_end, ".mperm.dump.best", 17);
-    LOGPRINTFWW("Dumping best permutation %svalues to %s .\n", fisher? "p-" : (is_qt? "squared t-statistic " : "chi-square "), outname);
+    LOGPRINTFWW("Dumping best permutation %s to %s .\n", glmp? glmp->stat_desc : (fisher? "p-values" : (is_qt? "squared t-statistic values" : "chi-square values")), outname);
     if (fopen_checked(outname, "w", &outfile)) {
       goto assoc_genedrop_ret_OPEN_FAIL;
     }
@@ -9043,7 +9139,9 @@ int32_t assoc_genedrop(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, 
     }
   }
 
-  if (is_qt) {
+  if (glmp) {
+    outname_end2 = strcpya(outname_end, glmp->out_suffix);
+  } else if (is_qt) {
     outname_end2 = memcpya(outname_end, ".qassoc", 7);
   } else if (fisher) {
     outname_end2 = memcpya(outname_end, ".assoc.fisher", 13);
@@ -9082,7 +9180,8 @@ int32_t assoc_genedrop(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, 
       pval = 0;
     } else {
       if (maxt) {
-	pval = ((double)(g_gd_2success[marker_idx] + 2)) * 0.5 * dyy;
+	// regression failures don't count as replicates
+	pval = ((double)(g_gd_2success[marker_idx] + 2)) / ((double)(2 * (perms_total - (g_gd_fail? g_gd_fail[marker_idx] : 0) + 1)));
       } else {
 	pval = ((double)(g_gd_2success[marker_idx] + 2)) / ((double)(2 * (g_gd_attempt[marker_idx] + 1)));
       }
@@ -9152,8 +9251,18 @@ int32_t assoc_genedrop(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, 
   }
  assoc_genedrop_ret_1:
   g_gd_msa = nullptr;
+  g_gd_glm = nullptr;
   fclose_cond(outfile);
   fclose_cond(outfile_msa);
   bigstack_reset(bigstack_mark);
   return retval;
+}
+
+int32_t assoc_genedrop(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, char* outname, char* outname_end, uint32_t model_modifier, uint32_t model_mperm_val, double pfilter, uintptr_t unfiltered_marker_ct, uintptr_t* marker_exclude, uintptr_t marker_ct, char* marker_ids, uintptr_t max_marker_id_len, uint32_t plink_maxsnp, uintptr_t* marker_reverse, Chrom_info* chrom_info_ptr, uintptr_t unfiltered_sample_ct, uintptr_t* sample_exclude, uintptr_t sample_ct, Aperm_info* apip, uint32_t mperm_save, uintptr_t* pheno_nm, uintptr_t* pheno_c, double* pheno_d, uintptr_t* founder_info, uintptr_t* sex_nm, uintptr_t* sex_male, char* sample_ids, uintptr_t max_sample_id_len, char* paternal_ids, uintptr_t max_paternal_id_len, char* maternal_ids, uintptr_t max_maternal_id_len) {
+  return genedrop_run(threads, bedfile, bed_offset, outname, outname_end, model_modifier, model_mperm_val, pfilter, unfiltered_marker_ct, marker_exclude, marker_ct, marker_ids, max_marker_id_len, plink_maxsnp, marker_reverse, chrom_info_ptr, unfiltered_sample_ct, sample_exclude, sample_ct, apip, mperm_save, pheno_nm, pheno_c, pheno_d, founder_info, sex_nm, sex_male, sample_ids, max_sample_id_len, paternal_ids, max_paternal_id_len, maternal_ids, max_maternal_id_len, nullptr);
+}
+
+int32_t glm_genedrop(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, char* outname, char* outname_end, uint32_t maxt, uint32_t mperm_val, double pfilter, uintptr_t unfiltered_marker_ct, uintptr_t* marker_exclude, uintptr_t marker_ct, char* marker_ids, uintptr_t max_marker_id_len, uint32_t plink_maxsnp, uintptr_t* marker_reverse, Chrom_info* chrom_info_ptr, uintptr_t unfiltered_sample_ct, uintptr_t* sample_exclude, uintptr_t sample_ct, Aperm_info* apip, uint32_t mperm_save, uintptr_t* founder_info, uintptr_t* sex_nm, uintptr_t* sex_male, const Gd_ped_ids* ped_ids, const Gd_glm_backend* glmp) {
+  const uint32_t model_modifier = (maxt? MODEL_MPERM : MODEL_PERM) | (glmp->perm_count? MODEL_PERM_COUNT : 0);
+  return genedrop_run(threads, bedfile, bed_offset, outname, outname_end, model_modifier, mperm_val, pfilter, unfiltered_marker_ct, marker_exclude, marker_ct, marker_ids, max_marker_id_len, plink_maxsnp, marker_reverse, chrom_info_ptr, unfiltered_sample_ct, sample_exclude, sample_ct, apip, mperm_save, glmp->load_mask, nullptr, nullptr, founder_info, sex_nm, sex_male, ped_ids->sample_ids, ped_ids->max_sample_id_len, ped_ids->paternal_ids, ped_ids->max_paternal_id_len, ped_ids->maternal_ids, ped_ids->max_maternal_id_len, glmp);
 }
