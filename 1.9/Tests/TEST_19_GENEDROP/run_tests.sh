@@ -46,9 +46,9 @@ check() {
 }
 
 # check_emp2 {.mperm.dump.all} {.mperm.dump.best} {.mperm} {perm ct}
-# EMP2 = (1 + # of replicates where the variant's statistic is defined and
-# the replicate's best statistic is >= the observed one) / (1 + # of
-# replicates where the variant's statistic is defined).
+# EMP2 = (1 + # of replicates whose best statistic is >= the observed one) /
+# (1 + # of replicates with a defined best statistic); replicates whose
+# statistics are all undefined (an all-NA dump row) don't count.
 check_emp2() {
     awk -v N="$4" -v MINCT="${5:-20}" 'FILENAME == ARGV[1] {
   if (!$1) {
@@ -56,7 +56,7 @@ check_emp2() {
     for (i = 2; i <= NF; i++) { obs[i] = $i; if (($i != "NA") && ($i > ob)) ob = $i }
     obest = (ob < 0)? "NA" : ob; nf = NF; next
   }
-  b = -1; for (i = 2; i <= NF; i++) { v[$1, i] = $i; if (($i != "NA") && ($i > b)) b = $i }
+  b = -1; for (i = 2; i <= NF; i++) if (($i != "NA") && ($i > b)) b = $i;
   rows++;
   if (b < 0) { rbest[$1] = "NA"; next }
   rbest[$1] = b; m++; next
@@ -76,14 +76,11 @@ FNR == 1 { next }
 {
   col = FNR;
   if ($3 == "NA") { if (obs[col] != "NA") bad++; next }
-  # only replicates where this variant has a defined statistic count
-  c = obs[col]; k = 0; mc = 0;
-  for (r = 1; r <= rows; r++) {
-    if (v[r, col] == "NA") continue;
-    mc++;
-    if (rbest[r] >= c - 1e-5 * (c + 1)) k++;
-  }
-  e = (k + 1) / (mc + 1);
+  # one reference distribution for every variant: the replicates with a
+  # defined maximum
+  c = obs[col]; k = 0;
+  for (r = 1; r <= rows; r++) if ((rbest[r] != "NA") && (rbest[r] >= c - 1e-5 * (c + 1))) k++;
+  e = (k + 1) / (m + 1);
   if ((e - $4 > 1e-3 * e) || ($4 - e > 1e-3 * e)) { print "EMP2 mismatch: " $2 " " $4 " " e; bad++ }
   ct++
 }
@@ -214,7 +211,7 @@ check "multigenerational adaptive results don't depend on thread count" $?
 
 # Regression cases (see make_review_cases.py)
 python3 make_review_cases.py tmp_rc || exit 1
-for c in glmwarm glmwarm9 glmgtyp glmgtyp2 glmqsep glmord0 glmord1 glmout fixdesc_full fixdesc_miss fixdesc_absent maxundef qtbig qtconst mendelped mendelsib xfreeze qtcancel qtperfect qtshift xsibs xstray xstray2 xstray3 autostray autostray0 qttiny fisher0; do
+for c in glmwarm glmwarm9 glmgtyp glmgtyp2 glmlink glmqsep glmord0 glmord1 glmout fixdesc_full fixdesc_miss fixdesc_absent maxundef qtbig qtconst mendelped mendelsib xfreeze qtcancel qtperfect qtshift xsibs xstray xstray2 xstray3 autostray autostray0 qttiny fisher0; do
     plink --file tmp_rc_$c --make-bed --out tmp_rc_$c > /dev/null 2>&1 || exit 1
 done
 
@@ -412,12 +409,21 @@ plink --bfile tmp_rc_glmgtyp --linear genedrop genotypic mperm=10000 --mperm-sav
     check_emp2 tmp_lg.mperm.dump.all tmp_lg.mperm.dump.best tmp_lg.assoc.linear.mperm 10000 1
 check "max(T) EMP2 excludes replicates whose regressions all fail" $?
 
-# EMP2 is conditioned on the variant's own regression succeeding, so
-# replicates where v1's regression fails don't count toward v1's EMP2
+# EMP2 uses one reference distribution for every variant, including
+# replicates where v1's own regression failed, so it can be smaller than
+# EMP1 (here EMP1 ~= 0.5, EMP2 ~= 0.25)
 plink --bfile tmp_rc_glmgtyp2 --linear genedrop genotypic mperm=10000 --mperm-save --mperm-save-all --seed 1 --out tmp_lg2 > /dev/null 2>&1 && \
-    awk 'NR == 2 { if (($3 < 0.49) || ($3 > 0.51) || ($4 != 1)) { print $3, $4; exit 1 } }' tmp_lg2.assoc.linear.mperm && \
+    awk 'NR == 2 { if (($3 < 0.49) || ($3 > 0.51) || ($4 < 0.235) || ($4 > 0.265)) { print $3, $4; exit 1 } }' tmp_lg2.assoc.linear.mperm && \
     check_emp2 tmp_lg2.mperm.dump.all tmp_lg2.mperm.dump.best tmp_lg2.assoc.linear.mperm 10000 2
-check "max(T) EMP2 is conditioned on the variant's own regression succeeding" $?
+check "max(T) EMP2 uses one reference distribution (EMP2 < EMP1 allowed)" $?
+
+# Six trios, two linked variants: whenever one attains its maximal |t|,
+# the other is monomorphic.  With a common reference distribution, EMP2 of
+# the observed (extreme) outcome is 4/64; conditioning on each variant's own
+# regression would give 2/62 and a familywise error rate of 4/64 at 0.05.
+plink --bfile tmp_rc_glmlink --linear genedrop mperm=10000 --seed 1 --out tmp_lk > /dev/null 2>&1 && \
+    awk 'NR == 2 { if (($4 < 0.057) || ($4 > 0.068)) { print $4; exit 1 } } NR == 3 { if ($3 != "NA") exit 1 }' tmp_lk.assoc.linear.mperm
+check "max(T) EMP2 controls the familywise error rate (linked variants)" $?
 
 # quasi-separation: observed fit fails; spurious convergence is rejected
 # regardless of sample order
@@ -445,7 +451,9 @@ check "--logistic: quasi-separated fits fail regardless of sample order" $qs_ok
 plink --bfile tmp_rc_glmout --covar tmp_rc_glmout.cov --logistic genedrop $APERM --seed 1 --out tmp_go_a > /dev/null 2>&1 && \
     plink --bfile tmp_rc_glmout --covar tmp_rc_glmout.cov --logistic genedrop mperm=10000 --seed 1 --out tmp_go_m > /dev/null 2>&1 && \
     awk 'NR == 2 { if (($3 < 0.24) || ($3 > 0.26) || ($4 != 39999)) { print $3, $4; exit 1 } }' tmp_go_a.assoc.logistic.perm && \
-    awk 'NR == 2 { if (($3 < 0.24) || ($3 > 0.26) || ($4 < 0.48) || ($4 > 0.52)) { print $3, $4; exit 1 } }' tmp_go_m.assoc.logistic.mperm
+    awk 'NR == 2 { if (($3 < 0.24) || ($3 > 0.26) || ($4 < 0.48) || ($4 > 0.52)) { print $3, $4; exit 1 } }' tmp_go_m.assoc.logistic.mperm && \
+    plink --bfile tmp_rc_glmout --covar tmp_rc_glmout9350.cov --logistic genedrop $APERM --seed 1 --out tmp_go9_a > /dev/null 2>&1 && \
+    awk 'NR == 2 { if (($3 < 0.24) || ($3 > 0.26) || ($4 != 39999)) { print $3, $4; exit 1 } }' tmp_go9_a.assoc.logistic.perm
 check "--logistic: an outlying covariate doesn't make a finite-MLE fit fail" $?
 
 gle_ok=0

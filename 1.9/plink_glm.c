@@ -3775,13 +3775,20 @@ static void gdg_cholesky_solve(const double* ll, const double* bb, double* xx, u
   }
 }
 
-// A genedrop logistic fit is treated as (quasi-)separated when some
+// A genedrop logistic fit is suspected of (quasi-)separation when some
 // coefficient's information, relative to what it would be with unit
-// weights, falls below this.  A finite MLE keeps the ratio near the
-// samples' average p(1-p) weight; under separation, the samples carrying
-// that coefficient's information have fitted probabilities ~0 or 1, so it
-// collapses toward the rounding floor (~1e-13).
+// weights, falls below GDG_LOGISTIC_MIN_INFO_RATIO: under separation, the
+// samples carrying that coefficient's information have fitted
+// probabilities ~0 or 1, so the ratio collapses toward the rounding floor
+// (~1e-13).  But a single high-leverage sample can also dominate the
+// unweighted information while contributing almost nothing to the weighted
+// one, so the suspicion is only confirmed when the weighted information
+// is also degenerate in that coefficient's direction: H_jj * V_jj (H = the
+// final Hessian, V = its inverse; a weighted variance inflation factor,
+// at most the condition number of the diagonally scaled Hessian) exceeds
+// GDG_LOGISTIC_MAX_WEIGHTED_VIF.
 #define GDG_LOGISTIC_MIN_INFO_RATIO 1e-8
+#define GDG_LOGISTIC_MAX_WEIGHTED_VIF 1e8
 
 static double gdg_logistic_stat(uintptr_t tidx, uint32_t is_x) {
   // Double-precision Newton-Raphson fit.  (The main --logistic report uses
@@ -3884,18 +3891,18 @@ static double gdg_logistic_stat(uintptr_t tidx, uint32_t is_x) {
   if (!converged) {
     goto gdg_logistic_stat_fail;
   }
-  // covariance matrix = inverse Hessian
+  // covariance matrix = inverse Hessian; keep the Hessian's diagonal
+  for (param_idx = 0; param_idx < param_ct; param_idx++) {
+    dcoef[param_idx] = hh[param_idx * param_ct + param_idx];
+  }
   if (invert_matrix((uint32_t)param_ct, hh, mi_buf, inv_2d_buf)) {
     goto gdg_logistic_stat_fail;
   }
   // (Quasi-)separation check.  The coefficient updates can vanish
   // spuriously once the separated samples' fitted probabilities round to 0
   // or 1, so convergence alone doesn't rule it out; but then the information
-  // about the separating direction is lost, and
-  // [(X^T X)^{-1}]_jj / [(X^T W X)^{-1}]_jj is tiny for some j.  A single
-  // outlying sample with a fitted probability near 0 or 1 doesn't do this
-  // (only all the samples informative about a coefficient can).  ll[] holds
-  // (X^T X)^{-1}.
+  // about the separating direction is lost.  See
+  // GDG_LOGISTIC_MIN_INFO_RATIO.  ll[] holds (X^T X)^{-1}.
   fill_double_zero(param_ct * param_ct, ll);
   for (sample_idx = 0; sample_idx < cur_sample_valid_ct; sample_idx++) {
     for (param_idx = 0; param_idx < param_ct; param_idx++) {
@@ -3914,7 +3921,7 @@ static double gdg_logistic_stat(uintptr_t tidx, uint32_t is_x) {
     goto gdg_logistic_stat_fail;
   }
   for (param_idx = 1; param_idx < param_ct; param_idx++) {
-    if (!(ll[param_idx * param_ct + param_idx] >= GDG_LOGISTIC_MIN_INFO_RATIO * hh[param_idx * param_ct + param_idx])) {
+    if ((!(ll[param_idx * param_ct + param_idx] >= GDG_LOGISTIC_MIN_INFO_RATIO * hh[param_idx * param_ct + param_idx])) && (!(dcoef[param_idx] * hh[param_idx * param_ct + param_idx] <= GDG_LOGISTIC_MAX_WEIGHTED_VIF))) {
       goto gdg_logistic_stat_fail;
     }
   }

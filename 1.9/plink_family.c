@@ -6891,15 +6891,16 @@ int32_t make_pseudocontrols(FILE* bedfile, uintptr_t bed_offset, char* outname, 
 // a regression statistic supplied by plink_glm.c: the "phenotyped" samples
 // are the regression's analyzed samples (phenotype and covariates present),
 // and each replicate's genotypes are written into a collapsed .bed-encoded
-// buffer that the backend refits from scratch.  A replicate whose regression
-// fails at a variant doesn't count as a replicate for that variant: neither
-// for EMP1 (as with label-swapping permutation) nor for EMP2, which is
-// (1 + # of replicates where the variant's regression succeeded and the
-// replicate's maximum is at least as extreme) / (1 + # of replicates where
-// it succeeded), so both condition on the same event.  A failed regression
-// is absent from its replicate's maximum.  A variant whose observed
-// regression fails is NA, but still takes part in max(T) when a child's
-// genotype can change.
+// buffer that the backend refits from scratch.  Failed regressions are
+// excluded from the variant-specific EMP1 calculation (as with
+// label-swapping permutation) and from each replicate's maximum statistic.
+// EMP2 is computed across all replicates with at least one successful
+// regression, one reference distribution shared by every variant (EMP2
+// conditioned on each variant's own regression succeeding would not
+// control the familywise error rate).  Consequently, EMP2 can occasionally
+// be smaller than EMP1, particularly when regression failures are frequent
+// at the tested variant.  A variant whose observed regression fails is NA,
+// but still takes part in max(T) when a child's genotype can change.
 
 typedef struct gd_kid_struct {
   double y; // QT phenotype (centered over the variant's analyzed samples)
@@ -6967,10 +6968,6 @@ static unsigned char* g_gd_pedws;
 static Gd_node* g_gd_nodes;
 static const Gd_glm_backend* g_gd_glm; // --linear/--logistic statistic
 static uint32_t* g_gd_fail; // regression failures per variant (glm only)
-// glm max(T): per variant, bits of this pass's replicates whose regression
-// failed (perm_vec_ctl words per variant)
-static uintptr_t* g_gd_fail_bits;
-static uintptr_t g_gd_perm_vec_ctl;
 static unsigned char* g_gd_qt_gbuf; // QT: per-thread genotype values
 static double* g_gd_qt_yc; // QT: per-thread per-variant centered phenotypes
 static const uint32_t* g_gd_slot_comp; // connected-pedigree index
@@ -8043,7 +8040,6 @@ THREAD_RET_TYPE gd_thread(void* arg) {
 	    }
 	    if (stat < 0) {
 	      fail_ct++;
-	      SET_BIT(perm_idx, &(g_gd_fail_bits[((uintptr_t)marker_idx) * g_gd_perm_vec_ctl]));
 	      if (msa_ptr) {
 		msa_ptr[perm_idx] = -9;
 	      }
@@ -8271,7 +8267,6 @@ static int32_t genedrop_run(pthread_t* threads, FILE* bedfile, uintptr_t bed_off
   int32_t retval = 0;
   uintptr_t perm_vec_ct = 0;
   double* maxt_extreme_stat = nullptr;
-  uint32_t* emp2_fail_hits = nullptr; // glm max(T): see EMP2 below
   uint64_t* family_list;
   uint64_t* trio_list;
   uint32_t* trio_lookup;
@@ -8824,8 +8819,7 @@ static int32_t genedrop_run(pthread_t* threads, FILE* bedfile, uintptr_t bed_off
     thread_ct = marker_ct;
   }
   g_gd_fail = nullptr;
-  if (glmp && (bigstack_calloc_ui(marker_ct, &g_gd_fail) ||
-               bigstack_calloc_ui(marker_ct, &emp2_fail_hits))) {
+  if (glmp && bigstack_calloc_ui(marker_ct, &g_gd_fail)) {
     goto assoc_genedrop_ret_NOMEM;
   }
   if (bigstack_alloc_d(marker_ct, &orig_stat) ||
@@ -8889,14 +8883,10 @@ static int32_t genedrop_run(pthread_t* threads, FILE* bedfile, uintptr_t bed_off
     // are drawn in permutation order, so results don't depend on the batch
     // size or thread count.
     bytes_per_perm = ((uintptr_t)slot_ct) * kid_ctl * sizeof(intptr_t) + thread_ct * sizeof(double);
-    if (glmp) {
-      // g_gd_fail_bits
-      bytes_per_perm += (marker_ct + 7) / 8;
-    }
     if (outfile_msa) {
       bytes_per_perm += marker_ct * sizeof(double);
     }
-    ulii = 4 * CACHELINE + thread_ct * CACHELINE + (glmp? (marker_ct * sizeof(intptr_t) + CACHELINE) : 0);
+    ulii = 4 * CACHELINE + thread_ct * CACHELINE;
     bytes_avail = bigstack_left();
     if (bytes_avail <= ulii + bytes_per_perm) {
       goto assoc_genedrop_ret_NOMEM;
@@ -8981,11 +8971,6 @@ static int32_t genedrop_run(pthread_t* threads, FILE* bedfile, uintptr_t bed_off
       }
       g_gd_perm_ct = perm_vec_ct;
       perm_vec_ctcl8m = round_up_pow2(perm_vec_ct, CACHELINE_DBL);
-      g_gd_fail_bits = nullptr;
-      g_gd_perm_vec_ctl = BITCT_TO_WORDCT(perm_vec_ct);
-      if (glmp && bigstack_calloc_ul(marker_ct * g_gd_perm_vec_ctl, &g_gd_fail_bits)) {
-	goto assoc_genedrop_ret_NOMEM;
-      }
       if (bigstack_alloc_ul(((uintptr_t)slot_ct) * perm_vec_ct * kid_ctl, &g_gd_coins) ||
 	  bigstack_alloc_d(thread_ct * perm_vec_ctcl8m, &g_gd_maxt_results)) {
 	goto assoc_genedrop_ret_NOMEM;
@@ -9082,29 +9067,6 @@ static int32_t genedrop_run(pthread_t* threads, FILE* bedfile, uintptr_t bed_off
 	    }
 	  } else if (dxx > maxt_extreme_stat[perms_done + perm_idx]) {
 	    maxt_extreme_stat[perms_done + perm_idx] = dxx;
-	  }
-	}
-      }
-      if (glmp) {
-	// EMP2 is conditioned on the variant's own regression succeeding:
-	// count this pass's replicates where it failed but whose maximum is
-	// still at least as extreme, to remove them from EMP2's numerator
-	for (marker_idx = 0; marker_idx < marker_ct; marker_idx++) {
-	  dxx = orig_stat[marker_idx];
-	  if (dxx < 0) {
-	    continue;
-	  }
-	  dxx -= gd_tie_tol(dxx);
-	  const uintptr_t* fail_row = &(g_gd_fail_bits[marker_idx * g_gd_perm_vec_ctl]);
-	  for (ulii = 0; ulii < g_gd_perm_vec_ctl; ulii++) {
-	    uintptr_t cur_word = fail_row[ulii];
-	    while (cur_word) {
-	      perm_idx = ulii * BITCT + CTZLU(cur_word);
-	      if (maxt_extreme_stat[perms_done + perm_idx] >= dxx) {
-		emp2_fail_hits[marker_idx] += 1;
-	      }
-	      cur_word &= cur_word - 1;
-	    }
 	  }
 	}
       }
@@ -9220,7 +9182,14 @@ static int32_t genedrop_run(pthread_t* threads, FILE* bedfile, uintptr_t bed_off
     qsort(maxt_extreme_stat, perms_total, sizeof(double), double_cmp);
 #endif
   }
-  dyy = 1.0 / ((double)((int32_t)perms_total + 1));
+  ujj = perms_total;
+  if (maxt && glmp) {
+    // sorted, so the undefined maxima come first
+    for (ujj = 0; (ujj < perms_total) && (maxt_extreme_stat[ujj] == GD_MAXT_UNDEF); ujj++);
+    ujj = perms_total - ujj;
+  }
+  // ujj = number of replicates with a defined maximum: EMP2's denominator
+  dyy = 1.0 / ((double)((int32_t)ujj + 1));
   marker_uidx = next_unset_unsafe(marker_exclude_gd, 0);
   chrom_end = 0;
   wptr_start = nullptr;
@@ -9266,17 +9235,8 @@ static int32_t genedrop_run(pthread_t* threads, FILE* bedfile, uintptr_t bed_off
 	} else {
 	  uii = perms_total - doublearr_greater_than(maxt_extreme_stat, perms_total, orig_stat[marker_idx] - gd_tie_tol(orig_stat[marker_idx]));
 	}
-	if (glmp) {
-	  // glm: only replicates where this variant's regression succeeded
-	  // count, as for EMP1
-	  uii -= emp2_fail_hits[marker_idx];
-	}
 	if (!perm_count) {
-	  if (glmp) {
-	    wptr = dtoa_g_wxp4(((double)(uii + 1)) / ((double)(perms_total - g_gd_fail[marker_idx] + 1)), 12, wptr);
-	  } else {
-	    wptr = dtoa_g_wxp4(((double)(uii + 1)) * dyy, 12, wptr);
-	  }
+	  wptr = dtoa_g_wxp4(((double)(uii + 1)) * dyy, 12, wptr);
 	} else {
 	  wptr = dtoa_g_wxp4((double)uii, 12, wptr);
 	}

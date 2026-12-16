@@ -78,10 +78,16 @@
 #   EMP1 ~= 0.5, EMP2 = 1 (replicates whose regressions all fail don't
 #   count).
 # {out}_glmgtyp2: the same, plus variant v2 on chromosome 2 whose genotypic
-#   regression always succeeds, with statistic 9 or 1.5.  v1's EMP2 is
-#   conditioned on v1's regression succeeding, so it stays 1 (without that
-#   conditioning, it would be ~0.61: the replicates where only v2 reaches 9
-#   would count).
+#   regression always succeeds, with statistic 0.111111 or 1.5.  EMP2 uses
+#   one reference distribution (every replicate has a defined maximum
+#   now), so v1's EMP2 ~= 0.25 < EMP1 ~= 0.5.
+# {out}_glmlink: six trios (AC/AC fathers, AA/AA mothers, unphenotyped) and
+#   two linked variants; children 1-3 (QT 3, 4, 5) have paternal haplotypes
+#   AA/CC, children 4-6 (QT 8, 9, 10) AC/CA.  Observed: children 1-3
+#   received CC (AC at both variants) and children 4-6 received AC (AA at
+#   v1, AC at v2), so v1 attains its maximal |t| and v2 is monomorphic.
+#   Exactly 4 of the 64 transmission patterns attain that maximum (2 per
+#   variant), so v1's EMP2 = 4/64.
 # {out}_glmqsep: AB x AA parents, 11 male children; cases 7 AB 0 AA,
 #   controls 3 AB 1 AA: quasi-separated, so the observed logistic
 #   regression fails (NA).  (In this sample order, Newton's coefficient
@@ -97,7 +103,9 @@
 #   AB/cov 1 (5, 1), and an AA case with covariate 12, whose fitted
 #   probability is within ~1e-13 of 1.  Both transmissions have a finite
 #   MLE (Wald 0.098184 observed, 0.010580 otherwise), so EMP1 = 0.25 with
-#   every replicate counted, and EMP2 = 0.5.
+#   every replicate counted, and EMP2 = 0.5.  {out}_glmout9350.cov changes
+#   the outlying covariate to 9350, which drives the covariate's
+#   information ratio to ~1e-8 without separation.
 # {out}_fisher0: 300 AA cases, 300 CC controls, and an AC case child of
 #   unphenotyped AC x AA parents.  Every Fisher p-value underflows to 0, so
 #   EMP2 = 1.
@@ -357,14 +365,23 @@ def sibs(children):
 
 
 write('glmgtyp2', [
-    ['G1', 'P', '0', '0', '1', '-9', 'A C', 'A C'],
-    ['G1', 'M', '0', '0', '2', '-9', 'A A', 'A A'],
-    ['G1', 'K', 'P', 'M', '1', '4', 'A A', 'A C'],
-    ['G2', 'P', '0', '0', '1', '-9', 'A C', 'A A'],
-    ['G2', 'M', '0', '0', '2', '-9', 'C C', 'C C'],
-    ['G2', 'K', 'P', 'M', '1', '5', 'C C', 'A C'],
-    ['F1', 'I', '0', '0', '2', '2', 'A C', 'A A'],
-    ['F2', 'I', '0', '0', '2', '3', 'A C', 'C C']], ['1', '2'])
+    ['G1', 'P', '0', '0', '1', '-9', 'A C', 'C C'],
+    ['G1', 'M', '0', '0', '2', '-9', 'A A', 'C C'],
+    ['G1', 'K', 'P', 'M', '1', '4', 'A A', 'C C'],
+    ['G2', 'P', '0', '0', '1', '-9', 'A C', 'A C'],
+    ['G2', 'M', '0', '0', '2', '-9', 'C C', 'A A'],
+    ['G2', 'K', 'P', 'M', '1', '5', 'C C', 'A A'],
+    ['F1', 'I', '0', '0', '1', '2', 'A C', 'A A'],
+    ['F2', 'I', '0', '0', '2', '3', 'A C', 'A C']], ['1', '2'])
+link_rows = []
+for j, qt in enumerate([3, 4, 5, 8, 9, 10]):
+    # children 1-3 received the father's C-C haplotype (of A-A/C-C),
+    # children 4-6 his A-C haplotype (of A-C/C-A)
+    kid = ['A C', 'A C'] if j < 3 else ['A A', 'A C']
+    link_rows.append(['L%d' % j, 'P', '0', '0', '1', '-9', 'A C', 'A C'])
+    link_rows.append(['L%d' % j, 'M', '0', '0', '2', '-9', 'A A', 'A A'])
+    link_rows.append(['L%d' % j, 'K', 'P', 'M', '1', str(qt)] + kid)
+write('glmlink', link_rows, ['1', '1'])
 write('glmqsep', sibs('2B 2B 1A 1B 2B 2B 1B 2B 1B 2B 2B'), ['1'])
 write('glmord0', sibs('2B 2A 1B 1A 1A'), ['1'])
 write('glmord1', sibs('2B 2A 1A 1B 1A'), ['1'])
@@ -383,6 +400,11 @@ def glmout():
     with open('%s_glmout.cov' % out, 'w') as f:
         for fid, iid, cov in covs:
             f.write('%s %s %d\n' % (fid, iid, cov))
+    # the same, with the outlying covariate value 9350: it dominates the
+    # unweighted information, but the fit is still finite and well-conditioned
+    with open('%s_glmout9350.cov' % out, 'w') as f:
+        for fid, iid, cov in covs:
+            f.write('%s %s %d\n' % (fid, iid, 9350 if cov == 12 else cov))
     return rows
 
 
