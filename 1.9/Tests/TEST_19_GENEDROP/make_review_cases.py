@@ -56,6 +56,16 @@
 # {out}_xstray2: daughter D2's mother M2 is excluded too, so D2 is outside
 #   the pedigree, linked to it only through F: NA.
 # {out}_xstray3: as xstray2, but D2 is AC (consistent): not frozen.
+# {out}_autostray: chr1.  Excluded father F (same removal list) has
+#   daughter D1 by AA mother M1, with D1 CC (an autosomal Mendel error),
+#   and AC daughter M2 by excluded mother GM; M2 has four phenotyped
+#   children by AA father P.  On autosomes, F
+#   doesn't connect the two families, so the second isn't frozen; the
+#   result must not change when D1's sex is unknown ({out}_autostray0).
+# {out}_qttiny: AC x AA parents (unphenotyped), QT children AA 0, AC 1e-6,
+#   AC 2e-6, plus an unrelated ungenotyped sample with phenotype 10.
+#   EMP1 = 0.5 * 4/8 = 0.25 (the observed pattern and its complement are
+#   the two highest of 8, tied with nothing else), EMP2 = 0.5.
 # {out}_fisher0: 300 AA cases, 300 CC controls, and an AC case child of
 #   unphenotyped AC x AA parents.  Every Fisher p-value underflows to 0, so
 #   EMP2 = 1.
@@ -260,8 +270,30 @@ def xstray(d2, d2geno):
 write('xstray', xstray('M', 'C C'), ['23'])
 write('xstray2', xstray('M2', 'C C'), ['23'])
 write('xstray3', xstray('M2', 'A C'), ['23'])
+def autostray(d1sex):
+    return [['A', 'F', '0', '0', '1', '-9', 'A A'],
+            ['A', 'GM', '0', '0', '2', '-9', 'A A'],
+            ['A', 'M1', '0', '0', '2', '-9', 'A A'],
+            ['A', 'D1', 'F', 'M1', d1sex, '-9', 'C C'],
+            ['A', 'M2', 'F', 'GM', '2', '-9', 'A C'],
+            ['A', 'P', '0', '0', '1', '-9', 'A A'],
+            ['A', 'K1', 'P', 'M2', '1', '2', 'A C'],
+            ['A', 'K2', 'P', 'M2', '2', '2', 'A C'],
+            ['A', 'K3', 'P', 'M2', '1', '1', 'A A'],
+            ['A', 'K4', 'P', 'M2', '2', '1', 'A A']]
+
+
+write('autostray', autostray('2'), ['1'])
+write('autostray0', autostray('0'), ['1'])
+write('qttiny', [
+    ['T', 'P', '0', '0', '1', '-9', 'A C'],
+    ['T', 'M', '0', '0', '2', '-9', 'A A'],
+    ['T', 'K1', 'P', 'M', '1', '0', 'A A'],
+    ['T', 'K2', 'P', 'M', '1', '0.000001', 'A C'],
+    ['T', 'K3', 'P', 'M', '2', '0.000002', 'A C'],
+    ['U', 'U1', '0', '0', '1', '10', '0 0']], ['1'])
 with open('%s_xstray_rm.txt' % out, 'w') as f:
-    f.write('X F\nX M2\n')
+    f.write('X F\nX M2\nA F\nA GM\n')
 write('mendelped', [
     ['P', 'GF', '0', '0', '1', '-9', 'A A'],
     ['P', 'GM', '0', '0', '2', '-9', 'A C'],

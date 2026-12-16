@@ -182,7 +182,7 @@ check "multigenerational adaptive results don't depend on thread count" $?
 
 # Regression cases (see make_review_cases.py)
 python3 make_review_cases.py tmp_rc || exit 1
-for c in fixdesc_full fixdesc_miss fixdesc_absent maxundef qtbig qtconst mendelped mendelsib xfreeze qtcancel qtperfect qtshift xsibs xstray xstray2 xstray3 fisher0; do
+for c in fixdesc_full fixdesc_miss fixdesc_absent maxundef qtbig qtconst mendelped mendelsib xfreeze qtcancel qtperfect qtshift xsibs xstray xstray2 xstray3 autostray autostray0 qttiny fisher0; do
     plink --file tmp_rc_$c --make-bed --out tmp_rc_$c > /dev/null 2>&1 || exit 1
 done
 
@@ -240,9 +240,9 @@ awk 'FNR == 2 { if (($3 < 0.058) || ($3 > 0.067)) exit 1 }' tmp_rc_qtcancel_a.qa
 awk 'NR == 2 { if (($4 < 0.119) || ($4 > 0.131)) exit 1 }' tmp_rc_qtcancel_m.qassoc.mperm || qc2_ok=1
 check "QT ties survive cancellation (EMP1 0.0625, EMP2 0.125)" $qc2_ok
 
-# Perfect fits tie exactly; per-variant centering keeps an ungenotyped
-# sample's phenotype from costing precision.
-for c in "qtperfect 0.117 0.133 0.237 0.263" "qtshift 0.058 0.067 0.119 0.131"; do
+# Perfect fits tie exactly; per-variant centering (of the raw phenotypes)
+# keeps an ungenotyped sample's phenotype from costing precision.
+for c in "qtperfect 0.117 0.133 0.237 0.263" "qtshift 0.058 0.067 0.119 0.131" "qttiny 0.24 0.26 0.485 0.515"; do
     set -- $c
     qc3_ok=0
     plink --bfile tmp_rc_$1 --assoc genedrop $APERM --seed 1 --out tmp_rc_$1_a > /dev/null 2>&1 || qc3_ok=1
@@ -274,6 +274,19 @@ for c in "xstray NA 1" "xstray2 NA 1" "xstray3 OK 0"; do
     done
 done
 check "chrX: daughters of an excluded father share his allele" $xst_ok
+
+# ... but that father doesn't connect pedigrees on autosomes, so the result
+# can't depend on a child's sex.
+ast_ok=0
+for c in autostray autostray0; do
+    for mode in "$APERM" "mperm=10000"; do
+        plink --bfile tmp_rc_$c --remove tmp_rc_xstray_rm.txt --assoc genedrop $mode --seed 1 --out tmp_rc_$c > /dev/null 2>&1 || ast_ok=1
+    done
+done
+awk 'FNR == 2 { if ($3 == "NA") exit 1 }' tmp_rc_autostray.assoc.perm tmp_rc_autostray.assoc.mperm || ast_ok=1
+cmp -s tmp_rc_autostray.assoc.perm tmp_rc_autostray0.assoc.perm || ast_ok=1
+cmp -s tmp_rc_autostray.assoc.mperm tmp_rc_autostray0.assoc.mperm || ast_ok=1
+check "autosomes: an excluded father doesn't connect pedigrees" $ast_ok
 
 plink --bfile tmp_rc_fisher0 --assoc genedrop fisher mperm=1000 --seed 1 --out tmp_rc_fisher0 > /dev/null 2>&1 && \
     awk 'NR == 2 { if ($4 != 1) exit 1 }' tmp_rc_fisher0.assoc.fisher.mperm

@@ -6846,7 +6846,10 @@ int32_t make_pseudocontrols(FILE* bedfile, uintptr_t bed_offset, char* outname, 
 // genotype elimination over nuclear families.  A father named in the .fam
 // file but excluded from the analysis takes part when two or more samples
 // name him (as in populate_pedigree_rel_info()'s stray parents), so
-// excluding him doesn't hide the error.
+// excluding him doesn't hide the error.  He connects pedigrees only on chrX,
+// where his single allele constrains his daughters; elsewhere an absent
+// parent can always be heterozygous, so pedigrees stay as the parent links
+// in the analyzed dataset define them.
 //
 // QT: the statistic is computed from per-genotype-class counts and sums of
 // phenotypes centered over the variant's analyzed samples, so a phenotype
@@ -6961,6 +6964,9 @@ static uint32_t g_gd_comp_ct;
 // from the analyzed dataset, named by two or more samples of known sex).
 // Nuclear families: parents (father, mother entity; UINT32_MAX = absent),
 // children of known sex in [kid_start[f], kid_start[f + 1]).
+static const uint32_t* g_gd_comp_to_xcomp;
+static const uint32_t* g_gd_xfam_comp;
+static uint32_t g_gd_xcomp_ct;
 static const uint32_t* g_gd_extra_uidx;
 static const unsigned char* g_gd_extra_sex;
 static uint32_t g_gd_extra_ct;
@@ -7215,9 +7221,15 @@ static uint32_t gd_x_eliminate(const uintptr_t* loadbuf, const unsigned char* ob
   // family's possible values supports, and flag the pedigree when a family
   // has no consistent combination left.  This is exact for pedigrees
   // without loops; with loops it can miss an inconsistency, but it never
-  // flags a Mendelian configuration.  Returns the number of newly flagged
-  // pedigrees.  dom[] and kid_poss[] are scratch, after comp_flag[], indexed
-  // by entity.
+  // flags a Mendelian configuration.
+  // On entry, comp_flag[] has the autosomal components flagged by the
+  // per-child checks.  A chrX component (which can join several autosomal
+  // components through a stray father) is flagged when any of its
+  // autosomal components is, or when elimination fails in it; on return,
+  // comp_flag[] has every autosomal component of a flagged chrX component
+  // set.  Returns the number of flagged chrX components.  The chrX flags,
+  // dom[] and kid_poss[] (indexed by entity) are scratch, after
+  // comp_flag[].
   const uint32_t slot_ct = g_gd_slot_ct;
   const uint32_t extra_ct = g_gd_extra_ct;
   const uint32_t elim_ct = g_gd_elim_ct;
@@ -7225,17 +7237,28 @@ static uint32_t gd_x_eliminate(const uintptr_t* loadbuf, const unsigned char* ob
   const unsigned char* extra_sex = g_gd_extra_sex;
   const uint32_t xfam_ct = g_gd_xfam_ct;
   const unsigned char* slot_sex = g_gd_slot_sex;
-  const uint32_t* slot_comp = g_gd_slot_comp;
+  const uint32_t comp_ct = g_gd_comp_ct;
+  const uint32_t xcomp_ct = g_gd_xcomp_ct;
+  const uint32_t* comp_to_xcomp = g_gd_comp_to_xcomp;
+  const uint32_t* xfam_comp = g_gd_xfam_comp;
   const uint32_t* xfam_parents = g_gd_xfam_parents;
   const uint32_t* xfam_kid_start = g_gd_xfam_kid_start;
   const uint32_t* xfam_kids = g_gd_xfam_kids;
-  unsigned char* dom = &(comp_flag[g_gd_comp_ct]);
+  unsigned char* xflag = &(comp_flag[comp_ct]);
+  unsigned char* dom = &(xflag[xcomp_ct]);
   unsigned char* kid_poss = &(dom[elim_ct]);
   uint32_t flagged_ct = 0;
   uint32_t changed;
   uint32_t slot;
   uint32_t aa;
   uint32_t code;
+  uint32_t comp_idx;
+  memset(xflag, 0, xcomp_ct);
+  for (comp_idx = 0; comp_idx < comp_ct; comp_idx++) {
+    if (comp_flag[comp_idx]) {
+      xflag[comp_to_xcomp[comp_idx]] = 1;
+    }
+  }
   for (slot = 0; slot < slot_ct; slot++) {
     aa = obs[slot];
     // bit v set = value v possible (allele count; males are haploid)
@@ -7264,8 +7287,8 @@ static uint32_t gd_x_eliminate(const uintptr_t* loadbuf, const unsigned char* ob
       const uint32_t mslot = xfam_parents[2 * fam_idx + 1];
       const uint32_t kid_start = xfam_kid_start[fam_idx];
       const uint32_t kid_end = xfam_kid_start[fam_idx + 1];
-      const uint32_t comp_idx = slot_comp[xfam_kids[kid_start]];
-      if (comp_flag[comp_idx]) {
+      const uint32_t xcomp_idx = xfam_comp[fam_idx];
+      if (xflag[xcomp_idx]) {
 	continue;
       }
       // an absent father's allele is free; an absent mother acts like a
@@ -7306,8 +7329,7 @@ static uint32_t gd_x_eliminate(const uintptr_t* loadbuf, const unsigned char* ob
 	}
       }
       if (!new_fdom) {
-	comp_flag[comp_idx] = 1;
-	flagged_ct++;
+	xflag[xcomp_idx] = 1;
 	continue;
       }
       if ((fslot != UINT32_MAX) && (new_fdom != dom[fslot])) {
@@ -7327,6 +7349,12 @@ static uint32_t gd_x_eliminate(const uintptr_t* loadbuf, const unsigned char* ob
       }
     }
   } while (changed);
+  for (comp_idx = 0; comp_idx < xcomp_ct; comp_idx++) {
+    flagged_ct += xflag[comp_idx];
+  }
+  for (comp_idx = 0; comp_idx < comp_ct; comp_idx++) {
+    comp_flag[comp_idx] = xflag[comp_to_xcomp[comp_idx]];
+  }
   return flagged_ct;
 }
 
@@ -7431,7 +7459,8 @@ static uint32_t gd_load_obs_and_flag_mendel(const uintptr_t* loadbuf, uint32_t i
     }
   }
   if (is_x) {
-    flagged_ct += gd_x_eliminate(loadbuf, obs, comp_flag);
+    // counts chrX components instead
+    flagged_ct = gd_x_eliminate(loadbuf, obs, comp_flag);
   }
   return flagged_ct;
 }
@@ -8175,7 +8204,11 @@ int32_t assoc_genedrop(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, 
   unsigned char* extra_sex = nullptr;
   uint32_t* ent_stray = nullptr;
   uint32_t extra_ct = 0;
-  uint32_t slot_comp_ct = 0;
+  uint32_t* ent_xcomp = nullptr;
+  uint32_t* comp_to_xcomp = nullptr;
+  uint32_t* xfam_comp = nullptr;
+  uint32_t xcomp_ct = 0;
+  uint32_t slot_xcomp_ct = 0;
   uint32_t uomm;
   uint32_t stray_ct = 0;
   uint32_t elim_ct = 0;
@@ -8279,16 +8312,10 @@ int32_t assoc_genedrop(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, 
     uidx_to_pheno[sample_uidx] = pheno_idx;
     pheno_male[pheno_idx] = IS_SET(sex_male, sample_uidx);
     if (is_qt) {
-      dxx += pheno_d[sample_uidx];
+      // raw: gd_scan_tally() centers over each variant's analyzed samples
+      pheno_y[pheno_idx] = pheno_d[sample_uidx];
     } else {
       pheno_case[pheno_idx] = IS_SET(pheno_c, sample_uidx);
-    }
-  }
-  if (is_qt) {
-    // center, to reduce cancellation in the variance computations
-    dxx /= (double)((int32_t)pheno_ct);
-    for (pheno_idx = 0; pheno_idx < pheno_ct; pheno_idx++) {
-      pheno_y[pheno_idx] = pheno_d[pheno_uidxs[pheno_idx]] - dxx;
     }
   }
   if (bigstack_alloc_ui(4 * trio_ct, &kid_info)) {
@@ -8485,13 +8512,45 @@ int32_t assoc_genedrop(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, 
       }
       elim_ct = ped_slot_ct + extra_ct + stray_ct;
     }
-    // Connected pedigrees (union-find over parent links, stray fathers
-    // included), for the Mendel error rule.
-    if (bigstack_alloc_ui(elim_ct, &slot_comp)) {
+    // Connected pedigrees, for the Mendel error rule: union-find over parent
+    // links.  On chrX, stray fathers also connect their children, so chrX
+    // components (ent_xcomp[], over all entities) are unions of autosomal
+    // components (slot_comp[], over slots) plus extra kids and stray
+    // fathers.
+    if (bigstack_alloc_ui(ped_slot_ct, &slot_comp)) {
+      goto assoc_genedrop_ret_NOMEM;
+    }
+    for (uii = 0; uii < ped_slot_ct; uii++) {
+      slot_comp[uii] = uii;
+    }
+    for (uii = 0; uii < node_ct; uii++) {
+      for (ujj = 0; ujj < 2; ujj++) {
+	ukk = node_parents[2 * uii + ujj];
+	if (ukk == UINT32_MAX) {
+	  continue;
+	}
+	ukk = gd_uf_find(slot_comp, ukk);
+	umm = gd_uf_find(slot_comp, uii);
+	if (ukk != umm) {
+	  slot_comp[MAXV(ukk, umm)] = MINV(ukk, umm);
+	}
+      }
+    }
+    for (uii = 0; uii < ped_slot_ct; uii++) {
+      slot_comp[uii] = gd_uf_find(slot_comp, uii);
+    }
+    // each root is its set's smallest index, so it's relabeled before the
+    // rest of its set
+    comp_ct = 0;
+    for (uii = 0; uii < ped_slot_ct; uii++) {
+      ukk = slot_comp[uii];
+      slot_comp[uii] = (ukk == uii)? (comp_ct++) : slot_comp[ukk];
+    }
+    if (bigstack_alloc_ui(elim_ct, &ent_xcomp)) {
       goto assoc_genedrop_ret_NOMEM;
     }
     for (uii = 0; uii < elim_ct; uii++) {
-      slot_comp[uii] = uii;
+      ent_xcomp[uii] = uii;
     }
     for (uii = 0; uii < ped_slot_ct + extra_ct; uii++) {
       for (ujj = 0; ujj < 2; ujj++) {
@@ -8509,37 +8568,37 @@ int32_t assoc_genedrop(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, 
 	    if (ukk == UINT32_MAX) {
 	      continue;
 	    }
-	    ukk = gd_uf_find(slot_comp, ukk);
-	    uomm = gd_uf_find(slot_comp, uii);
+	    ukk = gd_uf_find(ent_xcomp, ukk);
+	    uomm = gd_uf_find(ent_xcomp, uii);
 	    if (ukk != uomm) {
-	      slot_comp[MAXV(ukk, uomm)] = MINV(ukk, uomm);
+	      ent_xcomp[MAXV(ukk, uomm)] = MINV(ukk, uomm);
 	    }
 	  }
 	  continue;
 	}
-	ukk = gd_uf_find(slot_comp, ukk);
-	uomm = gd_uf_find(slot_comp, uii);
+	ukk = gd_uf_find(ent_xcomp, ukk);
+	uomm = gd_uf_find(ent_xcomp, uii);
 	if (ukk != uomm) {
-	  slot_comp[MAXV(ukk, uomm)] = MINV(ukk, uomm);
+	  ent_xcomp[MAXV(ukk, uomm)] = MINV(ukk, uomm);
 	}
       }
     }
     for (uii = 0; uii < elim_ct; uii++) {
-      slot_comp[uii] = gd_uf_find(slot_comp, uii);
+      ent_xcomp[uii] = gd_uf_find(ent_xcomp, uii);
     }
     // each root is its set's smallest index, so it's relabeled before the
     // rest of its set; sets containing a pedigree slot are numbered first
-    comp_ct = 0;
+    xcomp_ct = 0;
     for (uii = 0; uii < elim_ct; uii++) {
-      ukk = slot_comp[uii];
-      slot_comp[uii] = (ukk == uii)? (comp_ct++) : slot_comp[ukk];
+      ukk = ent_xcomp[uii];
+      ent_xcomp[uii] = (ukk == uii)? (xcomp_ct++) : ent_xcomp[ukk];
     }
-    // all slots belong to components [0, slot_comp_ct) since each set's
+    // all slots belong to components [0, slot_xcomp_ct) since each set's
     // root is its smallest entity
-    slot_comp_ct = 0;
+    slot_xcomp_ct = 0;
     for (uii = 0; uii < ped_slot_ct; uii++) {
-      if (slot_comp[uii] >= slot_comp_ct) {
-	slot_comp_ct = slot_comp[uii] + 1;
+      if (ent_xcomp[uii] >= slot_xcomp_ct) {
+	slot_xcomp_ct = ent_xcomp[uii] + 1;
       }
     }
     // chrX nuclear families: children of known sex grouped by (father,
@@ -8558,7 +8617,7 @@ int32_t assoc_genedrop(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, 
 	  continue;
 	}
       }
-      if (slot_comp[uii] >= slot_comp_ct) {
+      if (ent_xcomp[uii] >= slot_xcomp_ct) {
 	continue;
       }
       if (uii < node_ct) {
@@ -8604,6 +8663,16 @@ int32_t assoc_genedrop(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, 
       xfam_kids[uii] = (uint32_t)xfam_pairs[2 * uii + 1];
     }
     xfam_kid_start[xfam_ct] = ujj;
+    if (bigstack_alloc_ui(comp_ct, &comp_to_xcomp) ||
+	bigstack_alloc_ui(xfam_ct + 1, &xfam_comp)) {
+      goto assoc_genedrop_ret_NOMEM;
+    }
+    for (uii = 0; uii < ped_slot_ct; uii++) {
+      comp_to_xcomp[slot_comp[uii]] = ent_xcomp[uii];
+    }
+    for (uii = 0; uii < xfam_ct; uii++) {
+      xfam_comp[uii] = ent_xcomp[xfam_kids[xfam_kid_start[uii]]];
+    }
     if (maxt) {
       if (bigstack_alloc_ui(kid_ct, &kid_comp)) {
 	goto assoc_genedrop_ret_NOMEM;
@@ -8670,9 +8739,9 @@ int32_t assoc_genedrop(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, 
       goto assoc_genedrop_ret_NOMEM;
     }
   }
-  // 10 per-slot arrays, comp_flag[], then gd_x_eliminate()'s 2 per-entity
-  // arrays
-  g_gd_pedws_stride = round_up_pow2(10 * ((uintptr_t)ped_slot_ct) + comp_ct + 2 * ((uintptr_t)elim_ct), CACHELINE);
+  // 10 per-slot arrays, comp_flag[], chrX component flags, then
+  // gd_x_eliminate()'s 2 per-entity arrays
+  g_gd_pedws_stride = round_up_pow2(10 * ((uintptr_t)ped_slot_ct) + comp_ct + xcomp_ct + 2 * ((uintptr_t)elim_ct), CACHELINE);
   g_gd_qt_gbuf = nullptr;
   g_gd_qt_yc = nullptr;
   if (is_qt && (bigstack_alloc_uc(thread_ct * round_up_pow2(pheno_ct, CACHELINE), &g_gd_qt_gbuf) ||
@@ -8762,6 +8831,9 @@ int32_t assoc_genedrop(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, 
   g_gd_xfam_kid_start = xfam_kid_start;
   g_gd_xfam_kids = xfam_kids;
   g_gd_xfam_ct = xfam_ct;
+  g_gd_comp_to_xcomp = comp_to_xcomp;
+  g_gd_xfam_comp = xfam_comp;
+  g_gd_xcomp_ct = xcomp_ct;
   g_gd_extra_uidx = extra_uidx;
   g_gd_extra_sex = extra_sex;
   g_gd_extra_ct = extra_ct;
