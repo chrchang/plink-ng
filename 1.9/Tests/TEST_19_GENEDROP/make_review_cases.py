@@ -65,6 +65,27 @@
 # {out}_qttiny: AC x AA parents (unphenotyped), QT children AA 0, AC 1e-6,
 #   AC 2e-6, plus an unrelated ungenotyped sample with phenotype 10.
 #   EMP1 = 0.5 * 4/8 = 0.25, EMP2 = 0.5.
+# {out}_glmwarm: AC x AA parents (unphenotyped), 20 children; cases 6 AC
+#   4 AA, controls 1 AC 9 AA.  Each child's genotype is an independent fair
+#   coin, so with the 2x2 Wald statistic (logistic), exact EMP1 = 0.035089
+#   (conditional on the 99.61% of replicates with a finite MLE).
+# {out}_glmwarm9: same, but cases 9 AC 1 AA: still only 0.39% of
+#   replicates lack a finite MLE.
+# {out}_glmgtyp: QT, --linear genotypic.  Child 1 (AC x AA parents) is AA
+#   with QT 4, child 2 (AC x CC parents) is CC with QT 5, and two founders
+#   are AC with QT 2 and 3.  Only the observed transmission pattern gives a
+#   full-rank genotypic regression, so every successful replicate ties:
+#   EMP1 ~= 0.5, EMP2 = 1 (replicates whose regressions all fail don't
+#   count).
+# {out}_glmqsep: AB x AA parents, 11 male children; cases 7 AB 0 AA,
+#   controls 3 AB 1 AA: quasi-separated, so the observed logistic
+#   regression fails (NA).  (In this sample order, Newton's coefficient
+#   updates used to vanish spuriously once fitted probabilities rounded to
+#   0 or 1.)
+# {out}_glmord0, {out}_glmord1: the same parents, 5 male children (case AB,
+#   case AA, control AB, two controls AA) in two orders.  Every replicate
+#   regression that has a finite MLE ties the observed one, so EMP1 ~= 0.5
+#   and EMP2 = 1 in both orders.
 # {out}_fisher0: 300 AA cases, 300 CC controls, and an AC case child of
 #   unphenotyped AC x AA parents.  Every Fisher p-value underflows to 0, so
 #   EMP2 = 1.
@@ -293,6 +314,39 @@ write('qttiny', [
     ['U', 'U1', '0', '0', '1', '10', '0 0']], ['1'])
 with open('%s_xstray_rm.txt' % out, 'w') as f:
     f.write('X F\nX M2\nA F\nA GM\n')
+def kids2x2(case_ac, case_aa, ctrl_ac, ctrl_aa, order_seed=None):
+    rows = [['W', 'P', '0', '0', '1', '-9', 'A C'],
+            ['W', 'M', '0', '0', '2', '-9', 'A A']]
+    kids = [('2', 'A C')] * case_ac + [('2', 'A A')] * case_aa + [('1', 'A C')] * ctrl_ac + [('1', 'A A')] * ctrl_aa
+    if order_seed is not None:
+        random.Random(order_seed).shuffle(kids)
+    for i, (ph, g) in enumerate(kids):
+        rows.append(['W', 'K%d' % i, 'P', 'M', str(1 + (i % 2)), ph, g])
+    return rows
+
+
+write('glmwarm', kids2x2(6, 4, 1, 9), ['1'])
+write('glmwarm9', kids2x2(9, 1, 1, 9), ['1'])
+write('glmgtyp', [
+    ['G1', 'P', '0', '0', '1', '-9', 'A C'],
+    ['G1', 'M', '0', '0', '2', '-9', 'A A'],
+    ['G1', 'K', 'P', 'M', '1', '4', 'A A'],
+    ['G2', 'P', '0', '0', '1', '-9', 'A C'],
+    ['G2', 'M', '0', '0', '2', '-9', 'C C'],
+    ['G2', 'K', 'P', 'M', '1', '5', 'C C'],
+    ['F1', 'I', '0', '0', '2', '2', 'A C'],
+    ['F2', 'I', '0', '0', '2', '3', 'A C']], ['1'])
+def sibs(children):
+    rows = [['F', 'dad', '0', '0', '1', '-9', 'A B'],
+            ['F', 'mom', '0', '0', '2', '-9', 'A A']]
+    for i, c in enumerate(children.split()):
+        rows.append(['F', 'c%d' % i, 'dad', 'mom', '1', c[0], 'A ' + c[1]])
+    return rows
+
+
+write('glmqsep', sibs('2B 2B 1A 1B 2B 2B 1B 2B 1B 2B 2B'), ['1'])
+write('glmord0', sibs('2B 2A 1B 1A 1A'), ['1'])
+write('glmord1', sibs('2B 2A 1A 1B 1A'), ['1'])
 write('mendelped', [
     ['P', 'GF', '0', '0', '1', '-9', 'A A'],
     ['P', 'GM', '0', '0', '2', '-9', 'A C'],

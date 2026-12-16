@@ -6892,9 +6892,11 @@ int32_t make_pseudocontrols(FILE* bedfile, uintptr_t bed_offset, char* outname, 
 // are the regression's analyzed samples (phenotype and covariates present),
 // and each replicate's genotypes are written into a collapsed .bed-encoded
 // buffer that the backend refits from scratch.  A replicate whose regression
-// fails doesn't count as a replicate (as with label-swapping permutation);
-// a variant whose observed regression fails is NA, but still takes part in
-// max(T) when a child's genotype can change.
+// fails doesn't count as a replicate for EMP1 (as with label-swapping
+// permutation); for max(T), a failed regression is absent from its
+// replicate's maximum, and a replicate whose regressions all fail doesn't
+// count toward EMP2.  A variant whose observed regression fails is NA, but
+// still takes part in max(T) when a child's genotype can change.
 
 typedef struct gd_kid_struct {
   double y; // QT phenotype (centered over the variant's analyzed samples)
@@ -7010,6 +7012,9 @@ static uint32_t g_gd_block_size;
 #define GD_MISSING 3
 
 #define GD_QT_UNANALYZED 255
+
+// max(T) maximum of a replicate whose regressions all fail
+#define GD_MAXT_UNDEF -1.0
 
 // r^2 above which gd_qt_tsq() defers to gd_qt_tsq_stable(): the fast
 // formula's relative error is ~1e-16 / (1 - r^2), which must stay well below
@@ -8856,7 +8861,10 @@ static int32_t genedrop_run(pthread_t* threads, FILE* bedfile, uintptr_t bed_off
     if (bigstack_alloc_d(perms_total, &maxt_extreme_stat)) {
       goto assoc_genedrop_ret_NOMEM;
     }
-    dxx = fisher? 1.0 : 0.0;
+    // glm: a replicate whose regressions all fail has no defined maximum
+    // (GD_MAXT_UNDEF), and doesn't count as a replicate for EMP2; failed
+    // regressions in other replicates are just absent from the maximum
+    dxx = fisher? 1.0 : (glmp? GD_MAXT_UNDEF : 0.0);
     for (perm_idx = 0; perm_idx < perms_total; perm_idx++) {
       maxt_extreme_stat[perm_idx] = dxx;
     }
@@ -8981,7 +8989,7 @@ static int32_t genedrop_run(pthread_t* threads, FILE* bedfile, uintptr_t bed_off
 	  }
 	}
       }
-      dxx = fisher? 1.0 : 0.0;
+      dxx = fisher? 1.0 : (glmp? GD_MAXT_UNDEF : 0.0);
       for (ulii = 0; ulii < thread_ct * perm_vec_ctcl8m; ulii++) {
 	g_gd_maxt_results[ulii] = dxx;
       }
@@ -9129,7 +9137,11 @@ static int32_t genedrop_run(pthread_t* threads, FILE* bedfile, uintptr_t bed_off
     }
     for (perm_idx = 0; perm_idx < perms_total; perm_idx++) {
       wptr = uint32toa_x(perm_idx + 1, ' ', g_textbuf);
-      wptr = dtoa_gx(maxt_extreme_stat[perm_idx], '\n', wptr);
+      if (maxt_extreme_stat[perm_idx] == GD_MAXT_UNDEF) {
+	wptr = memcpyl3a(wptr, "NA\n");
+      } else {
+	wptr = dtoa_gx(maxt_extreme_stat[perm_idx], '\n', wptr);
+      }
       if (fwrite_checked(g_textbuf, (uintptr_t)(wptr - g_textbuf), outfile)) {
 	goto assoc_genedrop_ret_WRITE_FAIL;
       }
@@ -9161,7 +9173,14 @@ static int32_t genedrop_run(pthread_t* threads, FILE* bedfile, uintptr_t bed_off
     qsort(maxt_extreme_stat, perms_total, sizeof(double), double_cmp);
 #endif
   }
-  dyy = 1.0 / ((double)((int32_t)perms_total + 1));
+  ujj = perms_total;
+  if (maxt && glmp) {
+    // sorted, so the undefined maxima come first
+    for (ujj = 0; (ujj < perms_total) && (maxt_extreme_stat[ujj] == GD_MAXT_UNDEF); ujj++);
+    ujj = perms_total - ujj;
+  }
+  // ujj = number of replicates with a defined maximum
+  dyy = 1.0 / ((double)((int32_t)ujj + 1));
   marker_uidx = next_unset_unsafe(marker_exclude_gd, 0);
   chrom_end = 0;
   wptr_start = nullptr;

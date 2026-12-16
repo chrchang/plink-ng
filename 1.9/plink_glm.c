@@ -3785,6 +3785,9 @@ static void gdg_cholesky_solve(const double* ll, const double* bb, double* xx, u
   }
 }
 
+// largest |linear predictor| accepted in a genedrop logistic fit
+#define GDG_LOGISTIC_MAX_ETA 30.0
+
 static double gdg_logistic_stat(uintptr_t tidx, uint32_t is_x) {
   // Double-precision Newton-Raphson fit.  (The main --logistic report uses
   // single precision, whose ~1e-4 convergence tolerance would keep
@@ -3818,7 +3821,9 @@ static double gdg_logistic_stat(uintptr_t tidx, uint32_t is_x) {
   uintptr_t param_idx;
   uintptr_t param_idx2;
   uint32_t iter;
-  uint32_t converged = 0;
+  uint32_t converged;
+  uint32_t warm_start;
+  double max_abs_eta;
   double delta;
   double coef_abs_sum;
   double dxx;
@@ -3838,18 +3843,29 @@ static double gdg_logistic_stat(uintptr_t tidx, uint32_t is_x) {
     }
     yy[sample_idx++] = (double)((int32_t)is_set_ul(g_gdg_pheno_c_collapsed, sample_uidx));
   }
-  if (warm[0] == 1) {
+  // Undamped Newton can diverge from the warm start when the replicate's
+  // genotypes differ enough from the observed ones, even though a finite MLE
+  // exists; such fits are retried from zero (PLINK's usual starting point),
+  // so that failures don't depend on the starting point.
+  warm_start = (warm[0] == 1);
+ gdg_logistic_stat_restart:
+  if (warm_start) {
     memcpy(coef, &(warm[1]), param_ct * sizeof(double));
   } else {
     fill_double_zero(param_ct, coef);
   }
+  converged = 0;
   for (iter = 0; iter < 40; iter++) {
     fill_double_zero(param_ct * param_ct, hh);
     fill_double_zero(param_ct, grad);
+    max_abs_eta = 0.0;
     for (sample_idx = 0; sample_idx < cur_sample_valid_ct; sample_idx++) {
       dxx = 0.0;
       for (param_idx = 0; param_idx < param_ct; param_idx++) {
 	dxx += xx[param_idx * cur_sample_valid_ct + sample_idx] * coef[param_idx];
+      }
+      if (fabs(dxx) > max_abs_eta) {
+	max_abs_eta = fabs(dxx);
       }
       dxx = 1.0 / (1.0 + exp(-dxx));
       pp[sample_idx] = dxx;
@@ -3870,7 +3886,7 @@ static double gdg_logistic_stat(uintptr_t tidx, uint32_t is_x) {
       }
     }
     if (gdg_cholesky(hh, ll, param_ct)) {
-      return -9;
+      break;
     }
     gdg_cholesky_solve(ll, grad, dcoef, param_ct);
     delta = 0.0;
@@ -3881,7 +3897,7 @@ static double gdg_logistic_stat(uintptr_t tidx, uint32_t is_x) {
       coef_abs_sum += fabs(coef[param_idx]);
     }
     if (!(delta == delta)) {
-      return -9;
+      break;
     }
     // The Hessian was computed before this step; at this size, the
     // difference is far below the tie tolerance.
@@ -3890,8 +3906,15 @@ static double gdg_logistic_stat(uintptr_t tidx, uint32_t is_x) {
       break;
     }
   }
-  if (!converged) {
-    // (quasi-)separation, or no convergence
+  // Under (quasi-)separation, the coefficient updates can spuriously vanish
+  // once the separated samples' fitted probabilities round to 0 or 1; the
+  // fit is treated as failed when any fitted probability is within ~1e-13
+  // of 0 or 1.
+  if ((!converged) || (max_abs_eta > GDG_LOGISTIC_MAX_ETA)) {
+    if (warm_start) {
+      warm_start = 0;
+      goto gdg_logistic_stat_restart;
+    }
     return -9;
   }
   // covariance matrix = inverse Hessian

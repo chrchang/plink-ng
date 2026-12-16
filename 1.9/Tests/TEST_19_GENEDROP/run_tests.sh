@@ -46,14 +46,18 @@ check() {
 }
 
 # check_emp2 {.mperm.dump.all} {.mperm.dump.best} {.mperm} {perm ct}
+# Replicates whose regressions all fail (an all-NA dump row) don't count.
 check_emp2() {
-    awk -v N="$4" 'FILENAME == ARGV[1] {
+    awk -v N="$4" -v MINCT="${5:-20}" 'FILENAME == ARGV[1] {
   if (!$1) { for (i = 2; i <= NF; i++) obs[i] = $i; nf = NF; next }
-  b = 0; for (i = 2; i <= NF; i++) if (($i != "NA") && ($i > b)) b = $i;
+  b = -1; for (i = 2; i <= NF; i++) if (($i != "NA") && ($i > b)) b = $i;
+  rows++;
+  if (b < 0) { rbest[$1] = "NA"; next }
   rbest[$1] = b; m++; next
 }
 FILENAME == ARGV[2] {
   if (!$1) next;
+  if (($2 == "NA") || (rbest[$1] == "NA")) { if ($2 != rbest[$1]) { print "best mismatch: " $1; bad++ } next }
   if (($2 - rbest[$1] > 1e-5 * ($2 + 1)) || (rbest[$1] - $2 > 1e-5 * ($2 + 1))) { print "best mismatch: " $1; bad++ }
   next
 }
@@ -62,12 +66,12 @@ FNR == 1 { next }
   col = FNR;
   if ($3 == "NA") { if (obs[col] != "NA") bad++; next }
   c = obs[col]; k = 0;
-  for (r = 1; r <= m; r++) if (rbest[r] >= c - 1e-5 * (c + 1)) k++;
+  for (r = 1; r <= rows; r++) if ((rbest[r] != "NA") && (rbest[r] >= c - 1e-5 * (c + 1))) k++;
   e = (k + 1) / (m + 1);
   if ((e - $4 > 1e-3 * e) || ($4 - e > 1e-3 * e)) { print "EMP2 mismatch: " $2 " " $4 " " e; bad++ }
   ct++
 }
-END { if (bad || (m != N) || (ct < 20)) exit 1 }' "$1" "$2" "$3"
+END { if (bad || (rows != N) || (ct < MINCT)) exit 1 }' "$1" "$2" "$3"
 }
 
 # compare_emp1 {exact_emp1.py output} {.perm/.mperm} {perm ct, or 0 to use
@@ -194,7 +198,7 @@ check "multigenerational adaptive results don't depend on thread count" $?
 
 # Regression cases (see make_review_cases.py)
 python3 make_review_cases.py tmp_rc || exit 1
-for c in fixdesc_full fixdesc_miss fixdesc_absent maxundef qtbig qtconst mendelped mendelsib xfreeze qtcancel qtperfect qtshift xsibs xstray xstray2 xstray3 autostray autostray0 qttiny fisher0; do
+for c in glmwarm glmwarm9 glmgtyp glmqsep glmord0 glmord1 fixdesc_full fixdesc_miss fixdesc_absent maxundef qtbig qtconst mendelped mendelsib xfreeze qtcancel qtperfect qtshift xsibs xstray xstray2 xstray3 autostray autostray0 qttiny fisher0; do
     plink --file tmp_rc_$c --make-bed --out tmp_rc_$c > /dev/null 2>&1 || exit 1
 done
 
@@ -376,6 +380,39 @@ plink --bfile tmp_gd --logistic genedrop mperm=1000 --mperm-save --seed 4 --out 
     cmp -s tmp_lbest.assoc.logistic.mperm tmp_lall.assoc.logistic.mperm && \
     check_emp2 tmp_lall.mperm.dump.all tmp_lbest.mperm.dump.best tmp_lbest.assoc.logistic.mperm 1000
 check "--logistic max(T) EMP2 agrees with --mperm-save and --mperm-save-all" $?
+
+# --logistic: warm-started Newton fits that diverge are retried from zero,
+# so only replicates without a finite MLE (0.39%) fail
+plink --bfile tmp_rc_glmwarm --logistic genedrop $APERM --seed 1 --out tmp_lw_a > /dev/null 2>&1 && \
+    plink --bfile tmp_rc_glmwarm --logistic genedrop mperm=40000 --seed 1 --out tmp_lw_m > /dev/null 2>&1 && \
+    awk 'FNR == 2 { if (($3 < 0.0305) || ($3 > 0.0397)) { print FILENAME ": " $3; exit 1 } }' tmp_lw_a.assoc.logistic.perm tmp_lw_m.assoc.logistic.mperm && \
+    plink --bfile tmp_rc_glmwarm9 --logistic genedrop $APERM --seed 1 --out tmp_lw9 > /dev/null 2>&1 && \
+    awk 'NR == 2 { if ($4 < 39700) { print "NP " $4; exit 1 } }' tmp_lw9.assoc.logistic.perm
+check "--logistic: replicate fits don't depend on the starting point (EMP1 0.0351)" $?
+
+# max(T) replicates whose regressions all fail don't count toward EMP2
+plink --bfile tmp_rc_glmgtyp --linear genedrop genotypic mperm=10000 --mperm-save --mperm-save-all --seed 1 --out tmp_lg > /dev/null 2>&1 && \
+    awk 'NR == 2 { if (($3 < 0.49) || ($3 > 0.51) || ($4 != 1)) { print $3, $4; exit 1 } }' tmp_lg.assoc.linear.mperm && \
+    check_emp2 tmp_lg.mperm.dump.all tmp_lg.mperm.dump.best tmp_lg.assoc.linear.mperm 10000 1
+check "max(T) EMP2 excludes replicates whose regressions all fail" $?
+
+# quasi-separation: observed fit fails; spurious convergence is rejected
+# regardless of sample order
+qs_ok=0
+for mode in "$APERM" "mperm=10000"; do
+    plink --bfile tmp_rc_glmqsep --logistic genedrop $mode --seed 1 --out tmp_qs > /dev/null 2>&1 || qs_ok=1
+    awk 'NR == 2 { if ($3 != "NA") exit 1 }' tmp_qs.assoc.logistic.*perm || qs_ok=1
+    rm -f tmp_qs.assoc.logistic.*perm
+    for c in glmord0 glmord1; do
+        plink --bfile tmp_rc_$c --logistic genedrop $mode --seed 1 --out tmp_$c > /dev/null 2>&1 || qs_ok=1
+        awk 'NR == 2 { if (($3 < 0.49) || ($3 > 0.51)) exit 1 }' tmp_$c.assoc.logistic.*perm || qs_ok=1
+        rm -f tmp_$c.assoc.logistic.*perm
+    done
+done
+plink --bfile tmp_rc_glmord0 --logistic genedrop mperm=10000 --seed 1 --out tmp_o0 > /dev/null 2>&1 && \
+    plink --bfile tmp_rc_glmord1 --logistic genedrop mperm=10000 --seed 1 --out tmp_o1 > /dev/null 2>&1 && \
+    awk 'FNR == 2 { if ($4 != 1) exit 1 }' tmp_o0.assoc.logistic.mperm tmp_o1.assoc.logistic.mperm || qs_ok=1
+check "--logistic: quasi-separated fits fail regardless of sample order" $qs_ok
 
 gle_ok=0
 plink --bfile tmp_ped --linear genedrop mperm=100 --pheno tmp_ped.qt --out tmp_ge1 > /dev/null 2>&1 && gle_ok=1
