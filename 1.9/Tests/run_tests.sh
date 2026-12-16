@@ -162,6 +162,11 @@ cd TEST_19_FAMILY_PERM
 cd ..
 echo "TEST_19_FAMILY_PERM passed."
 
+cd TEST_19_GENEDROP
+./run_tests.sh "$p19" > TEST_19_GENEDROP.log
+cd ..
+echo "TEST_19_GENEDROP passed."
+
 cd TEST_19_MH_PERM
 ./run_tests.sh "$p19" > TEST_19_MH_PERM.log
 cd ..
