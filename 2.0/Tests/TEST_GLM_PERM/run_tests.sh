@@ -152,3 +152,14 @@ awk '$2 == "v1" { if (($(NF - 1) != 20) || ($NF != 20)) exit 1; ++n } $2 == "v2"
 # EMP1 = EMP2 = 1/26 = 0.0385, and v2 EMP2 = 7/13 = 0.5385.
 $plink2 --pedmap tmp_exfit --glm allow-no-covars mperm=40000 --seed 1 --threads 1 --out tmp_exfit_u > /dev/null
 awk '$2 == "v1" { if (($(NF - 1) < 0.034) || ($(NF - 1) > 0.043) || ($NF < 0.034) || ($NF > 0.043)) exit 1; ++n } $2 == "v2" { if (($NF < 0.528) || ($NF > 0.549)) exit 1; ++n } END { exit (n != 2) }' tmp_exfit_u.PHENO1.glm.linear.mperm
+
+# 8. Like section 7, but with a large rounding error in the phenotype sum of
+# squares: the excluded samples' squared phenotypes are subtracted from the
+# all-sample sum, and one of them is 10^8.  998 samples fit exactly; every
+# identity permutation must still recognize that.
+awk 'BEGIN { split("C C,A A,0 0", calls, ","); for (i = 0; i < 1001; ++i) { c = ((i < 2) || (i == 1000))? 3 : (i % 2) + 1; printf "F%d I 0 0 1 %d %s\n", i, (i == 1000)? 100000000 : 5 + (i % 2) * 2, calls[c] } }' > tmp_exmiss.ped
+printf '%s\n' "1 v1 0 1" > tmp_exmiss.map
+{ echo "#FID IID CL"; awk '{ print $1, $2, "g" NR }' tmp_exmiss.ped; } > tmp_exmiss_cl.txt
+$plink2 --pedmap tmp_exmiss --pheno tmp_exmiss_cl.txt --glm allow-no-covars perm-count mperm=40 --permute-within CL --mperm-save-all --seed 1 --threads 1 --out tmp_exmiss > /dev/null
+awk '{ if (!($2 > 1e300)) exit 1 } END { exit (NR != 41) }' tmp_exmiss.PHENO1.glm.linear.mperm.dump.all
+awk '$2 == "v1" { if (($(NF - 1) != 20) || ($NF != 20)) exit 1; ++n } END { exit (n != 1) }' tmp_exmiss.PHENO1.glm.linear.mperm

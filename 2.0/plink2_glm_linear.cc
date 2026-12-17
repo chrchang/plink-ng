@@ -324,16 +324,18 @@ BoolErr InvertNmCovarDotprods(const double* xtx, uint32_t covar_ct, uint32_t cov
 // * kLinearExactFitTol times the subtracted terms' magnitude, with the
 //   phenotype centered over this regression's samples (a loose tolerance, since
 //   rounding error in beta grows with the condition number of X^T X), and
-// * kLinearExactFitRoundTol times their uncentered magnitude (a few hundred
-//   ulps; the phenotype is centered over all samples, so when samples with
-//   missing genotypes have extreme phenotype values, the remaining ones can
-//   share a large offset).
+// * kLinearExactFitRoundTol times their uncentered magnitude plus the
+//   all-sample phenotype sum of squares (a few hundred ulps: the phenotype is
+//   centered over all samples, so when samples with missing genotypes have
+//   extreme phenotype values, the remaining ones can share a large offset;
+//   and those samples' squared phenotypes are subtracted from the all-sample
+//   sum of squares).
 static const double kLinearExactFitTol = 1e-9;
 static const double kLinearExactFitRoundTol = 1e-13;
 static const double kLinearExactFitResidTol = 1e-10;
 
 // Returns the RSS at or below which the fit is an exact-fit candidate.
-static double LinearExactFitCandidateTol(double rss, const double* xt_y, const double* fitted_coefs, uint32_t sample_ct, uint32_t predictor_ct) {
+static double LinearExactFitCandidateTol(double rss, const double* xt_y, const double* fitted_coefs, double pheno_ssq_base, uint32_t sample_ct, uint32_t predictor_ct) {
   // predictor 0 is the intercept
   double subtracted = xt_y[0] * fitted_coefs[0];
   double slope_subtracted_abs = 0.0;
@@ -344,7 +346,7 @@ static double LinearExactFitCandidateTol(double rss, const double* xt_y, const d
   }
   // sum of squared deviations from this regression's phenotype mean
   const double centered_ssq = fabs(rss + subtracted - xt_y[0] * xt_y[0] / u31tod(sample_ct));
-  return MAXV(kLinearExactFitTol * (centered_ssq + slope_subtracted_abs), kLinearExactFitRoundTol * (fabs(xt_y[0] * fitted_coefs[0]) + slope_subtracted_abs));
+  return MAXV(kLinearExactFitTol * (centered_ssq + slope_subtracted_abs), kLinearExactFitRoundTol * (fabs(xt_y[0] * fitted_coefs[0]) + slope_subtracted_abs + pheno_ssq_base));
 }
 
 // In an exact fit, a coefficient's contribution is measured by its extra sum
@@ -422,7 +424,8 @@ typedef struct LinearRssSrcStruct {
   uint32_t domdev_third;
 } LinearRssSrc;
 
-// Returns 0 if the sample is excluded.
+// Returns 0 if the sample is excluded.  predictor_ct may be 0 (phenotype
+// only); row[] must have space for max(predictor_ct, 3) doubles.
 static uint32_t LinearRssSrcRow(const LinearRssSrc* srcp, uint32_t sample_idx, uint32_t predictor_ct, double* row, double* pheno_val_ptr) {
   const uint32_t sample_stride = srcp->sample_stride;
   if (srcp->predictors_pmaj) {
@@ -443,7 +446,7 @@ static uint32_t LinearRssSrcRow(const LinearRssSrc* srcp, uint32_t sample_idx, u
       covar_pred_start = 3;
     }
     const double* covar_iter = &(srcp->covars_cmaj[sample_idx]);
-    for (uint32_t pred_idx = covar_pred_start; pred_idx != predictor_ct; ++pred_idx) {
+    for (uint32_t pred_idx = covar_pred_start; pred_idx < predictor_ct; ++pred_idx) {
       row[pred_idx] = covar_iter[(pred_idx - covar_pred_start) * S_CAST(uintptr_t, sample_stride)];
     }
   }
@@ -452,22 +455,44 @@ static uint32_t LinearRssSrcRow(const LinearRssSrc* srcp, uint32_t sample_idx, u
 }
 
 // Refines fitted_coefs with one step of iterative refinement, then returns RSS
-// computed from explicit residuals.  *scale_ssq_ptr is set to the sum over
-// samples of (|y_i| + sum_j |x_ij beta_j|)^2, the squared magnitudes the
-// residuals were computed from (so their rounding error is ~epsilon times
-// that).
+// computed from explicit residuals.  *exact_fit_tol_ptr is set to the RSS at
+// or below which the residuals are indistinguishable from rounding error.
+// The phenotype is recentered over this regression's samples first (with the
+// intercept shifted to match, and restored afterwards), so that the residuals'
+// magnitudes don't include an offset inherited from centering over all
+// samples.  The tolerance is the sum of
+// * kLinearExactFitResidTol^2 times sum_i (|y_i - ybar| + sum_j |x_ij beta_j|)^2
+//   (loose, since rounding error in beta grows with the condition number), and
+// * kLinearExactFitRoundTol^2 times sum_i y_i^2: the stored phenotype values
+//   are only accurate to a few ulps of their own magnitude.
 // xtx_inv must be the unscaled (X^T X)^{-1}, with at least its (row-major)
-// lower triangle filled.  buf must have space for 2 * predictor_ct doubles.
-static double LinearRecomputeRss(const LinearRssSrc* srcp, const double* xtx_inv, uint32_t predictor_ct, double* fitted_coefs, double* buf, double* scale_ssq_ptr) {
+// lower triangle filled.  Predictor 0 must be the intercept.  buf must have
+// space for 2 * predictor_ct doubles.
+static double LinearRecomputeRss(const LinearRssSrc* srcp, const double* xtx_inv, uint32_t predictor_ct, double* fitted_coefs, double* buf, double* exact_fit_tol_ptr) {
   double* row = buf;
   double* xt_resid = &(buf[predictor_ct]);
-  ZeroDArr(predictor_ct, xt_resid);
   const uint32_t sample_ct = srcp->sample_ct;
+  double pheno_sum = 0.0;
+  double pheno_ssq = 0.0;
+  uint32_t nm_sample_ct = 0;
+  for (uint32_t sample_idx = 0; sample_idx != sample_ct; ++sample_idx) {
+    double pheno_val;
+    if (!LinearRssSrcRow(srcp, sample_idx, 0, row, &pheno_val)) {
+      continue;
+    }
+    pheno_sum += pheno_val;
+    pheno_ssq += pheno_val * pheno_val;
+    ++nm_sample_ct;
+  }
+  const double pheno_mean = pheno_sum / u31tod(nm_sample_ct);
+  fitted_coefs[0] -= pheno_mean;
+  ZeroDArr(predictor_ct, xt_resid);
   for (uint32_t sample_idx = 0; sample_idx != sample_ct; ++sample_idx) {
     double resid;
     if (!LinearRssSrcRow(srcp, sample_idx, predictor_ct, row, &resid)) {
       continue;
     }
+    resid -= pheno_mean;
     for (uint32_t pred_idx = 0; pred_idx != predictor_ct; ++pred_idx) {
       resid -= row[pred_idx] * fitted_coefs[pred_idx];
     }
@@ -488,14 +513,15 @@ static double LinearRecomputeRss(const LinearRssSrc* srcp, const double* xtx_inv
     fitted_coefs[pred_idx] += row[pred_idx];
   }
   double rss = 0.0;
-  // Sum of squared per-sample magnitudes |y_i| + sum_j |x_ij beta_j|, which
-  // bound the scale of each residual's rounding error.
+  // Sum of squared per-sample magnitudes |y_i - ybar| + sum_j |x_ij beta_j|,
+  // which bound the scale of each residual's rounding error.
   double scale_ssq = 0.0;
   for (uint32_t sample_idx = 0; sample_idx != sample_ct; ++sample_idx) {
     double resid;
     if (!LinearRssSrcRow(srcp, sample_idx, predictor_ct, row, &resid)) {
       continue;
     }
+    resid -= pheno_mean;
     double scale = fabs(resid);
     for (uint32_t pred_idx = 0; pred_idx != predictor_ct; ++pred_idx) {
       const double term = row[pred_idx] * fitted_coefs[pred_idx];
@@ -505,7 +531,8 @@ static double LinearRecomputeRss(const LinearRssSrc* srcp, const double* xtx_inv
     rss += resid * resid;
     scale_ssq += scale * scale;
   }
-  *scale_ssq_ptr = scale_ssq;
+  fitted_coefs[0] += pheno_mean;
+  *exact_fit_tol_ptr = (kLinearExactFitResidTol * kLinearExactFitResidTol) * scale_ssq + (kLinearExactFitRoundTol * kLinearExactFitRoundTol) * pheno_ssq;
   return rss;
 }
 
@@ -1802,7 +1829,7 @@ THREAD_FUNC_DECL GlmLinearThread(void* raw_arg) {
               // in non-mean-centered phenotype case
               double rss = cur_pheno_ssq - DotprodxD(xt_y, fitted_coefs, cur_predictor_ct);
               uint32_t is_exact_fit = 0;
-              if (rss <= LinearExactFitCandidateTol(rss, xt_y, fitted_coefs, nm_sample_ct, cur_predictor_ct)) {
+              if (rss <= LinearExactFitCandidateTol(rss, xt_y, fitted_coefs, pheno_ssq_base, nm_sample_ct, cur_predictor_ct)) {
                 LinearRssSrc rss_src;
                 rss_src.domdev_third = domdev_third;
                 if (!sparse_optimization) {
@@ -1823,9 +1850,8 @@ THREAD_FUNC_DECL GlmLinearThread(void* raw_arg) {
                   rss_src.sample_ct = cur_sample_ct;
                 }
                 rss_src.sample_stride = rss_src.sample_ct;
-                double scale_ssq;
-                rss = LinearRecomputeRss(&rss_src, xtx_inv, cur_predictor_ct, fitted_coefs, dbl_2d_buf, &scale_ssq);
-                const double exact_fit_tol = (kLinearExactFitResidTol * kLinearExactFitResidTol) * scale_ssq;
+                double exact_fit_tol;
+                rss = LinearRecomputeRss(&rss_src, xtx_inv, cur_predictor_ct, fitted_coefs, dbl_2d_buf, &exact_fit_tol);
                 if (!(rss > exact_fit_tol)) {
                   if (LinearCoefCorrTooHigh(xtx_inv, cur_predictor_ct, dbl_2d_buf)) {
                     glm_err = SetGlmErr0(kGlmErrcodeCoefCorrTooHigh);
@@ -4258,7 +4284,7 @@ THREAD_FUNC_DECL GlmLinearSubbatchThread(void* raw_arg) {
                 const double* cur_xt_y = &(xt_y[pheno_idx * cur_predictor_ct]);
                 double rss = tmp_pheno_ssq - DotprodxD(cur_xt_y, tmp_fitted_coefs, cur_predictor_ct);
                 uint32_t is_exact_fit = 0;
-                if (rss <= LinearExactFitCandidateTol(rss, cur_xt_y, tmp_fitted_coefs, nm_sample_ct, cur_predictor_ct)) {
+                if (rss <= LinearExactFitCandidateTol(rss, cur_xt_y, tmp_fitted_coefs, pheno_ssq_bases[pheno_idx], nm_sample_ct, cur_predictor_ct)) {
                   LinearRssSrc rss_src;
                   rss_src.domdev_third = domdev_third;
                   if (!sparse_optimization) {
@@ -4279,10 +4305,9 @@ THREAD_FUNC_DECL GlmLinearSubbatchThread(void* raw_arg) {
                     rss_src.sample_ct = cur_sample_ct;
                   }
                   rss_src.sample_stride = rss_src.sample_ct;
-                  double scale_ssq;
+                  double exact_fit_tol;
                   double* cur_fitted_coefs = &(fitted_coefs[pheno_idx * cur_predictor_ct]);
-                  rss = LinearRecomputeRss(&rss_src, xtx_inv, cur_predictor_ct, cur_fitted_coefs, dbl_2d_buf, &scale_ssq);
-                  const double exact_fit_tol = (kLinearExactFitResidTol * kLinearExactFitResidTol) * scale_ssq;
+                  rss = LinearRecomputeRss(&rss_src, xtx_inv, cur_predictor_ct, cur_fitted_coefs, dbl_2d_buf, &exact_fit_tol);
                   if (!(rss > exact_fit_tol)) {
                     if (LinearCoefCorrTooHigh(xtx_inv, cur_predictor_ct, dbl_2d_buf)) {
                       glm_err = SetGlmErr0(kGlmErrcodeCoefCorrTooHigh);

@@ -171,11 +171,9 @@ PglErr Multcomp(const uintptr_t* variant_include, const ChrInfo* cip, const char
           // (Don't think there are any other cases yet where valid_allele_ct
           // can be less than orig_allele_ct?)
           if (cur_ln_pval <= 0.0) {
-            // p = 0 (e.g. an exact linear fit): LnPToChisq() would overflow,
-            // and lambda/GC would come out inf/NaN.  Truncate the chisq to
-            // that of log(DBL_MIN), as --adjust-file does; ln_pval itself is
-            // kept for the other corrections.
-            sortbuf[valid_allele_ct].chisq = LnPToChisq((cur_ln_pval <= -DBL_MAX)? kLnNormalMin : cur_ln_pval, 1);
+            // p = 0 (e.g. an exact linear fit): LnPToChisq() would overflow.
+            // Its chisq is infinite; see the GC calculation below.
+            sortbuf[valid_allele_ct].chisq = (cur_ln_pval <= -DBL_MAX)? INFINITY : LnPToChisq(cur_ln_pval, 1);
             sortbuf[valid_allele_ct].ln_pval = cur_ln_pval;
             sortbuf[valid_allele_ct].variant_uidx = allele_uidx / 2;
             sortbuf[valid_allele_ct].allele_idx = allele_uidx % 2;
@@ -235,11 +233,9 @@ PglErr Multcomp(const uintptr_t* variant_include, const ChrInfo* cip, const char
           }
           const double cur_ln_pval = ln_pvals[aidx];
           if (cur_ln_pval <= 0.0) {
-            // p = 0 (e.g. an exact linear fit): LnPToChisq() would overflow,
-            // and lambda/GC would come out inf/NaN.  Truncate the chisq to
-            // that of log(DBL_MIN), as --adjust-file does; ln_pval itself is
-            // kept for the other corrections.
-            sortbuf[valid_allele_ct].chisq = LnPToChisq((cur_ln_pval <= -DBL_MAX)? kLnNormalMin : cur_ln_pval, 1);
+            // p = 0 (e.g. an exact linear fit): LnPToChisq() would overflow.
+            // Its chisq is infinite; see the GC calculation below.
+            sortbuf[valid_allele_ct].chisq = (cur_ln_pval <= -DBL_MAX)? INFINITY : LnPToChisq(cur_ln_pval, 1);
             sortbuf[valid_allele_ct].ln_pval = cur_ln_pval;
             sortbuf[valid_allele_ct].variant_uidx = variant_uidx;
             sortbuf[valid_allele_ct].allele_idx = allele_uidx - allele_idx_offset_start;
@@ -384,6 +380,11 @@ PglErr Multcomp(const uintptr_t* variant_include, const ChrInfo* cip, const char
         }
         lambda = lambda / 0.456;
         logprintf("--adjust: Genomic inflation est. lambda (based on median chisq) = %g.\n", lambda);
+        if (lambda == INFINITY) {
+          // The median p-value is 0 (e.g. exact linear fits).  GC-corrected
+          // p-values are then 1, except that p = 0 stays 0 (below).
+          logprintf("(The median p-value is 0, so GC-corrected p-values are 1 except where the\nuncorrected p-value is 0.)\n");
+        }
         if (lambda < 1.0) {
           logprintf("(Treating lambda as 1 in GC-corrected p-value calculation.)\n");
           lambda = 1.0;
@@ -393,7 +394,10 @@ PglErr Multcomp(const uintptr_t* variant_include, const ChrInfo* cip, const char
     }
     double* sorted_ln_pvals = unadj_sorted_ln_pvals;
     for (uintptr_t aidx = 0; aidx != valid_allele_ct; ++aidx) {
-      ln_pv_gc[aidx] = ChisqToLnP(sortbuf[aidx].chisq * lambda_recip, 1);
+      // p = 0 stays 0 (infinite chisq; lambda_recip may be 0), so the GC
+      // ordering matches the uncorrected one.
+      const double cur_chisq = sortbuf[aidx].chisq;
+      ln_pv_gc[aidx] = (cur_chisq == INFINITY)? -DBL_MAX : ChisqToLnP(cur_chisq * lambda_recip, 1);
       unadj_sorted_ln_pvals[aidx] = sortbuf[aidx].ln_pval;
     }
     if ((flags & kfAdjustGc) && (!skip_gc)) {
