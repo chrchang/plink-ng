@@ -146,6 +146,14 @@ uintptr_t GetResidualizedPhenoAndXtYWorkspaceSize(uintptr_t sample_ct, uintptr_t
   return workspace_size;
 }
 
+// Exact-fit tolerances for linear regression; see the comment above
+// LinearExactFitSumRoundTol() below.
+static const double kLinearExactFitTol = 1e-9;
+static const double kLinearRssRecomputeRatio = 1e4;
+// Relative rounding error of a single stored value (a few hundred ulps).
+static const double kLinearExactFitRoundTol = 1e-13;
+static const double kLinearExactFitResidTol = 1e-10;
+
 // xt_y_image may be a nm_precomp component
 BoolErr FillResidualizedPhenoAndXtY(const uintptr_t* sample_include, const double* __restrict pheno_qt, const double* __restrict covars_cmaj_d, uintptr_t sample_ct, uintptr_t domdev_third_p1, uintptr_t covar_ct, double* xt_y_image, double* __restrict pheno_d) {
   unsigned char* bigstack_mark = g_bigstack_base;
@@ -181,6 +189,52 @@ BoolErr FillResidualizedPhenoAndXtY(const uintptr_t* sample_include, const doubl
     const double new_pheno_val = orig_pheno_d[uii] - pheno_d[uii];
     pheno_d[uii] = new_pheno_val;
     pheno_sum += new_pheno_val;
+  }
+  // If the covariates explain the phenotype exactly, the residuals are pure
+  // rounding error, and the genotype regressions would treat them as a
+  // phenotype with genuine variation (the downstream exact-fit check no
+  // longer sees the original scale).  As in GlmLinearThread(), a small
+  // residual sum of squares makes the fit a candidate: refine the
+  // coefficients once, recompute the residuals, and zero them if they're
+  // within rounding error of the values they were computed from.
+  const double orig_ssq = DotprodD(orig_pheno_d, orig_pheno_d, sample_ct);
+  if (DotprodD(pheno_d, pheno_d, sample_ct) <= kLinearExactFitTol * orig_ssq) {
+    // xt_y_tmp := X^T r; then beta += (X^T X)^{-1} X^T r, using the lower
+    // triangle of xtx_inv.
+    ColMajorVectorMatrixMultiplyStrided(pheno_d, predictors_pmaj, sample_ct, sample_ct, pred_ct, xt_y_tmp);
+    for (uint32_t pred_idx = 0; pred_idx != pred_ct; ++pred_idx) {
+      double delta = 0.0;
+      for (uint32_t pred_idx2 = 0; pred_idx2 != pred_ct; ++pred_idx2) {
+        const double inv_elem = (pred_idx2 <= pred_idx)? xtx_inv[pred_idx * pred_ct + pred_idx2] : xtx_inv[pred_idx2 * pred_ct + pred_idx];
+        delta += inv_elem * xt_y_tmp[pred_idx2];
+      }
+      dbl_2d_buf[pred_idx] = delta;
+    }
+    for (uint32_t pred_idx = 0; pred_idx != pred_ct; ++pred_idx) {
+      fitted_coefs[pred_idx] += dbl_2d_buf[pred_idx];
+    }
+    double rss = 0.0;
+    double scale_ssq = 0.0;
+    pheno_sum = 0.0;
+    for (uint32_t uii = 0; uii != sample_ct; ++uii) {
+      double resid = orig_pheno_d[uii];
+      double scale = fabs(resid);
+      for (uint32_t pred_idx = 0; pred_idx != pred_ct; ++pred_idx) {
+        const double term = predictors_pmaj[pred_idx * sample_ct + uii] * fitted_coefs[pred_idx];
+        resid -= term;
+        scale += fabs(term);
+      }
+      pheno_d[uii] = resid;
+      pheno_sum += resid;
+      rss += resid * resid;
+      scale_ssq += scale * scale;
+    }
+    // orig_pheno_d is centered over these samples, so only the loose term of
+    // LinearRecomputeRss()'s tolerance applies.
+    if (!(rss > (kLinearExactFitResidTol * kLinearExactFitResidTol) * scale_ssq)) {
+      ZeroDArr(sample_ct, pheno_d);
+      pheno_sum = 0.0;
+    }
   }
   xt_y_image[0] = pheno_sum;
   ZeroDArr(domdev_third_p1, &(xt_y_image[1]));
@@ -333,11 +387,8 @@ BoolErr InvertNmCovarDotprods(const double* xtx, uint32_t covar_ct, uint32_t cov
 //   subtracted from the all-sample sum of squares), so outside the threshold
 //   RSS has relative error below ~1 / kLinearRssRecomputeRatio.  Without the
 //   ratio, a fit just above the threshold could lose ~4 digits of t.
-static const double kLinearExactFitTol = 1e-9;
-static const double kLinearRssRecomputeRatio = 1e4;
-// Relative rounding error of a single stored value (a few hundred ulps).
-static const double kLinearExactFitRoundTol = 1e-13;
-static const double kLinearExactFitResidTol = 1e-10;
+// (kLinearExactFitTol, kLinearRssRecomputeRatio, kLinearExactFitRoundTol and
+// kLinearExactFitResidTol are defined above FillResidualizedPhenoAndXtY().)
 
 // Relative rounding error of a sum of sample_ct terms: kLinearExactFitRoundTol
 // for small sums, growing linearly (the worst-case accumulation) past ~450

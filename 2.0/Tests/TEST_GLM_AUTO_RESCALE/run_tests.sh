@@ -139,14 +139,17 @@ grep -q 'automatic covariate rescaling' tmp_fail.log
 # scales BETA and SE by the same factor and leaves T_STAT and P unchanged.
 # (An absolute 1e-20 floor on the coefficient variance used to make these
 # INVALID_RESULT.)  Also with --glm mperm=, which runs the same check in its
-# batch code path.
+# batch code path: all 20 permutations must be valid, with statistics
+# identical across scales.
 awk 'BEGIN { srand(3); for (i = 0; i < 200; ++i) { g = int(rand() * 3); c = rand(); printf "F%d I 0 0 1 %.17g %s\n", i, g * 0.3 + c + rand(), (g == 0)? "A A" : ((g == 1)? "A C" : "C C"); } }' > tmp_units.ped
 printf '%s\n' "1 v1 0 1" > tmp_units.map
 for sc in 1 1e-9 1e-30; do
     { echo "#FID IID Y"; awk -v sc=$sc '{ printf "%s %s %.17g\n", $1, $2, $6 * sc }' tmp_units.ped; } > tmp_units_$sc.txt
-    $plink2 --pedmap tmp_units --pheno tmp_units_$sc.txt --glm allow-no-covars mperm=20 --seed 1 --out tmp_units_$sc > /dev/null
+    $plink2 --pedmap tmp_units --pheno tmp_units_$sc.txt --glm allow-no-covars mperm=20 --mperm-save-all --seed 1 --out tmp_units_$sc > /dev/null
 done
 for sc in 1e-9 1e-30; do
     paste tmp_units_1.Y.glm.linear tmp_units_$sc.Y.glm.linear | awk -F '\t' -v sc=$sc 'NR == 1 { half = NF / 2; for (i = 1; i <= half; ++i) col[$i] = i; next } { b = col["BETA"]; s = col["SE"]; t = col["T_STAT"]; p = col["P"]; if (($(t) != $(t + half)) || ($(p) != $(p + half)) || ($(half + col["ERRCODE"]) != ".")) exit 1; r1 = $(b + half) / ($(b) * sc); r2 = $(s + half) / ($(s) * sc); if ((r1 < 0.99999) || (r1 > 1.00001) || (r2 < 0.99999) || (r2 > 1.00001)) exit 1; ++n } END { exit (n != 1) }'
     awk '$2 == "v1" { if ($NF == "NA") exit 1; ++n } END { exit (n != 1) }' tmp_units_$sc.Y.glm.linear.mperm
+    awk '(NF != 2) || ($2 !~ /^[0-9.e+-]+$/) { bad = 1 } END { exit (bad || (NR != 21)) }' tmp_units_$sc.Y.glm.linear.mperm.dump.all
+    cmp tmp_units_1.Y.glm.linear.mperm.dump.all tmp_units_$sc.Y.glm.linear.mperm.dump.all
 done

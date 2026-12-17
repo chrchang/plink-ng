@@ -225,3 +225,27 @@ printf '%s\n' "F0 I 0 0 1 0 A A" "F1 I 0 0 1 0.001 A C" "F2 I 0 0 1 0.002 A C" "
 printf '%s\n' "1 v1 0 1" > tmp_spread.map
 $plink2 --pedmap tmp_spread --glm allow-no-covars --out tmp_spread > /dev/null
 awk -F '\t' 'NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } { if ($col["T_STAT"] != 1.73205) exit 1; ++n } END { exit (n != 1) }' tmp_spread.PHENO1.glm.linear
+
+# qt-residualize when the covariates explain the phenotype exactly
+# (Y = 5 + 2X): the residualized phenotype is rounding error, and must not be
+# treated as real variation (it gave t = -21.4, P = 3e-29 at 60 samples).
+# Like the ordinary regression, it's INVALID_RESULT, with permutations
+# skipped.  Control: genuine +/-1 residuals give the same t and P, and the
+# same permutation statistics, at phenotype scales 1, 1e-9 and 1e-30.
+for n in 12 60; do
+    awk -v n=$n 'BEGIN { split("A A,A C,C C", c, ","); for (i = 0; i < n; ++i) printf "F%d I 0 0 1 %d %s\n", i, 5 + 2 * i, c[int(3 * i / n) + 1] }' > tmp_qtr.ped
+    printf '%s\n' "1 v1 0 1" > tmp_qtr.map
+    { echo "#FID IID X"; awk '{ print $1, $2, NR - 1 }' tmp_qtr.ped; } > tmp_qtr.cov
+    for m in "" permute-qt-residuals; do
+        $plink2 --pedmap tmp_qtr --covar tmp_qtr.cov --glm hide-covar qt-residualize $m mperm=20 --seed 1 --out tmp_qtr > /dev/null
+        awk -F '\t' 'NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } ($col["ERRCODE"] == "INVALID_RESULT") && ($col["P"] == "NA") { ++n } END { exit ((NR != 2) || (n != 1)) }' tmp_qtr.PHENO1.glm.linear
+    done
+done
+for sc in 1 1e-9 1e-30; do
+    { echo "#FID IID Y"; awk -v sc=$sc '{ printf "%s %s %.17g\n", $1, $2, (5 + 2 * (NR - 1) + (((NR - 1) % 2)? 1 : -1)) * sc }' tmp_qtr.ped; } > tmp_qtr_y.txt
+    for m in "" permute-qt-residuals; do
+        $plink2 --pedmap tmp_qtr --pheno tmp_qtr_y.txt --covar tmp_qtr.cov --glm hide-covar qt-residualize $m mperm=20 --mperm-save-all --seed 1 --out tmp_qtr_${sc}_${m:-p} > /dev/null
+        awk -F '\t' 'NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } ($col["ERRCODE"] == ".") && ($col["T_STAT"] == -0.207496) { ++n } END { exit ((NR != 2) || (n != 1)) }' tmp_qtr_${sc}_${m:-p}.Y.glm.linear
+        cmp tmp_qtr_1_${m:-p}.Y.glm.linear.mperm.dump.all tmp_qtr_${sc}_${m:-p}.Y.glm.linear.mperm.dump.all
+    done
+done
