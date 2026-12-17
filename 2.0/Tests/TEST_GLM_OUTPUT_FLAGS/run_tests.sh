@@ -101,6 +101,46 @@ $plink2 --pedmap tmp_ex --pheno tmp_ex.txt --pheno-name GENO,COV --covar tmp_ex.
 awk -F '\t' 'NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } { if (($col["BETA"] != 0.5) || ($col["SE"] != 0) || ($col["T_STAT"] != "inf") || ($col["P"] != 0) || ($col["ERRCODE"] != ".")) exit 1; ++n } END { exit (n != 1) }' tmp_ex.GENO.glm.linear
 awk 'NR > 1 { if ($NF != "INVALID_RESULT") exit 1; ++n } END { exit (n != 1) }' tmp_ex.COV.glm.linear
 
+# An intercept whose true value is 0 has a 0/0 statistic in an exact fit
+# (this used to hang).
+printf '%s\n' "F0 I 0 0 1 0 C C" "F1 I 0 0 1 4 A A" "F2 I 0 0 1 0 C C" "F3 I 0 0 1 4 A A" "F4 I 0 0 1 0 C C" "F5 I 0 0 1 4 A A" "F6 I 0 0 1 0 C C" "F7 I 0 0 1 4 A A" "F8 I 0 0 1 0 C C" "F9 I 0 0 1 4 A A" > tmp_exi.ped
+printf '%s\n' "1 v1 0 1" > tmp_exi.map
+$plink2 --pedmap tmp_exi --glm allow-no-covars intercept --out tmp_exi > /dev/null
+awk -F '\t' 'NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } $col["TEST"] == "INTERCEPT" { if ($col["ERRCODE"] != "INVALID_RESULT") exit 1; ++n } $col["TEST"] == "ADD" { if (($col["T_STAT"] != "inf") || ($col["P"] != 0)) exit 1; ++n } END { exit (n != 2) }' tmp_exi.PHENO1.glm.linear
+
+# Fits with modest residual variance are not exact fits, even when the
+# phenotype is large relative to it: a large covariate effect (RSS 8), or a
+# huge phenotype value on a sample whose genotype is missing.
+printf '%s\n' "F0 I 0 0 1 -9 C C" "F1 I 0 0 1 -9 C C" "F2 I 0 0 1 -9 C C" "F3 I 0 0 1 -9 C C" "F4 I 0 0 1 -9 A A" "F5 I 0 0 1 -9 A A" "F6 I 0 0 1 -9 A A" "F7 I 0 0 1 -9 A A" > tmp_nex.ped
+printf '%s\n' "1 v1 0 1" > tmp_nex.map
+printf '%s\n' "#FID IID Y" "F0 I -32764" "F1 I -32762" "F2 I 32772" "F3 I 32774" "F4 I -32760" "F5 I -32758" "F6 I 32776" "F7 I 32778" > tmp_nex_y.txt
+printf '%s\n' "#FID IID X" "F0 I -1" "F1 I -1" "F2 I 1" "F3 I 1" "F4 I -1" "F5 I -1" "F6 I 1" "F7 I 1" > tmp_nex_c.txt
+$plink2 --pedmap tmp_nex --pheno tmp_nex_y.txt --covar tmp_nex_c.txt --glm hide-covar --out tmp_nex > /dev/null
+awk -F '\t' 'NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } { if (($col["SE"] - 0.447214 > 1e-6) || (0.447214 - $col["SE"] > 1e-6)) exit 1; ++n } END { exit (n != 1) }' tmp_nex.Y.glm.linear
+printf '%s\n' "F0 I 0 0 1 -9 C C" "F1 I 0 0 1 -9 C C" "F2 I 0 0 1 -9 C C" "F3 I 0 0 1 -9 C C" "F4 I 0 0 1 -9 A A" "F5 I 0 0 1 -9 A A" "F6 I 0 0 1 -9 A A" "F7 I 0 0 1 -9 A A" "F8 I 0 0 1 -9 0 0" > tmp_nex9.ped
+cp tmp_nex.map tmp_nex9.map
+printf '%s\n' "#FID IID Y" "F0 I 4" "F1 I 6" "F2 I 4" "F3 I 6" "F4 I 8" "F5 I 10" "F6 I 8" "F7 I 10" "F8 I 67108864" > tmp_nex9_y.txt
+$plink2 --pedmap tmp_nex9 --pheno tmp_nex9_y.txt --glm allow-no-covars --out tmp_nex9 > /dev/null
+awk -F '\t' 'NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } { if (($col["SE"] - 0.408248 > 1e-6) || (0.408248 - $col["SE"] > 1e-6)) exit 1; ++n } END { exit (n != 1) }' tmp_nex9.Y.glm.linear
+
+# The coefficient-correlation check depends only on the design matrix, so it
+# still applies to exact fits.
+printf '%s\n' "#FID IID Y" "F0 I 3" "F1 I 3" "F2 I 3" "F3 I 3" "F4 I 5" "F5 I 5" "F6 I 5" "F7 I 5" > tmp_excc_y.txt
+printf '%s\n' "#FID IID C" "F0 I -0.003" "F1 I 0.003" "F2 I -0.003" "F3 I 0.003" "F4 I -2.003" "F5 I -1.997" "F6 I -2.003" "F7 I -1.997" > tmp_excc_c.txt
+$plink2 --pedmap tmp_nex --pheno tmp_excc_y.txt --covar tmp_excc_c.txt --glm hide-covar --vif 1e12 --max-corr 0.9999999999 --out tmp_excc > /dev/null
+awk 'NR > 1 { if ($NF != "COEF_CORR_TOO_HIGH") exit 1; ++n } END { exit (n != 1) }' tmp_excc.Y.glm.linear
+
+# --adjust with p = 0: all exact fits, and a mix of exact and ordinary fits.
+# lambda and the GC column must be finite.
+awk 'BEGIN { split("C C,C A,A A", calls, ","); for (i = 0; i < 30; ++i) printf "F%d I 0 0 1 -9 %s %s %s\n", i, calls[i % 3 + 1], calls[(2 * i) % 3 + 1], calls[int(i / 3) % 3 + 1] }' > tmp_exa.ped
+printf '%s\n' "1 v1 0 1" "1 v2 0 2" "1 v3 0 3" > tmp_exa.map
+awk 'BEGIN { print "#FID IID Y"; for (i = 0; i < 30; ++i) printf "F%d I %g\n", i, 1 + 2 * (i % 3) }' > tmp_exa.txt
+for snps in "--snp v1" ""; do
+    $plink2 --pedmap tmp_exa --pheno tmp_exa.txt $snps --glm allow-no-covars --adjust --out tmp_exa > /dev/null
+    grep -q 'lambda (based on median chisq) = [0-9]' tmp_exa.log
+    awk -F '\t' 'NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } { if (($col["GC"] !~ /^[0-9.e+-]+$/) || ($col["GC"] ~ /n/)) exit 1 } $2 == "v1" { if (($col["UNADJ"] != 0) || ($col["BONF"] != 0)) exit 1 }' tmp_exa.Y.glm.linear.adjusted
+done
+
 # Invalid values, and use without --glm.
 for flags in "--glm --vif 0.5" "--glm --max-corr 1.5" "--glm --max-corr -0.1" "--freq --vif 100" "--freq --max-corr 0.9"; do
     if $plink2 --pfile tmp_data --pheno-name QT --covar-name C1 $flags --out tmp_bad > /dev/null 2>&1; then
