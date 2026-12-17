@@ -155,7 +155,7 @@ awk 'BEGIN { split("C C,C A,A A", calls, ","); for (i = 0; i < 1000; ++i) { g1 =
 printf '%s\n' "1 v1 0 1" "1 v2 0 2" "1 v3 0 3" > tmp_exg.map
 awk 'BEGIN { print "#FID IID Y"; for (i = 0; i < 1000; ++i) printf "F%d I %d\n", i, 3 + (i % 2) * 2 }' > tmp_exg.txt
 $plink2 --pedmap tmp_exg --pheno tmp_exg.txt --glm allow-no-covars --adjust gc --pfilter 0.55 --out tmp_exg > /dev/null
-awk -F '\t' 'NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } $2 == "v1" { if ($col["GC"] != 0) exit 1; ++n } $2 == "v2" { if (!($col["GC"] > 0)) exit 1; ++n } END { exit (n != 2) }' tmp_exg.Y.glm.linear.adjusted
+awk -F '\t' 'NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } $2 == "v1" { if ($col["GC"] != 0) exit 1; ++n } $2 == "v2" { if (!(($col["GC"] + 0) > 0)) exit 1; ++n } END { exit (n != 2) }' tmp_exg.Y.glm.linear.adjusted
 
 # Invalid values, and use without --glm.
 for flags in "--glm --vif 0.5" "--glm --max-corr 1.5" "--glm --max-corr -0.1" "--freq --vif 100" "--freq --max-corr 0.9"; do

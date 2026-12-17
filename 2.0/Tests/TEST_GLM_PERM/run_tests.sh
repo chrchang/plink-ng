@@ -114,7 +114,7 @@ awk '$2 == "v1" { if (($(NF - 1) < 0.008) || ($(NF - 1) > 0.015) || ($NF < 0.008
 # v1's dump column holds a statistic for every permutation; the observed one
 # and the exact fits (2 of the 90 distinct assignments, so about 889
 # permutations) are the most extreme possible.
-awk 'NR == 1 { if (!($2 > 1e300)) exit 1; next } $2 == "NA" { exit 1 } $2 > 1e300 { ++exact } END { exit ((exact < 700) || (exact > 1100)) }' tmp_maxtinv.PHENO1.glm.linear.mperm.dump.all
+awk '($2 !~ /^[0-9.e+-]+$/) || ((NR == 1) && !(($2 + 0) > 1e300)) { ++bad } ($2 + 0) > 1e300 { ++exact } END { exit (bad || (exact < 700) || (exact > 1100)) }' tmp_maxtinv.PHENO1.glm.linear.mperm.dump.all
 
 # 6. Same as section 5 for Firth regression.  C is nearly anti-collinear
 # with v1, and with --max-corr/--vif loosened, the coefficient-correlation
@@ -146,7 +146,7 @@ printf '%s\n' "F0 I 0 0 1 3 C C C C" "F1 I 0 0 1 3 C C C A" "F2 I 0 0 1 3 C C C 
 printf '%s\n' "1 v1 0 1" "1 v2 0 2" > tmp_exfit.map
 { echo "#FID IID CL"; awk '{ print $1, $2, "g" NR }' tmp_exfit.ped; } > tmp_exfit_cl.txt
 $plink2 --pedmap tmp_exfit --pheno tmp_exfit_cl.txt --glm allow-no-covars perm-count mperm=40 --permute-within CL --mperm-save-all --seed 1 --threads 1 --out tmp_exfit > /dev/null
-awk '{ if (!($2 > 1e300)) exit 1 } END { exit (NR != 41) }' tmp_exfit.PHENO1.glm.linear.mperm.dump.all
+awk '($2 + 0) > 1e300 { ++exact } END { exit ((NR != 41) || (exact != NR)) }' tmp_exfit.PHENO1.glm.linear.mperm.dump.all
 awk '$2 == "v1" { if (($(NF - 1) != 20) || ($NF != 20)) exit 1; ++n } $2 == "v2" { if (($(NF - 1) != 20) || ($NF != 40)) exit 1; ++n } END { exit (n != 2) }' tmp_exfit.PHENO1.glm.linear.mperm
 # Unrestricted: enumerating the 13 distinct phenotype assignments gives v1
 # EMP1 = EMP2 = 1/26 = 0.0385, and v2 EMP2 = 7/13 = 0.5385.
@@ -161,16 +161,16 @@ awk 'BEGIN { split("C C,A A,0 0", calls, ","); for (i = 0; i < 1001; ++i) { c = 
 printf '%s\n' "1 v1 0 1" > tmp_exmiss.map
 { echo "#FID IID CL"; awk '{ print $1, $2, "g" NR }' tmp_exmiss.ped; } > tmp_exmiss_cl.txt
 $plink2 --pedmap tmp_exmiss --pheno tmp_exmiss_cl.txt --glm allow-no-covars perm-count mperm=40 --permute-within CL --mperm-save-all --seed 1 --threads 1 --out tmp_exmiss > /dev/null
-awk '{ if (!($2 > 1e300)) exit 1 } END { exit (NR != 41) }' tmp_exmiss.PHENO1.glm.linear.mperm.dump.all
+awk '($2 + 0) > 1e300 { ++exact } END { exit ((NR != 41) || (exact != NR)) }' tmp_exmiss.PHENO1.glm.linear.mperm.dump.all
 awk '$2 == "v1" { if (($(NF - 1) != 20) || ($NF != 20)) exit 1; ++n } END { exit (n != 1) }' tmp_exmiss.PHENO1.glm.linear.mperm
 
 # 9. Section 8 at 50000 samples, where a fixed relative rounding tolerance for
-# the all-sample sums is no longer enough: it scales with sqrt(sample count).
+# the all-sample sums is no longer enough: it scales with sample count.
 awk 'BEGIN { split("C C,A A,0 0", calls, ","); for (i = 0; i <= 50000; ++i) { c = ((i < 2) || (i == 50000))? 3 : (i % 2) + 1; printf "F%d I 0 0 1 %d %s\n", i, (i == 50000)? 16777216 : 5 + (i % 2) * 2, calls[c] } }' > tmp_exbig.ped
 printf '%s\n' "1 v1 0 1" > tmp_exbig.map
 { echo "#FID IID CL"; awk '{ print $1, $2, "g" NR }' tmp_exbig.ped; } > tmp_exbig_cl.txt
 $plink2 --pedmap tmp_exbig --pheno tmp_exbig_cl.txt --glm allow-no-covars perm-count mperm=20 --permute-within CL --mperm-save-all --seed 1 --threads 1 --out tmp_exbig > /dev/null
-awk '{ if (!($2 > 1e300)) exit 1 } END { exit (NR != 21) }' tmp_exbig.PHENO1.glm.linear.mperm.dump.all
+awk '($2 + 0) > 1e300 { ++exact } END { exit ((NR != 21) || (exact != NR)) }' tmp_exbig.PHENO1.glm.linear.mperm.dump.all
 awk '$2 == "v1" { if (($(NF - 1) != 10) || ($NF != 10)) exit 1; ++n } END { exit (n != 1) }' tmp_exbig.PHENO1.glm.linear.mperm
 
 # 10. Section 9 with 270000 excluded samples sharing one phenotype value: the
@@ -180,5 +180,5 @@ awk 'BEGIN { split("C C,A A,0 0", calls, ","); for (i = 0; i < 300000; ++i) { c 
 printf '%s\n' "1 v1 0 1" > tmp_exrep.map
 { echo "#FID IID CL"; awk '{ print $1, $2, "g" NR }' tmp_exrep.ped; } > tmp_exrep_cl.txt
 $plink2 --pedmap tmp_exrep --pheno tmp_exrep_cl.txt --glm allow-no-covars perm-count mperm=20 --permute-within CL --mperm-save-all --seed 1 --threads 1 --out tmp_exrep > /dev/null
-awk '{ if (!($2 > 1e300)) exit 1 } END { exit (NR != 21) }' tmp_exrep.PHENO1.glm.linear.mperm.dump.all
+awk '($2 + 0) > 1e300 { ++exact } END { exit ((NR != 21) || (exact != NR)) }' tmp_exrep.PHENO1.glm.linear.mperm.dump.all
 awk '$2 == "v1" { if (($(NF - 1) != 10) || ($NF != 10)) exit 1; ++n } END { exit (n != 1) }' tmp_exrep.PHENO1.glm.linear.mperm
