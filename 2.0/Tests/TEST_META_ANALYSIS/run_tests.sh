@@ -159,11 +159,22 @@ $BUILD/plink2 $EXTRA1 $EXTRA2 --meta-analysis tmp_key1.txt tmp_key2.txt + qt rep
 awk '!/^#/ {print $1, $2, $5}' plink2_key_nomap.meta | tr '\n' ',' | grep -qx "rs_mm 2 0.62,rs_pos 2 0.4,rs_x 2 0.4,"
 # weighted-z with p-values so small (p = 1e-(4 * 10^307)) that ln(p) is
 # finite but the chisq would overflow: opposite-direction studies used to sum
-# z-scores of +inf and -inf, and abort on an assertion.  They're truncated to
-# 2.22507e-308 like p = 0, so the weighted Z is 0 and its P is 1.
+# z-scores of +inf and -inf, and abort on an assertion.  |Z| is now
+# sqrt(-2 ln p), so equal opposite studies cancel (Z = 0, P = 1)...
 exp4=$(awk 'BEGIN { s = "4"; for (i = 0; i < 307; ++i) s = s "0"; print s }')
 printf 'CHR SNP BP A1 A2 BETA SE P NMISS\n1 rs1 1 A C 1 0.01 1e-%s 500\n' $exp4 > tmp_hugez1.txt
 printf 'CHR SNP BP A1 A2 BETA SE P NMISS\n1 rs1 1 A C -1 0.01 1e-%s 500\n' $exp4 > tmp_hugez2.txt
 $BUILD/plink2 $EXTRA1 $EXTRA2 --meta-analysis tmp_hugez1.txt tmp_hugez2.txt + weighted-z logscale --out plink2_hugez
-grep -q "^Warning: 2 p-values underflowed" plink2_hugez.log
 awk 'NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } { if (($col["WEIGHTED_Z"] != 0) || ($col["P_WZ"] != 1)) exit 1; ++n } END { exit ((NR != 2) || (n != 1)) }' plink2_hugez.meta
+# ...and such a p-value still outweighs an ordinary tiny one (1e-400) in the
+# other direction, with Z = sqrt(2 * 2e307 * ln(10)) / sqrt(2) ~ 6.786e153.
+# (Truncating it to 2.22507e-308 would flip the sign.)
+exp2=$(awk 'BEGIN { s = "2"; for (i = 0; i < 307; ++i) s = s "0"; print s }')
+printf 'CHR SNP BP A1 A2 BETA SE P NMISS\n1 rs1 1 A C 1 0.01 1e-%s 500\n' $exp2 > tmp_hugez1.txt
+printf 'CHR SNP BP A1 A2 BETA SE P NMISS\n1 rs1 1 A C -1 0.01 1e-400 500\n' > tmp_hugez2.txt
+$BUILD/plink2 $EXTRA1 $EXTRA2 --meta-analysis tmp_hugez1.txt tmp_hugez2.txt + weighted-z logscale --out plink2_hugez2
+if grep -q "underflowed" plink2_hugez2.log; then
+    echo "unexpected underflow warning"
+    exit 1
+fi
+awk 'NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } { z = $col["WEIGHTED_Z"] + 0; if ((z < 6.785e153) || (z > 6.787e153)) exit 1; ++n } END { exit ((NR != 2) || (n != 1)) }' plink2_hugez2.meta
