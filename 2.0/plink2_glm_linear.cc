@@ -58,6 +58,7 @@ BoolErr GlmAllocFillAndTestCovarsQt(const uintptr_t* sample_include, const uintp
     if (unlikely(BIGSTACK_ALLOC_X(RegressionNmPrecomp, 1, nm_precomp_ptr))) {
       return 1;
     }
+    (*nm_precomp_ptr)->resid_err_ssqs = nullptr;
     // x^2 + (2*xtx_state + 2)x + (5*xtx_state - 1)
     // 2x^2 + (2*xtx_state + 4)x + (5*xtx_state)
     // 3x^2 + (2*xtx_state + 4)x + (5*xtx_state)
@@ -146,8 +147,29 @@ uintptr_t GetResidualizedPhenoAndXtYWorkspaceSize(uintptr_t sample_ct, uintptr_t
   return workspace_size;
 }
 
+// Exact-fit tolerances for linear regression; see the comment above
+// LinearExactFitSumRoundTol() below.
+static const double kLinearExactFitTol = 1e-9;
+static const double kLinearRssRecomputeRatio = 1e4;
+// Relative rounding error of a single stored value (a few hundred ulps).
+static const double kLinearExactFitRoundTol = 1e-13;
+static const double kLinearExactFitResidTol = 1e-10;
+
 // xt_y_image may be a nm_precomp component
-BoolErr FillResidualizedPhenoAndXtY(const uintptr_t* sample_include, const double* __restrict pheno_qt, const double* __restrict covars_cmaj_d, uintptr_t sample_ct, uintptr_t domdev_third_p1, uintptr_t covar_ct, double* xt_y_image, double* __restrict pheno_d) {
+// *resid_err_ssq_ptr is set to the rounding-error scale of the residuals, as
+// a sum of squares over all samples:
+//   kLinearExactFitResidTol^2 * sum_i (2 * sum_j |x_ij b_j|)^2
+//   + kLinearExactFitRoundTol^2 * sum_i y_i^2
+// (y centered).  The fitted values get the loose tolerance, since rounding
+// error in the coefficients grows with the covariates' condition number;
+// the stored phenotype values only carry a few ulps of their own magnitude,
+// so samples with extreme phenotypes (which may be missing genotypes at a
+// given variant) don't swamp genuine residual variation.  The genotype
+// regressions add it to their exact-fit tolerance: a variant's nonmissing
+// samples can have constant residuals (no variation left to test) even when
+// the full sample doesn't, and those regressions no longer see the original
+// phenotype scale.
+BoolErr FillResidualizedPhenoAndXtY(const uintptr_t* sample_include, const double* __restrict pheno_qt, const double* __restrict covars_cmaj_d, uintptr_t sample_ct, uintptr_t domdev_third_p1, uintptr_t covar_ct, double* xt_y_image, double* __restrict pheno_d, double* resid_err_ssq_ptr) {
   unsigned char* bigstack_mark = g_bigstack_base;
   const uintptr_t pred_ct = covar_ct + 1;
   double* orig_pheno_d;
@@ -182,6 +204,61 @@ BoolErr FillResidualizedPhenoAndXtY(const uintptr_t* sample_include, const doubl
     pheno_d[uii] = new_pheno_val;
     pheno_sum += new_pheno_val;
   }
+  // If the covariates explain the phenotype exactly, the residuals are pure
+  // rounding error, and the genotype regressions would treat them as a
+  // phenotype with genuine variation (the downstream exact-fit check no
+  // longer sees the original scale).  As in GlmLinearThread(), a small
+  // residual sum of squares makes the fit a candidate: refine the
+  // coefficients once, recompute the residuals, and zero them if they're
+  // within rounding error of the values they were computed from.
+  const double orig_ssq = DotprodD(orig_pheno_d, orig_pheno_d, sample_ct);
+  if (DotprodD(pheno_d, pheno_d, sample_ct) <= kLinearExactFitTol * orig_ssq) {
+    // xt_y_tmp := X^T r; then beta += (X^T X)^{-1} X^T r, using the lower
+    // triangle of xtx_inv.
+    ColMajorVectorMatrixMultiplyStrided(pheno_d, predictors_pmaj, sample_ct, sample_ct, pred_ct, xt_y_tmp);
+    for (uint32_t pred_idx = 0; pred_idx != pred_ct; ++pred_idx) {
+      double delta = 0.0;
+      for (uint32_t pred_idx2 = 0; pred_idx2 != pred_ct; ++pred_idx2) {
+        const double inv_elem = (pred_idx2 <= pred_idx)? xtx_inv[pred_idx * pred_ct + pred_idx2] : xtx_inv[pred_idx2 * pred_ct + pred_idx];
+        delta += inv_elem * xt_y_tmp[pred_idx2];
+      }
+      dbl_2d_buf[pred_idx] = delta;
+    }
+    for (uint32_t pred_idx = 0; pred_idx != pred_ct; ++pred_idx) {
+      fitted_coefs[pred_idx] += dbl_2d_buf[pred_idx];
+    }
+    double rss = 0.0;
+    double scale_ssq = 0.0;
+    pheno_sum = 0.0;
+    for (uint32_t uii = 0; uii != sample_ct; ++uii) {
+      double resid = orig_pheno_d[uii];
+      double scale = fabs(resid);
+      for (uint32_t pred_idx = 0; pred_idx != pred_ct; ++pred_idx) {
+        const double term = predictors_pmaj[pred_idx * sample_ct + uii] * fitted_coefs[pred_idx];
+        resid -= term;
+        scale += fabs(term);
+      }
+      pheno_d[uii] = resid;
+      pheno_sum += resid;
+      rss += resid * resid;
+      scale_ssq += scale * scale;
+    }
+    // orig_pheno_d is centered over these samples, so only the loose term of
+    // LinearRecomputeRss()'s tolerance applies.
+    if (!(rss > (kLinearExactFitResidTol * kLinearExactFitResidTol) * scale_ssq)) {
+      ZeroDArr(sample_ct, pheno_d);
+      pheno_sum = 0.0;
+    }
+  }
+  double fitted_scale_ssq = 0.0;
+  for (uint32_t uii = 0; uii != sample_ct; ++uii) {
+    double fitted_scale = 0.0;
+    for (uint32_t pred_idx = 0; pred_idx != pred_ct; ++pred_idx) {
+      fitted_scale += fabs(predictors_pmaj[pred_idx * sample_ct + uii] * fitted_coefs[pred_idx]);
+    }
+    fitted_scale_ssq += 4 * fitted_scale * fitted_scale;
+  }
+  *resid_err_ssq_ptr = (kLinearExactFitResidTol * kLinearExactFitResidTol) * fitted_scale_ssq + (kLinearExactFitRoundTol * kLinearExactFitRoundTol) * orig_ssq;
   xt_y_image[0] = pheno_sum;
   ZeroDArr(domdev_third_p1, &(xt_y_image[1]));
   BigstackReset(bigstack_mark);
@@ -220,7 +297,8 @@ BoolErr GlmAllocFillAndTestPhenoCovarsQt(const uintptr_t* sample_include, const 
   }
   // residualized phenotype has mean zero, and the intercept is not meaningful
   *pheno_mean_ptr = 0.0;
-  if (unlikely(FillResidualizedPhenoAndXtY(sample_include, pheno_qt, *covars_cmaj_d_ptr, sample_ct, xtx_state, new_covar_ct, (*nm_precomp_ptr)->xt_y_image, *pheno_d_ptr))) {
+  if (unlikely(bigstack_alloc_d(1, &((*nm_precomp_ptr)->resid_err_ssqs)) ||
+               FillResidualizedPhenoAndXtY(sample_include, pheno_qt, *covars_cmaj_d_ptr, sample_ct, xtx_state, new_covar_ct, (*nm_precomp_ptr)->xt_y_image, *pheno_d_ptr, (*nm_precomp_ptr)->resid_err_ssqs))) {
     return 1;
   }
   ClearNmPrecompCovars(sample_ct, xtx_state, *nm_precomp_ptr);
@@ -316,24 +394,25 @@ BoolErr InvertNmCovarDotprods(const double* xtx, uint32_t covar_ct, uint32_t cov
 // regression and permutation code paths round differently, so an exact fit's
 // rounding residue could otherwise be rejected by one and accepted with a
 // finite statistic by the other.)
-// A fit whose RSS (as computed above) is small enough to be mostly rounding
-// error is a candidate; LinearRecomputeRss() then recomputes RSS directly
-// from residuals, and the fit is exact iff those residuals are within
-// kLinearExactFitResidTol of the values they were computed from.  The
-// candidate threshold is the larger of
+// A fit whose RSS (as computed above) could be substantially rounding error
+// is a candidate; LinearRecomputeRss() then recomputes RSS directly from
+// residuals (which is also used for the reported statistics), and the fit is
+// exact iff those residuals are within kLinearExactFitResidTol of the values
+// they were computed from.  The candidate threshold is the larger of
 // * kLinearExactFitTol times the subtracted terms' magnitude, with the
 //   phenotype centered over this regression's samples (a loose tolerance, since
 //   rounding error in beta grows with the condition number of X^T X), and
-// * LinearExactFitSumRoundTol(n) times their uncentered magnitude plus the
-//   all-sample phenotype sum of squares, which covers the rounding error of
-//   those sums (the phenotype is centered over all samples, so when samples
-//   with missing genotypes have extreme phenotype values, the remaining ones
-//   can share a large offset; and those samples' squared phenotypes are
-//   subtracted from the all-sample sum of squares).
-static const double kLinearExactFitTol = 1e-9;
-// Relative rounding error of a single stored value (a few hundred ulps).
-static const double kLinearExactFitRoundTol = 1e-13;
-static const double kLinearExactFitResidTol = 1e-10;
+// * kLinearRssRecomputeRatio * LinearExactFitSumRoundTol(n) times their
+//   uncentered magnitude plus the all-sample phenotype sum of squares.
+//   LinearExactFitSumRoundTol(n) bounds the relative rounding error of those
+//   sums (the phenotype is centered over all samples, so when samples with
+//   missing genotypes have extreme phenotype values, the remaining ones can
+//   share a large offset; and those samples' squared phenotypes are
+//   subtracted from the all-sample sum of squares), so outside the threshold
+//   RSS has relative error below ~1 / kLinearRssRecomputeRatio.  Without the
+//   ratio, a fit just above the threshold could lose ~4 digits of t.
+// (kLinearExactFitTol, kLinearRssRecomputeRatio, kLinearExactFitRoundTol and
+// kLinearExactFitResidTol are defined above FillResidualizedPhenoAndXtY().)
 
 // Relative rounding error of a sum of sample_ct terms: kLinearExactFitRoundTol
 // for small sums, growing linearly (the worst-case accumulation) past ~450
@@ -346,7 +425,8 @@ HEADER_INLINE double LinearExactFitSumRoundTol(uint32_t sample_ct) {
   return MAXV(kLinearExactFitRoundTol, k2m52 * u31tod(sample_ct));
 }
 
-// Returns the RSS at or below which the fit is an exact-fit candidate.
+// Returns the RSS at or below which RSS is recomputed (and the fit is an
+// exact-fit candidate).
 // sample_ct: this regression's sample count; all_sample_ct: the number of
 // samples pheno_ssq_base was summed over.
 static double LinearExactFitCandidateTol(double rss, const double* xt_y, const double* fitted_coefs, double pheno_ssq_base, uint32_t sample_ct, uint32_t all_sample_ct, uint32_t predictor_ct) {
@@ -360,7 +440,7 @@ static double LinearExactFitCandidateTol(double rss, const double* xt_y, const d
   }
   // sum of squared deviations from this regression's phenotype mean
   const double centered_ssq = fabs(rss + subtracted - xt_y[0] * xt_y[0] / u31tod(sample_ct));
-  return MAXV(kLinearExactFitTol * (centered_ssq + slope_subtracted_abs), LinearExactFitSumRoundTol(all_sample_ct) * (fabs(xt_y[0] * fitted_coefs[0]) + slope_subtracted_abs + pheno_ssq_base));
+  return MAXV(kLinearExactFitTol * (centered_ssq + slope_subtracted_abs), (kLinearRssRecomputeRatio * LinearExactFitSumRoundTol(all_sample_ct)) * (fabs(xt_y[0] * fitted_coefs[0]) + slope_subtracted_abs + pheno_ssq_base));
 }
 
 // In an exact fit, a coefficient's contribution is measured by its extra sum
@@ -839,6 +919,9 @@ THREAD_FUNC_DECL GlmLinearThread(void* raw_arg) {
       // chrX
       assert(S_CAST(uintptr_t, workspace_iter - workspace_buf) <= GetLinearWorkspaceSize(cur_sample_ct, cur_biallelic_predictor_ct, max_extra_allele_ct, cur_constraint_ct, main_mutated + main_omitted, max_difflist_len));
       const double pheno_ssq_base = DotprodD(cur_pheno, cur_pheno, cur_sample_ct);
+      // qt-residualize: rounding-error scale inherited from residualization
+      // (see FillResidualizedPhenoAndXtY())
+      const double resid_err_ssq = (nm_precomp && nm_precomp->resid_err_ssqs)? nm_precomp->resid_err_ssqs[0] : 0.0;
       const double cur_sample_ct_recip = 1.0 / u31tod(cur_sample_ct);
       const double cur_sample_ct_m1_recip = 1.0 / u31tod(cur_sample_ct - 1);
       double geno_d_lookup[2];
@@ -1843,7 +1926,7 @@ THREAD_FUNC_DECL GlmLinearThread(void* raw_arg) {
               // in non-mean-centered phenotype case
               double rss = cur_pheno_ssq - DotprodxD(xt_y, fitted_coefs, cur_predictor_ct);
               uint32_t is_exact_fit = 0;
-              if (rss <= LinearExactFitCandidateTol(rss, xt_y, fitted_coefs, pheno_ssq_base, nm_sample_ct, cur_sample_ct, cur_predictor_ct)) {
+              if ((rss <= LinearExactFitCandidateTol(rss, xt_y, fitted_coefs, pheno_ssq_base, nm_sample_ct, cur_sample_ct, cur_predictor_ct)) || (rss <= resid_err_ssq)) {
                 LinearRssSrc rss_src;
                 rss_src.domdev_third = domdev_third;
                 if (!sparse_optimization) {
@@ -1866,6 +1949,7 @@ THREAD_FUNC_DECL GlmLinearThread(void* raw_arg) {
                 rss_src.sample_stride = rss_src.sample_ct;
                 double exact_fit_tol;
                 rss = LinearRecomputeRss(&rss_src, xtx_inv, cur_predictor_ct, fitted_coefs, dbl_2d_buf, &exact_fit_tol);
+                exact_fit_tol += resid_err_ssq;
                 if (!(rss > exact_fit_tol)) {
                   if (LinearCoefCorrTooHigh(xtx_inv, cur_predictor_ct, dbl_2d_buf)) {
                     glm_err = SetGlmErr0(kGlmErrcodeCoefCorrTooHigh);
@@ -1893,10 +1977,13 @@ THREAD_FUNC_DECL GlmLinearThread(void* raw_arg) {
                 }
 #endif
               }
-              // validParameters() check
+              // validParameters() check.  PLINK 1.x's absolute 1e-20 floor on
+              // the coefficient variance depended on phenotype units (a
+              // phenotype scaled by 1e-9 failed it); small RSS is recomputed
+              // above, so only a nonpositive or NaN variance remains invalid.
               for (uint32_t pred_uidx = 1; (!is_exact_fit) && (pred_uidx != cur_predictor_ct); ++pred_uidx) {
                 const double xtx_inv_diag_element = xtx_inv[pred_uidx * (cur_predictor_ct + 1)];
-                if (xtx_inv_diag_element < 1e-20) {
+                if (!(xtx_inv_diag_element > 0.0)) {
                   glm_err = SetGlmErr0(kGlmErrcodeInvalidResult);
                   goto GlmLinearThread_skip_regression;
                 }
@@ -3309,6 +3396,7 @@ THREAD_FUNC_DECL GlmLinearSubbatchThread(void* raw_arg) {
         memcpy(&(semicomputed_biallelic_inv_corr_sqrts[domdev_third_p1]), nm_precomp->corr_inv_sqrts, nongeno_pred_ct * sizeof(double));
         xt_y_image = nm_precomp->xt_y_image;
       }
+      const double* resid_err_ssqs = nm_precomp? nm_precomp->resid_err_ssqs : nullptr;
       PgrSampleSubsetIndex pssi;
       PgrSetSampleSubsetIndex(cur_sample_include_cumulative_popcounts, pgrp, &pssi);
       // when this is set, the last fully-processed variant had no missing
@@ -4298,7 +4386,10 @@ THREAD_FUNC_DECL GlmLinearSubbatchThread(void* raw_arg) {
                 const double* cur_xt_y = &(xt_y[pheno_idx * cur_predictor_ct]);
                 double rss = tmp_pheno_ssq - DotprodxD(cur_xt_y, tmp_fitted_coefs, cur_predictor_ct);
                 uint32_t is_exact_fit = 0;
-                if (rss <= LinearExactFitCandidateTol(rss, cur_xt_y, tmp_fitted_coefs, pheno_ssq_bases[pheno_idx], nm_sample_ct, cur_sample_ct, cur_predictor_ct)) {
+                // qt-residualize: rounding-error scale inherited from
+                // residualization (see FillResidualizedPhenoAndXtY())
+                const double resid_err_ssq = resid_err_ssqs? resid_err_ssqs[pheno_idx] : 0.0;
+                if ((rss <= LinearExactFitCandidateTol(rss, cur_xt_y, tmp_fitted_coefs, pheno_ssq_bases[pheno_idx], nm_sample_ct, cur_sample_ct, cur_predictor_ct)) || (rss <= resid_err_ssq)) {
                   LinearRssSrc rss_src;
                   rss_src.domdev_third = domdev_third;
                   if (!sparse_optimization) {
@@ -4322,6 +4413,7 @@ THREAD_FUNC_DECL GlmLinearSubbatchThread(void* raw_arg) {
                   double exact_fit_tol;
                   double* cur_fitted_coefs = &(fitted_coefs[pheno_idx * cur_predictor_ct]);
                   rss = LinearRecomputeRss(&rss_src, xtx_inv, cur_predictor_ct, cur_fitted_coefs, dbl_2d_buf, &exact_fit_tol);
+                  exact_fit_tol += resid_err_ssq;
                   if (!(rss > exact_fit_tol)) {
                     if (LinearCoefCorrTooHigh(xtx_inv, cur_predictor_ct, dbl_2d_buf)) {
                       glm_err = SetGlmErr0(kGlmErrcodeCoefCorrTooHigh);
@@ -4350,10 +4442,10 @@ THREAD_FUNC_DECL GlmLinearSubbatchThread(void* raw_arg) {
                   }
 #endif
                 }
-                // validParameters() check
+                // validParameters() check (see GlmLinearThread())
                 for (uint32_t pred_uidx = 1; (!is_exact_fit) && (pred_uidx != cur_predictor_ct); ++pred_uidx) {
                   const double xtx_inv2_diag_element = xtx_inv2[pred_uidx * (cur_predictor_ct + 1)];
-                  if (xtx_inv2_diag_element < 1e-20) {
+                  if (!(xtx_inv2_diag_element > 0.0)) {
                     glm_err = SetGlmErr0(kGlmErrcodeInvalidResult);
                     goto GlmLinearSubbatchThread_skip_regression_for_one_pheno;
                   }
@@ -4754,7 +4846,8 @@ PglErr GlmLinearBatch(const uintptr_t* pheno_batch, const PhenoCol* pheno_cols, 
         continue;
       }
       if (common->nm_precomp) {
-        if (bigstack_alloc_d((2 + domdev_third + (1 - is_qt_residualize) * covar_ct) * subbatch_size, &(common->nm_precomp->xt_y_image))) {
+        if (bigstack_alloc_d((2 + domdev_third + (1 - is_qt_residualize) * covar_ct) * subbatch_size, &(common->nm_precomp->xt_y_image)) ||
+            (is_qt_residualize && bigstack_alloc_d(subbatch_size, &(common->nm_precomp->resid_err_ssqs)))) {
           continue;
         }
       }
@@ -4764,7 +4857,8 @@ PglErr GlmLinearBatch(const uintptr_t* pheno_batch, const PhenoCol* pheno_cols, 
         }
         if (common->nm_precomp_x) {
           // Stride matches the FillPhenoAndXtY() calls below.
-          if (bigstack_alloc_d((2 + domdev_third + (1 - is_qt_residualize) * covar_ct_x) * subbatch_size, &(common->nm_precomp_x->xt_y_image))) {
+          if (bigstack_alloc_d((2 + domdev_third + (1 - is_qt_residualize) * covar_ct_x) * subbatch_size, &(common->nm_precomp_x->xt_y_image)) ||
+            (is_qt_residualize && bigstack_alloc_d(subbatch_size, &(common->nm_precomp_x->resid_err_ssqs)))) {
             continue;
           }
         }
@@ -4774,7 +4868,8 @@ PglErr GlmLinearBatch(const uintptr_t* pheno_batch, const PhenoCol* pheno_cols, 
           continue;
         }
         if (common->nm_precomp_y) {
-          if (bigstack_alloc_d((2 + domdev_third + (1 - is_qt_residualize) * covar_ct_y) * subbatch_size, &(common->nm_precomp_y->xt_y_image))) {
+          if (bigstack_alloc_d((2 + domdev_third + (1 - is_qt_residualize) * covar_ct_y) * subbatch_size, &(common->nm_precomp_y->xt_y_image)) ||
+            (is_qt_residualize && bigstack_alloc_d(subbatch_size, &(common->nm_precomp_y->resid_err_ssqs)))) {
             continue;
           }
         }
@@ -4991,15 +5086,15 @@ PglErr GlmLinearBatch(const uintptr_t* pheno_batch, const PhenoCol* pheno_cols, 
           pheno_means[fidx] = 0.0;
           pheno_x_means[fidx] = 0.0;
           pheno_y_means[fidx] = 0.0;
-          if (unlikely(FillResidualizedPhenoAndXtY(sample_include, pheno_cols[pheno_uidx].data.qt, ctx->covars_cmaj_d, sample_ct, domdev_third_p1, covar_ct, &(common->nm_precomp->xt_y_image[fidx * (1 + domdev_third_p1)]), &(pheno_d[fidx * sample_ct])))) {
+          if (unlikely(FillResidualizedPhenoAndXtY(sample_include, pheno_cols[pheno_uidx].data.qt, ctx->covars_cmaj_d, sample_ct, domdev_third_p1, covar_ct, &(common->nm_precomp->xt_y_image[fidx * (1 + domdev_third_p1)]), &(pheno_d[fidx * sample_ct]), &(common->nm_precomp->resid_err_ssqs[fidx])))) {
             assert(0);
             goto GlmLinearBatch_ret_NOMEM;
           }
           if (sample_ct_x) {
-            FillResidualizedPhenoAndXtY(common->sample_include_x, pheno_cols[pheno_uidx].data.qt, ctx->covars_cmaj_x_d, sample_ct_x, domdev_third_p1, covar_ct_x, &(common->nm_precomp_x->xt_y_image[fidx * (1 + domdev_third_p1)]), &(pheno_x_d[fidx * sample_ct_x]));
+            FillResidualizedPhenoAndXtY(common->sample_include_x, pheno_cols[pheno_uidx].data.qt, ctx->covars_cmaj_x_d, sample_ct_x, domdev_third_p1, covar_ct_x, &(common->nm_precomp_x->xt_y_image[fidx * (1 + domdev_third_p1)]), &(pheno_x_d[fidx * sample_ct_x]), &(common->nm_precomp_x->resid_err_ssqs[fidx]));
           }
           if (sample_ct_y) {
-            FillResidualizedPhenoAndXtY(common->sample_include_y, pheno_cols[pheno_uidx].data.qt, ctx->covars_cmaj_y_d, sample_ct_y, domdev_third_p1, covar_ct_y, &(common->nm_precomp_y->xt_y_image[fidx * (1 + domdev_third_p1)]), &(pheno_y_d[fidx * sample_ct_y]));
+            FillResidualizedPhenoAndXtY(common->sample_include_y, pheno_cols[pheno_uidx].data.qt, ctx->covars_cmaj_y_d, sample_ct_y, domdev_third_p1, covar_ct_y, &(common->nm_precomp_y->xt_y_image[fidx * (1 + domdev_third_p1)]), &(pheno_y_d[fidx * sample_ct_y]), &(common->nm_precomp_y->resid_err_ssqs[fidx]));
           }
         }
         ctx->pheno_d = pheno_d;
@@ -5586,7 +5681,13 @@ PglErr GlmLinearPerm(const char* cur_pheno_name, const double* orig_pheno_qt, co
     const GlmPermFlags glm_perm_flags = glm_info_ptr->perm_flags;
     const uint32_t permute_residuals = (glm_perm_flags / kfGlmPermQtResiduals) & 1;
     const uintptr_t* sample_include = common->sample_include;
-    const uint32_t late_qt_residualize = (glm_flags & kfGlmQtResidualize) && (!permute_residuals);
+    const uint32_t perm_qt_residualize = (glm_flags / kfGlmQtResidualize) & 1;
+    const uint32_t late_qt_residualize = perm_qt_residualize && (!permute_residuals);
+    // With permute-qt-residuals, every permutation permutes the observed
+    // residuals, so they share the observed residualization's rounding-error
+    // scale (a sum over all samples, unaffected by permutation).  The chrX
+    // and chrY phenotypes are permuted copies of the same residuals.
+    const double observed_resid_err_ssq = (permute_residuals && common->nm_precomp && common->nm_precomp->resid_err_ssqs)? common->nm_precomp->resid_err_ssqs[0] : 0.0;
     double* late_qtr_covars_cmaj_d = nullptr;
     double* late_qtr_covars_cmaj_x_d = nullptr;
     double* late_qtr_covars_cmaj_y_d = nullptr;
@@ -5996,7 +6097,8 @@ PglErr GlmLinearPerm(const char* cur_pheno_name, const double* orig_pheno_qt, co
         continue;
       }
       if (common->nm_precomp) {
-        if (bigstack_alloc_d((2 + domdev_third + covar_ct) * max_subbatch_size, &(common->nm_precomp->xt_y_image))) {
+        if (bigstack_alloc_d((2 + domdev_third + covar_ct) * max_subbatch_size, &(common->nm_precomp->xt_y_image)) ||
+            (perm_qt_residualize && bigstack_alloc_d(max_subbatch_size, &(common->nm_precomp->resid_err_ssqs)))) {
           continue;
         }
       }
@@ -6006,7 +6108,8 @@ PglErr GlmLinearPerm(const char* cur_pheno_name, const double* orig_pheno_qt, co
         }
         if (common->nm_precomp_x) {
           // Stride matches the FillPhenoAndXtY() calls below.
-          if (bigstack_alloc_d((2 + domdev_third + covar_ct_x) * max_subbatch_size, &(common->nm_precomp_x->xt_y_image))) {
+          if (bigstack_alloc_d((2 + domdev_third + covar_ct_x) * max_subbatch_size, &(common->nm_precomp_x->xt_y_image)) ||
+            (perm_qt_residualize && bigstack_alloc_d(max_subbatch_size, &(common->nm_precomp_x->resid_err_ssqs)))) {
             continue;
           }
         }
@@ -6016,7 +6119,8 @@ PglErr GlmLinearPerm(const char* cur_pheno_name, const double* orig_pheno_qt, co
           continue;
         }
         if (common->nm_precomp_y) {
-          if (bigstack_alloc_d((2 + domdev_third + covar_ct_y) * max_subbatch_size, &(common->nm_precomp_y->xt_y_image))) {
+          if (bigstack_alloc_d((2 + domdev_third + covar_ct_y) * max_subbatch_size, &(common->nm_precomp_y->xt_y_image)) ||
+            (perm_qt_residualize && bigstack_alloc_d(max_subbatch_size, &(common->nm_precomp_y->resid_err_ssqs)))) {
             continue;
           }
         }
@@ -6137,6 +6241,17 @@ PglErr GlmLinearPerm(const char* cur_pheno_name, const double* orig_pheno_qt, co
       for (uint32_t pidx = 0; pidx != subbatch_size; ++pidx) {
         PermuteWithinD(perm_idx_to_orig_uidx, cat_cumulative_sizes, orig_pheno_qt, cat_ct, sfmtp, pheno_qt_tmp, perm_buf);
         if (!late_qt_residualize) {
+          if (perm_qt_residualize) {
+            if (common->nm_precomp) {
+              common->nm_precomp->resid_err_ssqs[pidx] = observed_resid_err_ssq;
+            }
+            if (sample_ct_x && common->nm_precomp_x) {
+              common->nm_precomp_x->resid_err_ssqs[pidx] = observed_resid_err_ssq;
+            }
+            if (sample_ct_y && common->nm_precomp_y) {
+              common->nm_precomp_y->resid_err_ssqs[pidx] = observed_resid_err_ssq;
+            }
+          }
           FillPhenoAndXtY(sample_include, pheno_qt_tmp, ctx->covars_cmaj_d, sample_ct, domdev_third_p1, covar_ct, common->nm_precomp? (&(common->nm_precomp->xt_y_image[pidx * (1 + domdev_third_p1 + covar_ct)])) : nullptr, &(pheno_d[pidx * sample_ct]), nullptr);
           if (sample_ct_x) {
             FillPhenoAndXtY(common->sample_include_x, pheno_qt_tmp, ctx->covars_cmaj_x_d, sample_ct_x, domdev_third_p1, covar_ct_x, common->nm_precomp_x? (&(common->nm_precomp_x->xt_y_image[pidx * (1 + domdev_third_p1 + covar_ct_x)])) : nullptr, &(pheno_x_d[pidx * sample_ct_x]), nullptr);
@@ -6145,15 +6260,15 @@ PglErr GlmLinearPerm(const char* cur_pheno_name, const double* orig_pheno_qt, co
             FillPhenoAndXtY(common->sample_include_y, pheno_qt_tmp, ctx->covars_cmaj_y_d, sample_ct_y, domdev_third_p1, covar_ct_y, common->nm_precomp_y? (&(common->nm_precomp_y->xt_y_image[pidx * (1 + domdev_third_p1 + covar_ct_y)])) : nullptr, &(pheno_y_d[pidx * sample_ct_y]), nullptr);
           }
         } else {
-          if (unlikely(FillResidualizedPhenoAndXtY(sample_include, pheno_qt_tmp, late_qtr_covars_cmaj_d, sample_ct, domdev_third_p1, orig_covar_ct + extra_cat_ct, &(common->nm_precomp->xt_y_image[pidx * (1 + domdev_third_p1)]), &(pheno_d[pidx * sample_ct])))) {
+          if (unlikely(FillResidualizedPhenoAndXtY(sample_include, pheno_qt_tmp, late_qtr_covars_cmaj_d, sample_ct, domdev_third_p1, orig_covar_ct + extra_cat_ct, &(common->nm_precomp->xt_y_image[pidx * (1 + domdev_third_p1)]), &(pheno_d[pidx * sample_ct]), &(common->nm_precomp->resid_err_ssqs[pidx])))) {
             assert(0);
             goto GlmLinearPerm_ret_NOMEM;
           }
           if (sample_ct_x) {
-            FillResidualizedPhenoAndXtY(common->sample_include_x, pheno_qt_tmp, late_qtr_covars_cmaj_x_d, sample_ct_x, domdev_third_p1, orig_covar_ct_x + extra_cat_ct_x, &(common->nm_precomp_x->xt_y_image[pidx * (1 + domdev_third_p1)]), &(pheno_x_d[pidx * sample_ct_x]));
+            FillResidualizedPhenoAndXtY(common->sample_include_x, pheno_qt_tmp, late_qtr_covars_cmaj_x_d, sample_ct_x, domdev_third_p1, orig_covar_ct_x + extra_cat_ct_x, &(common->nm_precomp_x->xt_y_image[pidx * (1 + domdev_third_p1)]), &(pheno_x_d[pidx * sample_ct_x]), &(common->nm_precomp_x->resid_err_ssqs[pidx]));
           }
           if (sample_ct_y) {
-            FillResidualizedPhenoAndXtY(common->sample_include_y, pheno_qt_tmp, late_qtr_covars_cmaj_y_d, sample_ct_y, domdev_third_p1, orig_covar_ct_y + extra_cat_ct_y, &(common->nm_precomp_y->xt_y_image[pidx * (1 + domdev_third_p1)]), &(pheno_y_d[pidx * sample_ct_y]));
+            FillResidualizedPhenoAndXtY(common->sample_include_y, pheno_qt_tmp, late_qtr_covars_cmaj_y_d, sample_ct_y, domdev_third_p1, orig_covar_ct_y + extra_cat_ct_y, &(common->nm_precomp_y->xt_y_image[pidx * (1 + domdev_third_p1)]), &(pheno_y_d[pidx * sample_ct_y]), &(common->nm_precomp_y->resid_err_ssqs[pidx]));
           }
         }
       }

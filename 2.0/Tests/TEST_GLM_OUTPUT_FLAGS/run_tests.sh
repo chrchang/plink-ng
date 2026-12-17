@@ -214,3 +214,91 @@ python3 check_glm_out.py dump tmp_msa.QT.glm.linear.mperm.dump.all tmp_ms.QT.glm
 perm_run tmp_msb --glm mperm=50 --mperm-save --mperm-save-all
 diff tmp_ms.QT.glm.linear.mperm.dump.best tmp_msb.QT.glm.linear.mperm.dump.best
 diff tmp_msa.QT.glm.linear.mperm.dump.all tmp_msb.QT.glm.linear.mperm.dump.all
+
+# Linear-regression precision with a small phenotype spread next to a distant
+# excluded sample: phenotypes 0, 1e-3, 2e-3 on genotyped samples, and 1000 on
+# an ungenotyped one.  The phenotype is centered over all samples, so RSS
+# (y'y - (X'y)'b) suffers cancellation; t must still be sqrt(3) to the
+# printed precision.  (It was 1.73194, from a fit just above the old
+# recomputation threshold.)
+printf '%s\n' "F0 I 0 0 1 0 A A" "F1 I 0 0 1 0.001 A C" "F2 I 0 0 1 0.002 A C" "F3 I 0 0 1 1000 0 0" > tmp_spread.ped
+printf '%s\n' "1 v1 0 1" > tmp_spread.map
+$plink2 --pedmap tmp_spread --glm allow-no-covars --out tmp_spread > /dev/null
+awk -F '\t' 'NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } { if ($col["T_STAT"] != 1.73205) exit 1; ++n } END { exit (n != 1) }' tmp_spread.PHENO1.glm.linear
+
+# qt-residualize when the covariates explain the phenotype exactly
+# (Y = 5 + 2X): the residualized phenotype is rounding error, and must not be
+# treated as real variation (it gave t = -21.4, P = 3e-29 at 60 samples).
+# Like the ordinary regression, it's INVALID_RESULT, with permutations
+# skipped.  Control: genuine +/-1 residuals give the same t and P, and the
+# same permutation statistics, at phenotype scales 1, 1e-9 and 1e-30.
+for n in 12 60; do
+    awk -v n=$n 'BEGIN { split("A A,A C,C C", c, ","); for (i = 0; i < n; ++i) printf "F%d I 0 0 1 %d %s\n", i, 5 + 2 * i, c[int(3 * i / n) + 1] }' > tmp_qtr.ped
+    printf '%s\n' "1 v1 0 1" > tmp_qtr.map
+    { echo "#FID IID X"; awk '{ print $1, $2, NR - 1 }' tmp_qtr.ped; } > tmp_qtr.cov
+    for m in "" permute-qt-residuals; do
+        $plink2 --pedmap tmp_qtr --covar tmp_qtr.cov --glm hide-covar qt-residualize $m mperm=20 --seed 1 --out tmp_qtr > /dev/null
+        awk -F '\t' 'NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } ($col["ERRCODE"] == "INVALID_RESULT") && ($col["P"] == "NA") { ++n } END { exit ((NR != 2) || (n != 1)) }' tmp_qtr.PHENO1.glm.linear
+    done
+done
+for sc in 1 1e-9 1e-30; do
+    { echo "#FID IID Y"; awk -v sc=$sc '{ printf "%s %s %.17g\n", $1, $2, (5 + 2 * (NR - 1) + (((NR - 1) % 2)? 1 : -1)) * sc }' tmp_qtr.ped; } > tmp_qtr_y.txt
+    for m in "" permute-qt-residuals; do
+        $plink2 --pedmap tmp_qtr --pheno tmp_qtr_y.txt --covar tmp_qtr.cov --glm hide-covar qt-residualize $m mperm=20 --mperm-save-all --seed 1 --out tmp_qtr_${sc}_${m:-p} > /dev/null
+        awk -F '\t' 'NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } ($col["ERRCODE"] == ".") && ($col["T_STAT"] == -0.207496) { ++n } END { exit ((NR != 2) || (n != 1)) }' tmp_qtr_${sc}_${m:-p}.Y.glm.linear
+        cmp tmp_qtr_1_${m:-p}.Y.glm.linear.mperm.dump.all tmp_qtr_${sc}_${m:-p}.Y.glm.linear.mperm.dump.all
+    done
+done
+# Same, but the exact covariate fit only holds on the variant's genotyped
+# samples: a 61st sample (missing genotype; X at the covariate mean, Y off
+# the line) shifts the intercept, so all 60 genotyped samples share one
+# nonzero residual and the genotype test has nothing left to explain (it gave
+# t = -19.1, P = 1e-26).  The residualization's rounding-error scale has to
+# reach the genotype regression; checked in both permutation modes at three
+# scales (mperm= disables phenotype batching, so these runs use the
+# single-phenotype regression path), and once in a two-phenotype batch
+# without mperm=.  Y2, with genuine +/-1 residuals, is the control.
+awk 'BEGIN { split("A A,A C,C C", c, ","); for (i = 0; i < 61; ++i) printf "F%d I 0 0 1 -9 %s\n", i, (i < 60)? c[int(i / 20) + 1] : "0 0" }' > tmp_qtrm.ped
+printf '%s\n' "1 v1 0 1" > tmp_qtrm.map
+{ echo "#FID IID X"; awk 'BEGIN { for (i = 0; i < 60; ++i) print "F" i, "I", i; print "F60 I 29.5" }'; } > tmp_qtrm.cov
+for sc in 1 1e-9 1e-30; do
+    { echo "#FID IID Y Y2"; awk -v sc=$sc 'BEGIN { for (i = 0; i < 60; ++i) printf "F%d I %.17g %.17g\n", i, (5 + 2 * i) * sc, (5 + 2 * i + ((i % 2)? 1 : -1)) * sc; printf "F60 I %.17g %.17g\n", 64.0625 * sc, 64.0625 * sc }'; } > tmp_qtrm.txt
+    if [ "$sc" = 1 ]; then
+        $plink2 --pedmap tmp_qtrm --pheno tmp_qtrm.txt --covar tmp_qtrm.cov --glm hide-covar qt-residualize --out tmp_qtrm_batch > /dev/null
+        grep -q "quantitative phenotypes #1-2" tmp_qtrm_batch.log
+        awk -F '\t' 'NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } ($col["ERRCODE"] == "INVALID_RESULT") && ($col["P"] == "NA") { ++n } END { exit ((NR != 2) || (n != 1)) }' tmp_qtrm_batch.Y.glm.linear
+        awk -F '\t' 'NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } ($col["ERRCODE"] == ".") && ($col["T_STAT"] == -0.207496) { ++n } END { exit ((NR != 2) || (n != 1)) }' tmp_qtrm_batch.Y2.glm.linear
+    fi
+    for m in "" permute-qt-residuals; do
+        for pn in "--pheno-name Y" ""; do
+            rm -f tmp_qtrm.Y.glm.linear.mperm
+            $plink2 --pedmap tmp_qtrm --pheno tmp_qtrm.txt $pn --covar tmp_qtrm.cov --glm hide-covar qt-residualize $m mperm=20 --mperm-save-all --seed 1 --out tmp_qtrm > /dev/null
+            awk -F '\t' 'NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } ($col["ERRCODE"] == "INVALID_RESULT") && ($col["P"] == "NA") { ++n } END { exit ((NR != 2) || (n != 1)) }' tmp_qtrm.Y.glm.linear
+            if [ -e tmp_qtrm.Y.glm.linear.mperm ]; then
+                echo "unexpected permutation report"
+                exit 1
+            fi
+        done
+        awk -F '\t' 'NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } ($col["ERRCODE"] == ".") && ($col["T_STAT"] == -0.207496) { ++n } END { exit ((NR != 2) || (n != 1)) }' tmp_qtrm.Y2.glm.linear
+        cp tmp_qtrm.Y2.glm.linear.mperm.dump.all tmp_qtrm_${sc}_${m:-p}.dump
+        cmp tmp_qtrm_1_${m:-p}.dump tmp_qtrm_${sc}_${m:-p}.dump
+    done
+done
+# Conversely, extreme phenotypes on samples with missing genotypes must not
+# make genuine residual variation look like rounding error.  8 genotyped
+# samples with Y = 1.1(G - 1) + X + Z (covariate X), plus two samples with
+# missing genotypes, X = 0 and Y = +B, -B: the genotyped samples' residuals
+# don't depend on B, and the genotype regression's RSS is exactly 8.  At
+# B = 21474836480 this gave SE 0, P 0, and at B = 34359738368
+# INVALID_RESULT.  Checked in the batch (two-phenotype) and single-phenotype
+# paths.
+for b in 0 21474836480 34359738368; do
+    awk 'BEGIN { split("A A,C C", c, ","); for (i = 0; i < 10; ++i) printf "F%d I 0 0 1 -9 %s\n", i, (i < 8)? c[int(i / 4) + 1] : "0 0" }' > tmp_qtrb.ped
+    printf '%s\n' "1 v1 0 1" > tmp_qtrb.map
+    { echo "#FID IID X"; awk 'BEGIN { for (i = 0; i < 10; ++i) printf "F%d I %d\n", i, (i < 8)? ((int(i / 2) % 2)? 1 : -1) : 0 }'; } > tmp_qtrb.cov
+    { echo "#FID IID Y Y2"; awk -v b=$b 'BEGIN { for (i = 0; i < 8; ++i) { g = int(i / 4) * 2; x = (int(i / 2) % 2)? 1 : -1; z = (i % 2)? 1 : -1; y = 1.1 * (g - 1) + x + z; printf "F%d I %.17g %.17g\n", i, y, y } printf "F8 I %s %s\nF9 I -%s -%s\n", b, b, b, b }'; } > tmp_qtrb.txt
+    for pn in "" "--pheno-name Y"; do
+        $plink2 --pedmap tmp_qtrb --pheno tmp_qtrb.txt $pn --covar tmp_qtrb.cov --glm hide-covar qt-residualize --out tmp_qtrb > /dev/null
+        awk -F '\t' 'NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } ($col["ERRCODE"] == ".") && ($col["BETA"] == 1.1) && ($col["SE"] == 0.408248) && ($col["T_STAT"] == 2.69444) { ++n } END { exit ((NR != 2) || (n != 1)) }' tmp_qtrb.Y.glm.linear
+    done
+done
