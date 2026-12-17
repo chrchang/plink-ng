@@ -1508,6 +1508,76 @@ HEADER_INLINE PglErr WriteSampleIds(const uintptr_t* sample_include, const Sampl
 // read_realpath must be a buffer of size >= kPglFnamesize bytes
 uint32_t RealpathIdentical(const char* outname, const char* read_realpath, char* write_realpath_buf);
 
+// Returns 1 iff both names refer to the same existing file (same device and
+// inode; same full path on Windows), so hard links and symlinks count.
+uint32_t SameExistingFile(const char* fname1, const char* fname2);
+
+// Writes the full name of fname's directory entry (symlinks are only resolved
+// in the directory part) to buf, which must have room for 2 * kPglFnamesize
+// bytes.  Returns 1 on failure.
+BoolErr ResolveDirEntry(const char* fname, char* buf);
+
+// Returns 1 iff both names refer to the same directory entry, whether or not
+// it exists: symlinks are only resolved in the directory part.
+uint32_t SameDirEntry(const char* fname1, const char* fname2);
+
+// Returns 1 unless nothing (not even a dangling symlink) is at fname.
+uint32_t NameInUse(const char* fname);
+
+// Fixed-name files written under an output prefix that could also be one of
+// the run's input files.  The first seven are fileset files: see
+// OutSuffixSlot().
+ENUM_U31_DEF_START()
+  kOutSuffixPgen,
+  kOutSuffixBed,
+  kOutSuffixPvar,
+  kOutSuffixPvarZst,
+  kOutSuffixBim,
+  kOutSuffixBimZst,
+  kOutSuffixPsam,
+  kOutSuffixFam,
+  kOutSuffixMap,
+  kOutSuffixPed,
+  kOutSuffixTped,
+  kOutSuffixTfam,
+  kOutSuffixLgen,
+  kOutSuffixRef,
+  kOutSuffixRlist,
+  kOutSuffixList,
+  kOutSuffixVcf,
+  kOutSuffixVcfGz,
+  kOutSuffixBcf,
+  kOutSuffixBgen,
+  kOutSuffixSample,
+  kOutSuffixGen,
+  kOutSuffixGenGz,
+  kOutSuffixHaps,
+  kOutSuffixHapsGz,
+  kOutSuffixLegend,
+  kOutSuffixTxt,
+  kOutSuffixCt
+ENUM_U31_DEF_END(OutSuffix);
+
+extern const char kOutSuffixStrs[kOutSuffixCt][10];
+
+// 0 = .pgen/.bed, 1 = .pvar/.bim, 2 = .psam/.fam, 3 = anything else.
+HEADER_INLINE uint32_t OutSuffixSlot(uint32_t suffix_idx) {
+  return (suffix_idx < kOutSuffixPvar)? 0 : ((suffix_idx < kOutSuffixPsam)? 1 : ((suffix_idx < kOutSuffixMap)? 2 : 3));
+}
+
+// Errors out if any file outname + kOutSuffixStrs[i] (for each bit i of
+// suffix_mask) is one of in_fnames[] (null or empty entries are skipped),
+// unless
+// * bit j of vacated_mask is set and the output is the same directory entry
+//   as in_fnames[j] (which is renamed out of the way before anything is
+//   written), or
+// * in_place_ok is set, j < 3, the output's OutSuffixSlot() is j, and the
+//   output is the same directory entry as in_fnames[j] (already in memory
+//   when it's rewritten).
+// Outputs that don't exist yet are skipped quickly.  Restores *outname_end
+// to '\0'.
+PglErr CheckOutputsNotInputs(const char* const* in_fnames, uint64_t suffix_mask, uint32_t in_ct, uint32_t vacated_mask, uint32_t in_place_ok, char* outname, char* outname_end);
+
 // rawval is usually in [1, 32767].  0 and 32768 are unusual, since a dosage
 // equal to its hardcall usually isn't stored, but the .pgen spec permits them.
 static_assert(kDosageMax == 32768, "PrintHaploidNonintDosage() needs to be updated.");
