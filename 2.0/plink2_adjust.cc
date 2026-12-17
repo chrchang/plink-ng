@@ -1859,10 +1859,9 @@ PglErr AdjustFile(const AdjustFileInfo* afip, double ln_pfilter, double output_m
       }
       if (ln_pval <= -DBL_MAX) {
         // p = 0 (ScantokLn returns -DBL_MAX), or a -log10(p) too large for
-        // ln(p) to be finite.  Truncate to log(DBL_MIN), as for 'INF' above;
-        // LnPToChisq() would otherwise overflow, and the GC column would
-        // come out NaN.
-        ln_pval = kLnNormalMin;
+        // ln(p) to be finite.  Multcomp() treats -DBL_MAX as p = 0 (infinite
+        // chisq, GC-corrected p stays 0), as for --adjust's own p = 0.
+        ln_pval = -DBL_MAX;
       }
       ln_pvals[variant_idx] = ln_pval;
       ++variant_idx;
