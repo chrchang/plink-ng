@@ -4271,6 +4271,45 @@ uint32_t alloc_collapsed_haploid_filters(const uintptr_t* __restrict sample_bita
   return 0;
 }
 
+uint32_t same_existing_file(const char* fname1, const char* fname2) {
+#ifdef _WIN32
+  char fullpath1[FNAMESIZE];
+  char fullpath2[FNAMESIZE];
+  const uint32_t slen1 = GetFullPathName(fname1, FNAMESIZE, fullpath1, nullptr);
+  if ((!slen1) || (slen1 > FNAMESIZE)) {
+    return 0;
+  }
+  const uint32_t slen2 = GetFullPathName(fname2, FNAMESIZE, fullpath2, nullptr);
+  return slen2 && (slen2 <= FNAMESIZE) && (!strcmp(fullpath1, fullpath2));
+#else
+  struct stat stat1;
+  struct stat stat2;
+  if (stat(fname1, &stat1) || stat(fname2, &stat2)) {
+    return 0;
+  }
+  return (stat1.st_dev == stat2.st_dev) && (stat1.st_ino == stat2.st_ino);
+#endif
+}
+
+int32_t check_outputs_not_inputs(char* outname, char* outname_end, uint32_t suffix_mask, const char* const* in_fnames, uint32_t in_ct) {
+  static const char suffixes[4][5] = {".bed", ".bim", ".fam", ".map"};
+  for (uint32_t suffix_idx = 0; suffix_idx < 4; ++suffix_idx) {
+    if (!((suffix_mask >> suffix_idx) & 1)) {
+      continue;
+    }
+    memcpy(outname_end, suffixes[suffix_idx], 5);
+    for (uint32_t in_idx = 0; in_idx < in_ct; ++in_idx) {
+      if (in_fnames[in_idx] && same_existing_file(outname, in_fnames[in_idx])) {
+        LOGERRPRINTFWW("Error: Output file %s would overwrite input file %s. Use a different --out prefix.\n", outname, in_fnames[in_idx]);
+        *outname_end = '\0';
+        return RET_INVALID_CMDLINE;
+      }
+    }
+  }
+  *outname_end = '\0';
+  return 0;
+}
+
 void sample_delim_convert(uintptr_t unfiltered_sample_ct, const uintptr_t* sample_exclude, uint32_t sample_ct, uintptr_t max_sample_id_len, char oldc, char newc, char* sample_ids) {
   // assumes there is exactly one delimiter to convert per name
   uintptr_t sample_uidx = 0;

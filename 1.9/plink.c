@@ -528,30 +528,63 @@ int32_t plink(char* outname, char* outname_end, char* bedname, char* bimname, ch
       }
       goto plink_ret_OPEN_FAIL;
     }
-    memcpy(outname_end, ".bed", 5);
-    if (realpath_identical(outname, g_textbuf, &(g_textbuf[FNAMESIZE + 64]))) {
+    // Compare file identities rather than paths, so hard links and symlinks
+    // are caught.  An output may replace the same-suffix input; the input is
+    // then renamed with a '~' appended.  Anything else is an error.
+    char* in_fnames[3] = {bedname, bimname, famname};
+    uint32_t backup_mask = 0;
+    for (uii = 0; uii < 3; uii++) {
+      memcpy(outname_end, (uii == 0)? ".bed" : ((uii == 1)? ".bim" : ".fam"), 5);
+      for (ujj = 0; ujj < 3; ujj++) {
+	if (same_existing_file(outname, in_fnames[ujj])) {
+	  if (uii != ujj) {
+	    LOGERRPRINTFWW("Error: --make-bed output file %s would overwrite input file %s.\n", outname, in_fnames[ujj]);
+	    goto plink_ret_INVALID_CMDLINE;
+	  }
+	  backup_mask |= 1U << uii;
+	}
+      }
+    }
+    *outname_end = '\0';
+    if (backup_mask) {
       logerrprint("Warning: --make-bed input and output filenames match.  Appending '~' to input\nfilenames.\n");
-      uii = strlen(bedname);
-      memcpy(g_textbuf, bedname, uii + 1);
-      memcpy(&(bedname[uii]), "~", 2);
-      if (rename(g_textbuf, bedname)) {
-	logerrprint("Error: Failed to append '~' to input .bed filename.\n");
-	goto plink_ret_OPEN_FAIL;
+      for (uii = 0; uii < 3; uii++) {
+	if ((backup_mask >> uii) & 1) {
+	  ujj = strlen(in_fnames[uii]);
+	  memcpy(g_textbuf, in_fnames[uii], ujj + 1);
+	  memcpy(&(in_fnames[uii][ujj]), "~", 2);
+	  if (rename(g_textbuf, in_fnames[uii])) {
+	    LOGERRPRINTFWW("Error: Failed to append '~' to %s.\n", g_textbuf);
+	    goto plink_ret_OPEN_FAIL;
+	  }
+	}
       }
-      uii = strlen(bimname);
-      memcpy(g_textbuf, bimname, uii + 1);
-      memcpy(&(bimname[uii]), "~", 2);
-      if (rename(g_textbuf, bimname)) {
-	logerrprint("Error: Failed to append '~' to input .bim filename.\n");
-	goto plink_ret_OPEN_FAIL;
+      // If the output name was a hard link or symlink, it still leads to the
+      // renamed input.
+      for (uii = 0; uii < 3; uii++) {
+	memcpy(outname_end, (uii == 0)? ".bed" : ((uii == 1)? ".bim" : ".fam"), 5);
+	if (((backup_mask >> uii) & 1) && same_existing_file(outname, in_fnames[uii])) {
+	  LOGERRPRINTFWW("Error: --make-bed output file %s is a link to input file %s. Use a different --out prefix.\n", outname, in_fnames[uii]);
+	  for (ujj = 0; ujj < 3; ujj++) {
+	    if ((backup_mask >> ujj) & 1) {
+	      ukk = strlen(in_fnames[ujj]);
+	      memcpy(g_textbuf, in_fnames[ujj], ukk + 1);
+	      in_fnames[ujj][ukk - 1] = '\0';
+	      rename(g_textbuf, in_fnames[ujj]);
+	    }
+	  }
+	  goto plink_ret_INVALID_CMDLINE;
+	}
       }
-      uii = strlen(famname);
-      memcpy(g_textbuf, famname, uii + 1);
-      memcpy(&(famname[uii]), "~", 2);
-      if (rename(g_textbuf, famname)) {
-	logerrprint("Error: Failed to append '~' to input .fam filename.\n");
-	goto plink_ret_OPEN_FAIL;
-      }
+      *outname_end = '\0';
+    }
+  }
+  if ((calculation_type & CALC_RECODE) && (recode_modifier & (RECODE_LGEN | RECODE_LGEN_REF | RECODE_RLIST)) && famname[0]) {
+    // these write a .fam and a .map
+    const char* in_fnames[3] = {bedname, bimname, famname};
+    retval = check_outputs_not_inputs(outname, outname_end, 12, in_fnames, 3);
+    if (retval) {
+      goto plink_ret_1;
     }
   }
 
@@ -564,10 +597,19 @@ int32_t plink(char* outname, char* outname_end, char* bedname, char* bimname, ch
     // is specified.
     // bugfix: also no need if --merge-mode 6 or 7.
     ulii = ((merge_type & MERGE_MODE_MASK) < 6) && bed_suffix_conflict(calculation_type, recode_modifier);
+    // files later written under the prefix without '-merge' (1 = .bed,
+    // 2 = .bim, 4 = .fam, 8 = .map)
+    uint32_t final_out_mask = 0;
     if (ulii) {
       memcpy(outname_end, "-merge", 6);
+      if (calculation_type & CALC_MAKE_BED) {
+	final_out_mask = 7;
+      }
+      if ((calculation_type & CALC_RECODE) && (recode_modifier & (RECODE_LGEN | RECODE_LGEN_REF | RECODE_RLIST))) {
+	final_out_mask |= 12;
+      }
     }
-    retval = merge_datasets(bedname, bimname, famname, outname, ulii? &(outname_end[6]) : outname_end, mergename1, mergename2, mergename3, sample_sort_fname, calculation_type, merge_type, sample_sort, misc_flags, chrom_info_ptr);
+    retval = merge_datasets(bedname, bimname, famname, outname, ulii? &(outname_end[6]) : outname_end, mergename1, mergename2, mergename3, sample_sort_fname, calculation_type, merge_type, final_out_mask, sample_sort, misc_flags, chrom_info_ptr);
     if (retval || (!(calculation_type & (~CALC_MERGE)))) {
       goto plink_ret_1;
     }
@@ -1615,16 +1657,18 @@ int32_t plink(char* outname, char* outname_end, char* bedname, char* bimname, ch
     }
   }
 
+  if (calculation_type & CALC_WRITE_SNPLIST) {
+    // an empty list is still written under --allow-no-vars, so that a stale
+    // list from an earlier run doesn't survive
+    retval = write_snplist(outname, outname_end, unfiltered_marker_ct, marker_exclude, marker_ct, marker_ids, max_marker_id_blen, nullptr, 0);
+    if (retval) {
+      goto plink_ret_1;
+    }
+  }
+
   if (marker_ct) {
     if (calculation_type & CALC_WRITE_SET) {
       retval = write_set(sip, outname, outname_end, marker_ct, unfiltered_marker_ct, marker_exclude, marker_ids, max_marker_id_blen, marker_pos, chrom_info_ptr);
-      if (retval) {
-	goto plink_ret_1;
-      }
-    }
-
-    if (calculation_type & CALC_WRITE_SNPLIST) {
-      retval = write_snplist(outname, outname_end, unfiltered_marker_ct, marker_exclude, marker_ct, marker_ids, max_marker_id_blen, nullptr, 0);
       if (retval) {
 	goto plink_ret_1;
       }

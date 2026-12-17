@@ -2099,6 +2099,17 @@ HEADER_INLINE int32_t filename_exists(const char* __restrict fname_append, char*
 #endif
 }
 
+// Returns 1 iff fname1 and fname2 name the same existing file.  On Windows
+// this compares full paths; elsewhere it compares device/inode, so symlinks
+// and hard links are caught.
+uint32_t same_existing_file(const char* fname1, const char* fname2);
+
+// Prints an error and returns RET_INVALID_CMDLINE if any of the outname
+// prefix + suffix combinations (suffix_mask bits: 1 = .bed, 2 = .bim,
+// 4 = .fam, 8 = .map) names the same file as one of the in_fnames (nullptr
+// entries are skipped).  outname_end must have room for a 5-byte suffix.
+int32_t check_outputs_not_inputs(char* outname, char* outname_end, uint32_t suffix_mask, const char* const* in_fnames, uint32_t in_ct);
+
 void sample_delim_convert(uintptr_t unfiltered_sample_ct, const uintptr_t* sample_exclude, uint32_t sample_ct, uintptr_t max_sample_id_len, char oldc, char newc, char* sample_ids);
 
 void get_set_wrange_align(const uintptr_t* __restrict bitarr, uintptr_t word_ct, uintptr_t* __restrict firstw_ptr, uintptr_t* __restrict wlen_ptr);
