@@ -366,6 +366,222 @@ static inline int32_t relationship_or_ibc_req(uint64_t calculation_type) {
 // genedrop_run() in plink_family.c.
 static const char g_genedrop_errstr[] = "Error: Gene-dropping permutation is currently only supported by --assoc,\n--linear, and --logistic (e.g. \"--assoc genedrop\" for adaptive permutation,\n\"--assoc genedrop mperm=<value>\" for max(T)).\n";
 
+// The command line after --script/--rerun expansion, for
+// plan_make_bed_backup().
+static int32_t g_cmdline_argc = 0;
+static char** g_cmdline_argv = nullptr;
+
+// Files written by --recode (OUT_SUFFIX_... mask); only the modes that can
+// replace part of a binary or text fileset are covered.
+static uint32_t recode_out_suffixes(uint64_t calculation_type, uint32_t recode_modifier) {
+  uint32_t suffix_mask = 0;
+  if (calculation_type & CALC_RECODE) {
+    if (recode_modifier & (RECODE_LGEN | RECODE_LGEN_REF)) {
+      suffix_mask = OUT_SUFFIX_FAM | OUT_SUFFIX_MAP | OUT_SUFFIX_LGEN;
+      if (recode_modifier & RECODE_LGEN_REF) {
+        suffix_mask |= OUT_SUFFIX_REF;
+      }
+    }
+    if (recode_modifier & RECODE_RLIST) {
+      suffix_mask |= OUT_SUFFIX_FAM | OUT_SUFFIX_MAP | OUT_SUFFIX_RLIST;
+    }
+  }
+  return suffix_mask;
+}
+
+// Returns 1 iff lgen_to_bed() would reuse famname as {outname}.fam instead of
+// copying it (same resolved path).
+static uint32_t lgen_fam_is_output(const char* famname, char* outname, char* outname_end) {
+  memcpy(outname_end, ".fam", 5);
+#ifdef _WIN32
+  const uint32_t slen = GetFullPathName(famname, FNAMESIZE, g_textbuf, nullptr);
+  const uint32_t retval = slen && (slen <= FNAMESIZE) && realpath_identical(outname, g_textbuf, &(g_textbuf[FNAMESIZE + 64]));
+#else
+  const uint32_t retval = realpath(famname, g_textbuf) && realpath_identical(outname, g_textbuf, &(g_textbuf[FNAMESIZE + 64]));
+#endif
+  *outname_end = '\0';
+  return retval;
+}
+
+// Returns 1 iff the name token refers to the directory entry fname, either
+// directly or as a fileset prefix (token + ".bed" etc.), whether or not that
+// entry exists.
+static uint32_t token_names_entry(const char* token, const char* fname) {
+  if (same_dir_entry(token, fname)) {
+    return 1;
+  }
+  const uint32_t token_slen = strlen(token);
+  if ((!token_slen) || (token_slen + 5 > FNAMESIZE)) {
+    return 0;
+  }
+  char buf[FNAMESIZE];
+  memcpy(buf, token, token_slen);
+  for (uint32_t ext_idx = 0; ext_idx < 3; ++ext_idx) {
+    memcpy(&(buf[token_slen]), (ext_idx == 0)? ".bed" : ((ext_idx == 1)? ".bim" : ".fam"), 5);
+    if (same_dir_entry(buf, fname)) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+// Returns 1 iff fname could be an input named on the command line or in the
+// --merge-list file (mergelist_fname, may be nullptr), even one that doesn't
+// exist yet.
+static uint32_t name_referenced(const char* fname, const char* mergelist_fname) {
+  for (int32_t arg_idx = 1; arg_idx < g_cmdline_argc; ++arg_idx) {
+    if (token_names_entry(g_cmdline_argv[arg_idx], fname)) {
+      return 1;
+    }
+  }
+  if (mergelist_fname) {
+    FILE* mergelistfile = fopen(mergelist_fname, "r");
+    if (mergelistfile) {
+      uint32_t found = 0;
+      while ((!found) && fgets(g_textbuf, MAXLINELEN, mergelistfile)) {
+        char* token_start = skip_initial_spaces(g_textbuf);
+        while (!is_eoln_kns(*token_start)) {
+          char* token_end = token_endnn(token_start);
+          const char cc = *token_end;
+          *token_end = '\0';
+          if (token_names_entry(token_start, fname)) {
+            found = 1;
+            break;
+          }
+          *token_end = cc;
+          token_start = skip_initial_spaces(token_end);
+        }
+      }
+      fclose(mergelistfile);
+      if (found) {
+        return 1;
+      }
+    }
+  }
+  return 0;
+}
+
+// Works out which --make-bed inputs (in_fnames: .bed, .bim, .fam) must be
+// renamed with '~' appended before outname.{bed,bim,fam} are written; bit i of
+// *backup_mask_ptr is set for in_fnames[i].  This happens only when an output
+// is the same directory entry as the same-type input.  Any other output that
+// is an input (a hard link, a symlink, or another file type) is an error, as
+// is a backup destination that is a directory, another input, or any file
+// named on the command line (e.g. an --a1-allele or --indiv-sort file, which
+// may not have been read yet).  Nothing is renamed here.
+static int32_t plan_make_bed_backup(char* outname, char* outname_end, char** in_fnames, uint32_t* backup_mask_ptr) {
+  static const char suffixes[3][5] = {".bed", ".bim", ".fam"};
+  uint32_t backup_mask = 0;
+  for (uint32_t out_idx = 0; out_idx < 3; ++out_idx) {
+    memcpy(outname_end, suffixes[out_idx], 5);
+    for (uint32_t in_idx = 0; in_idx < 3; ++in_idx) {
+      if (!same_existing_file(outname, in_fnames[in_idx])) {
+        continue;
+      }
+      if ((out_idx != in_idx) || (!same_dir_entry(outname, in_fnames[in_idx]))) {
+        LOGERRPRINTFWW("Error: --make-bed output file %s would overwrite input file %s%s. Use a different --out prefix.\n", outname, in_fnames[in_idx], (out_idx == in_idx)? " through a link" : "");
+        *outname_end = '\0';
+        return RET_INVALID_CMDLINE;
+      }
+      backup_mask |= 1U << out_idx;
+    }
+  }
+  *outname_end = '\0';
+  for (uint32_t backup_idx = 0; backup_idx < 3; ++backup_idx) {
+    if (!((backup_mask >> backup_idx) & 1)) {
+      continue;
+    }
+    memcpy(memcpya(g_textbuf, in_fnames[backup_idx], strlen(in_fnames[backup_idx])), "~", 2);
+#ifndef _WIN32
+    struct stat dest_stat;
+    if ((!stat(g_textbuf, &dest_stat)) && S_ISDIR(dest_stat.st_mode)) {
+      LOGERRPRINTFWW("Error: --make-bed backup destination %s is a directory.\n", g_textbuf);
+      return RET_INVALID_CMDLINE;
+    }
+#endif
+    for (uint32_t in_idx = 0; in_idx < 3; ++in_idx) {
+      if (same_existing_file(g_textbuf, in_fnames[in_idx])) {
+        LOGERRPRINTFWW("Error: --make-bed backup destination %s is an input file.\n", g_textbuf);
+        return RET_INVALID_CMDLINE;
+      }
+    }
+    // (by identity, or by name even if the file doesn't exist yet)
+    for (int32_t arg_idx = 1; arg_idx < g_cmdline_argc; ++arg_idx) {
+      if (same_existing_file(g_textbuf, g_cmdline_argv[arg_idx]) || same_dir_entry(g_textbuf, g_cmdline_argv[arg_idx])) {
+        LOGERRPRINTFWW("Error: --make-bed backup destination %s is named on the command line.\n", g_textbuf);
+        return RET_INVALID_CMDLINE;
+      }
+    }
+  }
+  *backup_mask_ptr = backup_mask;
+  return 0;
+}
+
+// Appends '~' to the in_fnames selected by backup_mask, both on disk and in
+// in_fnames.  Existing backups are first moved aside, and are only deleted
+// once every input has been moved; if anything fails, everything is put back.
+static int32_t backup_make_bed_inputs(uint32_t backup_mask, char** in_fnames) {
+  char dest_fnames[3][FNAMESIZE + 2];
+  char stash_fnames[3][FNAMESIZE + 16];
+  uint32_t stash_mask = 0;
+  uint32_t moved_mask = 0;
+  uint32_t idx;
+  logerrprint("Warning: --make-bed input and output filenames match.  Appending '~' to input\nfilenames.\n");
+  for (idx = 0; idx < 3; ++idx) {
+    if (!((backup_mask >> idx) & 1)) {
+      continue;
+    }
+    memcpy(memcpya(dest_fnames[idx], in_fnames[idx], strlen(in_fnames[idx])), "~", 2);
+    if (!name_in_use(dest_fnames[idx])) {
+      continue;
+    }
+    char* stash_end = memcpya(memcpya(stash_fnames[idx], dest_fnames[idx], strlen(dest_fnames[idx])), ".old", 4);
+    *stash_end = '\0';
+    for (uint32_t suffix_num = 2; name_in_use(stash_fnames[idx]); ++suffix_num) {
+      if (suffix_num == 1000) {
+        LOGERRPRINTFWW("Error: Failed to find an unused name to move %s to.\n", dest_fnames[idx]);
+        goto backup_make_bed_inputs_ret_ROLLBACK;
+      }
+      *uint32toa(suffix_num, stash_end) = '\0';
+    }
+    if (rename(dest_fnames[idx], stash_fnames[idx])) {
+      LOGERRPRINTFWW("Error: Failed to rename %s to %s.\n", dest_fnames[idx], stash_fnames[idx]);
+      goto backup_make_bed_inputs_ret_ROLLBACK;
+    }
+    stash_mask |= 1U << idx;
+  }
+  for (idx = 0; idx < 3; ++idx) {
+    if ((backup_mask >> idx) & 1) {
+      if (rename(in_fnames[idx], dest_fnames[idx])) {
+        LOGERRPRINTFWW("Error: Failed to append '~' to %s.\n", in_fnames[idx]);
+        goto backup_make_bed_inputs_ret_ROLLBACK;
+      }
+      moved_mask |= 1U << idx;
+    }
+  }
+  for (idx = 0; idx < 3; ++idx) {
+    if ((backup_mask >> idx) & 1) {
+      strcpy(in_fnames[idx], dest_fnames[idx]);
+    }
+    if (((stash_mask >> idx) & 1) && unlink(stash_fnames[idx])) {
+      LOGERRPRINTFWW("Warning: Failed to delete old backup %s.\n", stash_fnames[idx]);
+    }
+  }
+  return 0;
+ backup_make_bed_inputs_ret_ROLLBACK:
+  for (idx = 0; idx < 3; ++idx) {
+    if (((moved_mask >> idx) & 1) && rename(dest_fnames[idx], in_fnames[idx])) {
+      LOGERRPRINTFWW("Error: Failed to rename %s back to %s.\n", dest_fnames[idx], in_fnames[idx]);
+    }
+  }
+  for (idx = 0; idx < 3; ++idx) {
+    if (((stash_mask >> idx) & 1) && rename(stash_fnames[idx], dest_fnames[idx])) {
+      LOGERRPRINTFWW("Error: Failed to rename %s back to %s.\n", stash_fnames[idx], dest_fnames[idx]);
+    }
+  }
+  return RET_WRITE_FAIL;
+}
+
 int32_t plink(char* outname, char* outname_end, char* bedname, char* bimname, char* famname, char* cm_map_fname, char* cm_map_chrname, char* phenoname, char* extractname, char* excludename, char* keepname, char* removename, char* keepfamname, char* removefamname, char* filtername, char* freqname, char* distance_wts_fname, char* read_dists_fname, char* read_dists_id_fname, char* evecname, char* mergename1, char* mergename2, char* mergename3, char* missing_mid_template, char* missing_marker_id_match, char* makepheno_str, char* phenoname_str, Two_col_params* a1alleles, Two_col_params* a2alleles, char* recode_allele_name, char* covar_fname, char* update_alleles_fname, char* read_genome_fname, Two_col_params* qual_filter, Two_col_params* update_chr, Two_col_params* update_cm, Two_col_params* update_map, Two_col_params* update_name, char* update_ids_fname, char* update_parents_fname, char* update_sex_fname, char* loop_assoc_fname, char* flip_fname, char* flip_subset_fname, char* sample_sort_fname, char* filtervals_flattened, char* condition_mname, char* condition_fname, char* filter_attrib_fname, char* filter_attrib_liststr, char* filter_attrib_sample_fname, char* filter_attrib_sample_liststr, char* rplugin_fname, char* rplugin_host_or_socket, int32_t rplugin_port, double qual_min_thresh, double qual_max_thresh, double thin_keep_prob, double thin_keep_sample_prob, uint32_t new_id_max_allele_len, uint32_t thin_keep_ct, uint32_t thin_keep_sample_ct, uint32_t min_bp_space, uint32_t mfilter_col, uint32_t fam_cols, int32_t missing_pheno, char* output_missing_pheno, uint32_t mpheno_col, uint32_t pheno_modifier, Chrom_info* chrom_info_ptr, Oblig_missing_info* om_ip, Family_info* fam_ip, double check_sex_fthresh, double check_sex_mthresh, uint32_t check_sex_f_yobs, uint32_t check_sex_m_yobs, double distance_exp, double min_maf, double max_maf, double geno_thresh, double mind_thresh, double hwe_thresh, double tail_bottom, double tail_top, uint64_t misc_flags, uint64_t filter_flags, uint64_t calculation_type, uint32_t dist_calc_type, uintptr_t groupdist_iters, uint32_t groupdist_d, uintptr_t regress_iters, uint32_t regress_d, uint32_t parallel_idx, uint32_t parallel_tot, uint32_t splitx_bound1, uint32_t splitx_bound2, uint32_t ppc_gap, uint32_t sex_missing_pheno, uint32_t update_sex_col, uint32_t hwe_modifier, uint32_t min_ac, uint32_t max_ac, uint32_t genome_modifier, double genome_min_pi_hat, double genome_max_pi_hat, Homozyg_info* homozyg_ptr, Cluster_info* cluster_ptr, uint32_t neighbor_n1, uint32_t neighbor_n2, Set_info* sip, Ld_info* ldip, Epi_info* epi_ip, Clump_info* clump_ip, Rel_info* relip, Score_info* sc_ip, uint32_t recode_modifier, uint32_t allelexxxx, uint32_t merge_type, uint32_t sample_sort, int32_t marker_pos_start, int32_t marker_pos_end, int32_t snp_window_size, char* markername_from, char* markername_to, char* markername_snp, Range_list* snps_range_list_ptr, uint32_t write_var_range_ct, uint32_t covar_modifier, Range_list* covar_range_list_ptr, uint32_t write_covar_modifier, uint32_t write_covar_dummy_max_categories, uint32_t dupvar_modifier, uint32_t mwithin_col, uint32_t model_modifier, uint32_t model_cell_ct, uint32_t model_mperm_val, uint32_t glm_modifier, double glm_vif_thresh, uint32_t glm_xchr_model, uint32_t glm_mperm_val, Range_list* parameters_range_list_ptr, Range_list* tests_range_list_ptr, double ci_size, double pfilter, double output_min_p, uint32_t mtest_adjust, double adjust_lambda, uint32_t gxe_mcovar, Aperm_info* apip, uint32_t mperm_save, uintptr_t ibs_test_perms, uint32_t perm_batch_size, double lasso_h2, uint32_t lasso_lambda_iters, double lasso_minlambda, Range_list* lasso_select_covars_range_list_ptr, uint32_t testmiss_modifier, uint32_t testmiss_mperm_val, uint32_t permphe_ct, int32_t known_procs, Ll_str** file_delete_list_ptr) {
   FILE* bedfile = nullptr;
   FILE* phenofile = nullptr;
@@ -496,6 +712,8 @@ int32_t plink(char* outname, char* outname_end, char* bedname, char* bimname, ch
   int64_t llzz;
   Pedigree_rel_info pri;
   uintptr_t marker_uidx;
+  char* make_bed_in_fnames[3] = {bedname, bimname, famname};
+  uint32_t make_bed_backup_mask = 0;
 
   if ((cm_map_fname || update_cm) && (!marker_cms_needed)) {
     LOGERRPRINTF("Error: --%s results would never be used.  (Did you forget --make-bed?)\n", cm_map_fname? "cm-map" : "update-cm");
@@ -528,30 +746,25 @@ int32_t plink(char* outname, char* outname_end, char* bedname, char* bimname, ch
       }
       goto plink_ret_OPEN_FAIL;
     }
-    memcpy(outname_end, ".bed", 5);
-    if (realpath_identical(outname, g_textbuf, &(g_textbuf[FNAMESIZE + 64]))) {
-      logerrprint("Warning: --make-bed input and output filenames match.  Appending '~' to input\nfilenames.\n");
-      uii = strlen(bedname);
-      memcpy(g_textbuf, bedname, uii + 1);
-      memcpy(&(bedname[uii]), "~", 2);
-      if (rename(g_textbuf, bedname)) {
-	logerrprint("Error: Failed to append '~' to input .bed filename.\n");
-	goto plink_ret_OPEN_FAIL;
-      }
-      uii = strlen(bimname);
-      memcpy(g_textbuf, bimname, uii + 1);
-      memcpy(&(bimname[uii]), "~", 2);
-      if (rename(g_textbuf, bimname)) {
-	logerrprint("Error: Failed to append '~' to input .bim filename.\n");
-	goto plink_ret_OPEN_FAIL;
-      }
-      uii = strlen(famname);
-      memcpy(g_textbuf, famname, uii + 1);
-      memcpy(&(famname[uii]), "~", 2);
-      if (rename(g_textbuf, famname)) {
-	logerrprint("Error: Failed to append '~' to input .fam filename.\n");
-	goto plink_ret_OPEN_FAIL;
-      }
+    retval = plan_make_bed_backup(outname, outname_end, make_bed_in_fnames, &make_bed_backup_mask);
+    if (retval) {
+      goto plink_ret_1;
+    }
+  }
+  if (recode_out_suffixes(calculation_type, recode_modifier) && famname[0]) {
+    // An input that --make-bed backs up is moved out of the way before the
+    // same-type output (e.g. the shared .fam) is written.
+    const char* in_fnames[3] = {make_bed_in_fnames[0], make_bed_in_fnames[1], make_bed_in_fnames[2]};
+    retval = check_outputs_not_inputs_vacated(outname, outname_end, recode_out_suffixes(calculation_type, recode_modifier), in_fnames, 3, make_bed_backup_mask);
+    if (retval) {
+      goto plink_ret_1;
+    }
+  }
+  // With a merge, the backup waits until the merge has succeeded; see below.
+  if (make_bed_backup_mask && (!(calculation_type & CALC_MERGE))) {
+    retval = backup_make_bed_inputs(make_bed_backup_mask, make_bed_in_fnames);
+    if (retval) {
+      goto plink_ret_1;
     }
   }
 
@@ -564,10 +777,15 @@ int32_t plink(char* outname, char* outname_end, char* bedname, char* bimname, ch
     // is specified.
     // bugfix: also no need if --merge-mode 6 or 7.
     ulii = ((merge_type & MERGE_MODE_MASK) < 6) && bed_suffix_conflict(calculation_type, recode_modifier);
+    // files written after the merge, under the prefix without '-merge'
+    const uint32_t final_out_mask = ((calculation_type & CALC_MAKE_BED)? OUT_SUFFIX_FILESET : 0) | recode_out_suffixes(calculation_type, recode_modifier);
     if (ulii) {
       memcpy(outname_end, "-merge", 6);
     }
-    retval = merge_datasets(bedname, bimname, famname, outname, ulii? &(outname_end[6]) : outname_end, mergename1, mergename2, mergename3, sample_sort_fname, calculation_type, merge_type, sample_sort, misc_flags, chrom_info_ptr);
+    retval = merge_datasets(bedname, bimname, famname, outname, ulii? &(outname_end[6]) : outname_end, outname_end, final_out_mask, make_bed_backup_mask, mergename1, mergename2, mergename3, sample_sort_fname, calculation_type, merge_type, sample_sort, misc_flags, chrom_info_ptr);
+    if ((!retval) && make_bed_backup_mask) {
+      retval = backup_make_bed_inputs(make_bed_backup_mask, make_bed_in_fnames);
+    }
     if (retval || (!(calculation_type & (~CALC_MERGE)))) {
       goto plink_ret_1;
     }
@@ -1615,16 +1833,18 @@ int32_t plink(char* outname, char* outname_end, char* bedname, char* bimname, ch
     }
   }
 
+  if (calculation_type & CALC_WRITE_SNPLIST) {
+    // an empty list is still written under --allow-no-vars, so that a stale
+    // list from an earlier run doesn't survive
+    retval = write_snplist(outname, outname_end, unfiltered_marker_ct, marker_exclude, marker_ct, marker_ids, max_marker_id_blen, nullptr, 0);
+    if (retval) {
+      goto plink_ret_1;
+    }
+  }
+
   if (marker_ct) {
     if (calculation_type & CALC_WRITE_SET) {
       retval = write_set(sip, outname, outname_end, marker_ct, unfiltered_marker_ct, marker_exclude, marker_ids, max_marker_id_blen, marker_pos, chrom_info_ptr);
-      if (retval) {
-	goto plink_ret_1;
-      }
-    }
-
-    if (calculation_type & CALC_WRITE_SNPLIST) {
-      retval = write_snplist(outname, outname_end, unfiltered_marker_ct, marker_exclude, marker_ct, marker_ids, max_marker_id_blen, nullptr, 0);
       if (retval) {
 	goto plink_ret_1;
       }
@@ -13473,14 +13693,10 @@ int32_t main(int32_t argc, char** argv) {
   }
 #endif
 
-  free_cond(subst_argv);
-  free_cond(script_buf);
-  free_cond(rerun_buf);
+  // subst_argv, script_buf and rerun_buf back argv, which
+  // plan_make_bed_backup() still reads; they're freed at the end.
   free_cond(flag_buf);
   free_cond(flag_map);
-  subst_argv = nullptr;
-  script_buf = nullptr;
-  rerun_buf = nullptr;
   flag_buf = nullptr;
   flag_map = nullptr;
   if (!rseeds) {
@@ -13642,10 +13858,80 @@ int32_t main(int32_t argc, char** argv) {
 	goto main_ret_INVALID_CMDLINE;
       }
     }
+    g_cmdline_argc = argc;
+    g_cmdline_argv = argv;
     if (load_rare || (load_params & (LOAD_PARAMS_TEXT_ALL | LOAD_PARAMS_OX_ALL))) {
+      if ((misc_flags & MISC_KEEP_AUTOCONV) && calculation_type && ((calculation_type & CALC_MERGE) || recode_out_suffixes(calculation_type, recode_modifier))) {
+	// The kept fileset is written under the --out prefix, where it could
+	// collide with a merge input or with the --recode .fam.
+	logerrprint("Error: --keep-autoconv cannot be used with --merge/--bmerge/--merge-list or\n--recode lgen/lgen-ref/rlist.  Run the conversion and the other operation as\nseparate commands.\n");
+	goto main_ret_INVALID_CMDLINE;
+      }
+      // The converted fileset gets new names, so check the original text
+      // inputs against everything later written under the --out prefix, and
+      // under the '-merge' prefix for a merge followed by --make-bed or
+      // --recode lgen/rlist.
+      const uint32_t conversion_is_output = (!calculation_type) || (misc_flags & MISC_KEEP_AUTOCONV);
+      uint32_t final_out_mask = recode_out_suffixes(calculation_type, recode_modifier);
+      uint32_t merge_prefix_out_mask = 0;
+      if (conversion_is_output || (calculation_type & CALC_MAKE_BED)) {
+	final_out_mask |= OUT_SUFFIX_FILESET;
+      }
+      if (calculation_type & CALC_MERGE) {
+	if ((merge_type & MERGE_MODE_MASK) >= 6) {
+	  final_out_mask |= OUT_SUFFIX_DIFF | OUT_SUFFIX_MISSNP;
+	} else if (bed_suffix_conflict(calculation_type, recode_modifier)) {
+	  merge_prefix_out_mask = OUT_SUFFIX_FILESET | OUT_SUFFIX_MISSNP;
+	} else {
+	  final_out_mask |= OUT_SUFFIX_FILESET | OUT_SUFFIX_MISSNP;
+	}
+      }
+      const char* text_in_fnames[5] = {pedname, mapname, famname, lgen_reference_fname, simulate_fname};
+      retval = check_outputs_not_inputs(outname, outname_end, final_out_mask & (~OUT_SUFFIX_FAM), text_in_fnames, 5);
+      if (!retval) {
+	// --lfile conversion reuses a .fam that's already at the output path.
+	if ((final_out_mask & OUT_SUFFIX_FAM) && (load_rare == LOAD_RARE_LGEN) && conversion_is_output && lgen_fam_is_output(famname, outname, outname_end)) {
+	  text_in_fnames[2] = nullptr;
+	}
+	retval = check_outputs_not_inputs(outname, outname_end, final_out_mask & OUT_SUFFIX_FAM, text_in_fnames, 5);
+	text_in_fnames[2] = famname;
+      }
+      if ((!retval) && merge_prefix_out_mask) {
+	memcpy(outname_end, "-merge", 7);
+	retval = check_outputs_not_inputs(outname, &(outname_end[6]), merge_prefix_out_mask, text_in_fnames, 5);
+	*outname_end = '\0';
+      }
+      if (retval) {
+	goto main_ret_1;
+      }
       sptr = outname_end;
       if (calculation_type && (!(misc_flags & MISC_KEEP_AUTOCONV))) {
         sptr = memcpyb(sptr, "-temporary", 11);
+	// The temporary fileset is deleted at the end, so it must not replace
+	// anything that already exists, or take the name of an input that
+	// doesn't exist yet (which would then be read from it).
+	const char* mergelist_fname = ((calculation_type & CALC_MERGE) && (merge_type & MERGE_LIST))? mergename1 : nullptr;
+	char* temp_num_start = sptr;
+	for (ujj = 2; ; ujj++) {
+	  uint32_t in_use = 0;
+	  for (ukk = 0; ukk < 3; ukk++) {
+	    memcpy(sptr, (ukk == 0)? ".bed" : ((ukk == 1)? ".bim" : ".fam"), 5);
+	    if (name_in_use(outname) || name_referenced(outname, mergelist_fname)) {
+	      in_use = 1;
+	      break;
+	    }
+	  }
+	  *sptr = '\0';
+	  if (!in_use) {
+	    break;
+	  }
+	  if (ujj == 1000) {
+	    logerrprint("Error: Failed to find an unused name for the temporary fileset.\n");
+	    goto main_ret_INVALID_CMDLINE;
+	  }
+	  sptr = uint32toa(ujj, temp_num_start);
+	  *sptr = '\0';
+	}
       }
       uii = (sptr - outname);
       if (load_rare == LOAD_RARE_LGEN) {

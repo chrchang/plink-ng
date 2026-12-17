@@ -1,0 +1,454 @@
+#!/bin/bash
+
+# Regression tests for PLINK 1.9 data management fixes: outputs that would
+# replace their own inputs, sex masks under --indiv-sort/--set-me-missing,
+# filtered --recode fastphase, --recode list/rlist, --write-snplist
+# --allow-no-vars, and --merge-list .fam comments.  Each check failed before
+# its fix.
+#
+# Usage: ./run_tests.sh {plink 1.9 dir}
+# plink (1.9) is taken from {plink 1.9 dir}, or from the system PATH if that
+# is empty or omitted.
+
+set -uo pipefail
+
+if [[ -n "${1:-}" ]]; then
+    # Each check runs one level further down.
+    case "$1" in
+        /*) plink19="$1/plink" ;;
+        *) plink19="../$1/plink" ;;
+    esac
+else
+    plink19=plink
+fi
+plink() {
+    command "$plink19" --memory 64 "$@"
+}
+
+failed=0
+check() {
+    if [[ "$2" -eq 0 ]]; then
+        echo "ok: $1"
+    else
+        echo "FAILED: $1"
+        failed=1
+    fi
+}
+
+# Each check runs in a fresh directory, since several deliberately aim outputs
+# at their inputs.
+fresh() {
+    cd "$top" || exit 1
+    rm -rf tmp_case
+    mkdir tmp_case && cd tmp_case || exit 1
+}
+top=$(pwd)
+
+# fixture {prefix} {.fam text} {.bim text} {.bed bytes after the magic number}
+# All fixtures have at most 4 samples, so each variant is one .bed byte; the
+# low bits are the first sample.
+fixture() {
+    printf '%b' "$2" > "$1.fam"
+    printf '%b' "$3" > "$1.bim"
+    printf "\\x6c\\x1b\\x01$4" > "$1.bed"
+}
+PAIR='F 2 0 0 1 -9\nF 1 0 0 2 -9\n'
+FOUR="F 4 0 0 1 -9\nF 3 0 0 2 -9\n$PAIR"
+bed_hex() {
+    od -An -tx1 -j3 "$1" | tr -d ' \n'
+}
+# Names, link targets and contents of everything in the current directory
+# except .log files, which every run writes.  A rejected command must leave
+# this unchanged.
+dir_state() {
+    ls -lA | awk '$NF !~ /\.log$/ && NR > 1 { print $1, $NF, $(NF-1), $(NF-2) }'
+    find . -type f ! -name '*.log' | sort | xargs cksum
+}
+# rejected {description} {plink args...}: the command must fail and leave the
+# directory unchanged.
+rejected() {
+    local desc=$1
+    shift
+    local before
+    before=$(dir_state)
+    plink "$@" > /dev/null 2>&1
+    test $? -ne 0 && test "$(dir_state)" = "$before"
+    check "$desc" $?
+}
+make_x() {
+    fixture x "$FOUR" '1 a 0 100 A G\n1 b 0 101 C T\n' '\xe0\x6f'
+}
+
+# x and y in a fresh directory, plus a --merge-list file naming both.
+merge_setup() {
+    fresh
+    make_x
+    fixture y "$FOUR" '2 d 0 100 A T\n' '\xca'
+    printf 'x\ny\n' > inputs
+}
+
+# --merge-list wrote the merged .fam and truncated the merged .bed before
+# reading a listed input with the same name.
+merge_setup
+rejected "--merge-list rejects an output that is also an input" \
+         --merge-list inputs --out x
+
+# Same for the final --make-bed fileset written after the '-merge' one.
+merge_setup
+rejected "--merge-list --make-bed rejects a final output that is also an input" \
+         --merge-list inputs --make-bed --out x
+
+# ...and for --bmerge without --make-bed.
+merge_setup
+rejected "--bmerge rejects an output that is also an input" \
+         --bfile x --bmerge y --out x
+
+# --merge-mode 6/7 write no fileset themselves, but --make-bed still does.
+for mode in 6 7; do
+    merge_setup
+    rejected "--merge-mode $mode --make-bed rejects an output that is a merge input" \
+             --bfile x --bmerge y --merge-mode $mode --make-bed --out y
+done
+
+# The existing same-prefix --make-bed backup still works with a merge.
+merge_setup
+for ext in bed bim fam; do cp x.$ext orig.$ext; done
+plink --bfile x --bmerge y --make-bed --out x > /dev/null 2>&1 &&
+    cmp -s x.bed~ orig.bed && cmp -s x.bim~ orig.bim && cmp -s x.fam~ orig.fam
+check "--bfile x --bmerge y --make-bed --out x backs up x" $?
+
+# A backup destination must not be a merge input.
+merge_setup
+fixture 'x.bed~' "$FOUR" '3 c 0 100 A T\n3 d 0 101 C G\n' '\xca\xac'
+mv 'x.bed~.bim' 'x.bim~'
+mv 'x.bed~.fam' 'x.fam~'
+mv 'x.bed~.bed' 'x.bed~'
+rejected "--make-bed rejects a backup destination that is a merge input" \
+         --bfile x --bmerge 'x.bed~' 'x.bim~' 'x.fam~' --make-bed --out x
+
+# --make-bed compared only .bed paths, so a hard link escaped the backup.
+fresh
+make_x
+ln x.bed alias.bed
+rejected "--make-bed rejects an output hard-linked to an input" \
+         --bfile x --snp a --make-bed --out alias
+
+# A rejected hard link must not have replaced an earlier backup on the way.
+fresh
+make_x
+printf '1 old 0 100 A G\n' > 'x.bim~'
+ln x.bim alias.bim
+rejected "--make-bed rejects a hard link before touching earlier backups" \
+         --bfile x --snp a --make-bed --out alias
+
+# Symlinks to a single input file must be rejected too, before the input is
+# renamed (which would leave the link dangling and let --make-bed recreate
+# the input with the wrong sample count).
+for ext in bed fam; do
+    fresh
+    make_x
+    ln -s x.$ext alias.$ext
+    rejected "--make-bed rejects an output .$ext symlinked to an input" \
+             --bfile x --keep-allele-order --filter-females --make-bed --out alias
+done
+
+# A cross-suffix collision (here the output .fam is the input .bim) is never
+# a backup case.
+fresh
+make_x
+cp x.bim z.fam
+rejected "--make-bed rejects an output .fam that is the input .bim" \
+         --bed x.bed --bim z.fam --fam x.fam --make-bed --out z
+
+# If a rename fails partway, the earlier ones are undone.
+fresh
+make_x
+mkdir 'x.bim~'
+rejected "--make-bed with an unusable backup name leaves the input in place" \
+         --bfile x --make-bed --out x
+
+# The supported same-prefix backup is unchanged, including "./x" vs. "x".
+for prefix in x ./x; do
+    fresh
+    make_x
+    for ext in bed bim fam; do cp x.$ext orig.$ext; done
+    plink --bfile $prefix --keep-allele-order --make-bed --out x > /dev/null 2>&1 &&
+        cmp -s x.bed~ orig.bed && cmp -s x.bim~ orig.bim && cmp -s x.fam~ orig.fam &&
+        cmp -s x.bed orig.bed
+    check "--bfile $prefix --make-bed --out x still backs up the input" $?
+done
+
+# --recode lgen, lgen-ref and rlist wrote a filtered .fam over the input .fam.
+for fmt in lgen lgen-ref rlist; do
+    fresh
+    make_x
+    rejected "--recode $fmt rejects an output .fam that is the input .fam" \
+             --bfile x --filter-females --recode $fmt --out x
+done
+
+# Text inputs are checked under their original names, not the autoconverted
+# ones.
+fresh
+make_x
+plink --bfile x --recode --out t > /dev/null 2>&1
+rejected "--file t --recode lgen --out t rejects replacing t.map" \
+         --file t --snp a --recode lgen --out t
+fresh
+make_x
+plink --bfile x --recode lgen --out t > /dev/null 2>&1
+rejected "--lfile t --recode rlist --out t rejects replacing t.fam" \
+         --lfile t --filter-females --recode rlist --out t
+
+# --keep-autoconv with --recode lgen would write the same .fam twice; this is
+# rejected before anything is written, whatever the prefix.
+fresh
+make_x
+plink --bfile x --recode --out t > /dev/null 2>&1
+rejected "--keep-autoconv --recode lgen is rejected up front" \
+         --file t --keep-autoconv --recode lgen --out z
+
+# Autoconversion's temporary fileset must not replace (and later delete) an
+# existing fileset that happens to have its name.
+for how in bmerge merge-list; do
+    fresh
+    make_x
+    plink --bfile x --recode --out t > /dev/null 2>&1
+    fixture z-temporary "$FOUR" '3 c 0 100 A T\n3 d 0 101 C G\n' '\xca\xac'
+    for ext in bed bim fam; do cp z-temporary.$ext orig.$ext; done
+    echo z-temporary > inputs
+    if [[ $how == bmerge ]]; then
+        plink --file t --bmerge z-temporary --make-bed --out z > /dev/null 2>&1
+    else
+        plink --file t --merge-list inputs --make-bed --out z > /dev/null 2>&1
+    fi
+    test $? -eq 0 && test "$(wc -l < z.bim)" -eq 4 &&
+        cmp -s z-temporary.bed orig.bed && cmp -s z-temporary.bim orig.bim &&
+        cmp -s z-temporary.fam orig.fam
+    check "--file + --$how keeps an existing z-temporary fileset" $?
+done
+fresh
+make_x
+plink --bfile x --recode lgen --out z-temporary > /dev/null 2>&1
+cp z-temporary.fam orig.fam
+plink --lfile z-temporary --make-bed --out z > /dev/null 2>&1 &&
+    cmp -s z-temporary.fam orig.fam && cmp -s z.fam orig.fam
+check "--lfile z-temporary --make-bed --out z keeps z-temporary.fam" $?
+
+# The '-merge' intermediate fileset is checked against text inputs too.
+merge_setup
+plink --bfile x --recode lgen --out z-merge > /dev/null 2>&1
+rejected "--lfile z-merge --bmerge y --make-bed --out z is rejected" \
+         --lfile z-merge --bmerge y --make-bed --out z
+
+# A .diff report must not replace a merge input.
+merge_setup
+ln -s y.bed check.diff
+rejected "--merge-mode 7 rejects a .diff report linked to an input" \
+         --bfile x --bmerge y --merge-mode 7 --out check
+merge_setup
+cp y.bed z.diff
+rejected "--merge-mode 6 rejects a .diff report that is an input" \
+         --bfile x --bmerge z.diff y.bim y.fam --merge-mode 6 --out z
+
+# A backup destination named elsewhere on the command line is still to be
+# read, so it can't be replaced.
+fresh
+make_x
+printf '1 a 0 100 G A\n1 b 0 101 T C\n' > 'x.bim~'
+rejected "--make-bed rejects a backup destination used by --a2-allele" \
+         --bfile x --a2-allele 'x.bim~' 6 2 --make-bed --out x
+fresh
+make_x
+printf 'F 1\nF 2\nF 3\nF 4\n' > 'x.fam~'
+rejected "--make-bed rejects a backup destination used by --indiv-sort" \
+         --bfile x --indiv-sort file 'x.fam~' --make-bed --out x
+
+# ...including when the arguments come from --script or --rerun, and when
+# the named file doesn't exist yet.
+fresh
+make_x
+printf '1 a 0 100 G A\n1 b 0 101 T C\n' > 'x.bim~'
+echo "--bfile x --a2-allele x.bim~ 6 2 --make-bed --out x" > commands
+rejected "--script: --make-bed rejects a backup destination used by --a2-allele" \
+         --script commands
+fresh
+make_x
+printf '1 a 0 100 G A\n1 b 0 101 T C\n' > 'x.bim~'
+plink --bfile x --a2-allele 'x.bim~' 6 2 --make-bed --out control > /dev/null 2>&1
+rejected "--rerun: --make-bed rejects a backup destination used by --a2-allele" \
+         --rerun control.log --out x
+fresh
+make_x
+rejected "--make-bed rejects a missing backup destination used by --a2-allele" \
+         --bfile x --a2-allele 'x.bim~' 6 2 --make-bed --out x
+
+# A hard link from a --recode output to an input that --make-bed backs up
+# still reaches the backup.
+for ext in bed bim; do
+    fresh
+    make_x
+    ln x.$ext x.map
+    rejected "--make-bed --recode lgen rejects x.map hard-linked to x.$ext" \
+             --bfile x --make-bed --recode lgen --out x
+done
+merge_setup
+ln x.bed x.map
+rejected "--bmerge --make-bed --recode lgen rejects x.map hard-linked to x.bed" \
+         --bfile x --bmerge y --make-bed --recode lgen --out x
+
+# The temporary fileset must not take the name of a missing input, which
+# would then be read from it.
+fresh
+make_x
+plink --bfile x --recode --out t > /dev/null 2>&1
+echo sentinel > z-temporary.fam
+echo z-temporary2 > inputs
+rejected "--merge-list naming a missing z-temporary2 fails" \
+         --file t --merge-list inputs --make-bed --out z
+fresh
+make_x
+plink --bfile x --recode --out t > /dev/null 2>&1
+rejected "--bmerge naming a missing z-temporary fails" \
+         --file t --bmerge z-temporary --make-bed --out z
+
+# Dangling symlinks are names in use, not free scratch names.
+fresh
+make_x
+printf 'old\n' > 'x.bed~'
+ln -s missing 'x.bed~.old'
+plink --bfile x --make-bed --out x > /dev/null 2>&1 &&
+    test -L 'x.bed~.old' && test "$(readlink 'x.bed~.old')" = missing &&
+    test ! -e missing
+check "--make-bed leaves a dangling x.bed~.old symlink alone" $?
+fresh
+make_x
+plink --bfile x --recode --out t > /dev/null 2>&1
+ln -s missing z-temporary.bed
+plink --file t --make-bed --out z > /dev/null 2>&1 &&
+    test -L z-temporary.bed && test ! -e missing && test "$(wc -l < z.bim)" -eq 2
+check "--file autoconversion leaves a dangling z-temporary.bed symlink alone" $?
+
+# An earlier backup is replaced only when the new one is complete.
+fresh
+make_x
+for ext in bed bim fam; do cp x.$ext orig.$ext; printf 'old\n' > x.$ext~; done
+plink --bfile x --keep-allele-order --make-bed --out x > /dev/null 2>&1 &&
+    cmp -s x.bed~ orig.bed && cmp -s x.bim~ orig.bim && cmp -s x.fam~ orig.fam &&
+    test -z "$(ls | grep -F '.old')"
+check "--make-bed replaces earlier backups and leaves no stray files" $?
+
+# Same-prefix --lfile conversion reuses the input .fam, as before.
+for extra in "" "--freq --keep-autoconv"; do
+    fresh
+    make_x
+    plink --bfile x --recode lgen --out t > /dev/null 2>&1
+    cp t.fam orig.fam
+    # shellcheck disable=SC2086
+    plink --lfile t $extra --out t > /dev/null 2>&1 &&
+        cmp -s t.fam orig.fam && plink --bfile t --freq --out t2 > /dev/null 2>&1
+    check "--lfile t ${extra:+$extra }--out t still works" $?
+done
+
+# A merge with both --make-bed and --recode lgen backs up the reference.
+merge_setup
+for ext in bed bim fam; do cp x.$ext orig.$ext; done
+plink --bfile x --bmerge y --make-bed --recode lgen --out x > /dev/null 2>&1 &&
+    cmp -s x.bed~ orig.bed && test "$(wc -l < x.bim)" -eq 3 && test -s x.lgen
+check "--bfile x --bmerge y --make-bed --recode lgen --out x works" $?
+
+# --recode conflicts are found before anything is renamed.
+merge_setup
+ln -s y.bim x.map
+rejected "--make-bed --recode lgen checks .map before backing anything up" \
+         --bed x.bed --bim y.bim --fam x.fam --make-bed --recode lgen --out x
+
+# --make-bed --indiv-sort applied X/Y edits through an unsorted male mask.
+# IID 2 is male, IID 1 female; both are heterozygous on X and missing on Y.
+fresh
+fixture x "$PAIR" '23 xhet 0 100 A G\n24 ymiss 0 101 A G\n' '\x0a\x05'
+plink --bfile x --make-bed --indiv-sort natural --set-hh-missing \
+      --keep-allele-order --out out > /dev/null 2>&1 &&
+    test "$(bed_hex out.bed)" = 0605
+check "--indiv-sort --set-hh-missing erases the male X heterozygote" $?
+plink --bfile x --make-bed --indiv-sort natural --fill-missing-a2 \
+      --keep-allele-order --out out > /dev/null 2>&1 &&
+    test "$(bed_hex out.bed)" = 0a0d
+check "--indiv-sort --fill-missing-a2 fills the male Y call" $?
+
+# --set-me-missing --set-hh-missing inverted the male mask on X.  The trio is
+# consistent; 'other' is a heterozygous male.
+fresh
+fixture x 'F dad 0 0 1 -9\nF mom 0 0 2 -9\nF girl dad mom 2 -9\nF other 0 0 1 -9\n' \
+        '23 xhet 0 100 A G\n' '\xac'
+plink --bfile x --make-bed --keep-allele-order --set-me-missing \
+      --set-hh-missing --out out > /dev/null 2>&1 &&
+    test "$(bed_hex out.bed)" = 6c
+check "--set-me-missing --set-hh-missing keeps the daughter's X call" $?
+
+# Filtered --recode fastphase read past the retained variants.
+fresh
+plink --dummy 30 200 0.1 --seed 3 --make-bed --out d > /dev/null 2>&1
+awk 'NR % 3 != 1 { print $2 }' d.bim > ex
+plink --bfile d --exclude ex --make-bed --out sub > /dev/null 2>&1
+fp_ok=0
+for fmt in fastphase fastphase-1chr; do
+    rm -f ./*.inp
+    plink --bfile d --exclude ex --recode $fmt --out a > /dev/null 2>&1 || fp_ok=1
+    plink --bfile sub --recode $fmt --out b > /dev/null 2>&1 || fp_ok=1
+    for f in a*.inp; do
+        cmp -s "$f" "b${f#a}" || fp_ok=1
+    done
+done
+check "filtered --recode fastphase matches an exported subset" $fp_ok
+
+# --recode list/rlist omit-nonmale-y lost the .bed position after a Y variant
+# with no retained samples.
+for fmt in list rlist; do
+    fresh
+    fixture x "$PAIR" '24 y 0 100 A G\n26 mt 0 101 C T\n' '\x05\x0f'
+    plink --bfile x --filter-females --keep-allele-order --recode $fmt \
+          omit-nonmale-y --out out > /dev/null 2>&1
+    status=$?
+    if [[ $fmt == list ]]; then
+        test $status -eq 0 && grep -q '^26 mt TT F 1$' out.list
+    else
+        # no retained sample has a nonmissing call
+        test $status -eq 0 && test -f out.rlist && test ! -s out.rlist
+    fi
+    check "--recode $fmt omit-nonmale-y keeps later variants aligned" $?
+done
+
+# --recode list/rlist 01 wrote the input missing code, so missing calls looked
+# like A1 homozygotes.
+fresh
+fixture x "$FOUR" '1 v 0 100 A G\n' '\xe4'
+plink --bfile x --keep-allele-order --recode list 01 \
+      --output-missing-genotype N --out out > /dev/null 2>&1 &&
+    grep -q '^1 v NN F 3$' out.list
+check "--recode list 01 writes the output missing code" $?
+plink --bfile x --keep-allele-order --recode rlist 01 \
+      --output-missing-genotype N --out out > /dev/null 2>&1 &&
+    grep -q '^v NIL N N F 3$' out.rlist
+check "--recode rlist 01 writes the output missing code" $?
+
+# --write-snplist --allow-no-vars left an earlier run's list behind.
+fresh
+fixture x "$PAIR" '1 a 0 100 A G\n' '\x0a'
+echo absent > none
+plink --bfile x --write-snplist --out out > /dev/null 2>&1
+plink --bfile x --extract none --allow-no-vars --write-snplist --out out > /dev/null 2>&1 &&
+    test -f out.snplist && test ! -s out.snplist
+check "--write-snplist --allow-no-vars writes an empty list" $?
+
+# A '#' line in a --merge-list .fam passed the sample scan but not the
+# genotype pass.
+fresh
+fixture x "# family information\n$PAIR" '1 a 0 100 A G\n' '\x0a'
+fixture y "$PAIR" '2 b 0 100 A T\n' '\x0a'
+printf 'x\ny\n' > inputs
+plink --merge-list inputs --out out > /dev/null 2>&1 &&
+    test "$(bed_hex out.bed)" = 0a0a
+check "--merge-list skips .fam comment lines" $?
+
+cd "$top" && rm -rf tmp_case
+exit $failed

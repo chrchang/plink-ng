@@ -3502,6 +3502,20 @@ int32_t make_bed(FILE* bedfile, uintptr_t bed_offset, char* bimname, char* outna
       if (alloc_collapsed_haploid_filters(sample_exclude, sex_male, unfiltered_sample_ct, sample_ct, fill_missing_a2? Y_FIX_NEEDED : hh_exists, 0, &sample_include2, &sample_male_include2)) {
 	goto make_bed_ret_NOMEM;
       }
+      if (sample_sort_map && sample_male_include2) {
+	// genotypes are written in sorted order, so the male mask must be too
+	uint32_t sample_uidx = 0;
+	fill_ulong_zero(sample_ctv2, sample_male_include2);
+	for (uint32_t sample_idx = 0; sample_idx < sample_ct; sample_idx++) {
+	  uint32_t sample_uidx2;
+	  do {
+	    sample_uidx2 = sample_sort_map[sample_uidx++];
+	  } while (IS_SET(sample_exclude, sample_uidx2));
+	  if (IS_SET(sex_male, sample_uidx2)) {
+	    SET_BIT_DBL(sample_idx, sample_male_include2);
+	  }
+	}
+      }
       if (set_me_missing) {
 	retval = get_trios_and_families(unfiltered_sample_ct, sample_exclude, sample_ct, founder_info, sex_nm, sex_male, sample_ids, max_sample_id_len, paternal_ids, max_paternal_id_len, maternal_ids, max_maternal_id_len, nullptr, nullptr, nullptr, nullptr, &family_list, &family_ct, &trio_list, &trio_ct, &trio_lookup, mendel_include_duos, mendel_multigen);
 	if (retval) {
@@ -3516,7 +3530,7 @@ int32_t make_bed(FILE* bedfile, uintptr_t bed_offset, char* bimname, char* outna
 	    if (bigstack_alloc_ul(unfiltered_sample_ctl2, &sample_raw_male_include2)) {
 	      goto make_bed_ret_NOMEM;
 	    }
-	    init_quaterarr_from_inverted_bitarr(sex_male, unfiltered_sample_ct, sample_raw_male_include2);
+	    init_quaterarr_from_bitarr(sex_male, unfiltered_sample_ct, sample_raw_male_include2);
 	  }
 	} else {
 	  set_me_missing = 0;
@@ -13823,7 +13837,7 @@ int32_t recode(uint32_t recode_modifier, FILE* bedfile, uintptr_t bed_offset, ch
 	marker_idx = 0;
         do {
           uidx_cur = next_unset_unsafe(marker_exclude, uidx_cur);
-	  uidx_stop = next_set(marker_exclude, marker_uidx, chrom_end);
+	  uidx_stop = next_set(marker_exclude, uidx_cur, chrom_end);
 	  if (recode_012) {
 	    marker_idx += uidx_stop - uidx_cur;
 	    do {
@@ -14149,9 +14163,9 @@ int32_t recode(uint32_t recode_modifier, FILE* bedfile, uintptr_t bed_offset, ch
     logprintb();
     fputs("0%", stdout);
     fflush(stdout);
-    cur_mk_allelesx[1][0] = missing_geno;
+    cur_mk_allelesx[1][0] = output_missing_geno;
     cur_mk_allelesx[1][1] = delimiter;
-    cur_mk_allelesx[1][2] = missing_geno;
+    cur_mk_allelesx[1][2] = output_missing_geno;
     cmalen[1] = 3;
     chrom_fo_idx = 0xffffffffU;
     chrom_end = 0;
@@ -14193,6 +14207,9 @@ int32_t recode(uint32_t recode_modifier, FILE* bedfile, uintptr_t bed_offset, ch
 	  } else if (is_mt && set_mixed_mt_missing) {
 	    hh_reset((unsigned char*)loadbuf_collapsed, cur_sample_include2, cur_sample_ct);
 	  }
+	} else if (fseeko(bedfile, unfiltered_sample_ct4, SEEK_CUR)) {
+	  // keep the file position in sync when no sample is loaded
+	  goto recode_ret_READ_FAIL;
 	}
 	init_recode_cmax(mk_allele_ptrs[2 * marker_uidx], mk_allele_ptrs[2 * marker_uidx + 1], cur_mk_allelesx, cmalen, '\0', delimiter);
 	cmalen[0] -= 1;
@@ -15631,7 +15648,7 @@ int32_t merge_main(char* bedname, char* bimname, char* famname, char* bim_loadbu
     }
     while (fgets(g_textbuf, MAXLINELEN, infile2)) {
       bufptr = skip_initial_spaces(g_textbuf);
-      if (is_eoln_kns(*bufptr)) {
+      if (is_eoln_or_comment_kns(*bufptr)) {
 	continue;
       }
       bufptr2 = token_endnn(bufptr);
@@ -16232,7 +16249,7 @@ int32_t merge_main(char* bedname, char* bimname, char* famname, char* bim_loadbu
   return retval;
 }
 
-int32_t merge_datasets(char* bedname, char* bimname, char* famname, char* outname, char* outname_end, char* mergename1, char* mergename2, char* mergename3, char* sample_sort_fname, uint64_t calculation_type, uint32_t merge_type, uint32_t sample_sort, uint64_t misc_flags, Chrom_info* chrom_info_ptr) {
+int32_t merge_datasets(char* bedname, char* bimname, char* famname, char* outname, char* outname_end, char* final_outname_end, uint32_t final_out_mask, uint32_t ref_backup_mask, char* mergename1, char* mergename2, char* mergename3, char* sample_sort_fname, uint64_t calculation_type, uint32_t merge_type, uint32_t sample_sort, uint64_t misc_flags, Chrom_info* chrom_info_ptr) {
   FILE* mergelistfile = nullptr;
   FILE* outfile = nullptr;
   unsigned char* bigstack_mark = g_bigstack_base;
@@ -16458,6 +16475,60 @@ int32_t merge_datasets(char* bedname, char* bimname, char* famname, char* outnam
     mergelist_bed[0] = bedname;
     mergelist_bim[0] = bimname;
     mergelist_fam[0] = famname;
+  }
+  // Before anything is written, verify that no output replaces an input:
+  // - the merge's own outputs (a .missnp report on failure, plus the merged
+  //   fileset, or the .diff report with --merge-mode 6/7);
+  // - the files written afterwards under the prefix without '-merge'
+  //   (final_out_mask; see check_outputs_not_inputs()), except for reference
+  //   fileset inputs that --make-bed will back up (ref_backup_mask);
+  // - those backup destinations.
+  {
+    const char* misc_in_fnames[3] = {merge_list? mergename1 : nullptr, sample_sort_fname, nullptr};
+    for (uii = 0; uii < 2; uii++) {
+      char* cur_outname_end = uii? final_outname_end : outname_end;
+      const uint32_t cur_mask = uii? final_out_mask : (OUT_SUFFIX_MISSNP | ((merge_mode < 6)? OUT_SUFFIX_FILESET : OUT_SUFFIX_DIFF));
+      if (!cur_mask) {
+	continue;
+      }
+      for (mlpos = 0; mlpos <= merge_ct; mlpos++) {
+	const char* in_fnames[3];
+	if (mlpos < merge_ct) {
+	  in_fnames[0] = mergelist_bed[mlpos];
+	  in_fnames[1] = mergelist_bim[mlpos];
+	  in_fnames[2] = mergelist_fam[mlpos];
+	} else {
+	  memcpy(in_fnames, misc_in_fnames, 3 * sizeof(intptr_t));
+	}
+	// A reference input that --make-bed backs up only frees its own
+	// same-type output.
+	retval = check_outputs_not_inputs_vacated(outname, cur_outname_end, cur_mask, in_fnames, 3, (uii && (!mlpos) && famname[0])? ref_backup_mask : 0);
+	if (cur_outname_end != outname_end) {
+	  memcpy(cur_outname_end, "-merge", 6);
+	  *outname_end = '\0';
+	}
+	if (retval) {
+	  goto merge_datasets_ret_1;
+	}
+      }
+    }
+    for (ujj = 0; ujj < 3; ujj++) {
+      if (!((ref_backup_mask >> ujj) & 1)) {
+	continue;
+      }
+      const char* ref_fname = (ujj == 0)? bedname : ((ujj == 1)? bimname : famname);
+      memcpy(memcpya(g_textbuf, ref_fname, strlen(ref_fname)), "~", 2);
+      for (mlpos = 0; mlpos <= merge_ct; mlpos++) {
+	for (ukk = 0; ukk < 3; ukk++) {
+	  const char* in_fname = (mlpos < merge_ct)? ((ukk == 0)? mergelist_bed[mlpos] : ((ukk == 1)? mergelist_bim[mlpos] : mergelist_fam[mlpos])) : misc_in_fnames[ukk];
+	  if (in_fname && same_existing_file(g_textbuf, in_fname)) {
+	    LOGERRPRINTFWW("Error: --make-bed backup destination %s is a merge input.\n", g_textbuf);
+	    retval = RET_INVALID_CMDLINE;
+	    goto merge_datasets_ret_1;
+	  }
+	}
+      }
+    }
   }
 
   // ID counting/duplicate detection strategy:

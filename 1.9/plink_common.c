@@ -17,6 +17,8 @@
 
 #include "plink_common.h"
 
+#include <errno.h>
+
 // no leading \n since this is used in LOGPRINTFWW expressions
 const char g_errstr_fopen[] = "Error: Failed to open %s.\n";
 
@@ -4266,6 +4268,127 @@ uint32_t alloc_collapsed_haploid_filters(const uintptr_t* __restrict sample_bita
       quaterarr_collapse_init(sex_male, unfiltered_sample_ct, sample_bitarr, sample_ct, *sample_male_include_quatervec_ptr);
     } else {
       quaterarr_collapse_init_exclude(sex_male, unfiltered_sample_ct, sample_bitarr, sample_ct, *sample_male_include_quatervec_ptr);
+    }
+  }
+  return 0;
+}
+
+uint32_t same_existing_file(const char* fname1, const char* fname2) {
+#ifdef _WIN32
+  char fullpath1[FNAMESIZE];
+  char fullpath2[FNAMESIZE];
+  const uint32_t slen1 = GetFullPathName(fname1, FNAMESIZE, fullpath1, nullptr);
+  if ((!slen1) || (slen1 > FNAMESIZE)) {
+    return 0;
+  }
+  const uint32_t slen2 = GetFullPathName(fname2, FNAMESIZE, fullpath2, nullptr);
+  return slen2 && (slen2 <= FNAMESIZE) && (!strcmp(fullpath1, fullpath2));
+#else
+  struct stat stat1;
+  struct stat stat2;
+  if (stat(fname1, &stat1) || stat(fname2, &stat2)) {
+    return 0;
+  }
+  return (stat1.st_dev == stat2.st_dev) && (stat1.st_ino == stat2.st_ino);
+#endif
+}
+
+#ifndef _WIN32
+// Writes realpath(directory part of fname) + '/' + basename to buf, which
+// must have room for FNAMESIZE + FNAMESIZE bytes.  Returns 1 on failure.
+static uint32_t resolve_dir_entry(const char* fname, char* buf) {
+  const char* last_slash = strrchr(fname, '/');
+  const char* basename = last_slash? (&(last_slash[1])) : fname;
+  char dirname[FNAMESIZE];
+  if (!last_slash) {
+    strcpy(dirname, ".");
+  } else if (last_slash == fname) {
+    strcpy(dirname, "/");
+  } else {
+    const uintptr_t dir_slen = (uintptr_t)(last_slash - fname);
+    if (dir_slen >= FNAMESIZE) {
+      return 1;
+    }
+    memcpyx(dirname, fname, dir_slen, '\0');
+  }
+  if (!realpath(dirname, buf)) {
+    return 1;
+  }
+  const uintptr_t buf_slen = strlen(buf);
+  const uintptr_t base_slen = strlen(basename);
+  if (buf_slen + base_slen + 2 > 2 * FNAMESIZE) {
+    return 1;
+  }
+  buf[buf_slen] = '/';
+  memcpy(&(buf[buf_slen + 1]), basename, base_slen + 1);
+  return 0;
+}
+#endif
+
+uint32_t same_dir_entry(const char* fname1, const char* fname2) {
+#ifdef _WIN32
+  return same_existing_file(fname1, fname2);
+#else
+  char* entry1 = (char*)malloc(4 * FNAMESIZE);
+  if (!entry1) {
+    return 0;
+  }
+  char* entry2 = &(entry1[2 * FNAMESIZE]);
+  const uint32_t retval = (!resolve_dir_entry(fname1, entry1)) && (!resolve_dir_entry(fname2, entry2)) && (!strcmp(entry1, entry2));
+  free(entry1);
+  return retval;
+#endif
+}
+
+uint32_t name_in_use(const char* fname) {
+#ifdef _WIN32
+  if (GetFileAttributes(fname) != INVALID_FILE_ATTRIBUTES) {
+    return 1;
+  }
+  const DWORD err = GetLastError();
+  return (err != ERROR_FILE_NOT_FOUND) && (err != ERROR_PATH_NOT_FOUND);
+#else
+  struct stat cur_stat;
+  return (!lstat(fname, &cur_stat)) || (errno != ENOENT);
+#endif
+}
+
+int32_t check_outputs_not_inputs(char* outname, char* outname_end, uint32_t suffix_mask, const char* const* in_fnames, uint32_t in_ct) {
+  static const char suffixes[9][8] = {".bed", ".bim", ".fam", ".map", ".diff", ".missnp", ".lgen", ".ref", ".rlist"};
+  for (uint32_t suffix_idx = 0; suffix_idx < 9; ++suffix_idx) {
+    if (!((suffix_mask >> suffix_idx) & 1)) {
+      continue;
+    }
+    strcpy(outname_end, suffixes[suffix_idx]);
+    for (uint32_t in_idx = 0; in_idx < in_ct; ++in_idx) {
+      if (in_fnames[in_idx] && same_existing_file(outname, in_fnames[in_idx])) {
+        LOGERRPRINTFWW("Error: Output file %s would overwrite input file %s. Use a different --out prefix.\n", outname, in_fnames[in_idx]);
+        *outname_end = '\0';
+        return RET_INVALID_CMDLINE;
+      }
+    }
+  }
+  *outname_end = '\0';
+  return 0;
+}
+
+int32_t check_outputs_not_inputs_vacated(char* outname, char* outname_end, uint32_t suffix_mask, const char* const* in_fnames, uint32_t in_ct, uint32_t vacated_mask) {
+  vacated_mask &= suffix_mask & OUT_SUFFIX_FILESET;
+  int32_t retval = check_outputs_not_inputs(outname, outname_end, suffix_mask & (~vacated_mask), in_fnames, in_ct);
+  if (retval || (!vacated_mask)) {
+    return retval;
+  }
+  const char* in_copy[8];
+  memcpy(in_copy, in_fnames, in_ct * sizeof(intptr_t));
+  for (uint32_t idx = 0; idx < 3; ++idx) {
+    const uint32_t cur_bit = 1U << idx;
+    if (vacated_mask & cur_bit) {
+      in_copy[idx] = nullptr;
+      retval = check_outputs_not_inputs(outname, outname_end, cur_bit, in_copy, in_ct);
+      if (retval) {
+        return retval;
+      }
+      in_copy[idx] = in_fnames[idx];
     }
   }
   return 0;

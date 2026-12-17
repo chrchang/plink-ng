@@ -2099,6 +2099,47 @@ HEADER_INLINE int32_t filename_exists(const char* __restrict fname_append, char*
 #endif
 }
 
+// Returns 1 iff fname1 and fname2 name the same existing file.  On Windows
+// this compares full paths; elsewhere it compares device/inode, so symlinks
+// and hard links are caught.
+uint32_t same_existing_file(const char* fname1, const char* fname2);
+
+// Returns 1 iff fname1 and fname2 are the same directory entry, i.e. they
+// differ at most in how the directory part is written ("./x" vs. "x", or a
+// symlinked directory).  Renaming one then also moves the other.  On Windows
+// this compares full paths.
+uint32_t same_dir_entry(const char* fname1, const char* fname2);
+
+// Returns 0 iff no directory entry named fname exists, so that the name is
+// free for a scratch file.  A dangling symlink is an entry, and lookup
+// errors other than absence count as "in use".
+uint32_t name_in_use(const char* fname);
+
+// Output filename suffixes, for check_outputs_not_inputs().
+#define OUT_SUFFIX_BED 1
+#define OUT_SUFFIX_BIM 2
+#define OUT_SUFFIX_FAM 4
+#define OUT_SUFFIX_MAP 8
+#define OUT_SUFFIX_DIFF 16
+#define OUT_SUFFIX_MISSNP 32
+#define OUT_SUFFIX_LGEN 64
+#define OUT_SUFFIX_REF 128
+#define OUT_SUFFIX_RLIST 256
+#define OUT_SUFFIX_FILESET (OUT_SUFFIX_BED | OUT_SUFFIX_BIM | OUT_SUFFIX_FAM)
+
+// Prints an error and returns RET_INVALID_CMDLINE if any of the outname
+// prefix + suffix combinations selected by suffix_mask (OUT_SUFFIX_...) names
+// the same file as one of the in_fnames (nullptr entries are skipped).
+// outname_end must have room for an 8-byte suffix.
+int32_t check_outputs_not_inputs(char* outname, char* outname_end, uint32_t suffix_mask, const char* const* in_fnames, uint32_t in_ct);
+
+// Like check_outputs_not_inputs(), except that each .bed/.bim/.fam output
+// selected by vacated_mask (OUT_SUFFIX_BED/BIM/FAM) may be the same file as
+// in_fnames[0]/[1]/[2] respectively, since --make-bed renames that input
+// out of the way first.  Every other output/input pair is still compared.
+// in_ct must be in [3, 8].
+int32_t check_outputs_not_inputs_vacated(char* outname, char* outname_end, uint32_t suffix_mask, const char* const* in_fnames, uint32_t in_ct, uint32_t vacated_mask);
+
 void sample_delim_convert(uintptr_t unfiltered_sample_ct, const uintptr_t* sample_exclude, uint32_t sample_ct, uintptr_t max_sample_id_len, char oldc, char newc, char* sample_ids);
 
 void get_set_wrange_align(const uintptr_t* __restrict bitarr, uintptr_t word_ct, uintptr_t* __restrict firstw_ptr, uintptr_t* __restrict wlen_ptr);
