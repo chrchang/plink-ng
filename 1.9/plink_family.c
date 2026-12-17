@@ -3657,7 +3657,7 @@ static int32_t tdt_mperm(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset
 	wptr = dtoa_g_wxp4x(((double)g_perm_2success_ct[marker_idx]) * 0.5, 12, ' ', wptr);
       }
       if (perm_mode == TDT_PMODE_EXACT) {
-	uii = doublearr_greater_than(maxt_extreme_stat, perms_total, orig_stat[marker_idx] * (1.0 + EPSILON));
+	uii = doublearr_leq_ct(maxt_extreme_stat, perms_total, orig_stat[marker_idx] * (1.0 + EPSILON));
       } else {
 	uii = perms_total - doublearr_greater_than(maxt_extreme_stat, perms_total, orig_stat[marker_idx] - EPSILON);
       }
