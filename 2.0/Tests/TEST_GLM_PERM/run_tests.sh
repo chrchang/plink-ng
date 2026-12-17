@@ -105,21 +105,7 @@ awk '$2 == "v1" { if (($(NF - 1) != "NA") || ($NF != "NA")) exit 1; ++n } $2 == 
 # permutations are NA).
 awk 'NR == 1 { if ($2 != "NA") exit 1; next } $2 != "NA" { ++fitted } END { exit (fitted < 38000) }' tmp_maxtinv.PHENO1.glm.linear.mperm.dump.all
 
-# 6. An exact fit's permutations must be classified the same way as the
-# observed regression.  The main and permutation regressions compute RSS by
-# different code paths, so rounding used to let exact-fit permutations of v1
-# pass validity checks with huge statistics.  One --permute-within category
-# per sample makes every permutation the identity: v1 is NA in every row, and
-# v2 ties itself every time (EMP1_CT = EMP2_CT = 20).
-printf '%s\n' "F0 I 0 0 1 5 C C C C" "F1 I 0 0 1 5 C C C A" "F2 I 0 0 1 5 C C C C" \
-    "F3 I 0 0 1 6 C A A A" "F4 I 0 0 1 6 C A C A" > tmp_exfit.ped
-printf '%s\n' "1 v1 0 1" "1 v2 0 2" > tmp_exfit.map
-printf '%s\n' "#FID IID CL" "F0 I g0" "F1 I g1" "F2 I g2" "F3 I g3" "F4 I g4" > tmp_exfit_cl.txt
-$plink2 --pedmap tmp_exfit --pheno tmp_exfit_cl.txt --glm allow-no-covars perm-count mperm=40 --permute-within CL --mperm-save-all --seed 1 --threads 1 --out tmp_exfit > /dev/null
-awk '{ if ($2 != "NA") exit 1 } END { exit (NR != 41) }' tmp_exfit.PHENO1.glm.linear.mperm.dump.all
-awk '$2 == "v2" { if (($(NF - 1) != 20) || ($NF != 20)) exit 1; ++n } END { exit (n != 1) }' tmp_exfit.PHENO1.glm.linear.mperm
-
-# 7. Same as section 5 for Firth regression: v1's observed Firth fit fails
+# 6. Same as section 5 for Firth regression: v1's observed Firth fit fails
 # (INVALID_RESULT), but 150 of its 500 permutations succeed and count toward
 # the maxima.
 printf '%s\n' "F0 I 0 0 1 1 C C C C" "F1 I 0 0 1 1 C A C A" "F2 I 0 0 1 2 A A C C" \

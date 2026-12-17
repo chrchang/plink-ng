@@ -293,19 +293,6 @@ BoolErr InvertNmCovarDotprods(const double* xtx, uint32_t covar_ct, uint32_t cov
 
 // possible todo: delete this, and GlmLinear(), if GlmLinearSubbatchThread is
 // good enough at the same job.
-// RSS is computed as y^T y - (X^T y)^T beta, whose rounding error is on the
-// order of epsilon * (sum of squared phenotypes, before subtracting those of
-// samples with missing genotypes).  A smaller RSS is indistinguishable from
-// zero: the fit is treated as exact (INVALID_RESULT).  Without this, an exact
-// fit could pass or fail the validParameters() check depending on how its
-// rounding error happened to fall, which differs between the main regression
-// and permutation code paths.
-static const double kLinearRssRelTol = 1e-12;
-
-HEADER_INLINE uint32_t LinearRssIsZero(double rss, double pheno_ssq_base) {
-  return !(rss > kLinearRssRelTol * pheno_ssq_base);
-}
-
 THREAD_FUNC_DECL GlmLinearThread(void* raw_arg) {
   ThreadGroupFuncArg* arg = S_CAST(ThreadGroupFuncArg*, raw_arg);
   const uintptr_t tidx = arg->tidx;
@@ -1553,12 +1540,7 @@ THREAD_FUNC_DECL GlmLinearThread(void* raw_arg) {
               // s^2 = RSS / df
               // possible todo: improve numerical stability of this computation
               // in non-mean-centered phenotype case
-              const double rss = cur_pheno_ssq - DotprodxD(xt_y, fitted_coefs, cur_predictor_ct);
-              if (LinearRssIsZero(rss, pheno_ssq_base)) {
-                glm_err = SetGlmErr0(kGlmErrcodeInvalidResult);
-                goto GlmLinearThread_skip_regression;
-              }
-              const double sigma = rss / u31tod(nm_sample_ct - cur_predictor_ct);
+              const double sigma = (cur_pheno_ssq - DotprodxD(xt_y, fitted_coefs, cur_predictor_ct)) / u31tod(nm_sample_ct - cur_predictor_ct);
               for (uint32_t uii = 0; uii != cur_predictor_ct; ++uii) {
                 double* s_iter = &(xtx_inv[uii * cur_predictor_ct]);
 #ifdef NOLAPACK
@@ -3925,12 +3907,7 @@ THREAD_FUNC_DECL GlmLinearSubbatchThread(void* raw_arg) {
                   }
                 }
                 const double* tmp_fitted_coefs = &(fitted_coefs[pheno_idx * cur_predictor_ct]);
-                const double rss = tmp_pheno_ssq - DotprodxD(&(xt_y[pheno_idx * cur_predictor_ct]), tmp_fitted_coefs, cur_predictor_ct);
-                if (LinearRssIsZero(rss, pheno_ssq_bases[pheno_idx])) {
-                  glm_err = SetGlmErr0(kGlmErrcodeInvalidResult);
-                  goto GlmLinearSubbatchThread_skip_regression_for_one_pheno;
-                }
-                const double sigma = rss / u31tod(nm_sample_ct - cur_predictor_ct);
+                const double sigma = (tmp_pheno_ssq - DotprodxD(&(xt_y[pheno_idx * cur_predictor_ct]), tmp_fitted_coefs, cur_predictor_ct)) / u31tod(nm_sample_ct - cur_predictor_ct);
                 for (uint32_t uii = 0; uii != cur_predictor_ct; ++uii) {
                   const double* s_iter = &(xtx_inv[uii * cur_predictor_ct]);
                   double* s_iter2 = &(xtx_inv2[uii * cur_predictor_ct]);
