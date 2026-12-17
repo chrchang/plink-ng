@@ -114,3 +114,17 @@ awk '$2 == "v1" { if (($(NF - 1) != "NA") || ($NF != "NA")) exit 1; ++n } $2 == 
 # v1's dump column holds its permutation statistics (only the exact-fit
 # permutations are NA).
 awk 'NR == 1 { if ($2 != "NA") exit 1; next } $2 != "NA" { ++fitted } END { exit (fitted < 38000) }' tmp_maxtinv.PHENO1.glm.linear.mperm.dump.all
+
+# 6. Same as section 5 for Firth regression.  C is nearly anti-collinear
+# with v1, and with --max-corr/--vif loosened, the coefficient-correlation
+# check decides whether a fit is valid; for logistic regression that depends
+# on the fitted weights, so v1's observed failure (INVALID_RESULT) is
+# label-dependent, and 79 of its 200 permutations succeed (at least 50 are
+# required here, to allow for platform-dependent rounding).
+printf '%s\n' "F0 I 0 0 1 2 C C A A" "F1 I 0 0 1 1 C A A A" "F2 I 0 0 1 2 A A C A" "F3 I 0 0 1 1 C C C A" "F4 I 0 0 1 2 C A C C" "F5 I 0 0 1 1 A A A A" "F6 I 0 0 1 2 C C C A" "F7 I 0 0 1 1 C A C C" "F8 I 0 0 1 1 A A C A" "F9 I 0 0 1 1 C C C C" "F10 I 0 0 1 2 C A A A" "F11 I 0 0 1 2 A A C A" "F12 I 0 0 1 2 C C A A" "F13 I 0 0 1 1 C A C C" "F14 I 0 0 1 2 A A A A" "F15 I 0 0 1 1 C C A A" > tmp_finv.ped
+printf '%s\n' "1 v1 0 1" "1 v2 0 2" > tmp_finv.map
+printf '%s\n' "F0 I 0.00000" "F1 I -1.00000" "F2 I -1.99440" "F3 I -0.00280" "F4 I -1.00280" "F5 I -1.99440" "F6 I 0.00000" "F7 I -1.00560" "F8 I -2.00000" "F9 I 0.00280" "F10 I -0.99440" "F11 I -1.99440" "F12 I 0.00560" "F13 I -1.00280" "F14 I -2.00000" "F15 I 0.00560" > tmp_finv.cov
+$plink2 --pedmap tmp_finv --covar tmp_finv.cov --glm firth perm-count mperm=200 --max-corr 0.9999999999 --vif 1e12 --mperm-save-all --seed 11 --threads 1 --out tmp_finv > /dev/null
+awk -F '\t' 'NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } $col["ID"] == "v1" && $col["TEST"] == "ADD" { if ($col["ERRCODE"] != "INVALID_RESULT") exit 1; ++n } END { exit (n != 1) }' tmp_finv.PHENO1.glm.firth
+awk 'NR == 1 { if ($2 != "NA") exit 1; next } $2 != "NA" { ++fitted } END { exit (fitted < 50) }' tmp_finv.PHENO1.glm.firth.mperm.dump.all
+python3 check_perm.py report tmp_finv.PHENO1.glm.firth.mperm.dump.all tmp_finv.PHENO1.glm.firth.mperm
