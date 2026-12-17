@@ -91,14 +91,14 @@ $plink2 --pedmap tmp_cc --covar tmp_cc.cov --glm --vif 1e12 --max-corr 0.9999999
 awk 'NR > 1 { if ($NF != "COEF_CORR_TOO_HIGH") exit 1; ++n } END { exit (n != 3) }' tmp_cc.PHENO1.glm.linear
 
 # Exact fits.  GENO = 5 + G/2 + C fits exactly, and the genotype explains
-# part of it: EXACT_FIT (an infinite statistic).  COV = 3 + 2C is already fit
-# exactly by the covariate, so the genotype's statistic is 0/0:
-# INVALID_RESULT.
+# part of it: BETA is reported with SE 0, an infinite T_STAT, and P 0.
+# COV = 3 + 2C is already fit exactly by the covariate, so the genotype's
+# statistic is 0/0: INVALID_RESULT.
 awk 'BEGIN { split("C C,C A,A A", calls, ","); for (i = 0; i < 30; ++i) printf "F%d I 0 0 1 -9 %s\n", i, calls[i % 3 + 1] }' > tmp_ex.ped
 printf '%s\n' "1 v1 0 1" > tmp_ex.map
 awk 'BEGIN { print "#FID IID C GENO COV"; for (i = 0; i < 30; ++i) { c = (i * 7) % 5; printf "F%d I %d %g %d\n", i, c, 5 + 0.5 * (i % 3) + c, 3 + 2 * c } }' > tmp_ex.txt
 $plink2 --pedmap tmp_ex --pheno tmp_ex.txt --pheno-name GENO,COV --covar tmp_ex.txt --covar-name C --glm hide-covar --out tmp_ex > /dev/null
-awk 'NR > 1 { if ($NF != "EXACT_FIT") exit 1; ++n } END { exit (n != 1) }' tmp_ex.GENO.glm.linear
+awk -F '\t' 'NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } { if (($col["BETA"] != 0.5) || ($col["SE"] != 0) || ($col["T_STAT"] != "inf") || ($col["P"] != 0) || ($col["ERRCODE"] != ".")) exit 1; ++n } END { exit (n != 1) }' tmp_ex.GENO.glm.linear
 awk 'NR > 1 { if ($NF != "INVALID_RESULT") exit 1; ++n } END { exit (n != 1) }' tmp_ex.COV.glm.linear
 
 # Invalid values, and use without --glm.

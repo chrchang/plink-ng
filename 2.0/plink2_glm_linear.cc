@@ -311,10 +311,12 @@ BoolErr InvertNmCovarDotprods(const double* xtx, uint32_t covar_ct, uint32_t cov
 }
 
 // RSS is computed as y^T y - (X^T y)^T beta.  When it's indistinguishable from
-// rounding error, the fit is treated as exact.  (The main regression and
-// permutation code paths round differently, so an exact fit's residue could
-// otherwise be rejected by one and accepted with a spuriously large statistic
-// by the other.)  The threshold is the larger of
+// rounding error, the fit is treated as exact: standard errors are zero and
+// test statistics are infinite, so permutation tests rank the fit above every
+// finite statistic, all exact fits tied.  (The main regression and permutation
+// code paths round differently, so an exact fit's residue could otherwise be
+// rejected by one and accepted with a finite statistic by the other.)  The
+// threshold is the larger of
 // * kLinearExactFitTol times the subtracted terms' magnitude, with the
 //   phenotype centered over this regression's samples (a loose tolerance, since
 //   rounding error in beta grows with the condition number of X^T X), and
@@ -325,20 +327,8 @@ BoolErr InvertNmCovarDotprods(const double* xtx, uint32_t covar_ct, uint32_t cov
 static const double kLinearExactFitTol = 1e-9;
 static const double kLinearExactFitRoundTol = 1e-13;
 
-// Returns kGlmErrcodeExactFit if the fit is apparently exact and the tested
-// term(s) explain part of the phenotype (the test statistic is infinite),
-// kGlmErrcodeInvalidResult if it's apparently exact but they explain nothing
-// beyond rounding error (the statistic is 0/0: the other predictors already
-// fit the phenotype exactly), and 0 otherwise.
-// Each tested coefficient's contribution is measured by its extra sum of
-// squares, beta_j^2 / [(X^T X)^{-1}]_jj; a joint test's is at least the
-// largest of these.  Tested coefficients: the joint-test predictors if
-// constraint_ct is nonzero, otherwise the main genotype predictor (index 1),
-// plus predictors [extra_tested_start, predictor_ct) (other alleles of a
-// multiallelic variant, when their coefficients are reported from the same
-// regression).
-// xtx_inv must be the unscaled (X^T X)^{-1}.
-static GlmErrcode LinearApparentExactFit(double rss, const double* xt_y, const double* fitted_coefs, const double* xtx_inv, const uintptr_t* joint_test_params, uint32_t sample_ct, uint32_t constraint_ct, uint32_t predictor_ct, uint32_t extra_tested_start) {
+// Returns the RSS at or below which the fit is treated as exact.
+static double LinearExactFitRssTol(double rss, const double* xt_y, const double* fitted_coefs, uint32_t sample_ct, uint32_t predictor_ct) {
   // predictor 0 is the intercept
   double subtracted = xt_y[0] * fitted_coefs[0];
   double slope_subtracted_abs = 0.0;
@@ -349,22 +339,31 @@ static GlmErrcode LinearApparentExactFit(double rss, const double* xt_y, const d
   }
   // sum of squared deviations from this regression's phenotype mean
   const double centered_ssq = fabs(rss + subtracted - xt_y[0] * xt_y[0] / u31tod(sample_ct));
-  const double tol = MAXV(kLinearExactFitTol * (centered_ssq + slope_subtracted_abs), kLinearExactFitRoundTol * (fabs(xt_y[0] * fitted_coefs[0]) + slope_subtracted_abs));
-  if (!(rss <= tol)) {
-    return kGlmErrcodeNone;
-  }
-  double max_ess = 0.0;
-  uint32_t pred_idx = 1;
-  if (constraint_ct) {
-    pred_idx = AdvTo1Bit(joint_test_params, 0);
-  }
+  return MAXV(kLinearExactFitTol * (centered_ssq + slope_subtracted_abs), kLinearExactFitRoundTol * (fabs(xt_y[0] * fitted_coefs[0]) + slope_subtracted_abs));
+}
+
+// In an exact fit, a coefficient's contribution is measured by its extra sum
+// of squares, beta_j^2 / [(X^T X)^{-1}]_jj (xtx_inv unscaled).  When that's
+// within the tolerance, the coefficient's t-statistic is 0/0 rather than
+// infinite.
+HEADER_INLINE uint32_t LinearExactFitCoefNegligible(const double* fitted_coefs, const double* xtx_inv, uint32_t predictor_ct, uint32_t pred_idx, double tol) {
+  const double coef = fitted_coefs[pred_idx];
+  return !(coef * coef > tol * xtx_inv[pred_idx * (predictor_ct + 1)]);
+}
+
+// Whether every tested coefficient is negligible in an exact fit, i.e. the
+// other predictors already fit the phenotype exactly, so the test statistic
+// is 0/0.  (A joint test's extra sum of squares is at least that of each of
+// its coefficients.)  Tested coefficients: the joint-test predictors if
+// constraint_ct is nonzero, otherwise the main genotype predictor (index 1),
+// plus predictors [extra_tested_start, predictor_ct) (other alleles of a
+// multiallelic variant, when their coefficients are reported from the same
+// regression).
+static uint32_t LinearExactFitTestedNegligible(const double* fitted_coefs, const double* xtx_inv, const uintptr_t* joint_test_params, uint32_t constraint_ct, uint32_t predictor_ct, uint32_t extra_tested_start, double tol) {
+  uint32_t pred_idx = constraint_ct? AdvTo1Bit(joint_test_params, 0) : 1;
   for (uint32_t tested_idx = 0; ; ) {
-    if (pred_idx < predictor_ct) {
-      const double coef = fitted_coefs[pred_idx];
-      const double ess = coef * coef / xtx_inv[pred_idx * (predictor_ct + 1)];
-      if (ess > max_ess) {
-        max_ess = ess;
-      }
+    if ((pred_idx < predictor_ct) && (!LinearExactFitCoefNegligible(fitted_coefs, xtx_inv, predictor_ct, pred_idx, tol))) {
+      return 0;
     }
     if (++tested_idx >= constraint_ct) {
       break;
@@ -372,13 +371,29 @@ static GlmErrcode LinearApparentExactFit(double rss, const double* xt_y, const d
     pred_idx = AdvTo1Bit(joint_test_params, pred_idx + 1);
   }
   for (uint32_t extra_idx = extra_tested_start; extra_idx < predictor_ct; ++extra_idx) {
-    const double coef = fitted_coefs[extra_idx];
-    const double ess = coef * coef / xtx_inv[extra_idx * (predictor_ct + 1)];
-    if (ess > max_ess) {
-      max_ess = ess;
+    if (!LinearExactFitCoefNegligible(fitted_coefs, xtx_inv, predictor_ct, extra_idx, tol)) {
+      return 0;
     }
   }
-  return (max_ess > tol)? kGlmErrcodeExactFit : kGlmErrcodeInvalidResult;
+  return 1;
+}
+
+// Exact fit: every standard error is zero, so each t-statistic (and a joint
+// test's F-statistic) is infinite, with p-value 0, except for
+// non-intercept coefficients whose contribution is negligible; those are
+// reported as INVALID_RESULT (fitted_coefs[] entry replaced with the error
+// code, se_buf[] entry -9).
+static void LinearExactFitSes(const double* xtx_inv, uint32_t predictor_ct, double tol, double* fitted_coefs, double* se_buf) {
+  se_buf[0] = 0.0;
+  for (uint32_t pred_idx = 1; pred_idx != predictor_ct; ++pred_idx) {
+    if (LinearExactFitCoefNegligible(fitted_coefs, xtx_inv, predictor_ct, pred_idx, tol)) {
+      const GlmErr glm_err = SetGlmErr0(kGlmErrcodeInvalidResult);
+      memcpy(&(fitted_coefs[pred_idx]), &glm_err, 8);
+      se_buf[pred_idx] = -9.0;
+    } else {
+      se_buf[pred_idx] = 0.0;
+    }
+  }
 }
 
 // possible todo: delete this, and GlmLinear(), if GlmLinearSubbatchThread is
@@ -1653,14 +1668,17 @@ THREAD_FUNC_DECL GlmLinearThread(void* raw_arg) {
               // possible todo: improve numerical stability of this computation
               // in non-mean-centered phenotype case
               const double rss = cur_pheno_ssq - DotprodxD(xt_y, fitted_coefs, cur_predictor_ct);
-              {
-                const GlmErrcode exact_fit_errcode = LinearApparentExactFit(rss, xt_y, fitted_coefs, xtx_inv, cur_joint_test_params, nm_sample_ct, cur_constraint_ct, cur_predictor_ct, beta_se_multiallelic_fused? cur_biallelic_predictor_ct : cur_predictor_ct);
-                if (exact_fit_errcode) {
-                  glm_err = SetGlmErr0(exact_fit_errcode);
+              const double exact_fit_tol = LinearExactFitRssTol(rss, xt_y, fitted_coefs, nm_sample_ct, cur_predictor_ct);
+              const uint32_t is_exact_fit = (rss <= exact_fit_tol);
+              if (is_exact_fit) {
+                if (LinearExactFitTestedNegligible(fitted_coefs, xtx_inv, cur_joint_test_params, cur_constraint_ct, cur_predictor_ct, beta_se_multiallelic_fused? cur_biallelic_predictor_ct : cur_predictor_ct, exact_fit_tol)) {
+                  glm_err = SetGlmErr0(kGlmErrcodeInvalidResult);
                   goto GlmLinearThread_skip_regression;
                 }
+                // dbl_2d_buf[] stores standard errors below
+                LinearExactFitSes(xtx_inv, cur_predictor_ct, exact_fit_tol, fitted_coefs, dbl_2d_buf);
               }
-              const double sigma = rss / u31tod(nm_sample_ct - cur_predictor_ct);
+              const double sigma = is_exact_fit? 0.0 : (rss / u31tod(nm_sample_ct - cur_predictor_ct));
               for (uint32_t uii = 0; uii != cur_predictor_ct; ++uii) {
                 double* s_iter = &(xtx_inv[uii * cur_predictor_ct]);
 #ifdef NOLAPACK
@@ -1674,7 +1692,7 @@ THREAD_FUNC_DECL GlmLinearThread(void* raw_arg) {
 #endif
               }
               // validParameters() check
-              for (uint32_t pred_uidx = 1; pred_uidx != cur_predictor_ct; ++pred_uidx) {
+              for (uint32_t pred_uidx = 1; (!is_exact_fit) && (pred_uidx != cur_predictor_ct); ++pred_uidx) {
                 const double xtx_inv_diag_element = xtx_inv[pred_uidx * (cur_predictor_ct + 1)];
                 if (xtx_inv_diag_element < 1e-20) {
                   glm_err = SetGlmErr0(kGlmErrcodeInvalidResult);
@@ -1683,14 +1701,16 @@ THREAD_FUNC_DECL GlmLinearThread(void* raw_arg) {
                 // use dbl_2d_buf[] to store diagonal square roots
                 dbl_2d_buf[pred_uidx] = sqrt(xtx_inv_diag_element);
               }
-              dbl_2d_buf[0] = sqrt(xtx_inv[0]);
-              for (uint32_t pred_uidx = 1; pred_uidx != cur_predictor_ct; ++pred_uidx) {
-                const double cur_xtx_inv_diag_sqrt = 0.99999 * dbl_2d_buf[pred_uidx];
-                const double* xtx_inv_row = &(xtx_inv[pred_uidx * cur_predictor_ct]);
-                for (uint32_t pred_uidx2 = 0; pred_uidx2 != pred_uidx; ++pred_uidx2) {
-                  if (xtx_inv_row[pred_uidx2] > cur_xtx_inv_diag_sqrt * dbl_2d_buf[pred_uidx2]) {
-                    glm_err = SetGlmErr0(kGlmErrcodeCoefCorrTooHigh);
-                    goto GlmLinearThread_skip_regression;
+              if (!is_exact_fit) {
+                dbl_2d_buf[0] = sqrt(xtx_inv[0]);
+                for (uint32_t pred_uidx = 1; pred_uidx != cur_predictor_ct; ++pred_uidx) {
+                  const double cur_xtx_inv_diag_sqrt = 0.99999 * dbl_2d_buf[pred_uidx];
+                  const double* xtx_inv_row = &(xtx_inv[pred_uidx * cur_predictor_ct]);
+                  for (uint32_t pred_uidx2 = 0; pred_uidx2 != pred_uidx; ++pred_uidx2) {
+                    if (xtx_inv_row[pred_uidx2] > cur_xtx_inv_diag_sqrt * dbl_2d_buf[pred_uidx2]) {
+                      glm_err = SetGlmErr0(kGlmErrcodeCoefCorrTooHigh);
+                      goto GlmLinearThread_skip_regression;
+                    }
                   }
                 }
               }
@@ -1791,7 +1811,9 @@ THREAD_FUNC_DECL GlmLinearThread(void* raw_arg) {
                 ReflectMatrix(cur_predictor_ct, xtx_inv);
 #endif
                 double chisq;
-                if (!LinearHypothesisChisq(fitted_coefs, cur_constraints_con_major, xtx_inv, cur_constraint_ct, cur_predictor_ct, cur_predictor_ct, &chisq, tmphxs_buf, h_transpose_buf, inner_buf, inv_1d_buf, dbl_2d_buf)) {
+                if (is_exact_fit) {
+                  beta_se_iter2[-1] = INFINITY;
+                } else if (!LinearHypothesisChisq(fitted_coefs, cur_constraints_con_major, xtx_inv, cur_constraint_ct, cur_predictor_ct, cur_predictor_ct, &chisq, tmphxs_buf, h_transpose_buf, inner_buf, inv_1d_buf, dbl_2d_buf)) {
                   beta_se_iter2[-1] = chisq;
                 }
                 // next test may have different alt allele count
@@ -4062,14 +4084,17 @@ THREAD_FUNC_DECL GlmLinearSubbatchThread(void* raw_arg) {
                 const double* tmp_fitted_coefs = &(fitted_coefs[pheno_idx * cur_predictor_ct]);
                 const double* cur_xt_y = &(xt_y[pheno_idx * cur_predictor_ct]);
                 const double rss = tmp_pheno_ssq - DotprodxD(cur_xt_y, tmp_fitted_coefs, cur_predictor_ct);
-                {
-                  const GlmErrcode exact_fit_errcode = LinearApparentExactFit(rss, cur_xt_y, tmp_fitted_coefs, xtx_inv, cur_joint_test_params, nm_sample_ct, cur_constraint_ct, cur_predictor_ct, beta_se_multiallelic_fused? cur_biallelic_predictor_ct : cur_predictor_ct);
-                  if (exact_fit_errcode) {
-                    glm_err = SetGlmErr0(exact_fit_errcode);
+                const double exact_fit_tol = LinearExactFitRssTol(rss, cur_xt_y, tmp_fitted_coefs, nm_sample_ct, cur_predictor_ct);
+                const uint32_t is_exact_fit = (rss <= exact_fit_tol);
+                if (is_exact_fit) {
+                  if (LinearExactFitTestedNegligible(tmp_fitted_coefs, xtx_inv, cur_joint_test_params, cur_constraint_ct, cur_predictor_ct, beta_se_multiallelic_fused? cur_biallelic_predictor_ct : cur_predictor_ct, exact_fit_tol)) {
+                    glm_err = SetGlmErr0(kGlmErrcodeInvalidResult);
                     goto GlmLinearSubbatchThread_skip_regression_for_one_pheno;
                   }
+                  // dbl_2d_buf[] stores standard errors below
+                  LinearExactFitSes(xtx_inv, cur_predictor_ct, exact_fit_tol, &(fitted_coefs[pheno_idx * cur_predictor_ct]), dbl_2d_buf);
                 }
-                const double sigma = rss / u31tod(nm_sample_ct - cur_predictor_ct);
+                const double sigma = is_exact_fit? 0.0 : (rss / u31tod(nm_sample_ct - cur_predictor_ct));
                 for (uint32_t uii = 0; uii != cur_predictor_ct; ++uii) {
                   const double* s_iter = &(xtx_inv[uii * cur_predictor_ct]);
                   double* s_iter2 = &(xtx_inv2[uii * cur_predictor_ct]);
@@ -4084,7 +4109,7 @@ THREAD_FUNC_DECL GlmLinearSubbatchThread(void* raw_arg) {
 #endif
                 }
                 // validParameters() check
-                for (uint32_t pred_uidx = 1; pred_uidx != cur_predictor_ct; ++pred_uidx) {
+                for (uint32_t pred_uidx = 1; (!is_exact_fit) && (pred_uidx != cur_predictor_ct); ++pred_uidx) {
                   const double xtx_inv2_diag_element = xtx_inv2[pred_uidx * (cur_predictor_ct + 1)];
                   if (xtx_inv2_diag_element < 1e-20) {
                     glm_err = SetGlmErr0(kGlmErrcodeInvalidResult);
@@ -4093,14 +4118,16 @@ THREAD_FUNC_DECL GlmLinearSubbatchThread(void* raw_arg) {
                   // use dbl_2d_buf[] to store diagonal square roots
                   dbl_2d_buf[pred_uidx] = sqrt(xtx_inv2_diag_element);
                 }
-                dbl_2d_buf[0] = sqrt(xtx_inv2[0]);
-                for (uint32_t pred_uidx = 1; pred_uidx != cur_predictor_ct; ++pred_uidx) {
-                  const double cur_xtx_inv2_diag_sqrt = 0.99999 * dbl_2d_buf[pred_uidx];
-                  const double* xtx_inv2_row = &(xtx_inv2[pred_uidx * cur_predictor_ct]);
-                  for (uint32_t pred_uidx2 = 0; pred_uidx2 != pred_uidx; ++pred_uidx2) {
-                    if (xtx_inv2_row[pred_uidx2] > cur_xtx_inv2_diag_sqrt * dbl_2d_buf[pred_uidx2]) {
-                      glm_err = SetGlmErr0(kGlmErrcodeCoefCorrTooHigh);
-                      goto GlmLinearSubbatchThread_skip_regression_for_one_pheno;
+                if (!is_exact_fit) {
+                  dbl_2d_buf[0] = sqrt(xtx_inv2[0]);
+                  for (uint32_t pred_uidx = 1; pred_uidx != cur_predictor_ct; ++pred_uidx) {
+                    const double cur_xtx_inv2_diag_sqrt = 0.99999 * dbl_2d_buf[pred_uidx];
+                    const double* xtx_inv2_row = &(xtx_inv2[pred_uidx * cur_predictor_ct]);
+                    for (uint32_t pred_uidx2 = 0; pred_uidx2 != pred_uidx; ++pred_uidx2) {
+                      if (xtx_inv2_row[pred_uidx2] > cur_xtx_inv2_diag_sqrt * dbl_2d_buf[pred_uidx2]) {
+                        glm_err = SetGlmErr0(kGlmErrcodeCoefCorrTooHigh);
+                        goto GlmLinearSubbatchThread_skip_regression_for_one_pheno;
+                      }
                     }
                   }
                 }
@@ -4203,7 +4230,9 @@ THREAD_FUNC_DECL GlmLinearSubbatchThread(void* raw_arg) {
                   ReflectMatrix(cur_predictor_ct, xtx_inv2);
 #endif
                   double chisq;
-                  if (!LinearHypothesisChisq(tmp_fitted_coefs, cur_constraints_con_major, xtx_inv2, cur_constraint_ct, cur_predictor_ct, cur_predictor_ct, &chisq, tmphxs_buf, h_transpose_buf, inner_buf, inv_1d_buf, dbl_2d_buf)) {
+                  if (is_exact_fit) {
+                    beta_se_iter2[-1] = INFINITY;
+                  } else if (!LinearHypothesisChisq(tmp_fitted_coefs, cur_constraints_con_major, xtx_inv2, cur_constraint_ct, cur_predictor_ct, cur_predictor_ct, &chisq, tmphxs_buf, h_transpose_buf, inner_buf, inv_1d_buf, dbl_2d_buf)) {
                     beta_se_iter2[-1] = chisq;
                   }
                   // next test may have different alt allele count
@@ -6029,11 +6058,7 @@ PglErr GlmLinearPerm(const char* cur_pheno_name, const double* orig_pheno_qt, co
                   const LinearAuxResult* auxp = &(cur_block_aux[allele_bidx_tmp]);
                   double primary_ln_pval;
                   if (primary_se == -9.0) {
-                    // An exact fit's statistic is infinite; it's tied with
-                    // every other one (see kGlmErrcodeExactFit).
-                    GlmErr primary_glm_err;
-                    memcpy(&primary_glm_err, &primary_beta, 8);
-                    primary_ln_pval = (GetGlmErrCode(primary_glm_err) == kGlmErrcodeExactFit)? -DBL_MAX : kLnPvalError;
+                    primary_ln_pval = kLnPvalError;
                   } else if (!cur_constraint_ct) {
                     if (primary_beta == 0.0) {
                       primary_ln_pval = 0.0;
