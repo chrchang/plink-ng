@@ -57,41 +57,58 @@ FOUR="F 4 0 0 1 -9\nF 3 0 0 2 -9\n$PAIR"
 bed_hex() {
     od -An -tx1 -j3 "$1" | tr -d ' \n'
 }
-# x.bed/x.bim/x.fam checksums, to detect any change to the input fileset.
-x_sums() {
-    cksum x.bed x.bim x.fam
+# Names, link targets and contents of everything in the current directory
+# except .log files, which every run writes.  A rejected command must leave
+# this unchanged.
+dir_state() {
+    ls -lA | awk '$NF !~ /\.log$/ && NR > 1 { print $1, $NF, $(NF-1), $(NF-2) }'
+    find . -type f ! -name '*.log' | sort | xargs cksum
+}
+# rejected {description} {plink args...}: the command must fail and leave the
+# directory unchanged.
+rejected() {
+    local desc=$1
+    shift
+    local before
+    before=$(dir_state)
+    plink "$@" > /dev/null 2>&1
+    test $? -ne 0 && test "$(dir_state)" = "$before"
+    check "$desc" $?
 }
 make_x() {
     fixture x "$FOUR" '1 a 0 100 A G\n1 b 0 101 C T\n' '\xe0\x6f'
 }
 
-# x and y, in a fresh directory, with x's checksums in $before.
+# x and y in a fresh directory, plus a --merge-list file naming both.
 merge_setup() {
     fresh
     make_x
     fixture y "$FOUR" '2 d 0 100 A T\n' '\xca'
     printf 'x\ny\n' > inputs
-    before=$(x_sums)
 }
 
 # --merge-list wrote the merged .fam and truncated the merged .bed before
 # reading a listed input with the same name.
 merge_setup
-plink --merge-list inputs --out x > /dev/null 2>&1
-test $? -ne 0 && test "$(x_sums)" = "$before"
-check "--merge-list rejects an output that is also an input" $?
+rejected "--merge-list rejects an output that is also an input" \
+         --merge-list inputs --out x
 
 # Same for the final --make-bed fileset written after the '-merge' one.
 merge_setup
-plink --merge-list inputs --make-bed --out x > /dev/null 2>&1
-test $? -ne 0 && test "$(x_sums)" = "$before"
-check "--merge-list --make-bed rejects a final output that is also an input" $?
+rejected "--merge-list --make-bed rejects a final output that is also an input" \
+         --merge-list inputs --make-bed --out x
 
 # ...and for --bmerge without --make-bed.
 merge_setup
-plink --bfile x --bmerge y --out x > /dev/null 2>&1
-test $? -ne 0 && test "$(x_sums)" = "$before"
-check "--bmerge rejects an output that is also an input" $?
+rejected "--bmerge rejects an output that is also an input" \
+         --bfile x --bmerge y --out x
+
+# --merge-mode 6/7 write no fileset themselves, but --make-bed still does.
+for mode in 6 7; do
+    merge_setup
+    rejected "--merge-mode $mode --make-bed rejects an output that is a merge input" \
+             --bfile x --bmerge y --merge-mode $mode --make-bed --out y
+done
 
 # The existing same-prefix --make-bed backup still works with a merge.
 merge_setup
@@ -100,43 +117,95 @@ plink --bfile x --bmerge y --make-bed --out x > /dev/null 2>&1 &&
     cmp -s x.bed~ orig.bed && cmp -s x.bim~ orig.bim && cmp -s x.fam~ orig.fam
 check "--bfile x --bmerge y --make-bed --out x backs up x" $?
 
+# A backup destination must not be a merge input.
+merge_setup
+fixture 'x.bed~' "$FOUR" '3 c 0 100 A T\n3 d 0 101 C G\n' '\xca\xac'
+mv 'x.bed~.bim' 'x.bim~'
+mv 'x.bed~.fam' 'x.fam~'
+mv 'x.bed~.bed' 'x.bed~'
+rejected "--make-bed rejects a backup destination that is a merge input" \
+         --bfile x --bmerge 'x.bed~' 'x.bim~' 'x.fam~' --make-bed --out x
+
 # --make-bed compared only .bed paths, so a hard link escaped the backup.
 fresh
 make_x
-before=$(x_sums)
 ln x.bed alias.bed
-plink --bfile x --snp a --make-bed --out alias > /dev/null 2>&1
-test $? -ne 0 && test "$(x_sums)" = "$before"
-check "--make-bed rejects an output hard-linked to an input" $?
+rejected "--make-bed rejects an output hard-linked to an input" \
+         --bfile x --snp a --make-bed --out alias
+
+# A rejected hard link must not have replaced an earlier backup on the way.
+fresh
+make_x
+printf '1 old 0 100 A G\n' > 'x.bim~'
+ln x.bim alias.bim
+rejected "--make-bed rejects a hard link before touching earlier backups" \
+         --bfile x --snp a --make-bed --out alias
+
+# Symlinks to a single input file must be rejected too, before the input is
+# renamed (which would leave the link dangling and let --make-bed recreate
+# the input with the wrong sample count).
+for ext in bed fam; do
+    fresh
+    make_x
+    ln -s x.$ext alias.$ext
+    rejected "--make-bed rejects an output .$ext symlinked to an input" \
+             --bfile x --keep-allele-order --filter-females --make-bed --out alias
+done
 
 # A cross-suffix collision (here the output .fam is the input .bim) is never
 # a backup case.
 fresh
 make_x
 cp x.bim z.fam
-before=$(cksum z.fam)
-plink --bed x.bed --bim z.fam --fam x.fam --make-bed --out z > /dev/null 2>&1
-test $? -ne 0 && test "$(cksum z.fam)" = "$before"
-check "--make-bed rejects an output .fam that is the input .bim" $?
+rejected "--make-bed rejects an output .fam that is the input .bim" \
+         --bed x.bed --bim z.fam --fam x.fam --make-bed --out z
 
-# The supported same-prefix backup is unchanged.
+# If a rename fails partway, the earlier ones are undone.
 fresh
 make_x
-for ext in bed bim fam; do cp x.$ext orig.$ext; done
-plink --bfile x --keep-allele-order --make-bed --out x > /dev/null 2>&1 &&
-    cmp -s x.bed~ orig.bed && cmp -s x.bim~ orig.bim && cmp -s x.fam~ orig.fam &&
-    cmp -s x.bed orig.bed
-check "--make-bed --out {input prefix} still backs up the input" $?
+mkdir 'x.bim~'
+rejected "--make-bed with an unusable backup name leaves the input in place" \
+         --bfile x --make-bed --out x
+
+# The supported same-prefix backup is unchanged, including "./x" vs. "x".
+for prefix in x ./x; do
+    fresh
+    make_x
+    for ext in bed bim fam; do cp x.$ext orig.$ext; done
+    plink --bfile $prefix --keep-allele-order --make-bed --out x > /dev/null 2>&1 &&
+        cmp -s x.bed~ orig.bed && cmp -s x.bim~ orig.bim && cmp -s x.fam~ orig.fam &&
+        cmp -s x.bed orig.bed
+    check "--bfile $prefix --make-bed --out x still backs up the input" $?
+done
 
 # --recode lgen, lgen-ref and rlist wrote a filtered .fam over the input .fam.
 for fmt in lgen lgen-ref rlist; do
     fresh
     make_x
-    before=$(x_sums)
-    plink --bfile x --filter-females --recode $fmt --out x > /dev/null 2>&1
-    test $? -ne 0 && test "$(x_sums)" = "$before"
-    check "--recode $fmt rejects an output .fam that is the input .fam" $?
+    rejected "--recode $fmt rejects an output .fam that is the input .fam" \
+             --bfile x --filter-females --recode $fmt --out x
 done
+
+# Text inputs are checked under their original names, not the autoconverted
+# ones.
+fresh
+make_x
+plink --bfile x --recode --out t > /dev/null 2>&1
+rejected "--file t --recode lgen --out t rejects replacing t.map" \
+         --file t --snp a --recode lgen --out t
+fresh
+make_x
+plink --bfile x --recode lgen --out t > /dev/null 2>&1
+rejected "--lfile t --recode rlist --out t rejects replacing t.fam" \
+         --lfile t --filter-females --recode rlist --out t
+
+# --keep-autoconv with --recode lgen would write the same .fam twice; this is
+# rejected before anything is written, whatever the prefix.
+fresh
+make_x
+plink --bfile x --recode --out t > /dev/null 2>&1
+rejected "--keep-autoconv --recode lgen is rejected up front" \
+         --file t --keep-autoconv --recode lgen --out z
 
 # --make-bed --indiv-sort applied X/Y edits through an unsorted male mask.
 # IID 2 is male, IID 1 female; both are heterozygous on X and missing on Y.
@@ -184,10 +253,12 @@ for fmt in list rlist; do
     fixture x "$PAIR" '24 y 0 100 A G\n26 mt 0 101 C T\n' '\x05\x0f'
     plink --bfile x --filter-females --keep-allele-order --recode $fmt \
           omit-nonmale-y --out out > /dev/null 2>&1
+    status=$?
     if [[ $fmt == list ]]; then
-        grep -q '^26 mt TT F 1$' out.list
+        test $status -eq 0 && grep -q '^26 mt TT F 1$' out.list
     else
-        ! grep -q mt out.rlist
+        # no retained sample has a nonmissing call
+        test $status -eq 0 && test -f out.rlist && test ! -s out.rlist
     fi
     check "--recode $fmt omit-nonmale-y keeps later variants aligned" $?
 done

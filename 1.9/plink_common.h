@@ -2104,6 +2104,12 @@ HEADER_INLINE int32_t filename_exists(const char* __restrict fname_append, char*
 // and hard links are caught.
 uint32_t same_existing_file(const char* fname1, const char* fname2);
 
+// Returns 1 iff fname1 and fname2 are the same directory entry, i.e. they
+// differ at most in how the directory part is written ("./x" vs. "x", or a
+// symlinked directory).  Renaming one then also moves the other.  On Windows
+// this compares full paths.
+uint32_t same_dir_entry(const char* fname1, const char* fname2);
+
 // Prints an error and returns RET_INVALID_CMDLINE if any of the outname
 // prefix + suffix combinations (suffix_mask bits: 1 = .bed, 2 = .bim,
 // 4 = .fam, 8 = .map) names the same file as one of the in_fnames (nullptr

@@ -4291,6 +4291,53 @@ uint32_t same_existing_file(const char* fname1, const char* fname2) {
 #endif
 }
 
+#ifndef _WIN32
+// Writes realpath(directory part of fname) + '/' + basename to buf, which
+// must have room for FNAMESIZE + FNAMESIZE bytes.  Returns 1 on failure.
+static uint32_t resolve_dir_entry(const char* fname, char* buf) {
+  const char* last_slash = strrchr(fname, '/');
+  const char* basename = last_slash? (&(last_slash[1])) : fname;
+  char dirname[FNAMESIZE];
+  if (!last_slash) {
+    strcpy(dirname, ".");
+  } else if (last_slash == fname) {
+    strcpy(dirname, "/");
+  } else {
+    const uintptr_t dir_slen = (uintptr_t)(last_slash - fname);
+    if (dir_slen >= FNAMESIZE) {
+      return 1;
+    }
+    memcpyx(dirname, fname, dir_slen, '\0');
+  }
+  if (!realpath(dirname, buf)) {
+    return 1;
+  }
+  const uintptr_t buf_slen = strlen(buf);
+  const uintptr_t base_slen = strlen(basename);
+  if (buf_slen + base_slen + 2 > 2 * FNAMESIZE) {
+    return 1;
+  }
+  buf[buf_slen] = '/';
+  memcpy(&(buf[buf_slen + 1]), basename, base_slen + 1);
+  return 0;
+}
+#endif
+
+uint32_t same_dir_entry(const char* fname1, const char* fname2) {
+#ifdef _WIN32
+  return same_existing_file(fname1, fname2);
+#else
+  char* entry1 = (char*)malloc(4 * FNAMESIZE);
+  if (!entry1) {
+    return 0;
+  }
+  char* entry2 = &(entry1[2 * FNAMESIZE]);
+  const uint32_t retval = (!resolve_dir_entry(fname1, entry1)) && (!resolve_dir_entry(fname2, entry2)) && (!strcmp(entry1, entry2));
+  free(entry1);
+  return retval;
+#endif
+}
+
 int32_t check_outputs_not_inputs(char* outname, char* outname_end, uint32_t suffix_mask, const char* const* in_fnames, uint32_t in_ct) {
   static const char suffixes[4][5] = {".bed", ".bim", ".fam", ".map"};
   for (uint32_t suffix_idx = 0; suffix_idx < 4; ++suffix_idx) {

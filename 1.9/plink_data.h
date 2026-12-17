@@ -57,6 +57,6 @@ int32_t recode(uint32_t recode_modifier, FILE* bedfile, uintptr_t bed_offset, ch
 
 int32_t sample_sort_file_map(char* sample_sort_fname, uintptr_t unfiltered_sample_ct, uintptr_t* sample_exclude, uintptr_t sample_ct, char* sample_ids, uintptr_t max_sample_id_len, uint32_t** sample_sort_map_ptr);
 
-int32_t merge_datasets(char* bedname, char* bimname, char* famname, char* outname, char* outname_end, char* mergename1, char* mergename2, char* mergename3, char* sample_sort_fname, uint64_t calculation_type, uint32_t merge_type, uint32_t final_out_mask, uint32_t sample_sort, uint64_t misc_flags, Chrom_info* chrom_info_ptr);
+int32_t merge_datasets(char* bedname, char* bimname, char* famname, char* outname, char* outname_end, char* final_outname_end, uint32_t final_out_mask, uint32_t ref_backup_mask, char* mergename1, char* mergename2, char* mergename3, char* sample_sort_fname, uint64_t calculation_type, uint32_t merge_type, uint32_t sample_sort, uint64_t misc_flags, Chrom_info* chrom_info_ptr);
 
 #endif // __PLINK_DATA_H__
