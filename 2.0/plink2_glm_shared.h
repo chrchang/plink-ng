@@ -247,6 +247,11 @@ ENUM_U31_DEF_START()
   // kGlmErrcodeInvalidResult (and logistic regression's version of this
   // check), it depends only on the design matrix, not the phenotype.
   kGlmErrcodeCoefCorrTooHigh,
+  // Linear regression fit the phenotype exactly (up to rounding error), and
+  // the tested term(s) explain part of it: the test statistic is infinite.
+  // Permutation tests rank it above every finite statistic; all such
+  // statistics are tied.
+  kGlmErrcodeExactFit,
   // no codes for logistic-unfinished and firth-unfinished for now since we
   // still report results there
 
@@ -315,7 +320,7 @@ HEADER_INLINE uint32_t GetGlmErrArg2(GlmErr glm_err) {
 // every permutation.)
 HEADER_INLINE uint32_t GlmErrIsLabelDependent(GlmErr glm_err) {
   const GlmErrcode errcode = GetGlmErrCode(glm_err);
-  return (errcode == kGlmErrcodeSeparation) || (errcode == kGlmErrcodeLogisticConvergeFail) || (errcode == kGlmErrcodeFirthConvergeFail) || (errcode == kGlmErrcodeInvalidResult);
+  return (errcode == kGlmErrcodeSeparation) || (errcode == kGlmErrcodeLogisticConvergeFail) || (errcode == kGlmErrcodeFirthConvergeFail) || (errcode == kGlmErrcodeInvalidResult) || (errcode == kGlmErrcodeExactFit);
 }
 
 char* AppendGlmErrstr(GlmErr glm_err, char* write_iter);
