@@ -156,9 +156,15 @@ static const double kLinearExactFitRoundTol = 1e-13;
 static const double kLinearExactFitResidTol = 1e-10;
 
 // xt_y_image may be a nm_precomp component
-// *resid_err_ssq_ptr is set to kLinearExactFitResidTol^2 times
-// sum_i (|y_i| + sum_j |x_ij b_j|)^2, the rounding-error scale of the
-// residuals (as a sum of squares, over all samples).  The genotype
+// *resid_err_ssq_ptr is set to the rounding-error scale of the residuals, as
+// a sum of squares over all samples:
+//   kLinearExactFitResidTol^2 * sum_i (2 * sum_j |x_ij b_j|)^2
+//   + kLinearExactFitRoundTol^2 * sum_i y_i^2
+// (y centered).  The fitted values get the loose tolerance, since rounding
+// error in the coefficients grows with the covariates' condition number;
+// the stored phenotype values only carry a few ulps of their own magnitude,
+// so samples with extreme phenotypes (which may be missing genotypes at a
+// given variant) don't swamp genuine residual variation.  The genotype
 // regressions add it to their exact-fit tolerance: a variant's nonmissing
 // samples can have constant residuals (no variation left to test) even when
 // the full sample doesn't, and those regressions no longer see the original
@@ -206,7 +212,6 @@ BoolErr FillResidualizedPhenoAndXtY(const uintptr_t* sample_include, const doubl
   // coefficients once, recompute the residuals, and zero them if they're
   // within rounding error of the values they were computed from.
   const double orig_ssq = DotprodD(orig_pheno_d, orig_pheno_d, sample_ct);
-  double scale_ssq = 0.0;
   if (DotprodD(pheno_d, pheno_d, sample_ct) <= kLinearExactFitTol * orig_ssq) {
     // xt_y_tmp := X^T r; then beta += (X^T X)^{-1} X^T r, using the lower
     // triangle of xtx_inv.
@@ -223,6 +228,7 @@ BoolErr FillResidualizedPhenoAndXtY(const uintptr_t* sample_include, const doubl
       fitted_coefs[pred_idx] += dbl_2d_buf[pred_idx];
     }
     double rss = 0.0;
+    double scale_ssq = 0.0;
     pheno_sum = 0.0;
     for (uint32_t uii = 0; uii != sample_ct; ++uii) {
       double resid = orig_pheno_d[uii];
@@ -243,16 +249,16 @@ BoolErr FillResidualizedPhenoAndXtY(const uintptr_t* sample_include, const doubl
       ZeroDArr(sample_ct, pheno_d);
       pheno_sum = 0.0;
     }
-  } else {
-    for (uint32_t uii = 0; uii != sample_ct; ++uii) {
-      double scale = fabs(orig_pheno_d[uii]);
-      for (uint32_t pred_idx = 0; pred_idx != pred_ct; ++pred_idx) {
-        scale += fabs(predictors_pmaj[pred_idx * sample_ct + uii] * fitted_coefs[pred_idx]);
-      }
-      scale_ssq += scale * scale;
-    }
   }
-  *resid_err_ssq_ptr = (kLinearExactFitResidTol * kLinearExactFitResidTol) * scale_ssq;
+  double fitted_scale_ssq = 0.0;
+  for (uint32_t uii = 0; uii != sample_ct; ++uii) {
+    double fitted_scale = 0.0;
+    for (uint32_t pred_idx = 0; pred_idx != pred_ct; ++pred_idx) {
+      fitted_scale += fabs(predictors_pmaj[pred_idx * sample_ct + uii] * fitted_coefs[pred_idx]);
+    }
+    fitted_scale_ssq += 4 * fitted_scale * fitted_scale;
+  }
+  *resid_err_ssq_ptr = (kLinearExactFitResidTol * kLinearExactFitResidTol) * fitted_scale_ssq + (kLinearExactFitRoundTol * kLinearExactFitRoundTol) * orig_ssq;
   xt_y_image[0] = pheno_sum;
   ZeroDArr(domdev_third_p1, &(xt_y_image[1]));
   BigstackReset(bigstack_mark);

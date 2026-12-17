@@ -277,3 +277,21 @@ for sc in 1 1e-9 1e-30; do
         cmp tmp_qtrm_1_${m:-p}.dump tmp_qtrm_${sc}_${m:-p}.dump
     done
 done
+# Conversely, extreme phenotypes on samples with missing genotypes must not
+# make genuine residual variation look like rounding error.  8 genotyped
+# samples with Y = 1.1(G - 1) + X + Z (covariate X), plus two samples with
+# missing genotypes, X = 0 and Y = +B, -B: the genotyped samples' residuals
+# don't depend on B, and the genotype regression's RSS is exactly 8.  At
+# B = 21474836480 this gave SE 0, P 0, and at B = 34359738368
+# INVALID_RESULT.  Checked in the batch (two-phenotype) and single-phenotype
+# paths.
+for b in 0 21474836480 34359738368; do
+    awk 'BEGIN { split("A A,C C", c, ","); for (i = 0; i < 10; ++i) printf "F%d I 0 0 1 -9 %s\n", i, (i < 8)? c[int(i / 4) + 1] : "0 0" }' > tmp_qtrb.ped
+    printf '%s\n' "1 v1 0 1" > tmp_qtrb.map
+    { echo "#FID IID X"; awk 'BEGIN { for (i = 0; i < 10; ++i) printf "F%d I %d\n", i, (i < 8)? ((int(i / 2) % 2)? 1 : -1) : 0 }'; } > tmp_qtrb.cov
+    { echo "#FID IID Y Y2"; awk -v b=$b 'BEGIN { for (i = 0; i < 8; ++i) { g = int(i / 4) * 2; x = (int(i / 2) % 2)? 1 : -1; z = (i % 2)? 1 : -1; y = 1.1 * (g - 1) + x + z; printf "F%d I %.17g %.17g\n", i, y, y } printf "F8 I %s %s\nF9 I -%s -%s\n", b, b, b, b }'; } > tmp_qtrb.txt
+    for pn in "" "--pheno-name Y"; do
+        $plink2 --pedmap tmp_qtrb --pheno tmp_qtrb.txt $pn --covar tmp_qtrb.cov --glm hide-covar qt-residualize --out tmp_qtrb > /dev/null
+        awk -F '\t' 'NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } ($col["ERRCODE"] == ".") && ($col["BETA"] == 1.1) && ($col["SE"] == 0.408248) && ($col["T_STAT"] == 2.69444) { ++n } END { exit ((NR != 2) || (n != 1)) }' tmp_qtrb.Y.glm.linear
+    done
+done
