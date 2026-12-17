@@ -214,3 +214,14 @@ python3 check_glm_out.py dump tmp_msa.QT.glm.linear.mperm.dump.all tmp_ms.QT.glm
 perm_run tmp_msb --glm mperm=50 --mperm-save --mperm-save-all
 diff tmp_ms.QT.glm.linear.mperm.dump.best tmp_msb.QT.glm.linear.mperm.dump.best
 diff tmp_msa.QT.glm.linear.mperm.dump.all tmp_msb.QT.glm.linear.mperm.dump.all
+
+# Linear-regression precision with a small phenotype spread next to a distant
+# excluded sample: phenotypes 0, 1e-3, 2e-3 on genotyped samples, and 1000 on
+# an ungenotyped one.  The phenotype is centered over all samples, so RSS
+# (y'y - (X'y)'b) suffers cancellation; t must still be sqrt(3) to the
+# printed precision.  (It was 1.73194, from a fit just above the old
+# recomputation threshold.)
+printf '%s\n' "F0 I 0 0 1 0 A A" "F1 I 0 0 1 0.001 A C" "F2 I 0 0 1 0.002 A C" "F3 I 0 0 1 1000 0 0" > tmp_spread.ped
+printf '%s\n' "1 v1 0 1" > tmp_spread.map
+$plink2 --pedmap tmp_spread --glm allow-no-covars --out tmp_spread > /dev/null
+awk -F '\t' 'NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } { if ($col["T_STAT"] != 1.73205) exit 1; ++n } END { exit (n != 1) }' tmp_spread.PHENO1.glm.linear

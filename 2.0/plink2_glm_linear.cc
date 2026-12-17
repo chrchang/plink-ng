@@ -316,21 +316,25 @@ BoolErr InvertNmCovarDotprods(const double* xtx, uint32_t covar_ct, uint32_t cov
 // regression and permutation code paths round differently, so an exact fit's
 // rounding residue could otherwise be rejected by one and accepted with a
 // finite statistic by the other.)
-// A fit whose RSS (as computed above) is small enough to be mostly rounding
-// error is a candidate; LinearRecomputeRss() then recomputes RSS directly
-// from residuals, and the fit is exact iff those residuals are within
-// kLinearExactFitResidTol of the values they were computed from.  The
-// candidate threshold is the larger of
+// A fit whose RSS (as computed above) could be substantially rounding error
+// is a candidate; LinearRecomputeRss() then recomputes RSS directly from
+// residuals (which is also used for the reported statistics), and the fit is
+// exact iff those residuals are within kLinearExactFitResidTol of the values
+// they were computed from.  The candidate threshold is the larger of
 // * kLinearExactFitTol times the subtracted terms' magnitude, with the
 //   phenotype centered over this regression's samples (a loose tolerance, since
 //   rounding error in beta grows with the condition number of X^T X), and
-// * LinearExactFitSumRoundTol(n) times their uncentered magnitude plus the
-//   all-sample phenotype sum of squares, which covers the rounding error of
-//   those sums (the phenotype is centered over all samples, so when samples
-//   with missing genotypes have extreme phenotype values, the remaining ones
-//   can share a large offset; and those samples' squared phenotypes are
-//   subtracted from the all-sample sum of squares).
+// * kLinearRssRecomputeRatio * LinearExactFitSumRoundTol(n) times their
+//   uncentered magnitude plus the all-sample phenotype sum of squares.
+//   LinearExactFitSumRoundTol(n) bounds the relative rounding error of those
+//   sums (the phenotype is centered over all samples, so when samples with
+//   missing genotypes have extreme phenotype values, the remaining ones can
+//   share a large offset; and those samples' squared phenotypes are
+//   subtracted from the all-sample sum of squares), so outside the threshold
+//   RSS has relative error below ~1 / kLinearRssRecomputeRatio.  Without the
+//   ratio, a fit just above the threshold could lose ~4 digits of t.
 static const double kLinearExactFitTol = 1e-9;
+static const double kLinearRssRecomputeRatio = 1e4;
 // Relative rounding error of a single stored value (a few hundred ulps).
 static const double kLinearExactFitRoundTol = 1e-13;
 static const double kLinearExactFitResidTol = 1e-10;
@@ -346,7 +350,8 @@ HEADER_INLINE double LinearExactFitSumRoundTol(uint32_t sample_ct) {
   return MAXV(kLinearExactFitRoundTol, k2m52 * u31tod(sample_ct));
 }
 
-// Returns the RSS at or below which the fit is an exact-fit candidate.
+// Returns the RSS at or below which RSS is recomputed (and the fit is an
+// exact-fit candidate).
 // sample_ct: this regression's sample count; all_sample_ct: the number of
 // samples pheno_ssq_base was summed over.
 static double LinearExactFitCandidateTol(double rss, const double* xt_y, const double* fitted_coefs, double pheno_ssq_base, uint32_t sample_ct, uint32_t all_sample_ct, uint32_t predictor_ct) {
@@ -360,7 +365,7 @@ static double LinearExactFitCandidateTol(double rss, const double* xt_y, const d
   }
   // sum of squared deviations from this regression's phenotype mean
   const double centered_ssq = fabs(rss + subtracted - xt_y[0] * xt_y[0] / u31tod(sample_ct));
-  return MAXV(kLinearExactFitTol * (centered_ssq + slope_subtracted_abs), LinearExactFitSumRoundTol(all_sample_ct) * (fabs(xt_y[0] * fitted_coefs[0]) + slope_subtracted_abs + pheno_ssq_base));
+  return MAXV(kLinearExactFitTol * (centered_ssq + slope_subtracted_abs), (kLinearRssRecomputeRatio * LinearExactFitSumRoundTol(all_sample_ct)) * (fabs(xt_y[0] * fitted_coefs[0]) + slope_subtracted_abs + pheno_ssq_base));
 }
 
 // In an exact fit, a coefficient's contribution is measured by its extra sum
@@ -1893,10 +1898,13 @@ THREAD_FUNC_DECL GlmLinearThread(void* raw_arg) {
                 }
 #endif
               }
-              // validParameters() check
+              // validParameters() check.  PLINK 1.x's absolute 1e-20 floor on
+              // the coefficient variance depended on phenotype units (a
+              // phenotype scaled by 1e-9 failed it); small RSS is recomputed
+              // above, so only a nonpositive or NaN variance remains invalid.
               for (uint32_t pred_uidx = 1; (!is_exact_fit) && (pred_uidx != cur_predictor_ct); ++pred_uidx) {
                 const double xtx_inv_diag_element = xtx_inv[pred_uidx * (cur_predictor_ct + 1)];
-                if (xtx_inv_diag_element < 1e-20) {
+                if (!(xtx_inv_diag_element > 0.0)) {
                   glm_err = SetGlmErr0(kGlmErrcodeInvalidResult);
                   goto GlmLinearThread_skip_regression;
                 }
@@ -4350,10 +4358,10 @@ THREAD_FUNC_DECL GlmLinearSubbatchThread(void* raw_arg) {
                   }
 #endif
                 }
-                // validParameters() check
+                // validParameters() check (see GlmLinearThread())
                 for (uint32_t pred_uidx = 1; (!is_exact_fit) && (pred_uidx != cur_predictor_ct); ++pred_uidx) {
                   const double xtx_inv2_diag_element = xtx_inv2[pred_uidx * (cur_predictor_ct + 1)];
-                  if (xtx_inv2_diag_element < 1e-20) {
+                  if (!(xtx_inv2_diag_element > 0.0)) {
                     glm_err = SetGlmErr0(kGlmErrcodeInvalidResult);
                     goto GlmLinearSubbatchThread_skip_regression_for_one_pheno;
                   }
