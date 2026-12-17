@@ -243,6 +243,10 @@ ENUM_U31_DEF_START()
   kGlmErrcodeLogisticConvergeFail,
   kGlmErrcodeFirthConvergeFail,
   kGlmErrcodeInvalidResult,
+  // Linear regression's coefficient-correlation check.  Unlike
+  // kGlmErrcodeInvalidResult (and logistic regression's version of this
+  // check), it depends only on the design matrix, not the phenotype.
+  kGlmErrcodeCoefCorrTooHigh,
   // no codes for logistic-unfinished and firth-unfinished for now since we
   // still report results there
 
@@ -304,6 +308,14 @@ HEADER_INLINE uint32_t GetGlmErrArg1(GlmErr glm_err) {
 
 HEADER_INLINE uint32_t GetGlmErrArg2(GlmErr glm_err) {
   return S_CAST(uint64_t, glm_err) >> 32;
+}
+
+// Whether a failed regression could succeed under another phenotype labeling.
+// (The other failures only depend on the design matrix, so they recur in
+// every permutation.)
+HEADER_INLINE uint32_t GlmErrIsLabelDependent(GlmErr glm_err) {
+  const GlmErrcode errcode = GetGlmErrCode(glm_err);
+  return (errcode == kGlmErrcodeSeparation) || (errcode == kGlmErrcodeLogisticConvergeFail) || (errcode == kGlmErrcodeFirthConvergeFail) || (errcode == kGlmErrcodeInvalidResult);
 }
 
 char* AppendGlmErrstr(GlmErr glm_err, char* write_iter);

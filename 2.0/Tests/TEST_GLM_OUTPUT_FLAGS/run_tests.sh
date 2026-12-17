@@ -2,6 +2,7 @@
 
 # --glm output and multicollinearity flags with no other test coverage:
 # --ci, --vif, --max-corr, --perm-format, --perm-count, and --mperm-save.
+# Also linear regression's design-only coefficient-correlation ERRCODE.
 
 set -exo pipefail
 
@@ -79,6 +80,15 @@ if glm_c1c2 --vif 200 --max-corr 0.99; then
     exit 1
 fi
 grep -q 'CORR_TOO_HIGH' tmp_c1c2.log
+
+# With those checks loosened, two nearly anti-collinear covariates make their
+# coefficient estimates almost perfectly correlated.  Linear regression's
+# check for that depends only on the design matrix, and has its own ERRCODE.
+awk 'BEGIN { for (i = 0; i < 40; ++i) printf "F%d I 0 0 1 %g %s\n", i, (i * 37) % 11 + 1, ((i * 13) % 3 == 0)? "C C" : (((i * 13) % 3 == 1)? "C A" : "A A") }' > tmp_cc.ped
+printf '%s\n' "1 v1 0 1" > tmp_cc.map
+awk 'BEGIN { print "#FID IID C1 C2"; for (i = 0; i < 40; ++i) { c1 = (i * 17) % 23 + 1; printf "F%d I %d %.4f\n", i, c1, -c1 + 0.0001 * ((i * 7) % 5 - 2) } }' > tmp_cc.cov
+$plink2 --pedmap tmp_cc --covar tmp_cc.cov --glm --vif 1e12 --max-corr 0.9999999999 --out tmp_cc > /dev/null
+awk 'NR > 1 { if ($NF != "COEF_CORR_TOO_HIGH") exit 1; ++n } END { exit (n != 3) }' tmp_cc.PHENO1.glm.linear
 
 # Invalid values, and use without --glm.
 for flags in "--glm --vif 0.5" "--glm --max-corr 1.5" "--glm --max-corr -0.1" "--freq --vif 100" "--freq --max-corr 0.9"; do

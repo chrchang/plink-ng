@@ -14,6 +14,9 @@
 #   - Linear adaptive permutation skipped the stopping check for every allele
 #     of a multiallelic variant after the first one, as long as an earlier
 #     allele was still active.
+#   - max(T) skipped variants whose observed regression was invalid, even
+#     when the failure depends on the phenotype labels (e.g. an exact fit), so
+#     their permutations were missing from every permutation's maximum.
 #   - Ties between a permutation statistic and the original statistic were
 #     detected with exact equality, but the two are computed by different
 #     code, so exact ties often differed in the last bits and counted as 0 or
@@ -96,3 +99,32 @@ cmp tmp_rc.QT.glm.linear.mperm tmp_rc_w.QT.glm.linear.mperm
 # Without chrX/chrY variants, permutation isn't stratified by sex.
 glm sx_auto QT,SXC mperm=20 -- --chr 1,2
 if grep -q "stratified by sex" tmp_sx_auto.log; then exit 1; fi
+
+# 5. max(T) includes variants whose observed regression failed in a
+# label-dependent way.  v1 fits the phenotype exactly (INVALID_RESULT), but
+# most permutations can be fit; v2 is ordinary.  Enumerating all 720
+# phenotype permutations gives v2 EMP2 = 0.7111 (ties counting 1/2), or
+# 0.5667 if v1 were left out.
+printf '%s\n' "F0 I 0 0 1 3 C C C C" "F1 I 0 0 1 3 C C A C" "F2 I 0 0 1 5 A C C C" \
+    "F3 I 0 0 1 5 A C A A" "F4 I 0 0 1 7 A A A C" "F5 I 0 0 1 7 A A A C" > tmp_maxtinv.ped
+printf '%s\n' "1 v1 0 1000" "1 v2 0 2000" > tmp_maxtinv.map
+$plink2 --pedmap tmp_maxtinv --allow-no-sex --glm allow-no-covars mperm=40000 --mperm-save-all --seed 1 --threads 1 --out tmp_maxtinv > /dev/null
+grep -q "INVALID_RESULT" tmp_maxtinv.PHENO1.glm.linear
+awk '$2 == "v1" { if (($(NF - 1) != "NA") || ($NF != "NA")) exit 1; ++n } $2 == "v2" { if (($NF < 0.7) || ($NF > 0.722)) exit 1; ++n } END { exit (n != 2) }' tmp_maxtinv.PHENO1.glm.linear.mperm
+# v1's dump column holds its permutation statistics (only the exact-fit
+# permutations are NA).
+awk 'NR == 1 { if ($2 != "NA") exit 1; next } $2 != "NA" { ++fitted } END { exit (fitted < 38000) }' tmp_maxtinv.PHENO1.glm.linear.mperm.dump.all
+
+# 6. Same as section 5 for Firth regression.  C is nearly anti-collinear
+# with v1, and with --max-corr/--vif loosened, the coefficient-correlation
+# check decides whether a fit is valid; for logistic regression that depends
+# on the fitted weights, so v1's observed failure (INVALID_RESULT) is
+# label-dependent, and 79 of its 200 permutations succeed (at least 50 are
+# required here, to allow for platform-dependent rounding).
+printf '%s\n' "F0 I 0 0 1 2 C C A A" "F1 I 0 0 1 1 C A A A" "F2 I 0 0 1 2 A A C A" "F3 I 0 0 1 1 C C C A" "F4 I 0 0 1 2 C A C C" "F5 I 0 0 1 1 A A A A" "F6 I 0 0 1 2 C C C A" "F7 I 0 0 1 1 C A C C" "F8 I 0 0 1 1 A A C A" "F9 I 0 0 1 1 C C C C" "F10 I 0 0 1 2 C A A A" "F11 I 0 0 1 2 A A C A" "F12 I 0 0 1 2 C C A A" "F13 I 0 0 1 1 C A C C" "F14 I 0 0 1 2 A A A A" "F15 I 0 0 1 1 C C A A" > tmp_finv.ped
+printf '%s\n' "1 v1 0 1" "1 v2 0 2" > tmp_finv.map
+printf '%s\n' "F0 I 0.00000" "F1 I -1.00000" "F2 I -1.99440" "F3 I -0.00280" "F4 I -1.00280" "F5 I -1.99440" "F6 I 0.00000" "F7 I -1.00560" "F8 I -2.00000" "F9 I 0.00280" "F10 I -0.99440" "F11 I -1.99440" "F12 I 0.00560" "F13 I -1.00280" "F14 I -2.00000" "F15 I 0.00560" > tmp_finv.cov
+$plink2 --pedmap tmp_finv --covar tmp_finv.cov --glm firth perm-count mperm=200 --max-corr 0.9999999999 --vif 1e12 --mperm-save-all --seed 11 --threads 1 --out tmp_finv > /dev/null
+awk -F '\t' 'NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } $col["ID"] == "v1" && $col["TEST"] == "ADD" { if ($col["ERRCODE"] != "INVALID_RESULT") exit 1; ++n } END { exit (n != 1) }' tmp_finv.PHENO1.glm.firth
+awk 'NR == 1 { if ($2 != "NA") exit 1; next } $2 != "NA" { ++fitted } END { exit (fitted < 50) }' tmp_finv.PHENO1.glm.firth.mperm.dump.all
+python3 check_perm.py report tmp_finv.PHENO1.glm.firth.mperm.dump.all tmp_finv.PHENO1.glm.firth.mperm
