@@ -1302,7 +1302,13 @@ PglErr MetaAnalysis(const MetaInfo* mip, uint32_t max_thread_ct, char* outname, 
         sum_w2 += cur_w * cur_w;
         sum_wbeta += cur_w * cur_beta;
         if (weighted_z) {
-          const double abs_z = sqrt(LnPToChisq(cur_rec->ln_pval, 1));
+          const double cur_ln_pval = cur_rec->ln_pval;
+          // For ln(p) this extreme, chisq (~ -2 ln p) could overflow, and
+          // signed z-scores would then sum to inf - inf = NaN.  Take
+          // sqrt(-2 ln p) directly (square roots first, so nothing
+          // overflows); the asymptotic correction is far below double
+          // precision here.
+          const double abs_z = (cur_ln_pval < -0.25 * DBL_MAX)? (sqrt(-cur_ln_pval) * kSqrt2) : sqrt(LnPToChisq(cur_ln_pval, 1));
           const double cur_z = (cur_beta > 0.0)? abs_z : (-abs_z);
           const double cur_wz_w = sqrt(cur_rec->ess);
           sum_wz += cur_wz_w * cur_z;
@@ -1852,17 +1858,23 @@ PglErr AdjustFile(const AdjustFileInfo* afip, double ln_pfilter, double output_m
         if (!ScantokDouble(pval_str, &neglog10_pval)) {
           goto AdjustFile_alphabetic_pval;
         }
-        ln_pval = neglog10_pval * (-kLn10);
-        if (unlikely(ln_pval > 0.0)) {
-          goto AdjustFile_ret_INVALID_PVAL;
+        if ((neglog10_pval >= 7.80728e307) || ((neglog10_pval == 2147483647.0) && strequal_k(pval_str, "2147483647", token_slens[8]))) {
+          // p = 0, as written by --glm (-log10 of ln(p) = -DBL_MAX, to six
+          // significant digits) or by --adjust (its 2147483647 sentinel).
+          ln_pval = -DBL_MAX;
+        } else {
+          ln_pval = neglog10_pval * (-kLn10);
+          if (unlikely(ln_pval > 0.0)) {
+            goto AdjustFile_ret_INVALID_PVAL;
+          }
         }
       }
       if (ln_pval <= -DBL_MAX) {
-        // p = 0 (ScantokLn returns -DBL_MAX), or a -log10(p) too large for
-        // ln(p) to be finite.  Truncate to log(DBL_MIN), as for 'INF' above;
-        // LnPToChisq() would otherwise overflow, and the GC column would
-        // come out NaN.
-        ln_pval = kLnNormalMin;
+        // p = 0 (ScantokLn returns -DBL_MAX only for a zero mantissa, or a
+        // negative exponent beyond ~7.8e307), the 2147483647 sentinel, or a
+        // -log10(p) too large for ln(p) to be finite.  Multcomp() treats -DBL_MAX as p = 0 (infinite
+        // chisq, GC-corrected p stays 0), as for --adjust's own p = 0.
+        ln_pval = -DBL_MAX;
       }
       ln_pvals[variant_idx] = ln_pval;
       ++variant_idx;

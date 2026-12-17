@@ -1553,6 +1553,25 @@ CXXCONST_CP ScanadvDouble(const char* str_iter, double* valp) {
   return S_CAST(CXXCONST_CP, str_iter);
 }
 
+// Finishes parsing a negative exponent too large for int32 arithmetic.
+// str_iter points to the exponent digit cur_digit, not yet added to
+// exp_so_far.  A zero mantissa is still exactly 0 (ln = -DBL_MAX); otherwise
+// ln is finite unless the exponent exceeds ~7.8e307.
+static CXXCONST_CP ScanadvLnHugeNegExp(const char* str_iter, int64_t digits, intptr_t e10, int32_t exp_so_far, uint32_t cur_digit, double* ln_ptr) {
+  double exp_d = S_CAST(double, exp_so_far);
+  do {
+    exp_d = exp_d * 10 + S_CAST(double, cur_digit);
+    cur_digit = ctou32(*(++str_iter)) - 48;
+  } while (cur_digit < 10);
+  if (digits == 0) {
+    *ln_ptr = -DBL_MAX;
+  } else {
+    const double ln_val = log(S_CAST(double, digits)) + (S_CAST(double, e10) - exp_d) * kLn10;
+    *ln_ptr = (ln_val > -DBL_MAX)? ln_val : -DBL_MAX;
+  }
+  return S_CAST(CXXCONST_CP, str_iter);
+}
+
 CXXCONST_CP ScanadvLn(const char* str_iter, double* ln_ptr) {
   // revised ScanadvDouble() which currently requires number to be nonnegative
   // returns -DBL_MAX on 0
@@ -1646,11 +1665,7 @@ CXXCONST_CP ScanadvLn(const char* str_iter, double* ln_ptr) {
         if (!exp_is_negative) {
           return nullptr;
         }
-        *ln_ptr = -DBL_MAX;
-        do {
-          cur_digit = ctou32(*(++str_iter)) - 48;
-        } while (cur_digit < 10);
-        return S_CAST(CXXCONST_CP, str_iter);
+        return ScanadvLnHugeNegExp(str_iter, digits, e10, cur_exp, cur_digit, ln_ptr);
       }
       cur_exp = cur_exp * 10 + cur_digit;
       cur_digit = ctou32(*(++str_iter)) - 48;
@@ -1766,11 +1781,7 @@ CXXCONST_CP ScanadvLn(const char* str_iter, double* ln_ptr) {
         if (!exp_is_negative) {
           return nullptr;
         }
-        *ln_ptr = -DBL_MAX;
-        do {
-          cur_digit = ctou32(*(++str_iter)) - 48;
-        } while (cur_digit < 10);
-        return S_CAST(CXXCONST_CP, str_iter);
+        return ScanadvLnHugeNegExp(str_iter, digits, e10, cur_exp, cur_digit, ln_ptr);
       }
       cur_exp = cur_exp * 10 + cur_digit;
       cur_digit = ctou32(*(++str_iter)) - 48;
