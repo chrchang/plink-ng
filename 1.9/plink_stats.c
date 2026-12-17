@@ -1071,15 +1071,52 @@ void fisher22_precomp_pval_bounds(double pval, uint32_t midp, uint32_t row1_sum,
     return;
   } else {
     if (pval == 0) {
-      if (total >= row1_sum + col1_sum) {
-	bounds[0] = 0;
-	bounds[1] = MINV(row1_sum, col1_sum) + 1;
-      } else {
-	bounds[0] = row1_sum + col1_sum - total;
-	bounds[1] = total - MAXV(row1_sum, col1_sum) + 1;
+      // Nothing is more extreme.  The tables whose p-value also underflows
+      // to 0 are ties; p-values decrease monotonically away from the mode,
+      // so the less extreme tables form one interval, found by binary
+      // search.  (tprobs[] isn't needed: fisher22_tail_pval() is only
+      // invoked for m11 values outside [bounds[2], bounds[3]).)
+      uint32_t m11_min;
+      uint32_t m11_end;
+      uint32_t mode;
+      uint32_t lo;
+      uint32_t hi;
+      uint32_t mid;
+      m11_min = (total >= row1_sum + col1_sum)? 0 : (row1_sum + col1_sum - total);
+      m11_end = MINV(row1_sum, col1_sum) + 1;
+      bounds[2] = m11_min;
+      bounds[3] = m11_end;
+      // the mode is floor((row1_sum + 1)(col1_sum + 1) / (total + 2))
+      mode = (uint32_t)((((uint64_t)(row1_sum + 1)) * (col1_sum + 1)) / (total + 2));
+      if (mode < m11_min) {
+	mode = m11_min;
+      } else if (mode >= m11_end) {
+	mode = m11_end - 1;
       }
-      bounds[2] = bounds[0];
-      bounds[3] = bounds[1];
+      // smallest m11 <= mode with a nonzero p-value
+      lo = m11_min;
+      hi = mode;
+      while (lo < hi) {
+	mid = lo + (hi - lo) / 2;
+	if (fisher22(mid, row1_sum - mid, col1_sum - mid, total - row1_sum - col1_sum + mid, midp) > 0) {
+	  hi = mid;
+	} else {
+	  lo = mid + 1;
+	}
+      }
+      bounds[0] = lo;
+      // (largest m11 >= mode with a nonzero p-value) + 1
+      lo = mode + 1;
+      hi = m11_end;
+      while (lo < hi) {
+	mid = lo + (hi - lo) / 2;
+	if (fisher22(mid, row1_sum - mid, col1_sum - mid, total - row1_sum - col1_sum + mid, midp) > 0) {
+	  lo = mid + 1;
+	} else {
+	  hi = mid;
+	}
+      }
+      bounds[1] = lo;
       return;
     }
   }

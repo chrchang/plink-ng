@@ -2407,6 +2407,11 @@ uintptr_t uint64arr_greater_than(const uint64_t* sorted_uint64_arr, uintptr_t ar
 
 uintptr_t doublearr_greater_than(const double* sorted_dbl_arr, uintptr_t arr_length, double dxx);
 
+// Number of items in a nondecreasing array which are <= dxx.  (A p-value
+// threshold like orig * (1 + EPSILON) is no larger than orig when orig
+// underflowed to 0, so doublearr_greater_than() would drop the ties.)
+uintptr_t doublearr_leq_ct(const double* sorted_dbl_arr, uintptr_t arr_length, double dxx);
+
 uintptr_t nonincr_doublearr_leq_stride(const double* nonincr_dbl_arr, uintptr_t arr_length, uintptr_t stride, double dxx);
 
 int32_t bsearch_str(const char* id_buf, uintptr_t cur_id_len, const char* lptr, uintptr_t max_id_len, uintptr_t end_idx);

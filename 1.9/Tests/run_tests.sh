@@ -67,6 +67,11 @@ cd TEST_19_PERM_FIXES
 cd ..
 echo "TEST_19_PERM_FIXES passed."
 
+cd TEST_19_PERM_EXACT
+./run_tests.sh "$p19" > TEST_19_PERM_EXACT.log
+cd ..
+echo "TEST_19_PERM_EXACT passed."
+
 cd TEST_19_BCF_CHECKS
 ./run_tests.sh "$p19" > TEST_19_BCF_CHECKS.log
 cd ..
