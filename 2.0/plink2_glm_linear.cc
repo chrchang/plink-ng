@@ -336,10 +336,14 @@ static const double kLinearExactFitRoundTol = 1e-13;
 static const double kLinearExactFitResidTol = 1e-10;
 
 // Relative rounding error of a sum of sample_ct terms: kLinearExactFitRoundTol
-// for small sums, growing like sqrt(sample_ct) (the typical accumulation; the
-// worst case is linear) past ~50 terms.
+// for small sums, growing linearly (the worst-case accumulation) past ~450
+// terms.  The typical accumulation is only ~sqrt(sample_ct), but rounding
+// errors can all go the same way, e.g. when many excluded samples share a
+// phenotype value whose square is subtracted from the all-sample sum of
+// squares.  (This only selects candidates for recomputation, so erring large
+// is cheap.)
 HEADER_INLINE double LinearExactFitSumRoundTol(uint32_t sample_ct) {
-  return MAXV(kLinearExactFitRoundTol, (64 * k2m52) * sqrt(u31tod(sample_ct)));
+  return MAXV(kLinearExactFitRoundTol, k2m52 * u31tod(sample_ct));
 }
 
 // Returns the RSS at or below which the fit is an exact-fit candidate.

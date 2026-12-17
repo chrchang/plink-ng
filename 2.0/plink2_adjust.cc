@@ -381,9 +381,10 @@ PglErr Multcomp(const uintptr_t* variant_include, const ChrInfo* cip, const char
         lambda = lambda / 0.456;
         logprintf("--adjust: Genomic inflation est. lambda (based on median chisq) = %g.\n", lambda);
         if (lambda == INFINITY) {
-          // The median p-value is 0 (e.g. exact linear fits).  GC-corrected
-          // p-values are then 1, except that p = 0 stays 0 (below).
-          logprintf("(The median p-value is 0, so GC-corrected p-values are 1 except where the\nuncorrected p-value is 0.)\n");
+          // The median chisq is infinite (p = 0, e.g. exact linear fits).
+          // GC-corrected p-values are then 1, except that p = 0 stays 0
+          // (below).
+          logprintf("(The median chisq is infinite, so GC-corrected p-values are 1 except where the\nuncorrected p-value is 0.)\n");
         }
         if (lambda < 1.0) {
           logprintf("(Treating lambda as 1 in GC-corrected p-value calculation.)\n");

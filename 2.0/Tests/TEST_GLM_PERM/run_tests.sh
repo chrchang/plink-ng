@@ -172,3 +172,13 @@ printf '%s\n' "1 v1 0 1" > tmp_exbig.map
 $plink2 --pedmap tmp_exbig --pheno tmp_exbig_cl.txt --glm allow-no-covars perm-count mperm=20 --permute-within CL --mperm-save-all --seed 1 --threads 1 --out tmp_exbig > /dev/null
 awk '{ if (!($2 > 1e300)) exit 1 } END { exit (NR != 21) }' tmp_exbig.PHENO1.glm.linear.mperm.dump.all
 awk '$2 == "v1" { if (($(NF - 1) != 10) || ($NF != 10)) exit 1; ++n } END { exit (n != 1) }' tmp_exbig.PHENO1.glm.linear.mperm
+
+# 10. Section 9 with 270000 excluded samples sharing one phenotype value: the
+# rounding errors of subtracting their squared phenotypes all go the same
+# way, so the rounding tolerance must grow linearly with sample count.
+awk 'BEGIN { split("C C,A A,0 0", calls, ","); for (i = 0; i < 300000; ++i) { c = (i < 30000)? (i % 2) + 1 : 3; printf "F%d I 0 0 1 %s %s\n", i, (i < 30000)? 5 + (i % 2) * 2 : "1234.5", calls[c] } }' > tmp_exrep.ped
+printf '%s\n' "1 v1 0 1" > tmp_exrep.map
+{ echo "#FID IID CL"; awk '{ print $1, $2, "g" NR }' tmp_exrep.ped; } > tmp_exrep_cl.txt
+$plink2 --pedmap tmp_exrep --pheno tmp_exrep_cl.txt --glm allow-no-covars perm-count mperm=20 --permute-within CL --mperm-save-all --seed 1 --threads 1 --out tmp_exrep > /dev/null
+awk '{ if (!($2 > 1e300)) exit 1 } END { exit (NR != 21) }' tmp_exrep.PHENO1.glm.linear.mperm.dump.all
+awk '$2 == "v1" { if (($(NF - 1) != 10) || ($NF != 10)) exit 1; ++n } END { exit (n != 1) }' tmp_exrep.PHENO1.glm.linear.mperm

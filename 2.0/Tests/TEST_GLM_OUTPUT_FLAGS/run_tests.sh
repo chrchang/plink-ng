@@ -142,6 +142,7 @@ for snps in "--snp v1" ""; do
     $plink2 --pedmap tmp_exa --pheno tmp_exa.txt $snps --glm allow-no-covars --adjust --out tmp_exa > /dev/null
     if [ -n "$snps" ]; then
         grep -q 'lambda (based on median chisq) = inf' tmp_exa.log
+        grep -q 'median chisq is infinite' tmp_exa.log
     else
         grep -q 'lambda (based on median chisq) = [0-9]' tmp_exa.log
     fi
