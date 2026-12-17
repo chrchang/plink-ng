@@ -100,20 +100,21 @@ cmp tmp_rc.QT.glm.linear.mperm tmp_rc_w.QT.glm.linear.mperm
 glm sx_auto QT,SXC mperm=20 -- --chr 1,2
 if grep -q "stratified by sex" tmp_sx_auto.log; then exit 1; fi
 
-# 5. max(T) includes variants whose observed regression failed in a
-# label-dependent way.  v1 fits the phenotype exactly (INVALID_RESULT), but
-# most permutations can be fit; v2 is ordinary.  Enumerating all 720
-# phenotype permutations gives v2 EMP2 = 0.7111 (ties counting 1/2), or
-# 0.5667 if v1 were left out.
+# 5. An exact fit has an infinite statistic (SE 0, P 0), ranked above every
+# finite one.  v1 fits the phenotype exactly, and most of its permutations
+# are ordinary fits; v2 is ordinary.  Enumerating the 90 distinct phenotype
+# assignments (ties counting 1/2) gives v1 EMP1 = EMP2 = 1/90 = 0.0111 and v2
+# EMP2 = 0.7222 (0.5667 if v1 were left out of max(T)).
 printf '%s\n' "F0 I 0 0 1 3 C C C C" "F1 I 0 0 1 3 C C A C" "F2 I 0 0 1 5 A C C C" \
     "F3 I 0 0 1 5 A C A A" "F4 I 0 0 1 7 A A A C" "F5 I 0 0 1 7 A A A C" > tmp_maxtinv.ped
 printf '%s\n' "1 v1 0 1000" "1 v2 0 2000" > tmp_maxtinv.map
 $plink2 --pedmap tmp_maxtinv --allow-no-sex --glm allow-no-covars mperm=40000 --mperm-save-all --seed 1 --threads 1 --out tmp_maxtinv > /dev/null
-grep -q "INVALID_RESULT" tmp_maxtinv.PHENO1.glm.linear
-awk '$2 == "v1" { if (($(NF - 1) != "NA") || ($NF != "NA")) exit 1; ++n } $2 == "v2" { if (($NF < 0.7) || ($NF > 0.722)) exit 1; ++n } END { exit (n != 2) }' tmp_maxtinv.PHENO1.glm.linear.mperm
-# v1's dump column holds its permutation statistics (only the exact-fit
-# permutations are NA).
-awk 'NR == 1 { if ($2 != "NA") exit 1; next } $2 != "NA" { ++fitted } END { exit (fitted < 38000) }' tmp_maxtinv.PHENO1.glm.linear.mperm.dump.all
+awk -F '\t' 'NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } $col["ID"] == "v1" { if (($col["SE"] != 0) || ($col["T_STAT"] != "inf") || ($col["P"] != 0)) exit 1; ++n } END { exit (n != 1) }' tmp_maxtinv.PHENO1.glm.linear
+awk '$2 == "v1" { if (($(NF - 1) < 0.008) || ($(NF - 1) > 0.015) || ($NF < 0.008) || ($NF > 0.015)) exit 1; ++n } $2 == "v2" { if (($NF < 0.711) || ($NF > 0.733)) exit 1; ++n } END { exit (n != 2) }' tmp_maxtinv.PHENO1.glm.linear.mperm
+# v1's dump column holds a statistic for every permutation; the observed one
+# and the exact fits (2 of the 90 distinct assignments, so about 889
+# permutations) are the most extreme possible.
+awk '($2 !~ /^[0-9.e+-]+$/) || ((NR == 1) && !(($2 + 0) > 1e300)) { ++bad } ($2 + 0) > 1e300 { ++exact } END { exit (bad || (exact < 700) || (exact > 1100)) }' tmp_maxtinv.PHENO1.glm.linear.mperm.dump.all
 
 # 6. Same as section 5 for Firth regression.  C is nearly anti-collinear
 # with v1, and with --max-corr/--vif loosened, the coefficient-correlation
@@ -128,3 +129,56 @@ $plink2 --pedmap tmp_finv --covar tmp_finv.cov --glm firth perm-count mperm=200 
 awk -F '\t' 'NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } $col["ID"] == "v1" && $col["TEST"] == "ADD" { if ($col["ERRCODE"] != "INVALID_RESULT") exit 1; ++n } END { exit (n != 1) }' tmp_finv.PHENO1.glm.firth
 awk 'NR == 1 { if ($2 != "NA") exit 1; next } $2 != "NA" { ++fitted } END { exit (fitted < 50) }' tmp_finv.PHENO1.glm.firth.mperm.dump.all
 python3 check_perm.py report tmp_finv.PHENO1.glm.firth.mperm.dump.all tmp_finv.PHENO1.glm.firth.mperm
+
+# 7. An exact fit is classified the same way by the main regression and by
+# permutations, although they round differently.  v1 fits the phenotype
+# exactly.  One --permute-within category per sample makes every permutation
+# the identity, so v1's statistic is the most extreme possible in every
+# permutation, tying its own (EMP1_CT = EMP2_CT = 20); v2 ties itself in each
+# (EMP1_CT = 20), and never has the permutation maximum (EMP2_CT = 40).
+# (Previously, the main regression rejected v1's fit while the permutations
+# accepted it with a finite statistic.)
+printf '%s\n' "F0 I 0 0 1 3 C C C C" "F1 I 0 0 1 3 C C C A" "F2 I 0 0 1 3 C C C C" \
+    "F3 I 0 0 1 3 C C C C" "F4 I 0 0 1 3 C C C A" "F5 I 0 0 1 3 C C A A" \
+    "F6 I 0 0 1 3 C C C A" "F7 I 0 0 1 3 C C C A" "F8 I 0 0 1 3 C C C C" \
+    "F9 I 0 0 1 3 C C A A" "F10 I 0 0 1 3 C C A A" "F11 I 0 0 1 3 C C A A" \
+    "F12 I 0 0 1 4 C A C C" > tmp_exfit.ped
+printf '%s\n' "1 v1 0 1" "1 v2 0 2" > tmp_exfit.map
+{ echo "#FID IID CL"; awk '{ print $1, $2, "g" NR }' tmp_exfit.ped; } > tmp_exfit_cl.txt
+$plink2 --pedmap tmp_exfit --pheno tmp_exfit_cl.txt --glm allow-no-covars perm-count mperm=40 --permute-within CL --mperm-save-all --seed 1 --threads 1 --out tmp_exfit > /dev/null
+awk '($2 + 0) > 1e300 { ++exact } END { exit ((NR != 41) || (exact != NR)) }' tmp_exfit.PHENO1.glm.linear.mperm.dump.all
+awk '$2 == "v1" { if (($(NF - 1) != 20) || ($NF != 20)) exit 1; ++n } $2 == "v2" { if (($(NF - 1) != 20) || ($NF != 40)) exit 1; ++n } END { exit (n != 2) }' tmp_exfit.PHENO1.glm.linear.mperm
+# Unrestricted: enumerating the 13 distinct phenotype assignments gives v1
+# EMP1 = EMP2 = 1/26 = 0.0385, and v2 EMP2 = 7/13 = 0.5385.
+$plink2 --pedmap tmp_exfit --glm allow-no-covars mperm=40000 --seed 1 --threads 1 --out tmp_exfit_u > /dev/null
+awk '$2 == "v1" { if (($(NF - 1) < 0.034) || ($(NF - 1) > 0.043) || ($NF < 0.034) || ($NF > 0.043)) exit 1; ++n } $2 == "v2" { if (($NF < 0.528) || ($NF > 0.549)) exit 1; ++n } END { exit (n != 2) }' tmp_exfit_u.PHENO1.glm.linear.mperm
+
+# 8. Like section 7, but with a large rounding error in the phenotype sum of
+# squares: the excluded samples' squared phenotypes are subtracted from the
+# all-sample sum, and one of them is 10^8.  998 samples fit exactly; every
+# identity permutation must still recognize that.
+awk 'BEGIN { split("C C,A A,0 0", calls, ","); for (i = 0; i < 1001; ++i) { c = ((i < 2) || (i == 1000))? 3 : (i % 2) + 1; printf "F%d I 0 0 1 %d %s\n", i, (i == 1000)? 100000000 : 5 + (i % 2) * 2, calls[c] } }' > tmp_exmiss.ped
+printf '%s\n' "1 v1 0 1" > tmp_exmiss.map
+{ echo "#FID IID CL"; awk '{ print $1, $2, "g" NR }' tmp_exmiss.ped; } > tmp_exmiss_cl.txt
+$plink2 --pedmap tmp_exmiss --pheno tmp_exmiss_cl.txt --glm allow-no-covars perm-count mperm=40 --permute-within CL --mperm-save-all --seed 1 --threads 1 --out tmp_exmiss > /dev/null
+awk '($2 + 0) > 1e300 { ++exact } END { exit ((NR != 41) || (exact != NR)) }' tmp_exmiss.PHENO1.glm.linear.mperm.dump.all
+awk '$2 == "v1" { if (($(NF - 1) != 20) || ($NF != 20)) exit 1; ++n } END { exit (n != 1) }' tmp_exmiss.PHENO1.glm.linear.mperm
+
+# 9. Section 8 at 50000 samples, where a fixed relative rounding tolerance for
+# the all-sample sums is no longer enough: it scales with sample count.
+awk 'BEGIN { split("C C,A A,0 0", calls, ","); for (i = 0; i <= 50000; ++i) { c = ((i < 2) || (i == 50000))? 3 : (i % 2) + 1; printf "F%d I 0 0 1 %d %s\n", i, (i == 50000)? 16777216 : 5 + (i % 2) * 2, calls[c] } }' > tmp_exbig.ped
+printf '%s\n' "1 v1 0 1" > tmp_exbig.map
+{ echo "#FID IID CL"; awk '{ print $1, $2, "g" NR }' tmp_exbig.ped; } > tmp_exbig_cl.txt
+$plink2 --pedmap tmp_exbig --pheno tmp_exbig_cl.txt --glm allow-no-covars perm-count mperm=20 --permute-within CL --mperm-save-all --seed 1 --threads 1 --out tmp_exbig > /dev/null
+awk '($2 + 0) > 1e300 { ++exact } END { exit ((NR != 21) || (exact != NR)) }' tmp_exbig.PHENO1.glm.linear.mperm.dump.all
+awk '$2 == "v1" { if (($(NF - 1) != 10) || ($NF != 10)) exit 1; ++n } END { exit (n != 1) }' tmp_exbig.PHENO1.glm.linear.mperm
+
+# 10. Section 9 with 270000 excluded samples sharing one phenotype value: the
+# rounding errors of subtracting their squared phenotypes all go the same
+# way, so the rounding tolerance must grow linearly with sample count.
+awk 'BEGIN { split("C C,A A,0 0", calls, ","); for (i = 0; i < 300000; ++i) { c = (i < 30000)? (i % 2) + 1 : 3; printf "F%d I 0 0 1 %s %s\n", i, (i < 30000)? 5 + (i % 2) * 2 : "1234.5", calls[c] } }' > tmp_exrep.ped
+printf '%s\n' "1 v1 0 1" > tmp_exrep.map
+{ echo "#FID IID CL"; awk '{ print $1, $2, "g" NR }' tmp_exrep.ped; } > tmp_exrep_cl.txt
+$plink2 --pedmap tmp_exrep --pheno tmp_exrep_cl.txt --glm allow-no-covars perm-count mperm=20 --permute-within CL --mperm-save-all --seed 1 --threads 1 --out tmp_exrep > /dev/null
+awk '($2 + 0) > 1e300 { ++exact } END { exit ((NR != 21) || (exact != NR)) }' tmp_exrep.PHENO1.glm.linear.mperm.dump.all
+awk '$2 == "v1" { if (($(NF - 1) != 10) || ($NF != 10)) exit 1; ++n } END { exit (n != 1) }' tmp_exrep.PHENO1.glm.linear.mperm
