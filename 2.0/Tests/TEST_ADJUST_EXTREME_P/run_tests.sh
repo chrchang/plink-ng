@@ -42,7 +42,25 @@ diff <(grep -w z tmp_huge.adjusted) <(grep -w z tmp_zero.adjusted)
 # GC ranking with p = 0 next to p = 4e-1049, and the GC-ordered --pfilter.
 printf '#CHROM\tPOS\tID\tA1\tP\n1\t1\tz\tA\t0\n1\t2\ttiny\tA\t4.09305e-1049\n1\t3\tnull\tA\t1\n' > tmp_rank.txt
 $plink2 --adjust-file tmp_rank.txt gc --pfilter 0.4 --out tmp_rank > /dev/null
-awk -F '\t' 'NR > 1 { if (($2 != "z") || ($5 != 0)) exit 1; ++n } END { exit (n != 1) }' tmp_rank.adjusted
+awk -F '\t' '(NR == 2) && ($2 == "z") && ($5 == 0) { ++n } END { exit ((NR != 2) || (n != 1)) }' tmp_rank.adjusted
+# Round trip through -log10(p) output: p = 0 is written as the 2147483647
+# sentinel, and --adjust-file input-log10 must read that back as p = 0 (it
+# used to be p = 1e-2147483647, giving GC = BONF = 0.499499 for one test).
+printf '#CHROM\tPOS\tID\tA1\tP\n1\t1\tz\tA\t0\n' > tmp_rt.txt
+$plink2 --adjust-file tmp_rt.txt log10 --out tmp_rt1 > /dev/null
+$plink2 --adjust-file tmp_rt1.adjusted input-log10 gc --pfilter 0.4 --out tmp_rt2 > /dev/null
+awk -F '\t' '(NR == 2) && ($2 == "z") && ($4 == 0) && ($5 == 0) && ($6 == 0) { ++n } END { exit ((NR != 2) || (n != 1)) }' tmp_rt2.adjusted
+# Likewise --glm's -log10(p) rendering of p = 0, 7.80728e+307 (finite, but
+# p = 0): every column, UNADJ included, must be the p = 0 sentinel.
+printf '#CHROM\tPOS\tID\tA1\tLOG10_P\n1\t1\tz\tA\t7.80728e+307\n1\t2\ta\tA\t5\n' > tmp_glm0.txt
+$plink2 --adjust-file tmp_glm0.txt input-log10 log10 --out tmp_glm0 > /dev/null
+awk -F '\t' '(NR == 2) && ($2 == "z") { for (i = 4; i <= NF; ++i) if ($i != 2147483647) exit 1; ++n } END { exit ((NR != 3) || (n != 1)) }' tmp_glm0.adjusted
+# A nonzero p-value whose decimal exponent overflows int32 arithmetic is not
+# 0: 1e-2147483640 and 1e-3000000000 must stay nonzero, ranked below p = 0
+# and in the right order.  (Both used to be read as p = 0.)
+printf '#CHROM\tPOS\tID\tA1\tP\n1\t1\tz\tA\t0\n1\t2\ta\tA\t1e-2147483640\n1\t3\tb\tA\t1e-3000000000\n1\t4\tc\tA\t1e-2147483639\n' > tmp_bigexp.txt
+$plink2 --adjust-file tmp_bigexp.txt log10 --out tmp_bigexp > /dev/null
+awk -F '\t' 'NR == 2 { if (($2 == "z") && ($4 == 2147483647)) ++n } NR == 3 { if (($2 == "b") && ($4 == 3e9)) ++n } NR == 4 { if (($2 == "a") && ($4 + 0 > 2.1e9) && ($4 + 0 < 2.2e9)) ++n } NR == 5 { if (($2 == "c") && ($4 + 0 > 2.1e9) && ($4 + 0 < 2.2e9)) ++n } END { exit ((NR != 5) || (n != 4)) }' tmp_bigexp.adjusted
 
 # 2. Unadjusted p-values from 1e-5 to 1e-40 over 3 tests: SIDAK_SS and
 #    SIDAK_SD must be 3p and 3p (smallest p first), within printed precision.

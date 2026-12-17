@@ -1852,14 +1852,21 @@ PglErr AdjustFile(const AdjustFileInfo* afip, double ln_pfilter, double output_m
         if (!ScantokDouble(pval_str, &neglog10_pval)) {
           goto AdjustFile_alphabetic_pval;
         }
-        ln_pval = neglog10_pval * (-kLn10);
-        if (unlikely(ln_pval > 0.0)) {
-          goto AdjustFile_ret_INVALID_PVAL;
+        if ((neglog10_pval >= 7.80728e307) || ((neglog10_pval == 2147483647.0) && strequal_k(pval_str, "2147483647", token_slens[8]))) {
+          // p = 0, as written by --glm (-log10 of ln(p) = -DBL_MAX, to six
+          // significant digits) or by --adjust (its 2147483647 sentinel).
+          ln_pval = -DBL_MAX;
+        } else {
+          ln_pval = neglog10_pval * (-kLn10);
+          if (unlikely(ln_pval > 0.0)) {
+            goto AdjustFile_ret_INVALID_PVAL;
+          }
         }
       }
       if (ln_pval <= -DBL_MAX) {
-        // p = 0 (ScantokLn returns -DBL_MAX), or a -log10(p) too large for
-        // ln(p) to be finite.  Multcomp() treats -DBL_MAX as p = 0 (infinite
+        // p = 0 (ScantokLn returns -DBL_MAX only for a zero mantissa, or a
+        // negative exponent beyond ~7.8e307), the 2147483647 sentinel, or a
+        // -log10(p) too large for ln(p) to be finite.  Multcomp() treats -DBL_MAX as p = 0 (infinite
         // chisq, GC-corrected p stays 0), as for --adjust's own p = 0.
         ln_pval = -DBL_MAX;
       }
