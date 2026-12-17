@@ -339,7 +339,7 @@ static const double kLinearExactFitResidTol = 1e-10;
 // for small sums, growing like sqrt(sample_ct) (the typical accumulation; the
 // worst case is linear) past ~50 terms.
 HEADER_INLINE double LinearExactFitSumRoundTol(uint32_t sample_ct) {
-  return MAXV(kLinearExactFitRoundTol, (64 * DBL_EPSILON) * sqrt(u31tod(sample_ct)));
+  return MAXV(kLinearExactFitRoundTol, (64 * k2m52) * sqrt(u31tod(sample_ct)));
 }
 
 // Returns the RSS at or below which the fit is an exact-fit candidate.
