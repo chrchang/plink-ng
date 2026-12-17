@@ -163,3 +163,12 @@ printf '%s\n' "1 v1 0 1" > tmp_exmiss.map
 $plink2 --pedmap tmp_exmiss --pheno tmp_exmiss_cl.txt --glm allow-no-covars perm-count mperm=40 --permute-within CL --mperm-save-all --seed 1 --threads 1 --out tmp_exmiss > /dev/null
 awk '{ if (!($2 > 1e300)) exit 1 } END { exit (NR != 41) }' tmp_exmiss.PHENO1.glm.linear.mperm.dump.all
 awk '$2 == "v1" { if (($(NF - 1) != 20) || ($NF != 20)) exit 1; ++n } END { exit (n != 1) }' tmp_exmiss.PHENO1.glm.linear.mperm
+
+# 9. Section 8 at 50000 samples, where a fixed relative rounding tolerance for
+# the all-sample sums is no longer enough: it scales with sqrt(sample count).
+awk 'BEGIN { split("C C,A A,0 0", calls, ","); for (i = 0; i <= 50000; ++i) { c = ((i < 2) || (i == 50000))? 3 : (i % 2) + 1; printf "F%d I 0 0 1 %d %s\n", i, (i == 50000)? 16777216 : 5 + (i % 2) * 2, calls[c] } }' > tmp_exbig.ped
+printf '%s\n' "1 v1 0 1" > tmp_exbig.map
+{ echo "#FID IID CL"; awk '{ print $1, $2, "g" NR }' tmp_exbig.ped; } > tmp_exbig_cl.txt
+$plink2 --pedmap tmp_exbig --pheno tmp_exbig_cl.txt --glm allow-no-covars perm-count mperm=20 --permute-within CL --mperm-save-all --seed 1 --threads 1 --out tmp_exbig > /dev/null
+awk '{ if (!($2 > 1e300)) exit 1 } END { exit (NR != 21) }' tmp_exbig.PHENO1.glm.linear.mperm.dump.all
+awk '$2 == "v1" { if (($(NF - 1) != 10) || ($NF != 10)) exit 1; ++n } END { exit (n != 1) }' tmp_exbig.PHENO1.glm.linear.mperm

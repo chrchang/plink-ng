@@ -324,18 +324,28 @@ BoolErr InvertNmCovarDotprods(const double* xtx, uint32_t covar_ct, uint32_t cov
 // * kLinearExactFitTol times the subtracted terms' magnitude, with the
 //   phenotype centered over this regression's samples (a loose tolerance, since
 //   rounding error in beta grows with the condition number of X^T X), and
-// * kLinearExactFitRoundTol times their uncentered magnitude plus the
-//   all-sample phenotype sum of squares (a few hundred ulps: the phenotype is
-//   centered over all samples, so when samples with missing genotypes have
-//   extreme phenotype values, the remaining ones can share a large offset;
-//   and those samples' squared phenotypes are subtracted from the all-sample
-//   sum of squares).
+// * LinearExactFitSumRoundTol(n) times their uncentered magnitude plus the
+//   all-sample phenotype sum of squares, which covers the rounding error of
+//   those sums (the phenotype is centered over all samples, so when samples
+//   with missing genotypes have extreme phenotype values, the remaining ones
+//   can share a large offset; and those samples' squared phenotypes are
+//   subtracted from the all-sample sum of squares).
 static const double kLinearExactFitTol = 1e-9;
+// Relative rounding error of a single stored value (a few hundred ulps).
 static const double kLinearExactFitRoundTol = 1e-13;
 static const double kLinearExactFitResidTol = 1e-10;
 
+// Relative rounding error of a sum of sample_ct terms: kLinearExactFitRoundTol
+// for small sums, growing like sqrt(sample_ct) (the typical accumulation; the
+// worst case is linear) past ~50 terms.
+HEADER_INLINE double LinearExactFitSumRoundTol(uint32_t sample_ct) {
+  return MAXV(kLinearExactFitRoundTol, (64 * DBL_EPSILON) * sqrt(u31tod(sample_ct)));
+}
+
 // Returns the RSS at or below which the fit is an exact-fit candidate.
-static double LinearExactFitCandidateTol(double rss, const double* xt_y, const double* fitted_coefs, double pheno_ssq_base, uint32_t sample_ct, uint32_t predictor_ct) {
+// sample_ct: this regression's sample count; all_sample_ct: the number of
+// samples pheno_ssq_base was summed over.
+static double LinearExactFitCandidateTol(double rss, const double* xt_y, const double* fitted_coefs, double pheno_ssq_base, uint32_t sample_ct, uint32_t all_sample_ct, uint32_t predictor_ct) {
   // predictor 0 is the intercept
   double subtracted = xt_y[0] * fitted_coefs[0];
   double slope_subtracted_abs = 0.0;
@@ -346,7 +356,7 @@ static double LinearExactFitCandidateTol(double rss, const double* xt_y, const d
   }
   // sum of squared deviations from this regression's phenotype mean
   const double centered_ssq = fabs(rss + subtracted - xt_y[0] * xt_y[0] / u31tod(sample_ct));
-  return MAXV(kLinearExactFitTol * (centered_ssq + slope_subtracted_abs), kLinearExactFitRoundTol * (fabs(xt_y[0] * fitted_coefs[0]) + slope_subtracted_abs + pheno_ssq_base));
+  return MAXV(kLinearExactFitTol * (centered_ssq + slope_subtracted_abs), LinearExactFitSumRoundTol(all_sample_ct) * (fabs(xt_y[0] * fitted_coefs[0]) + slope_subtracted_abs + pheno_ssq_base));
 }
 
 // In an exact fit, a coefficient's contribution is measured by its extra sum
@@ -1829,7 +1839,7 @@ THREAD_FUNC_DECL GlmLinearThread(void* raw_arg) {
               // in non-mean-centered phenotype case
               double rss = cur_pheno_ssq - DotprodxD(xt_y, fitted_coefs, cur_predictor_ct);
               uint32_t is_exact_fit = 0;
-              if (rss <= LinearExactFitCandidateTol(rss, xt_y, fitted_coefs, pheno_ssq_base, nm_sample_ct, cur_predictor_ct)) {
+              if (rss <= LinearExactFitCandidateTol(rss, xt_y, fitted_coefs, pheno_ssq_base, nm_sample_ct, cur_sample_ct, cur_predictor_ct)) {
                 LinearRssSrc rss_src;
                 rss_src.domdev_third = domdev_third;
                 if (!sparse_optimization) {
@@ -4284,7 +4294,7 @@ THREAD_FUNC_DECL GlmLinearSubbatchThread(void* raw_arg) {
                 const double* cur_xt_y = &(xt_y[pheno_idx * cur_predictor_ct]);
                 double rss = tmp_pheno_ssq - DotprodxD(cur_xt_y, tmp_fitted_coefs, cur_predictor_ct);
                 uint32_t is_exact_fit = 0;
-                if (rss <= LinearExactFitCandidateTol(rss, cur_xt_y, tmp_fitted_coefs, pheno_ssq_bases[pheno_idx], nm_sample_ct, cur_predictor_ct)) {
+                if (rss <= LinearExactFitCandidateTol(rss, cur_xt_y, tmp_fitted_coefs, pheno_ssq_bases[pheno_idx], nm_sample_ct, cur_sample_ct, cur_predictor_ct)) {
                   LinearRssSrc rss_src;
                   rss_src.domdev_third = domdev_third;
                   if (!sparse_optimization) {
