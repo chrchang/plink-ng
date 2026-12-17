@@ -12,7 +12,10 @@ BUILD=$1
 EXTRA1=$2
 EXTRA2=$3
 
-plink --simulate simulate.txt --simulate-missing 0.03 --simulate-ncases 100 --simulate-ncontrols 100 --out tmp_data > /dev/null
+# The simulation is seeded: .lgen doesn't record allele order, so a variant
+# whose two alleles have exactly equal counts can't survive the round trip
+# below with its original A1/A2 order (PLINK 1.9 breaks the tie the same way).
+plink --simulate simulate.txt --simulate-missing 0.03 --simulate-ncases 100 --simulate-ncontrols 100 --seed 1 --out tmp_data > /dev/null
 test "$(wc -l < tmp_data.fam)" -eq 200
 
 # 1. Round trip: export to long format, read it back, and the genotypes have
