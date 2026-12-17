@@ -3105,11 +3105,21 @@ PglErr GlmMain(const uintptr_t* orig_sample_include, const SampleIdInfo* siip, c
     LlStr** gwas_ssf_ll_ptr = IsGwasSsf(gsip)? (&gwas_ssf_ll) : nullptr;
     uintptr_t* valid_variants = nullptr;
     uintptr_t* valid_alleles = nullptr;
+    // max(T) permutes a superset of the valid alleles; see
+    // GlmErrIsLabelDependent()
+    uintptr_t* maxt_variants = nullptr;
+    uintptr_t* maxt_alleles = nullptr;
     unsigned char* bigstack_mark2 = g_bigstack_base;
     if (report_adjust || perms_total) {
       if (unlikely(bigstack_alloc_w(raw_variant_ctl, &valid_variants) ||
                    bigstack_alloc_w(raw_allele_ctl, &valid_alleles))) {
         goto GlmMain_ret_NOMEM;
+      }
+      if (perms_total && (!perm_adapt)) {
+        if (unlikely(bigstack_alloc_w(raw_variant_ctl, &maxt_variants) ||
+                     bigstack_alloc_w(raw_allele_ctl, &maxt_alleles))) {
+          goto GlmMain_ret_NOMEM;
+        }
       }
       bigstack_mark2 = g_bigstack_base;
     } else if (pheno_ct > 1) {
@@ -4403,6 +4413,10 @@ PglErr GlmMain(const uintptr_t* orig_sample_include, const SampleIdInfo* siip, c
         }
         memcpy(valid_variants, cur_variant_include, raw_variant_ctl * sizeof(intptr_t));
         ZeroWArr(raw_allele_ctl, valid_alleles);
+        if (maxt_alleles) {
+          memcpy(maxt_variants, cur_variant_include, raw_variant_ctl * sizeof(intptr_t));
+          ZeroWArr(raw_allele_ctl, maxt_alleles);
+        }
         if (perms_total && is_logistic) {
           if (unlikely(bigstack_alloc_d(cur_allele_ct, &orig_logistic_permstats))) {
             goto GlmMain_ret_NOMEM;
@@ -4468,8 +4482,9 @@ PglErr GlmMain(const uintptr_t* orig_sample_include, const SampleIdInfo* siip, c
       }
 
       uintptr_t valid_allele_ct = 0;
+      uintptr_t maxt_allele_ct = 0;
       if (is_logistic) {
-        reterr = GlmLogistic(cur_pheno_name, cur_test_names, cur_test_names_x, cur_test_names_y, glm_pos_col? variant_bps : nullptr, variant_ids, allele_storage, glm_info_ptr, local_sample_uidx_order, cur_local_variant_include, outname, raw_variant_ct, cur_variant_ct, max_chr_blen, ci_size, ln_pfilter, output_min_ln, max_thread_ct, pgr_alloc_cacheline_ct, overflow_buf_size, local_sample_ct, pgfip, &logistic_ctx, &local_covar_txs, gwas_ssf_ll_ptr, valid_variants, valid_alleles, orig_ln_pvals, orig_logistic_permstats, &valid_allele_ct);
+        reterr = GlmLogistic(cur_pheno_name, cur_test_names, cur_test_names_x, cur_test_names_y, glm_pos_col? variant_bps : nullptr, variant_ids, allele_storage, glm_info_ptr, local_sample_uidx_order, cur_local_variant_include, outname, raw_variant_ct, cur_variant_ct, max_chr_blen, ci_size, ln_pfilter, output_min_ln, max_thread_ct, pgr_alloc_cacheline_ct, overflow_buf_size, local_sample_ct, pgfip, &logistic_ctx, &local_covar_txs, gwas_ssf_ll_ptr, valid_variants, valid_alleles, maxt_variants, maxt_alleles, orig_ln_pvals, orig_logistic_permstats, &valid_allele_ct, &maxt_allele_ct);
       } else if (is_multinomial) {
         // not registered for --gwas-ssf, which has no multinomial format
         reterr = GlmMultinomial(cur_pheno_name, level_names, glm_pos_col? variant_bps : nullptr, variant_ids, allele_storage, glm_info_ptr, outname, raw_variant_ct, cur_variant_ct, max_chr_blen, ci_size, ln_pfilter, output_min_ln, max_thread_ct, pgr_alloc_cacheline_ct, overflow_buf_size, pgfip, &multinomial_ctx, valid_variants, valid_alleles, orig_ln_pvals, &valid_allele_ct);
@@ -4479,7 +4494,7 @@ PglErr GlmMain(const uintptr_t* orig_sample_include, const SampleIdInfo* siip, c
         if (((!common.covar_ct) || (sample_ct_y && (!common.covar_ct_y))) && common.nm_precomp && (!(pgfip->gflags & kfPgenGlobalDosagePresent))) {
           linear_ctx.max_difflist_len = 2 * (raw_sample_ct / kPglMaxDifflistLenDivisor);
         }
-        reterr = GlmLinear(cur_pheno_name, cur_test_names, cur_test_names_x, cur_test_names_y, glm_pos_col? variant_bps : nullptr, variant_ids, allele_storage, glm_info_ptr, local_sample_uidx_order, cur_local_variant_include, outname, raw_variant_ct, cur_variant_ct, max_chr_blen, ci_size, ln_pfilter, output_min_ln, max_thread_ct, pgr_alloc_cacheline_ct, overflow_buf_size, local_sample_ct, pgfip, &linear_ctx, &local_covar_txs, gwas_ssf_ll_ptr, valid_variants, valid_alleles, orig_ln_pvals, &valid_allele_ct);
+        reterr = GlmLinear(cur_pheno_name, cur_test_names, cur_test_names_x, cur_test_names_y, glm_pos_col? variant_bps : nullptr, variant_ids, allele_storage, glm_info_ptr, local_sample_uidx_order, cur_local_variant_include, outname, raw_variant_ct, cur_variant_ct, max_chr_blen, ci_size, ln_pfilter, output_min_ln, max_thread_ct, pgr_alloc_cacheline_ct, overflow_buf_size, local_sample_ct, pgfip, &linear_ctx, &local_covar_txs, gwas_ssf_ll_ptr, valid_variants, valid_alleles, maxt_variants, maxt_alleles, orig_ln_pvals, &valid_allele_ct, &maxt_allele_ct);
       }
       if (unlikely(reterr)) {
         goto GlmMain_ret_1;
@@ -4493,15 +4508,18 @@ PglErr GlmMain(const uintptr_t* orig_sample_include, const SampleIdInfo* siip, c
       }
       if (perms_total) {
         if (!valid_allele_ct) {
+          // There are no empirical p-values to report.  (Permutations of
+          // alleles in maxt_alleles could still be dumped with
+          // --mperm-save-all; not supported for now.)
           logerrprintfww("Warning: Skipping permutation test for phenotype '%s' since initial regression had no valid results.\n", cur_pheno_name);
         } else {
           // only need to 'report' main result
           common.glm_flags |= kfGlmHideCovar;
           common.glm_flags &= ~kfGlmIntercept;
           if (is_logistic) {
-            reterr = GlmFirthPerm(cur_pheno_name, cur_pheno_col->data.cc, (perm_flags & kfPermColPos)? variant_bps : nullptr, variant_ids, valid_alleles, allele_storage, glm_info_ptr, perm_config_ptr, local_sample_uidx_order, cur_local_variant_include, orig_logistic_permstats, permute_within_phenocol, sex_male, raw_sample_ct, raw_variant_ct, cur_variant_ct, cur_allele_ct, valid_allele_ct, max_chr_blen, ln_pfilter, max_thread_ct, pgr_alloc_cacheline_ct, overflow_buf_size, local_sample_ct, pgfip, &logistic_ctx, sfmtp, &local_covar_txs, valid_variants, outname, outname_end2);
+            reterr = GlmFirthPerm(cur_pheno_name, cur_pheno_col->data.cc, (perm_flags & kfPermColPos)? variant_bps : nullptr, variant_ids, valid_alleles, maxt_alleles? maxt_alleles : valid_alleles, allele_storage, glm_info_ptr, perm_config_ptr, local_sample_uidx_order, cur_local_variant_include, orig_logistic_permstats, permute_within_phenocol, sex_male, raw_sample_ct, raw_variant_ct, cur_variant_ct, cur_allele_ct, valid_allele_ct, maxt_alleles? maxt_allele_ct : valid_allele_ct, max_chr_blen, ln_pfilter, max_thread_ct, pgr_alloc_cacheline_ct, overflow_buf_size, local_sample_ct, pgfip, &logistic_ctx, sfmtp, &local_covar_txs, maxt_alleles? maxt_variants : valid_variants, outname, outname_end2);
           } else {
-            reterr = GlmLinearPerm(cur_pheno_name, cur_pheno_col->data.qt, (perm_flags & kfPermColPos)? variant_bps : nullptr, variant_ids, valid_alleles, allele_storage, glm_info_ptr, perm_config_ptr, local_sample_uidx_order, cur_local_variant_include, orig_ln_pvals, permute_within_phenocol, sex_male, covar_include, covar_include_x, covar_include_y, covar_cols, covar_names, raw_sample_ct, raw_variant_ct, cur_variant_ct, cur_allele_ct, valid_allele_ct, max_chr_blen, ln_pfilter, max_thread_ct, pgr_alloc_cacheline_ct, overflow_buf_size, local_sample_ct, covar_ct, covar_ct_x, covar_ct_y, covar_max_nonnull_cat_ct, extra_cat_ct, extra_cat_ct_x, extra_cat_ct_y, max_covar_name_blen, pgfip, &linear_ctx, sfmtp, &local_covar_txs, valid_variants, outname, outname_end2);
+            reterr = GlmLinearPerm(cur_pheno_name, cur_pheno_col->data.qt, (perm_flags & kfPermColPos)? variant_bps : nullptr, variant_ids, valid_alleles, maxt_alleles? maxt_alleles : valid_alleles, allele_storage, glm_info_ptr, perm_config_ptr, local_sample_uidx_order, cur_local_variant_include, orig_ln_pvals, permute_within_phenocol, sex_male, covar_include, covar_include_x, covar_include_y, covar_cols, covar_names, raw_sample_ct, raw_variant_ct, cur_variant_ct, cur_allele_ct, valid_allele_ct, maxt_alleles? maxt_allele_ct : valid_allele_ct, max_chr_blen, ln_pfilter, max_thread_ct, pgr_alloc_cacheline_ct, overflow_buf_size, local_sample_ct, covar_ct, covar_ct_x, covar_ct_y, covar_max_nonnull_cat_ct, extra_cat_ct, extra_cat_ct_x, extra_cat_ct_y, max_covar_name_blen, pgfip, &linear_ctx, sfmtp, &local_covar_txs, maxt_alleles? maxt_variants : valid_variants, outname, outname_end2);
           }
           if (unlikely(reterr)) {
             goto GlmMain_ret_1;
