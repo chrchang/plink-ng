@@ -1610,7 +1610,7 @@ THREAD_FUNC_DECL GlmLinearThread(void* raw_arg) {
                 const double* xtx_inv_row = &(xtx_inv[pred_uidx * cur_predictor_ct]);
                 for (uint32_t pred_uidx2 = 0; pred_uidx2 != pred_uidx; ++pred_uidx2) {
                   if (xtx_inv_row[pred_uidx2] > cur_xtx_inv_diag_sqrt * dbl_2d_buf[pred_uidx2]) {
-                    glm_err = SetGlmErr0(kGlmErrcodeInvalidResultDesign);
+                    glm_err = SetGlmErr0(kGlmErrcodeCoefCorrTooHigh);
                     goto GlmLinearThread_skip_regression;
                   }
                 }
@@ -4011,7 +4011,7 @@ THREAD_FUNC_DECL GlmLinearSubbatchThread(void* raw_arg) {
                   const double* xtx_inv2_row = &(xtx_inv2[pred_uidx * cur_predictor_ct]);
                   for (uint32_t pred_uidx2 = 0; pred_uidx2 != pred_uidx; ++pred_uidx2) {
                     if (xtx_inv2_row[pred_uidx2] > cur_xtx_inv2_diag_sqrt * dbl_2d_buf[pred_uidx2]) {
-                      glm_err = SetGlmErr0(kGlmErrcodeInvalidResultDesign);
+                      glm_err = SetGlmErr0(kGlmErrcodeCoefCorrTooHigh);
                       goto GlmLinearSubbatchThread_skip_regression_for_one_pheno;
                     }
                   }

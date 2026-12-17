@@ -243,10 +243,10 @@ ENUM_U31_DEF_START()
   kGlmErrcodeLogisticConvergeFail,
   kGlmErrcodeFirthConvergeFail,
   kGlmErrcodeInvalidResult,
-  // Also reported as INVALID_RESULT, but depends only on the design matrix:
-  // linear regression's coefficient-correlation check.  (Kept distinct so
-  // permutation tests can tell it from the label-dependent cases.)
-  kGlmErrcodeInvalidResultDesign,
+  // Linear regression's coefficient-correlation check.  Unlike
+  // kGlmErrcodeInvalidResult (and logistic regression's version of this
+  // check), it depends only on the design matrix, not the phenotype.
+  kGlmErrcodeCoefCorrTooHigh,
   // no codes for logistic-unfinished and firth-unfinished for now since we
   // still report results there
 
