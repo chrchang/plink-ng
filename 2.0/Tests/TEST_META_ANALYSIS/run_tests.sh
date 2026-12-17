@@ -157,3 +157,13 @@ grep -q "^Warning: 1 row discarded due to an unresolvable allele mismatch" plink
 # appearance in tmp_key2.txt (BETA (0.34 + 0.9) / 2).
 $BUILD/plink2 $EXTRA1 $EXTRA2 --meta-analysis tmp_key1.txt tmp_key2.txt + qt report-all no-map --out plink2_key_nomap
 awk '!/^#/ {print $1, $2, $5}' plink2_key_nomap.meta | tr '\n' ',' | grep -qx "rs_mm 2 0.62,rs_pos 2 0.4,rs_x 2 0.4,"
+# weighted-z with p-values so small (p = 1e-(4 * 10^307)) that ln(p) is
+# finite but the chisq would overflow: opposite-direction studies used to sum
+# z-scores of +inf and -inf, and abort on an assertion.  They're truncated to
+# 2.22507e-308 like p = 0, so the weighted Z is 0 and its P is 1.
+exp4=$(awk 'BEGIN { s = "4"; for (i = 0; i < 307; ++i) s = s "0"; print s }')
+printf 'CHR SNP BP A1 A2 BETA SE P NMISS\n1 rs1 1 A C 1 0.01 1e-%s 500\n' $exp4 > tmp_hugez1.txt
+printf 'CHR SNP BP A1 A2 BETA SE P NMISS\n1 rs1 1 A C -1 0.01 1e-%s 500\n' $exp4 > tmp_hugez2.txt
+$BUILD/plink2 $EXTRA1 $EXTRA2 --meta-analysis tmp_hugez1.txt tmp_hugez2.txt + weighted-z logscale --out plink2_hugez
+grep -q "^Warning: 2 p-values underflowed" plink2_hugez.log
+awk 'NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } { if (($col["WEIGHTED_Z"] != 0) || ($col["P_WZ"] != 1)) exit 1; ++n } END { exit ((NR != 2) || (n != 1)) }' plink2_hugez.meta

@@ -1058,7 +1058,9 @@ PglErr MetaAnalysis(const MetaInfo* mip, uint32_t max_thread_ct, char* outname, 
             if ((!ScantokLn(token_ptrs[7], &cur_ln_pval)) || (cur_ln_pval > 0.0)) {
               continue;
             }
-            if (cur_ln_pval == -DBL_MAX) {
+            if (cur_ln_pval < -0.25 * DBL_MAX) {
+              // p = 0, or so small that its chisq (~-2 ln p) would overflow
+              // (signed z-scores would then sum to inf - inf = NaN):
               // truncate to log(DBL_MIN)
               p_underflow_ct += pass_idx;
               cur_ln_pval = -708.3964185322641;
