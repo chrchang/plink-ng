@@ -104,6 +104,40 @@ int32_t dfam(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, char* outn
 
 int32_t qfam(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, char* outname, char* outname_end, uintptr_t unfiltered_marker_ct, uintptr_t* marker_exclude, uintptr_t marker_ct, char* marker_ids, uintptr_t max_marker_id_len, uint32_t plink_maxsnp, uint32_t* marker_pos, char** marker_allele_ptrs, uintptr_t* marker_reverse, uintptr_t unfiltered_sample_ct, uintptr_t* sample_exclude, uintptr_t sample_ct, Aperm_info* apip, uintptr_t* pheno_nm, double* pheno_d, uintptr_t* founder_info, uintptr_t* sex_nm, uintptr_t* sex_male, char* sample_ids, uintptr_t max_sample_id_len, char* paternal_ids, uintptr_t max_paternal_id_len, char* maternal_ids, uintptr_t max_maternal_id_len, Chrom_info* chrom_info_ptr, uint32_t hh_exists, uint32_t perm_batch_size, Family_info* fam_ip);
 
+// Statistic backend for genedrop permutation of --linear/--logistic.  The
+// genedrop engine (pedigree handling, replicate generation, adaptive/max(T)
+// bookkeeping, reports) calls these; "collapsed" genotypes are 2-bit codes
+// over the backend's analyzed samples (load_mask), in .bed encoding.
+typedef struct gd_glm_backend_struct {
+  uintptr_t* load_mask; // analyzed samples
+  uint32_t exclude_x; // chrX isn't analyzed (--xchr-model 0)
+  uint32_t perm_count;
+  const char* flag_str; // e.g. "--linear genedrop"
+  const char* out_suffix; // e.g. ".assoc.linear"
+  const char* stat_desc; // for --mperm-save messages
+  // Returns thread tidx's collapsed genotype buffer.  Up to g_thread_ct
+  // threads are supported.
+  uintptr_t* (*collapsed_buf)(uintptr_t tidx);
+  // Fills thread tidx's collapsed genotype buffer from a raw (unfiltered)
+  // .bed row.
+  void (*load)(uintptr_t tidx, const uintptr_t* raw_loadbuf, uint32_t is_x);
+  // Returns the test statistic (larger = more extreme) for the genotypes in
+  // thread tidx's collapsed buffer, or a negative value if the regression
+  // fails.
+  double (*stat)(uintptr_t tidx, uint32_t is_x);
+} Gd_glm_backend;
+
+typedef struct gd_ped_ids_struct {
+  char* sample_ids;
+  uintptr_t max_sample_id_len;
+  char* paternal_ids;
+  uintptr_t max_paternal_id_len;
+  char* maternal_ids;
+  uintptr_t max_maternal_id_len;
+} Gd_ped_ids;
+
+int32_t glm_genedrop(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, char* outname, char* outname_end, uint32_t maxt, uint32_t mperm_val, double pfilter, uintptr_t unfiltered_marker_ct, uintptr_t* marker_exclude, uintptr_t marker_ct, char* marker_ids, uintptr_t max_marker_id_len, uint32_t plink_maxsnp, uintptr_t* marker_reverse, Chrom_info* chrom_info_ptr, uintptr_t unfiltered_sample_ct, uintptr_t* sample_exclude, uintptr_t sample_ct, Aperm_info* apip, uint32_t mperm_save, uintptr_t* founder_info, uintptr_t* sex_nm, uintptr_t* sex_male, const Gd_ped_ids* ped_ids, const Gd_glm_backend* glmp);
+
 int32_t assoc_genedrop(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, char* outname, char* outname_end, uint32_t model_modifier, uint32_t model_mperm_val, double pfilter, uintptr_t unfiltered_marker_ct, uintptr_t* marker_exclude, uintptr_t marker_ct, char* marker_ids, uintptr_t max_marker_id_len, uint32_t plink_maxsnp, uintptr_t* marker_reverse, Chrom_info* chrom_info_ptr, uintptr_t unfiltered_sample_ct, uintptr_t* sample_exclude, uintptr_t sample_ct, Aperm_info* apip, uint32_t mperm_save, uintptr_t* pheno_nm, uintptr_t* pheno_c, double* pheno_d, uintptr_t* founder_info, uintptr_t* sex_nm, uintptr_t* sex_male, char* sample_ids, uintptr_t max_sample_id_len, char* paternal_ids, uintptr_t max_paternal_id_len, char* maternal_ids, uintptr_t max_maternal_id_len);
 
 int32_t make_pseudocontrols(FILE* bedfile, uintptr_t bed_offset, char* outname, char* outname_end, uintptr_t unfiltered_marker_ct, uintptr_t* marker_exclude, uintptr_t marker_ct, char* marker_ids, uintptr_t max_marker_id_blen, double* marker_cms, uint32_t* marker_pos, char** marker_allele_ptrs, uintptr_t max_marker_allele_blen, uintptr_t* marker_reverse, uintptr_t unfiltered_sample_ct, uintptr_t* sample_exclude, uintptr_t sample_ct, uintptr_t* founder_info, uintptr_t* sex_nm, uintptr_t* sex_male, char* sample_ids, uintptr_t max_sample_id_blen, char* paternal_ids, uintptr_t max_paternal_id_blen, char* maternal_ids, uintptr_t max_maternal_id_blen, Chrom_info* chrom_info_ptr, Family_info* fam_ip);

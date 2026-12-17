@@ -65,6 +65,47 @@
 # {out}_qttiny: AC x AA parents (unphenotyped), QT children AA 0, AC 1e-6,
 #   AC 2e-6, plus an unrelated ungenotyped sample with phenotype 10.
 #   EMP1 = 0.5 * 4/8 = 0.25, EMP2 = 0.5.
+# {out}_glmwarm: AC x AA parents (unphenotyped), 20 children; cases 6 AC
+#   4 AA, controls 1 AC 9 AA.  Each child's genotype is an independent fair
+#   coin, so with the 2x2 Wald statistic (logistic), exact EMP1 = 0.035089
+#   (conditional on the 99.61% of replicates with a finite MLE).
+# {out}_glmwarm9: same, but cases 9 AC 1 AA: still only 0.39% of
+#   replicates lack a finite MLE.
+# {out}_glmgtyp: QT, --linear genotypic.  Child 1 (AC x AA parents) is AA
+#   with QT 4, child 2 (AC x CC parents) is CC with QT 5, and two founders
+#   are AC with QT 2 and 3.  Only the observed transmission pattern gives a
+#   full-rank genotypic regression, so every successful replicate ties:
+#   EMP1 ~= 0.5, EMP2 = 1 (replicates whose regressions all fail don't
+#   count).
+# {out}_glmgtyp2: the same, plus variant v2 on chromosome 2 whose genotypic
+#   regression always succeeds, with statistic 0.111111 or 1.5.  EMP2 uses
+#   one reference distribution (every replicate has a defined maximum
+#   now), so v1's EMP2 ~= 0.25 < EMP1 ~= 0.5.
+# {out}_glmlink: six trios (AC/AC fathers, AA/AA mothers, unphenotyped) and
+#   two linked variants; children 1-3 (QT 3, 4, 5) have paternal haplotypes
+#   AA/CC, children 4-6 (QT 8, 9, 10) AC/CA.  Observed: children 1-3
+#   received CC (AC at both variants) and children 4-6 received AC (AA at
+#   v1, AC at v2), so v1 attains its maximal |t| and v2 is monomorphic.
+#   Exactly 4 of the 64 transmission patterns attain that maximum (2 per
+#   variant), so v1's EMP2 = 4/64.
+# {out}_glmqsep: AB x AA parents, 11 male children; cases 7 AB 0 AA,
+#   controls 3 AB 1 AA: quasi-separated, so the observed logistic
+#   regression fails (NA).  (In this sample order, Newton's coefficient
+#   updates used to vanish spuriously once fitted probabilities rounded to
+#   0 or 1.)
+# {out}_glmord0, {out}_glmord1: the same parents, 5 male children (case AB,
+#   case AA, control AB, two controls AA) in two orders.  Every replicate
+#   regression that has a finite MLE ties the observed one, so EMP1 ~= 0.5
+#   and EMP2 = 1 in both orders.
+# {out}_glmout: logistic with a covariate ({out}_glmout.cov).  One
+#   randomized child (AB x AA parents; AB case, covariate 1), and fixed
+#   samples: AA/cov 0 (1 case, 3 controls), AA/cov 1 (3, 1), AB/cov 0 (1, 3),
+#   AB/cov 1 (5, 1), and an AA case with covariate 12, whose fitted
+#   probability is within ~1e-13 of 1.  Both transmissions have a finite
+#   MLE (Wald 0.098184 observed, 0.010580 otherwise), so EMP1 = 0.25 with
+#   every replicate counted, and EMP2 = 0.5.  {out}_glmout9350.cov changes
+#   the outlying covariate to 9350, which drives the covariate's
+#   information ratio to ~1e-8 without separation.
 # {out}_fisher0: 300 AA cases, 300 CC controls, and an AC case child of
 #   unphenotyped AC x AA parents.  Every Fisher p-value underflows to 0, so
 #   EMP2 = 1.
@@ -293,6 +334,81 @@ write('qttiny', [
     ['U', 'U1', '0', '0', '1', '10', '0 0']], ['1'])
 with open('%s_xstray_rm.txt' % out, 'w') as f:
     f.write('X F\nX M2\nA F\nA GM\n')
+def kids2x2(case_ac, case_aa, ctrl_ac, ctrl_aa, order_seed=None):
+    rows = [['W', 'P', '0', '0', '1', '-9', 'A C'],
+            ['W', 'M', '0', '0', '2', '-9', 'A A']]
+    kids = [('2', 'A C')] * case_ac + [('2', 'A A')] * case_aa + [('1', 'A C')] * ctrl_ac + [('1', 'A A')] * ctrl_aa
+    if order_seed is not None:
+        random.Random(order_seed).shuffle(kids)
+    for i, (ph, g) in enumerate(kids):
+        rows.append(['W', 'K%d' % i, 'P', 'M', str(1 + (i % 2)), ph, g])
+    return rows
+
+
+write('glmwarm', kids2x2(6, 4, 1, 9), ['1'])
+write('glmwarm9', kids2x2(9, 1, 1, 9), ['1'])
+write('glmgtyp', [
+    ['G1', 'P', '0', '0', '1', '-9', 'A C'],
+    ['G1', 'M', '0', '0', '2', '-9', 'A A'],
+    ['G1', 'K', 'P', 'M', '1', '4', 'A A'],
+    ['G2', 'P', '0', '0', '1', '-9', 'A C'],
+    ['G2', 'M', '0', '0', '2', '-9', 'C C'],
+    ['G2', 'K', 'P', 'M', '1', '5', 'C C'],
+    ['F1', 'I', '0', '0', '2', '2', 'A C'],
+    ['F2', 'I', '0', '0', '2', '3', 'A C']], ['1'])
+def sibs(children):
+    rows = [['F', 'dad', '0', '0', '1', '-9', 'A B'],
+            ['F', 'mom', '0', '0', '2', '-9', 'A A']]
+    for i, c in enumerate(children.split()):
+        rows.append(['F', 'c%d' % i, 'dad', 'mom', '1', c[0], 'A ' + c[1]])
+    return rows
+
+
+write('glmgtyp2', [
+    ['G1', 'P', '0', '0', '1', '-9', 'A C', 'C C'],
+    ['G1', 'M', '0', '0', '2', '-9', 'A A', 'C C'],
+    ['G1', 'K', 'P', 'M', '1', '4', 'A A', 'C C'],
+    ['G2', 'P', '0', '0', '1', '-9', 'A C', 'A C'],
+    ['G2', 'M', '0', '0', '2', '-9', 'C C', 'A A'],
+    ['G2', 'K', 'P', 'M', '1', '5', 'C C', 'A A'],
+    ['F1', 'I', '0', '0', '1', '2', 'A C', 'A A'],
+    ['F2', 'I', '0', '0', '2', '3', 'A C', 'A C']], ['1', '2'])
+link_rows = []
+for j, qt in enumerate([3, 4, 5, 8, 9, 10]):
+    # children 1-3 received the father's C-C haplotype (of A-A/C-C),
+    # children 4-6 his A-C haplotype (of A-C/C-A)
+    kid = ['A C', 'A C'] if j < 3 else ['A A', 'A C']
+    link_rows.append(['L%d' % j, 'P', '0', '0', '1', '-9', 'A C', 'A C'])
+    link_rows.append(['L%d' % j, 'M', '0', '0', '2', '-9', 'A A', 'A A'])
+    link_rows.append(['L%d' % j, 'K', 'P', 'M', '1', str(qt)] + kid)
+write('glmlink', link_rows, ['1', '1'])
+write('glmqsep', sibs('2B 2B 1A 1B 2B 2B 1B 2B 1B 2B 2B'), ['1'])
+write('glmord0', sibs('2B 2A 1B 1A 1A'), ['1'])
+write('glmord1', sibs('2B 2A 1A 1B 1A'), ['1'])
+def glmout():
+    rows = [['K', 'dad', '0', '0', '1', '-9', 'A B'],
+            ['K', 'mom', '0', '0', '2', '-9', 'A A'],
+            ['K', 'kid', 'dad', 'mom', '1', '2', 'A B']]
+    covs = [('K', 'kid', 1)]
+    idx = 0
+    for geno, cov, ncase, nctrl in [('A A', 0, 1, 3), ('A A', 1, 3, 1), ('A B', 0, 1, 3), ('A B', 1, 5, 1), ('A A', 12, 1, 0)]:
+        for ph in ['2'] * ncase + ['1'] * nctrl:
+            fid = 'U%d' % idx
+            idx += 1
+            rows.append([fid, 'I', '0', '0', '1', ph, geno])
+            covs.append((fid, 'I', cov))
+    with open('%s_glmout.cov' % out, 'w') as f:
+        for fid, iid, cov in covs:
+            f.write('%s %s %d\n' % (fid, iid, cov))
+    # the same, with the outlying covariate value 9350: it dominates the
+    # unweighted information, but the fit is still finite and well-conditioned
+    with open('%s_glmout9350.cov' % out, 'w') as f:
+        for fid, iid, cov in covs:
+            f.write('%s %s %d\n' % (fid, iid, 9350 if cov == 12 else cov))
+    return rows
+
+
+write('glmout', glmout(), ['1'])
 write('mendelped', [
     ['P', 'GF', '0', '0', '1', '-9', 'A A'],
     ['P', 'GM', '0', '0', '2', '-9', 'A C'],
