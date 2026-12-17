@@ -249,3 +249,31 @@ for sc in 1 1e-9 1e-30; do
         cmp tmp_qtr_1_${m:-p}.Y.glm.linear.mperm.dump.all tmp_qtr_${sc}_${m:-p}.Y.glm.linear.mperm.dump.all
     done
 done
+# Same, but the exact covariate fit only holds on the variant's genotyped
+# samples: a 61st sample (missing genotype; X at the covariate mean, Y off
+# the line) shifts the intercept, so all 60 genotyped samples share one
+# nonzero residual and the genotype test has nothing left to explain (it gave
+# t = -19.1, P = 1e-26).  The residualization's rounding-error scale has to
+# reach the genotype regression; checked in the single-phenotype and batch
+# (two-phenotype) paths, in both permutation modes, at three scales.  Y2,
+# with genuine +/-1 residuals, is the control.
+awk 'BEGIN { split("A A,A C,C C", c, ","); for (i = 0; i < 61; ++i) printf "F%d I 0 0 1 -9 %s\n", i, (i < 60)? c[int(i / 20) + 1] : "0 0" }' > tmp_qtrm.ped
+printf '%s\n' "1 v1 0 1" > tmp_qtrm.map
+{ echo "#FID IID X"; awk 'BEGIN { for (i = 0; i < 60; ++i) print "F" i, "I", i; print "F60 I 29.5" }'; } > tmp_qtrm.cov
+for sc in 1 1e-9 1e-30; do
+    { echo "#FID IID Y Y2"; awk -v sc=$sc 'BEGIN { for (i = 0; i < 60; ++i) printf "F%d I %.17g %.17g\n", i, (5 + 2 * i) * sc, (5 + 2 * i + ((i % 2)? 1 : -1)) * sc; printf "F60 I %.17g %.17g\n", 64.0625 * sc, 64.0625 * sc }'; } > tmp_qtrm.txt
+    for m in "" permute-qt-residuals; do
+        for pn in "--pheno-name Y" ""; do
+            rm -f tmp_qtrm.Y.glm.linear.mperm
+            $plink2 --pedmap tmp_qtrm --pheno tmp_qtrm.txt $pn --covar tmp_qtrm.cov --glm hide-covar qt-residualize $m mperm=20 --mperm-save-all --seed 1 --out tmp_qtrm > /dev/null
+            awk -F '\t' 'NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } ($col["ERRCODE"] == "INVALID_RESULT") && ($col["P"] == "NA") { ++n } END { exit ((NR != 2) || (n != 1)) }' tmp_qtrm.Y.glm.linear
+            if [ -e tmp_qtrm.Y.glm.linear.mperm ]; then
+                echo "unexpected permutation report"
+                exit 1
+            fi
+        done
+        awk -F '\t' 'NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } ($col["ERRCODE"] == ".") && ($col["T_STAT"] == -0.207496) { ++n } END { exit ((NR != 2) || (n != 1)) }' tmp_qtrm.Y2.glm.linear
+        cp tmp_qtrm.Y2.glm.linear.mperm.dump.all tmp_qtrm_${sc}_${m:-p}.dump
+        cmp tmp_qtrm_1_${m:-p}.dump tmp_qtrm_${sc}_${m:-p}.dump
+    done
+done

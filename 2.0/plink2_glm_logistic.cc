@@ -4551,6 +4551,7 @@ BoolErr GlmAllocFillAndTestPhenoCovarsCc(const uintptr_t* sample_include, const 
     if (unlikely(BIGSTACK_ALLOC_X(RegressionNmPrecomp, 1, nm_precomp_ptr))) {
       return 1;
     }
+    (*nm_precomp_ptr)->resid_err_ssqs = nullptr;
     // x^2 + (2*xtx_state + 2)x + (5*xtx_state - 1)
     // 2x^2 + (2*xtx_state + 2)x + (5*xtx_state - 1)
     // 3x^2 + (4*xtx_state + 2)x + (8*xtx_state - 3)

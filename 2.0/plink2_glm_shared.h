@@ -153,6 +153,10 @@ typedef struct {
   double* corr_image;  // (covar_ct + domdev_third_p1)^2, genotype cols empty
   double* corr_inv_sqrts;  // covar_ct x 1
   double* xt_y_image;  // (covar_ct + domdev_third + 2) x 1
+  // Linear qt-residualize only (nullptr otherwise), one per phenotype in
+  // xt_y_image[]: the residualization's rounding-error scale, as a sum of
+  // squares over all samples.  See FillResidualizedPhenoAndXtY().
+  double* resid_err_ssqs;
 } RegressionNmPrecomp;
 
 typedef struct GlmCtxStruct {
