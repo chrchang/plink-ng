@@ -254,14 +254,21 @@ done
 # the line) shifts the intercept, so all 60 genotyped samples share one
 # nonzero residual and the genotype test has nothing left to explain (it gave
 # t = -19.1, P = 1e-26).  The residualization's rounding-error scale has to
-# reach the genotype regression; checked in the single-phenotype and batch
-# (two-phenotype) paths, in both permutation modes, at three scales.  Y2,
-# with genuine +/-1 residuals, is the control.
+# reach the genotype regression; checked in both permutation modes at three
+# scales (mperm= disables phenotype batching, so these runs use the
+# single-phenotype regression path), and once in a two-phenotype batch
+# without mperm=.  Y2, with genuine +/-1 residuals, is the control.
 awk 'BEGIN { split("A A,A C,C C", c, ","); for (i = 0; i < 61; ++i) printf "F%d I 0 0 1 -9 %s\n", i, (i < 60)? c[int(i / 20) + 1] : "0 0" }' > tmp_qtrm.ped
 printf '%s\n' "1 v1 0 1" > tmp_qtrm.map
 { echo "#FID IID X"; awk 'BEGIN { for (i = 0; i < 60; ++i) print "F" i, "I", i; print "F60 I 29.5" }'; } > tmp_qtrm.cov
 for sc in 1 1e-9 1e-30; do
     { echo "#FID IID Y Y2"; awk -v sc=$sc 'BEGIN { for (i = 0; i < 60; ++i) printf "F%d I %.17g %.17g\n", i, (5 + 2 * i) * sc, (5 + 2 * i + ((i % 2)? 1 : -1)) * sc; printf "F60 I %.17g %.17g\n", 64.0625 * sc, 64.0625 * sc }'; } > tmp_qtrm.txt
+    if [ "$sc" = 1 ]; then
+        $plink2 --pedmap tmp_qtrm --pheno tmp_qtrm.txt --covar tmp_qtrm.cov --glm hide-covar qt-residualize --out tmp_qtrm_batch > /dev/null
+        grep -q "quantitative phenotypes #1-2" tmp_qtrm_batch.log
+        awk -F '\t' 'NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } ($col["ERRCODE"] == "INVALID_RESULT") && ($col["P"] == "NA") { ++n } END { exit ((NR != 2) || (n != 1)) }' tmp_qtrm_batch.Y.glm.linear
+        awk -F '\t' 'NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } ($col["ERRCODE"] == ".") && ($col["T_STAT"] == -0.207496) { ++n } END { exit ((NR != 2) || (n != 1)) }' tmp_qtrm_batch.Y2.glm.linear
+    fi
     for m in "" permute-qt-residuals; do
         for pn in "--pheno-name Y" ""; do
             rm -f tmp_qtrm.Y.glm.linear.mperm
