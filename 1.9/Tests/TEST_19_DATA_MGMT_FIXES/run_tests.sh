@@ -207,6 +207,96 @@ plink --bfile x --recode --out t > /dev/null 2>&1
 rejected "--keep-autoconv --recode lgen is rejected up front" \
          --file t --keep-autoconv --recode lgen --out z
 
+# Autoconversion's temporary fileset must not replace (and later delete) an
+# existing fileset that happens to have its name.
+for how in bmerge merge-list; do
+    fresh
+    make_x
+    plink --bfile x --recode --out t > /dev/null 2>&1
+    fixture z-temporary "$FOUR" '3 c 0 100 A T\n3 d 0 101 C G\n' '\xca\xac'
+    for ext in bed bim fam; do cp z-temporary.$ext orig.$ext; done
+    echo z-temporary > inputs
+    if [[ $how == bmerge ]]; then
+        plink --file t --bmerge z-temporary --make-bed --out z > /dev/null 2>&1
+    else
+        plink --file t --merge-list inputs --make-bed --out z > /dev/null 2>&1
+    fi
+    test $? -eq 0 && test "$(wc -l < z.bim)" -eq 4 &&
+        cmp -s z-temporary.bed orig.bed && cmp -s z-temporary.bim orig.bim &&
+        cmp -s z-temporary.fam orig.fam
+    check "--file + --$how keeps an existing z-temporary fileset" $?
+done
+fresh
+make_x
+plink --bfile x --recode lgen --out z-temporary > /dev/null 2>&1
+cp z-temporary.fam orig.fam
+plink --lfile z-temporary --make-bed --out z > /dev/null 2>&1 &&
+    cmp -s z-temporary.fam orig.fam && cmp -s z.fam orig.fam
+check "--lfile z-temporary --make-bed --out z keeps z-temporary.fam" $?
+
+# The '-merge' intermediate fileset is checked against text inputs too.
+merge_setup
+plink --bfile x --recode lgen --out z-merge > /dev/null 2>&1
+rejected "--lfile z-merge --bmerge y --make-bed --out z is rejected" \
+         --lfile z-merge --bmerge y --make-bed --out z
+
+# A .diff report must not replace a merge input.
+merge_setup
+ln -s y.bed check.diff
+rejected "--merge-mode 7 rejects a .diff report linked to an input" \
+         --bfile x --bmerge y --merge-mode 7 --out check
+merge_setup
+cp y.bed z.diff
+rejected "--merge-mode 6 rejects a .diff report that is an input" \
+         --bfile x --bmerge z.diff y.bim y.fam --merge-mode 6 --out z
+
+# A backup destination named elsewhere on the command line is still to be
+# read, so it can't be replaced.
+fresh
+make_x
+printf '1 a 0 100 G A\n1 b 0 101 T C\n' > 'x.bim~'
+rejected "--make-bed rejects a backup destination used by --a2-allele" \
+         --bfile x --a2-allele 'x.bim~' 6 2 --make-bed --out x
+fresh
+make_x
+printf 'F 1\nF 2\nF 3\nF 4\n' > 'x.fam~'
+rejected "--make-bed rejects a backup destination used by --indiv-sort" \
+         --bfile x --indiv-sort file 'x.fam~' --make-bed --out x
+
+# An earlier backup is replaced only when the new one is complete.
+fresh
+make_x
+for ext in bed bim fam; do cp x.$ext orig.$ext; printf 'old\n' > x.$ext~; done
+plink --bfile x --keep-allele-order --make-bed --out x > /dev/null 2>&1 &&
+    cmp -s x.bed~ orig.bed && cmp -s x.bim~ orig.bim && cmp -s x.fam~ orig.fam &&
+    test -z "$(ls | grep -F '.old')"
+check "--make-bed replaces earlier backups and leaves no stray files" $?
+
+# Same-prefix --lfile conversion reuses the input .fam, as before.
+for extra in "" "--freq --keep-autoconv"; do
+    fresh
+    make_x
+    plink --bfile x --recode lgen --out t > /dev/null 2>&1
+    cp t.fam orig.fam
+    # shellcheck disable=SC2086
+    plink --lfile t $extra --out t > /dev/null 2>&1 &&
+        cmp -s t.fam orig.fam && plink --bfile t --freq --out t2 > /dev/null 2>&1
+    check "--lfile t ${extra:+$extra }--out t still works" $?
+done
+
+# A merge with both --make-bed and --recode lgen backs up the reference.
+merge_setup
+for ext in bed bim fam; do cp x.$ext orig.$ext; done
+plink --bfile x --bmerge y --make-bed --recode lgen --out x > /dev/null 2>&1 &&
+    cmp -s x.bed~ orig.bed && test "$(wc -l < x.bim)" -eq 3 && test -s x.lgen
+check "--bfile x --bmerge y --make-bed --recode lgen --out x works" $?
+
+# --recode conflicts are found before anything is renamed.
+merge_setup
+ln -s y.bim x.map
+rejected "--make-bed --recode lgen checks .map before backing anything up" \
+         --bed x.bed --bim y.bim --fam x.fam --make-bed --recode lgen --out x
+
 # --make-bed --indiv-sort applied X/Y edits through an unsorted male mask.
 # IID 2 is male, IID 1 female; both are heterozygous on X and missing on Y.
 fresh

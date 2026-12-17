@@ -16477,8 +16477,8 @@ int32_t merge_datasets(char* bedname, char* bimname, char* famname, char* outnam
     mergelist_fam[0] = famname;
   }
   // Before anything is written, verify that no output replaces an input:
-  // - the merge's own outputs (none with --merge-mode 6/7, which only write a
-  //   .diff file);
+  // - the merge's own outputs (a .missnp report on failure, plus the merged
+  //   fileset, or the .diff report with --merge-mode 6/7);
   // - the files written afterwards under the prefix without '-merge'
   //   (final_out_mask; see check_outputs_not_inputs()), except for reference
   //   fileset inputs that --make-bed will back up (ref_backup_mask);
@@ -16487,7 +16487,7 @@ int32_t merge_datasets(char* bedname, char* bimname, char* famname, char* outnam
     const char* misc_in_fnames[3] = {merge_list? mergename1 : nullptr, sample_sort_fname, nullptr};
     for (uii = 0; uii < 2; uii++) {
       char* cur_outname_end = uii? final_outname_end : outname_end;
-      const uint32_t cur_mask = uii? final_out_mask : ((merge_mode < 6)? 7 : 0);
+      const uint32_t cur_mask = uii? final_out_mask : (OUT_SUFFIX_MISSNP | ((merge_mode < 6)? OUT_SUFFIX_FILESET : OUT_SUFFIX_DIFF));
       if (!cur_mask) {
 	continue;
       }
@@ -16510,6 +16510,7 @@ int32_t merge_datasets(char* bedname, char* bimname, char* famname, char* outnam
 	retval = check_outputs_not_inputs(outname, cur_outname_end, cur_mask, in_fnames, 3);
 	if (cur_outname_end != outname_end) {
 	  memcpy(cur_outname_end, "-merge", 6);
+	  *outname_end = '\0';
 	}
 	if (retval) {
 	  goto merge_datasets_ret_1;

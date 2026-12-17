@@ -2110,10 +2110,25 @@ uint32_t same_existing_file(const char* fname1, const char* fname2);
 // this compares full paths.
 uint32_t same_dir_entry(const char* fname1, const char* fname2);
 
+// Returns 1 iff fname exists (as a file, directory, etc.).
+uint32_t file_exists(const char* fname);
+
+// Output filename suffixes, for check_outputs_not_inputs().
+#define OUT_SUFFIX_BED 1
+#define OUT_SUFFIX_BIM 2
+#define OUT_SUFFIX_FAM 4
+#define OUT_SUFFIX_MAP 8
+#define OUT_SUFFIX_DIFF 16
+#define OUT_SUFFIX_MISSNP 32
+#define OUT_SUFFIX_LGEN 64
+#define OUT_SUFFIX_REF 128
+#define OUT_SUFFIX_RLIST 256
+#define OUT_SUFFIX_FILESET (OUT_SUFFIX_BED | OUT_SUFFIX_BIM | OUT_SUFFIX_FAM)
+
 // Prints an error and returns RET_INVALID_CMDLINE if any of the outname
-// prefix + suffix combinations (suffix_mask bits: 1 = .bed, 2 = .bim,
-// 4 = .fam, 8 = .map) names the same file as one of the in_fnames (nullptr
-// entries are skipped).  outname_end must have room for a 5-byte suffix.
+// prefix + suffix combinations selected by suffix_mask (OUT_SUFFIX_...) names
+// the same file as one of the in_fnames (nullptr entries are skipped).
+// outname_end must have room for an 8-byte suffix.
 int32_t check_outputs_not_inputs(char* outname, char* outname_end, uint32_t suffix_mask, const char* const* in_fnames, uint32_t in_ct);
 
 void sample_delim_convert(uintptr_t unfiltered_sample_ct, const uintptr_t* sample_exclude, uint32_t sample_ct, uintptr_t max_sample_id_len, char oldc, char newc, char* sample_ids);

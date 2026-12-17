@@ -4338,13 +4338,22 @@ uint32_t same_dir_entry(const char* fname1, const char* fname2) {
 #endif
 }
 
+uint32_t file_exists(const char* fname) {
+#ifdef _WIN32
+  return (GetFileAttributes(fname) != INVALID_FILE_ATTRIBUTES);
+#else
+  struct stat cur_stat;
+  return !stat(fname, &cur_stat);
+#endif
+}
+
 int32_t check_outputs_not_inputs(char* outname, char* outname_end, uint32_t suffix_mask, const char* const* in_fnames, uint32_t in_ct) {
-  static const char suffixes[4][5] = {".bed", ".bim", ".fam", ".map"};
-  for (uint32_t suffix_idx = 0; suffix_idx < 4; ++suffix_idx) {
+  static const char suffixes[9][8] = {".bed", ".bim", ".fam", ".map", ".diff", ".missnp", ".lgen", ".ref", ".rlist"};
+  for (uint32_t suffix_idx = 0; suffix_idx < 9; ++suffix_idx) {
     if (!((suffix_mask >> suffix_idx) & 1)) {
       continue;
     }
-    memcpy(outname_end, suffixes[suffix_idx], 5);
+    strcpy(outname_end, suffixes[suffix_idx]);
     for (uint32_t in_idx = 0; in_idx < in_ct; ++in_idx) {
       if (in_fnames[in_idx] && same_existing_file(outname, in_fnames[in_idx])) {
         LOGERRPRINTFWW("Error: Output file %s would overwrite input file %s. Use a different --out prefix.\n", outname, in_fnames[in_idx]);
