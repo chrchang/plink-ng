@@ -4177,12 +4177,19 @@ PglErr GlmLinearBatch(const uintptr_t* pheno_batch, const PhenoCol* pheno_cols, 
     const uint32_t constraint_ct_y = common->constraint_ct_y;
 
     const uint32_t max_extra_allele_ct = common->max_extra_allele_ct;
-    uint32_t biallelic_predictor_ct = 2 + domdev_third + covar_ct * (1 + add_interactions * domdev_third_p1);
+    // With qt-residualize, the covariates are regressed out of each phenotype
+    // up front (common->covar_ct etc. are zeroed below), so they aren't
+    // predictors in the per-variant regressions.  These counts determine the
+    // reported p-values' degrees of freedom, which must match GlmLinear()'s.
+    const uint32_t regressed_covar_ct = (glm_flags & kfGlmQtResidualize)? 0 : covar_ct;
+    const uint32_t regressed_covar_ct_x = (glm_flags & kfGlmQtResidualize)? 0 : covar_ct_x;
+    const uint32_t regressed_covar_ct_y = (glm_flags & kfGlmQtResidualize)? 0 : covar_ct_y;
+    uint32_t biallelic_predictor_ct = 2 + domdev_third + regressed_covar_ct * (1 + add_interactions * domdev_third_p1);
     // Same formula as for the rest of the genome.  (domdev_third can currently
     // only be set here when chrX/chrY are skipped or analyzed with the main
     // sample set, so the extra terms are a safeguard.)
-    uint32_t biallelic_predictor_ct_x = 2 + domdev_third + covar_ct_x * (1 + add_interactions * domdev_third_p1);
-    uint32_t biallelic_predictor_ct_y = 2 + domdev_third + covar_ct_y * (1 + add_interactions * domdev_third_p1);
+    uint32_t biallelic_predictor_ct_x = 2 + domdev_third + regressed_covar_ct_x * (1 + add_interactions * domdev_third_p1);
+    uint32_t biallelic_predictor_ct_y = 2 + domdev_third + regressed_covar_ct_y * (1 + add_interactions * domdev_third_p1);
     const uintptr_t* parameter_subset = common->parameter_subset;
     const uintptr_t* parameter_subset_x = common->parameter_subset_x;
     const uintptr_t* parameter_subset_y = common->parameter_subset_y;

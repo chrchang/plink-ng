@@ -68,8 +68,11 @@ check_batch() {
 
 # Additive model (where a multiallelic variant's alleles share one fit), with
 # and without 'intercept' and 'hide-covar'; and the dominant and genotypic
-# models, which fit each allele separately.
-for mods in "" "omit-ref" "intercept" "omit-ref intercept" "hide-covar" "dominant" "genotypic omit-ref"; do
+# models, which fit each allele separately.  Also 'qt-residualize': the
+# covariates are regressed out up front, so they don't count against the
+# per-variant regressions' degrees of freedom (the batched writer used to
+# subtract them, giving slightly different p-values).
+for mods in "" "omit-ref" "intercept" "omit-ref intercept" "hide-covar" "dominant" "genotypic omit-ref" "hide-covar qt-residualize" "hide-covar qt-residualize genotypic omit-ref"; do
     check_batch "$mods"
 done
 
