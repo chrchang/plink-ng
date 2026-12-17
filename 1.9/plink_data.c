@@ -16497,17 +16497,12 @@ int32_t merge_datasets(char* bedname, char* bimname, char* famname, char* outnam
 	  in_fnames[0] = mergelist_bed[mlpos];
 	  in_fnames[1] = mergelist_bim[mlpos];
 	  in_fnames[2] = mergelist_fam[mlpos];
-	  if (uii && (!mlpos) && famname[0]) {
-	    for (ujj = 0; ujj < 3; ujj++) {
-	      if ((ref_backup_mask >> ujj) & 1) {
-		in_fnames[ujj] = nullptr;
-	      }
-	    }
-	  }
 	} else {
 	  memcpy(in_fnames, misc_in_fnames, 3 * sizeof(intptr_t));
 	}
-	retval = check_outputs_not_inputs(outname, cur_outname_end, cur_mask, in_fnames, 3);
+	// A reference input that --make-bed backs up only frees its own
+	// same-type output.
+	retval = check_outputs_not_inputs_vacated(outname, cur_outname_end, cur_mask, in_fnames, 3, (uii && (!mlpos) && famname[0])? ref_backup_mask : 0);
 	if (cur_outname_end != outname_end) {
 	  memcpy(cur_outname_end, "-merge", 6);
 	  *outname_end = '\0';

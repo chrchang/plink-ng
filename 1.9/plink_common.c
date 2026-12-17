@@ -17,6 +17,8 @@
 
 #include "plink_common.h"
 
+#include <errno.h>
+
 // no leading \n since this is used in LOGPRINTFWW expressions
 const char g_errstr_fopen[] = "Error: Failed to open %s.\n";
 
@@ -4338,12 +4340,16 @@ uint32_t same_dir_entry(const char* fname1, const char* fname2) {
 #endif
 }
 
-uint32_t file_exists(const char* fname) {
+uint32_t name_in_use(const char* fname) {
 #ifdef _WIN32
-  return (GetFileAttributes(fname) != INVALID_FILE_ATTRIBUTES);
+  if (GetFileAttributes(fname) != INVALID_FILE_ATTRIBUTES) {
+    return 1;
+  }
+  const DWORD err = GetLastError();
+  return (err != ERROR_FILE_NOT_FOUND) && (err != ERROR_PATH_NOT_FOUND);
 #else
   struct stat cur_stat;
-  return !stat(fname, &cur_stat);
+  return (!lstat(fname, &cur_stat)) || (errno != ENOENT);
 #endif
 }
 
@@ -4363,6 +4369,28 @@ int32_t check_outputs_not_inputs(char* outname, char* outname_end, uint32_t suff
     }
   }
   *outname_end = '\0';
+  return 0;
+}
+
+int32_t check_outputs_not_inputs_vacated(char* outname, char* outname_end, uint32_t suffix_mask, const char* const* in_fnames, uint32_t in_ct, uint32_t vacated_mask) {
+  vacated_mask &= suffix_mask & OUT_SUFFIX_FILESET;
+  int32_t retval = check_outputs_not_inputs(outname, outname_end, suffix_mask & (~vacated_mask), in_fnames, in_ct);
+  if (retval || (!vacated_mask)) {
+    return retval;
+  }
+  const char* in_copy[8];
+  memcpy(in_copy, in_fnames, in_ct * sizeof(intptr_t));
+  for (uint32_t idx = 0; idx < 3; ++idx) {
+    const uint32_t cur_bit = 1U << idx;
+    if (vacated_mask & cur_bit) {
+      in_copy[idx] = nullptr;
+      retval = check_outputs_not_inputs(outname, outname_end, cur_bit, in_copy, in_ct);
+      if (retval) {
+        return retval;
+      }
+      in_copy[idx] = in_fnames[idx];
+    }
+  }
   return 0;
 }
 

@@ -403,6 +403,64 @@ static uint32_t lgen_fam_is_output(const char* famname, char* outname, char* out
   return retval;
 }
 
+// Returns 1 iff the name token refers to the directory entry fname, either
+// directly or as a fileset prefix (token + ".bed" etc.), whether or not that
+// entry exists.
+static uint32_t token_names_entry(const char* token, const char* fname) {
+  if (same_dir_entry(token, fname)) {
+    return 1;
+  }
+  const uint32_t token_slen = strlen(token);
+  if ((!token_slen) || (token_slen + 5 > FNAMESIZE)) {
+    return 0;
+  }
+  char buf[FNAMESIZE];
+  memcpy(buf, token, token_slen);
+  for (uint32_t ext_idx = 0; ext_idx < 3; ++ext_idx) {
+    memcpy(&(buf[token_slen]), (ext_idx == 0)? ".bed" : ((ext_idx == 1)? ".bim" : ".fam"), 5);
+    if (same_dir_entry(buf, fname)) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+// Returns 1 iff fname could be an input named on the command line or in the
+// --merge-list file (mergelist_fname, may be nullptr), even one that doesn't
+// exist yet.
+static uint32_t name_referenced(const char* fname, const char* mergelist_fname) {
+  for (int32_t arg_idx = 1; arg_idx < g_cmdline_argc; ++arg_idx) {
+    if (token_names_entry(g_cmdline_argv[arg_idx], fname)) {
+      return 1;
+    }
+  }
+  if (mergelist_fname) {
+    FILE* mergelistfile = fopen(mergelist_fname, "r");
+    if (mergelistfile) {
+      uint32_t found = 0;
+      while ((!found) && fgets(g_textbuf, MAXLINELEN, mergelistfile)) {
+        char* token_start = skip_initial_spaces(g_textbuf);
+        while (!is_eoln_kns(*token_start)) {
+          char* token_end = token_endnn(token_start);
+          const char cc = *token_end;
+          *token_end = '\0';
+          if (token_names_entry(token_start, fname)) {
+            found = 1;
+            break;
+          }
+          *token_end = cc;
+          token_start = skip_initial_spaces(token_end);
+        }
+      }
+      fclose(mergelistfile);
+      if (found) {
+        return 1;
+      }
+    }
+  }
+  return 0;
+}
+
 // Works out which --make-bed inputs (in_fnames: .bed, .bim, .fam) must be
 // renamed with '~' appended before outname.{bed,bim,fam} are written; bit i of
 // *backup_mask_ptr is set for in_fnames[i].  This happens only when an output
@@ -447,8 +505,9 @@ static int32_t plan_make_bed_backup(char* outname, char* outname_end, char** in_
         return RET_INVALID_CMDLINE;
       }
     }
+    // (by identity, or by name even if the file doesn't exist yet)
     for (int32_t arg_idx = 1; arg_idx < g_cmdline_argc; ++arg_idx) {
-      if (same_existing_file(g_textbuf, g_cmdline_argv[arg_idx])) {
+      if (same_existing_file(g_textbuf, g_cmdline_argv[arg_idx]) || same_dir_entry(g_textbuf, g_cmdline_argv[arg_idx])) {
         LOGERRPRINTFWW("Error: --make-bed backup destination %s is named on the command line.\n", g_textbuf);
         return RET_INVALID_CMDLINE;
       }
@@ -473,12 +532,16 @@ static int32_t backup_make_bed_inputs(uint32_t backup_mask, char** in_fnames) {
       continue;
     }
     memcpy(memcpya(dest_fnames[idx], in_fnames[idx], strlen(in_fnames[idx])), "~", 2);
-    if (!file_exists(dest_fnames[idx])) {
+    if (!name_in_use(dest_fnames[idx])) {
       continue;
     }
     char* stash_end = memcpya(memcpya(stash_fnames[idx], dest_fnames[idx], strlen(dest_fnames[idx])), ".old", 4);
     *stash_end = '\0';
-    for (uint32_t suffix_num = 2; file_exists(stash_fnames[idx]); ++suffix_num) {
+    for (uint32_t suffix_num = 2; name_in_use(stash_fnames[idx]); ++suffix_num) {
+      if (suffix_num == 1000) {
+        LOGERRPRINTFWW("Error: Failed to find an unused name to move %s to.\n", dest_fnames[idx]);
+        goto backup_make_bed_inputs_ret_ROLLBACK;
+      }
       *uint32toa(suffix_num, stash_end) = '\0';
     }
     if (rename(dest_fnames[idx], stash_fnames[idx])) {
@@ -689,12 +752,10 @@ int32_t plink(char* outname, char* outname_end, char* bedname, char* bimname, ch
     }
   }
   if (recode_out_suffixes(calculation_type, recode_modifier) && famname[0]) {
-    // Inputs that --make-bed backs up are moved out of the way first.
-    const char* in_fnames[3];
-    for (uii = 0; uii < 3; uii++) {
-      in_fnames[uii] = ((make_bed_backup_mask >> uii) & 1)? nullptr : make_bed_in_fnames[uii];
-    }
-    retval = check_outputs_not_inputs(outname, outname_end, recode_out_suffixes(calculation_type, recode_modifier), in_fnames, 3);
+    // An input that --make-bed backs up is moved out of the way before the
+    // same-type output (e.g. the shared .fam) is written.
+    const char* in_fnames[3] = {make_bed_in_fnames[0], make_bed_in_fnames[1], make_bed_in_fnames[2]};
+    retval = check_outputs_not_inputs_vacated(outname, outname_end, recode_out_suffixes(calculation_type, recode_modifier), in_fnames, 3, make_bed_backup_mask);
     if (retval) {
       goto plink_ret_1;
     }
@@ -13632,14 +13693,10 @@ int32_t main(int32_t argc, char** argv) {
   }
 #endif
 
-  free_cond(subst_argv);
-  free_cond(script_buf);
-  free_cond(rerun_buf);
+  // subst_argv, script_buf and rerun_buf back argv, which
+  // plan_make_bed_backup() still reads; they're freed at the end.
   free_cond(flag_buf);
   free_cond(flag_map);
-  subst_argv = nullptr;
-  script_buf = nullptr;
-  rerun_buf = nullptr;
   flag_buf = nullptr;
   flag_map = nullptr;
   if (!rseeds) {
@@ -13851,17 +13908,26 @@ int32_t main(int32_t argc, char** argv) {
       if (calculation_type && (!(misc_flags & MISC_KEEP_AUTOCONV))) {
         sptr = memcpyb(sptr, "-temporary", 11);
 	// The temporary fileset is deleted at the end, so it must not replace
-	// anything that already exists.
+	// anything that already exists, or take the name of an input that
+	// doesn't exist yet (which would then be read from it).
+	const char* mergelist_fname = ((calculation_type & CALC_MERGE) && (merge_type & MERGE_LIST))? mergename1 : nullptr;
 	char* temp_num_start = sptr;
 	for (ujj = 2; ; ujj++) {
 	  uint32_t in_use = 0;
 	  for (ukk = 0; ukk < 3; ukk++) {
 	    memcpy(sptr, (ukk == 0)? ".bed" : ((ukk == 1)? ".bim" : ".fam"), 5);
-	    in_use |= file_exists(outname);
+	    if (name_in_use(outname) || name_referenced(outname, mergelist_fname)) {
+	      in_use = 1;
+	      break;
+	    }
 	  }
 	  *sptr = '\0';
 	  if (!in_use) {
 	    break;
+	  }
+	  if (ujj == 1000) {
+	    logerrprint("Error: Failed to find an unused name for the temporary fileset.\n");
+	    goto main_ret_INVALID_CMDLINE;
 	  }
 	  sptr = uint32toa(ujj, temp_num_start);
 	  *sptr = '\0';

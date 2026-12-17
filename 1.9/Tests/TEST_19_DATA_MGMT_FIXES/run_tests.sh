@@ -263,6 +263,71 @@ printf 'F 1\nF 2\nF 3\nF 4\n' > 'x.fam~'
 rejected "--make-bed rejects a backup destination used by --indiv-sort" \
          --bfile x --indiv-sort file 'x.fam~' --make-bed --out x
 
+# ...including when the arguments come from --script or --rerun, and when
+# the named file doesn't exist yet.
+fresh
+make_x
+printf '1 a 0 100 G A\n1 b 0 101 T C\n' > 'x.bim~'
+echo "--bfile x --a2-allele x.bim~ 6 2 --make-bed --out x" > commands
+rejected "--script: --make-bed rejects a backup destination used by --a2-allele" \
+         --script commands
+fresh
+make_x
+printf '1 a 0 100 G A\n1 b 0 101 T C\n' > 'x.bim~'
+plink --bfile x --a2-allele 'x.bim~' 6 2 --make-bed --out control > /dev/null 2>&1
+rejected "--rerun: --make-bed rejects a backup destination used by --a2-allele" \
+         --rerun control.log --out x
+fresh
+make_x
+rejected "--make-bed rejects a missing backup destination used by --a2-allele" \
+         --bfile x --a2-allele 'x.bim~' 6 2 --make-bed --out x
+
+# A hard link from a --recode output to an input that --make-bed backs up
+# still reaches the backup.
+for ext in bed bim; do
+    fresh
+    make_x
+    ln x.$ext x.map
+    rejected "--make-bed --recode lgen rejects x.map hard-linked to x.$ext" \
+             --bfile x --make-bed --recode lgen --out x
+done
+merge_setup
+ln x.bed x.map
+rejected "--bmerge --make-bed --recode lgen rejects x.map hard-linked to x.bed" \
+         --bfile x --bmerge y --make-bed --recode lgen --out x
+
+# The temporary fileset must not take the name of a missing input, which
+# would then be read from it.
+fresh
+make_x
+plink --bfile x --recode --out t > /dev/null 2>&1
+echo sentinel > z-temporary.fam
+echo z-temporary2 > inputs
+rejected "--merge-list naming a missing z-temporary2 fails" \
+         --file t --merge-list inputs --make-bed --out z
+fresh
+make_x
+plink --bfile x --recode --out t > /dev/null 2>&1
+rejected "--bmerge naming a missing z-temporary fails" \
+         --file t --bmerge z-temporary --make-bed --out z
+
+# Dangling symlinks are names in use, not free scratch names.
+fresh
+make_x
+printf 'old\n' > 'x.bed~'
+ln -s missing 'x.bed~.old'
+plink --bfile x --make-bed --out x > /dev/null 2>&1 &&
+    test -L 'x.bed~.old' && test "$(readlink 'x.bed~.old')" = missing &&
+    test ! -e missing
+check "--make-bed leaves a dangling x.bed~.old symlink alone" $?
+fresh
+make_x
+plink --bfile x --recode --out t > /dev/null 2>&1
+ln -s missing z-temporary.bed
+plink --file t --make-bed --out z > /dev/null 2>&1 &&
+    test -L z-temporary.bed && test ! -e missing && test "$(wc -l < z.bim)" -eq 2
+check "--file autoconversion leaves a dangling z-temporary.bed symlink alone" $?
+
 # An earlier backup is replaced only when the new one is complete.
 fresh
 make_x
