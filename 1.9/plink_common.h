@@ -2144,16 +2144,18 @@ extern const char g_out_suffixes[OUT_SUFFIX_CT][8];
 
 // Prints an error and returns RET_INVALID_CMDLINE if any of the outname
 // prefix + suffix combinations selected by suffix_mask (OUT_SUFFIX_...) names
-// the same file as one of the in_fnames (nullptr entries are skipped).
+// the same file as one of the in_fnames (nullptr entries are skipped).  If bit
+// i of already_read_mask is set, this is just a warning for in_fnames[i]: the
+// caller guarantees that it's no longer needed when the output is written.
 // outname_end must have room for an 8-byte suffix.
-int32_t check_outputs_not_inputs(char* outname, char* outname_end, uint32_t suffix_mask, const char* const* in_fnames, uint32_t in_ct);
+int32_t check_outputs_not_inputs(char* outname, char* outname_end, uint32_t suffix_mask, const char* const* in_fnames, uint32_t in_ct, uint32_t already_read_mask);
 
 // Like check_outputs_not_inputs(), except that each .bed/.bim/.fam output
 // selected by vacated_mask (OUT_SUFFIX_BED/BIM/FAM) may be the same file as
 // in_fnames[0]/[1]/[2] respectively, since --make-bed renames that input
 // out of the way first.  Every other output/input pair is still compared.
 // in_ct must be in [3, 8].
-int32_t check_outputs_not_inputs_vacated(char* outname, char* outname_end, uint32_t suffix_mask, const char* const* in_fnames, uint32_t in_ct, uint32_t vacated_mask);
+int32_t check_outputs_not_inputs_vacated(char* outname, char* outname_end, uint32_t suffix_mask, const char* const* in_fnames, uint32_t in_ct, uint32_t already_read_mask, uint32_t vacated_mask);
 
 void sample_delim_convert(uintptr_t unfiltered_sample_ct, const uintptr_t* sample_exclude, uint32_t sample_ct, uintptr_t max_sample_id_len, char oldc, char newc, char* sample_ids);
 

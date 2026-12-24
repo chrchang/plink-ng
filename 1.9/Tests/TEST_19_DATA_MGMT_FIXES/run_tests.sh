@@ -3,8 +3,7 @@
 # Regression tests for PLINK 1.9 data management fixes: outputs that would
 # replace their own inputs, sex masks under --indiv-sort/--set-me-missing,
 # filtered --recode fastphase, --recode list/rlist, --write-snplist
-# --allow-no-vars, and --merge-list .fam comments.  Each check failed before
-# its fix.
+# --allow-no-vars, and --merge-list .fam comments.
 #
 # Usage: ./run_tests.sh {plink 1.9 dir}
 # plink (1.9) is taken from {plink 1.9 dir}, or from the system PATH if that
@@ -75,6 +74,21 @@ rejected() {
     test $? -ne 0 && test "$(dir_state)" = "$before"
     check "$desc" $?
 }
+# replaces {description} {--out prefix} {input file} {plink args...}: the
+# command must warn that the input file is replaced, and write the same files
+# as with another prefix.
+replaces() {
+    local desc=$1 prefix=$2 input=$3 ok=0
+    shift 3
+    plink "$@" --out ref > /dev/null 2>&1 || ok=1
+    rm -f ref.log ref.nosex
+    plink "$@" --out "$prefix" > replaces.txt 2>&1 || ok=1
+    tr '\n' ' ' < replaces.txt | grep -q "Warning: Output file [^ ]* will replace input file $input" || ok=1
+    for f in ref.*; do cmp -s "$f" "$prefix.${f#ref.}" || ok=1; done
+    test ! -e "$input~" || ok=1
+    rm -f ref.* replaces.txt
+    check "$desc" $ok
+}
 make_x() {
     fixture x "$FOUR" '1 a 0 100 A G\n1 b 0 101 C T\n' '\xe0\x6f'
 }
@@ -93,10 +107,14 @@ merge_setup
 rejected "--merge-list rejects an output that is also an input" \
          --merge-list inputs --out x
 
-# Same for the final --make-bed fileset written after the '-merge' one.
+# The final --make-bed fileset is written after the inputs have been read, so
+# it may replace one, with a warning.
 merge_setup
-rejected "--merge-list --make-bed rejects a final output that is also an input" \
-         --merge-list inputs --make-bed --out x
+replaces "--merge-list --make-bed warns when it replaces an input" \
+         x x.bed --merge-list inputs --make-bed
+merge_setup
+replaces "--bmerge --make-bed warns when it replaces the second input" \
+         y y.bed --bfile x --bmerge y --make-bed
 
 # ...and for --bmerge without --make-bed.
 merge_setup
@@ -106,8 +124,8 @@ rejected "--bmerge rejects an output that is also an input" \
 # --merge-mode 6/7 write no fileset themselves, but --make-bed still does.
 for mode in 6 7; do
     merge_setup
-    rejected "--merge-mode $mode --make-bed rejects an output that is a merge input" \
-             --bfile x --bmerge y --merge-mode $mode --make-bed --out y
+    replaces "--merge-mode $mode --make-bed warns when it replaces a merge input" \
+             y y.bed --bfile x --bmerge y --merge-mode $mode --make-bed
 done
 
 # The existing same-prefix --make-bed backup still works with a merge.
@@ -178,12 +196,13 @@ for prefix in x ./x; do
     check "--bfile $prefix --make-bed --out x still backs up the input" $?
 done
 
-# --recode lgen, lgen-ref and rlist wrote a filtered .fam over the input .fam.
+# --recode lgen, lgen-ref and rlist write a filtered .fam over the input .fam,
+# which is already in memory: just a warning.
 for fmt in lgen lgen-ref rlist; do
     fresh
     make_x
-    rejected "--recode $fmt rejects an output .fam that is the input .fam" \
-             --bfile x --filter-females --recode $fmt --out x
+    replaces "--recode $fmt warns when it replaces the input .fam" \
+             x x.fam --bfile x --filter-females --recode $fmt
 done
 
 # Text inputs are checked under their original names, not the autoconverted
@@ -191,13 +210,29 @@ done
 fresh
 make_x
 plink --bfile x --recode --out t > /dev/null 2>&1
-rejected "--file t --recode lgen --out t rejects replacing t.map" \
-         --file t --snp a --recode lgen --out t
+replaces "--file t --recode lgen --out t warns when it replaces t.map" \
+         t t.map --file t --snp a --recode lgen
+fresh
+make_x
+plink --bfile x --recode --out t > /dev/null 2>&1
+replaces "--file t --recode --out t warns when it replaces t.ped" \
+         t t.ped --file t --snp a --recode
 fresh
 make_x
 plink --bfile x --recode lgen --out t > /dev/null 2>&1
-rejected "--lfile t --recode rlist --out t rejects replacing t.fam" \
-         --lfile t --filter-females --recode rlist --out t
+replaces "--lfile t --recode rlist --out t warns when it replaces t.fam" \
+         t t.fam --lfile t --filter-females --recode rlist
+fresh
+make_x
+plink --bfile x --recode lgen --out t > /dev/null 2>&1
+replaces "--lfile t --make-bed --out t warns when it replaces t.fam" \
+         t t.fam --lfile t --filter-females --make-bed
+# The conversion itself must not replace its own input.
+fresh
+make_x
+plink --bfile x --recode --out t > /dev/null 2>&1
+ln -s t.ped z.bed
+rejected "--file t --out z rejects z.bed linked to t.ped" --file t --out z
 
 # --keep-autoconv with --recode lgen would write the same .fam twice; this is
 # rejected before anything is written, whatever the prefix.

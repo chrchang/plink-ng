@@ -4392,7 +4392,7 @@ void remove_placeholder(const char* undo_fname) {
 
 const char g_out_suffixes[OUT_SUFFIX_CT][8] = {".bed", ".bim", ".fam", ".map", ".diff", ".missnp", ".lgen", ".ref", ".rlist", ".ped"};
 
-int32_t check_outputs_not_inputs(char* outname, char* outname_end, uint32_t suffix_mask, const char* const* in_fnames, uint32_t in_ct) {
+int32_t check_outputs_not_inputs(char* outname, char* outname_end, uint32_t suffix_mask, const char* const* in_fnames, uint32_t in_ct, uint32_t already_read_mask) {
   for (uint32_t suffix_idx = 0; suffix_idx < OUT_SUFFIX_CT; ++suffix_idx) {
     if (!((suffix_mask >> suffix_idx) & 1)) {
       continue;
@@ -4400,6 +4400,10 @@ int32_t check_outputs_not_inputs(char* outname, char* outname_end, uint32_t suff
     strcpy(outname_end, g_out_suffixes[suffix_idx]);
     for (uint32_t in_idx = 0; in_idx < in_ct; ++in_idx) {
       if (in_fnames[in_idx] && same_existing_file(outname, in_fnames[in_idx])) {
+        if ((already_read_mask >> in_idx) & 1) {
+          LOGERRPRINTFWW("Warning: Output file %s will replace input file %s.\n", outname, in_fnames[in_idx]);
+          continue;
+        }
         LOGERRPRINTFWW("Error: Output file %s would overwrite input file %s. Use a different --out prefix.\n", outname, in_fnames[in_idx]);
         *outname_end = '\0';
         return RET_INVALID_CMDLINE;
@@ -4410,9 +4414,9 @@ int32_t check_outputs_not_inputs(char* outname, char* outname_end, uint32_t suff
   return 0;
 }
 
-int32_t check_outputs_not_inputs_vacated(char* outname, char* outname_end, uint32_t suffix_mask, const char* const* in_fnames, uint32_t in_ct, uint32_t vacated_mask) {
+int32_t check_outputs_not_inputs_vacated(char* outname, char* outname_end, uint32_t suffix_mask, const char* const* in_fnames, uint32_t in_ct, uint32_t already_read_mask, uint32_t vacated_mask) {
   vacated_mask &= suffix_mask & OUT_SUFFIX_FILESET;
-  int32_t retval = check_outputs_not_inputs(outname, outname_end, suffix_mask & (~vacated_mask), in_fnames, in_ct);
+  int32_t retval = check_outputs_not_inputs(outname, outname_end, suffix_mask & (~vacated_mask), in_fnames, in_ct, already_read_mask);
   if (retval || (!vacated_mask)) {
     return retval;
   }
@@ -4422,7 +4426,7 @@ int32_t check_outputs_not_inputs_vacated(char* outname, char* outname_end, uint3
     const uint32_t cur_bit = 1U << idx;
     if (vacated_mask & cur_bit) {
       in_copy[idx] = nullptr;
-      retval = check_outputs_not_inputs(outname, outname_end, cur_bit, in_copy, in_ct);
+      retval = check_outputs_not_inputs(outname, outname_end, cur_bit, in_copy, in_ct, already_read_mask);
       if (retval) {
         return retval;
       }

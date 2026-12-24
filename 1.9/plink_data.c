@@ -16499,13 +16499,16 @@ int32_t merge_datasets(char* bedname, char* bimname, char* famname, uint32_t ref
       }
     }
   }
-  // Before anything is written, verify that no output replaces an input:
+  // Before anything is written, compare the outputs with the inputs:
   // - the merge's own outputs (a .missnp report on failure, plus the merged
   //   fileset, or the .diff report with --merge-mode 6/7);
+  //   These must not replace an input.
   // - the files written afterwards under the prefix without '-merge'
-  //   (final_out_mask; see check_outputs_not_inputs()), except for reference
-  //   fileset inputs that --make-bed will back up (ref_backup_mask);
-  // - those backup destinations.
+  //   (final_out_mask; see check_outputs_not_inputs()).  These may, with a
+  //   warning, since the merge inputs have been fully read by then.  The
+  //   reference fileset was already checked by the caller.
+  // - the destinations of the reference fileset backup (ref_backup_mask),
+  //   which must not be inputs.
   {
     const char* misc_in_fnames[3] = {merge_list? mergename1 : nullptr, sample_sort_fname, nullptr};
     for (uii = 0; uii < 2; uii++) {
@@ -16523,9 +16526,10 @@ int32_t merge_datasets(char* bedname, char* bimname, char* famname, uint32_t ref
 	} else {
 	  memcpy(in_fnames, misc_in_fnames, 3 * sizeof(intptr_t));
 	}
-	// A reference input that --make-bed backs up only frees its own
-	// same-type output.
-	retval = check_outputs_not_inputs_vacated(outname, cur_outname_end, cur_mask, in_fnames, 3, (uii && (!mlpos) && famname[0])? ref_backup_mask : 0);
+	if (uii && (!mlpos) && famname[0]) {
+	  continue;
+	}
+	retval = check_outputs_not_inputs(outname, cur_outname_end, cur_mask, in_fnames, 3, uii? 7 : 0);
 	if (cur_outname_end != outname_end) {
 	  memcpy(cur_outname_end, "-merge", 6);
 	  *outname_end = '\0';

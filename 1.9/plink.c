@@ -385,6 +385,9 @@ static uint32_t recode_out_suffixes(uint64_t calculation_type, uint32_t recode_m
     if (recode_modifier & RECODE_RLIST) {
       suffix_mask |= OUT_SUFFIX_FAM | OUT_SUFFIX_MAP | OUT_SUFFIX_RLIST;
     }
+    if (recode_modifier & (RECODE_PED | RECODE_COMPOUND)) {
+      suffix_mask |= OUT_SUFFIX_PED | OUT_SUFFIX_MAP;
+    }
   }
   return suffix_mask;
 }
@@ -509,10 +512,10 @@ static int32_t plan_make_bed_backup(char* outname, char* outname_end, uint32_t l
     char undo_fname[FNAMESIZE];
     create_placeholder(g_textbuf, undo_fname);
     const char* dest_fname = g_textbuf;
-    int32_t retval = check_outputs_not_inputs(outname, outname_end, later_out_mask, &dest_fname, 1);
+    int32_t retval = check_outputs_not_inputs(outname, outname_end, later_out_mask, &dest_fname, 1, 0);
     if ((!retval) && with_merge) {
       memcpy(outname_end, "-merge", 7);
-      retval = check_outputs_not_inputs(outname, &(outname_end[6]), OUT_SUFFIX_FILESET, &dest_fname, 1);
+      retval = check_outputs_not_inputs(outname, &(outname_end[6]), OUT_SUFFIX_FILESET, &dest_fname, 1, 0);
       *outname_end = '\0';
     }
     remove_placeholder(undo_fname);
@@ -722,7 +725,7 @@ int32_t plink(char* outname, char* outname_end, char* bedname, char* bimname, ch
   char* make_bed_in_fnames[3] = {bedname, bimname, famname};
   uint32_t make_bed_backup_mask = 0;
   // --recode outputs to compare with the binary inputs and their backups
-  uint32_t recode_out_mask = recode_out_suffixes(calculation_type, recode_modifier);
+  const uint32_t recode_out_mask = recode_out_suffixes(calculation_type, recode_modifier);
 
   if ((cm_map_fname || update_cm) && (!marker_cms_needed)) {
     LOGERRPRINTF("Error: --%s results would never be used.  (Did you forget --make-bed?)\n", cm_map_fname? "cm-map" : "update-cm");
@@ -738,9 +741,6 @@ int32_t plink(char* outname, char* outname_end, char* bedname, char* bimname, ch
     relip->ibc_type = -1;
   }
 
-  if ((calculation_type & CALC_RECODE) && (recode_modifier & (RECODE_PED | RECODE_COMPOUND))) {
-    recode_out_mask |= OUT_SUFFIX_PED | OUT_SUFFIX_MAP;
-  }
   // famname[0] is nonzero iff we're not in the --merge-list special case
   if ((calculation_type & CALC_MAKE_BED) && famname[0]) {
 #ifdef _WIN32
@@ -765,9 +765,10 @@ int32_t plink(char* outname, char* outname_end, char* bedname, char* bimname, ch
   }
   if (recode_out_mask && famname[0]) {
     // An input that --make-bed backs up is moved out of the way before the
-    // same-type output (e.g. the shared .fam) is written.
+    // same-type output (e.g. the shared .fam) is written.  Otherwise, the .fam
+    // may be replaced, since it's already in memory.
     const char* in_fnames[3] = {make_bed_in_fnames[0], make_bed_in_fnames[1], make_bed_in_fnames[2]};
-    retval = check_outputs_not_inputs_vacated(outname, outname_end, recode_out_mask, in_fnames, 3, make_bed_backup_mask);
+    retval = check_outputs_not_inputs_vacated(outname, outname_end, recode_out_mask, in_fnames, 3, 4, make_bed_backup_mask);
     if (retval) {
       goto plink_ret_1;
     }
@@ -13880,7 +13881,7 @@ int32_t main(int32_t argc, char** argv) {
     g_cmdline_argc = argc;
     g_cmdline_argv = argv;
     if (load_rare || (load_params & (LOAD_PARAMS_TEXT_ALL | LOAD_PARAMS_OX_ALL))) {
-      if ((misc_flags & MISC_KEEP_AUTOCONV) && calculation_type && ((calculation_type & CALC_MERGE) || recode_out_suffixes(calculation_type, recode_modifier))) {
+      if ((misc_flags & MISC_KEEP_AUTOCONV) && calculation_type && ((calculation_type & CALC_MERGE) || (recode_out_suffixes(calculation_type, recode_modifier) & OUT_SUFFIX_FAM))) {
 	// The kept fileset is written under the --out prefix, where it could
 	// collide with a merge input or with the --recode .fam.
 	logerrprint("Error: --keep-autoconv cannot be used with --merge/--bmerge/--merge-list or\n--recode lgen/lgen-ref/rlist.  Run the conversion and the other operation as\nseparate commands.\n");
@@ -13891,9 +13892,13 @@ int32_t main(int32_t argc, char** argv) {
       // under the '-merge' prefix for a merge followed by --make-bed or
       // --recode lgen/rlist.
       const uint32_t conversion_is_output = (!calculation_type) || (misc_flags & MISC_KEEP_AUTOCONV);
+      // The conversion is done with its inputs before the other operations
+      // write anything, so those may replace them with a warning.  The
+      // exception is the '-merge' fileset, since it may be deleted later.
+      const uint32_t conv_out_mask = conversion_is_output? OUT_SUFFIX_FILESET : 0;
       uint32_t final_out_mask = recode_out_suffixes(calculation_type, recode_modifier);
       uint32_t merge_prefix_out_mask = 0;
-      if (conversion_is_output || (calculation_type & CALC_MAKE_BED)) {
+      if (calculation_type & CALC_MAKE_BED) {
 	final_out_mask |= OUT_SUFFIX_FILESET;
       }
       if (calculation_type & CALC_MERGE) {
@@ -13906,19 +13911,22 @@ int32_t main(int32_t argc, char** argv) {
 	}
       }
       const char* text_in_fnames[5] = {pedname, mapname, famname, lgen_reference_fname, simulate_fname};
-      retval = check_outputs_not_inputs(outname, outname_end, final_out_mask & (~OUT_SUFFIX_FAM), text_in_fnames, 5);
+      retval = check_outputs_not_inputs(outname, outname_end, conv_out_mask & (~OUT_SUFFIX_FAM), text_in_fnames, 5, 0);
       if (!retval) {
 	// --lfile conversion reuses a .fam that's already at the output path.
-	if ((final_out_mask & OUT_SUFFIX_FAM) && (load_rare == LOAD_RARE_LGEN) && conversion_is_output && lgen_fam_is_output(famname, outname, outname_end)) {
+	if (conv_out_mask && (load_rare == LOAD_RARE_LGEN) && lgen_fam_is_output(famname, outname, outname_end)) {
 	  text_in_fnames[2] = nullptr;
 	}
-	retval = check_outputs_not_inputs(outname, outname_end, final_out_mask & OUT_SUFFIX_FAM, text_in_fnames, 5);
+	retval = check_outputs_not_inputs(outname, outname_end, conv_out_mask & OUT_SUFFIX_FAM, text_in_fnames, 5, 0);
 	text_in_fnames[2] = famname;
       }
       if ((!retval) && merge_prefix_out_mask) {
 	memcpy(outname_end, "-merge", 7);
-	retval = check_outputs_not_inputs(outname, &(outname_end[6]), merge_prefix_out_mask, text_in_fnames, 5);
+	retval = check_outputs_not_inputs(outname, &(outname_end[6]), merge_prefix_out_mask, text_in_fnames, 5, 0);
 	*outname_end = '\0';
+      }
+      if (!retval) {
+	retval = check_outputs_not_inputs(outname, outname_end, final_out_mask & (~conv_out_mask), text_in_fnames, 5, 31);
       }
       if ((!retval) && conversion_is_output && calculation_type) {
 	// text_in_fnames[] was just checked, so anything else is an auxiliary
