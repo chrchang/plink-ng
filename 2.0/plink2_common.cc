@@ -4704,7 +4704,7 @@ void RemovePlaceholder(const char* undo_fname) {
 
 const char kOutSuffixStrs[kOutSuffixCt][10] = {".pgen", ".bed", ".pvar", ".pvar.zst", ".bim", ".bim.zst", ".psam", ".fam", ".map", ".ped", ".tped", ".tfam", ".lgen", ".ref", ".rlist", ".list", ".vcf", ".vcf.gz", ".bcf", ".bgen", ".sample", ".gen", ".gen.gz", ".haps", ".haps.gz", ".legend", ".txt"};
 
-PglErr CheckOutputsNotInputs(const char* const* in_fnames, uint64_t suffix_mask, uint32_t in_ct, uint32_t vacated_mask, uint32_t in_place_ok, char* outname, char* outname_end) {
+PglErr CheckOutputsNotInputs(const char* const* in_fnames, uint64_t suffix_mask, uint32_t in_ct, uint32_t vacated_mask, uint32_t in_place_ok, uint32_t already_read_mask, char* outname, char* outname_end) {
   for (uint32_t suffix_idx = 0; suffix_idx != kOutSuffixCt; ++suffix_idx) {
     if (!((suffix_mask >> suffix_idx) & 1)) {
       continue;
@@ -4720,6 +4720,10 @@ PglErr CheckOutputsNotInputs(const char* const* in_fnames, uint64_t suffix_mask,
       }
       const uint32_t same_entry = SameDirEntry(outname, in_fname);
       if (same_entry && (((vacated_mask >> in_idx) & 1) || (in_place_ok && (OutSuffixSlot(suffix_idx) == in_idx)))) {
+        continue;
+      }
+      if ((already_read_mask >> in_idx) & 1) {
+        logerrprintfww("Warning: Output file %s will replace input file %s%s.\n", outname, in_fname, same_entry? "" : " (they are linked)");
         continue;
       }
       logerrprintfww("Error: Output file %s would overwrite input file %s%s.  Use a different --out prefix.\n", outname, in_fname, same_entry? "" : " (they are linked)");

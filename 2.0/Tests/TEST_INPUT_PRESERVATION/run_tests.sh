@@ -3,7 +3,8 @@
 # A run must not overwrite one of its own inputs, except through the
 # documented '~' backup (--make-bed/--make-[b]pgen with the input's own names),
 # or by rewriting a same-type .pvar/.bim or .psam/.fam that is already in
-# memory.  Covers links, other file types, --export outputs, autoconversion
+# memory; or, with a warning, through --export or a post-merge --make-... once
+# the input has been fully read.  Covers links, other file types, --export outputs, autoconversion
 # and --pmerge[-list], and the backup itself (rollback; destinations that
 # are still needed).  Each check runs in a fresh directory.
 
@@ -42,6 +43,21 @@ rejected() {
     test "$(dir_state)" = "$before"
 }
 
+# replaces {--out prefix} {input file} {args...}: the run must warn that the
+# input file is replaced, and write the same files as with another prefix.
+replaces() {
+    local prefix=$1 input=$2
+    shift 2
+    plink2 "$@" --out ref > /dev/null
+    rm ref.log
+    plink2 "$@" --out "$prefix" > out.txt 2>&1
+    tr "\n" " " < out.txt | grep -Eq "Warning: Output file [^ ]+ will replace [^.]*input file $input"
+    for f in ref.*; do
+        cmp "$f" "$prefix.${f#ref.}"
+    done
+    test ! -e "$input~"
+}
+
 # 1. Links and other file types.
 fresh; make_x; ln x.bed alias.bed
 rejected "would overwrite input file x.bed (they are linked)" --bfile x --keep-females --make-bed --out alias
@@ -57,8 +73,13 @@ rejected "Output file z.fam would overwrite input file z.fam" --bed x.bed --bim 
 # 2. --export formats that share the input's .fam/.map.
 for fmt in lgen lgen-ref rlist; do
     fresh; make_x
-    rejected "Output file x.fam would overwrite input file x.fam" --bfile x --keep-females --export $fmt --out x
+    replaces x x.fam --bfile x --keep-females --export $fmt
 done
+fresh; make_x; ln x.fam alias.fam
+replaces alias x.fam --bfile x --keep-females --export lgen
+# The .bed and .bim are still in use.
+fresh; make_x; ln x.bim alias.map
+rejected "Output file alias.map would overwrite input file x.bim (they are linked)" --bfile x --export lgen --out alias
 # ...unless --make-bed backs the input up first.
 fresh; make_x; cp x.fam orig.fam
 plink2 --bfile x --keep-females --make-bed --export lgen --out x > /dev/null
@@ -91,9 +112,17 @@ rejected "Output file x.map would overwrite" --bfile x --make-bed --export lgen 
 
 # 4. Autoconversion: the original text inputs, and the temporary fileset.
 fresh; make_x; plink2 --bfile x --export ped --out t > /dev/null
-rejected "Output file t.map would overwrite input file t.map" --pedmap t --export lgen --out t
+cp t.ped orig.ped; cp t.map orig.map
+replaces t t.map --pedmap t --snp a --export lgen
+cp orig.map t.map
+replaces t t.ped --pedmap t --snp a --export ped
+cp orig.ped t.ped; cp orig.map t.map
+replaces t t.map --pedmap t --keep-autoconv --snp a --export ped
 fresh; printf '##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ts1\ts2\n1\t100\ta\tA\tG\t.\t.\t.\tGT\t0/1\t1/1\n' > v.vcf
-rejected "Output file v.vcf would overwrite input file v.vcf" --vcf v.vcf --export vcf --out v
+replaces v v.vcf --vcf v.vcf --export vcf
+# The conversion itself must not replace its input.
+fresh; make_x; plink2 --bfile x --export ped --out t > /dev/null; ln -s t.ped z.pgen
+rejected "Output file z.pgen would overwrite input file t.ped (they are linked)" --pedmap t --out z
 # An existing z-temporary fileset is neither overwritten nor deleted, and is
 # what --pmerge z-temporary reads.
 fresh; make_x; plink2 --bfile x --export ped --out t > /dev/null
@@ -133,11 +162,16 @@ rejected "output filename 'alias.pgen' appears in the input" --pfile x --pmerge 
 fresh; make_px; make_py; ln -s x.pvar alias.pvar
 rejected "output filename 'alias.pvar' appears in the input" --pfile x --pmerge y --out alias
 fresh; make_px; make_py; printf 'x\ny\n' > list
-rejected "output filename 'x.pgen' appears in the input" --pmerge-list list pfile --make-pgen --out x
+replaces x x.pgen --pmerge-list list pfile --make-pgen
 fresh; make_x; fixture y "$FOUR" '2 d 0 100 A T\n' '\xca'; printf 'x\ny\n' > list
-rejected "output filename 'x.bed' appears in the input" --pmerge-list list bfile --make-bed --out x
+replaces x x.bed --pmerge-list list bfile --make-bed
 fresh; make_px; make_py
-rejected "output filename 'y.pgen' appears in the input" --pfile x --pmerge y --make-pgen --out y
+replaces y y.pgen --pfile x --pmerge y --make-pgen
+fresh; make_px; make_py
+replaces x x.pvar --pfile x --pmerge y --make-just-pvar
+# --make-bed's .pgen/.pvar/.psam merge result has no '-merge' in its name.
+fresh; make_px; make_py
+rejected "output filename 'x.pgen' appears in the input" --pfile x --pmerge y --make-bed --out x
 # multi-pass merge: an input with an intermediate fileset's name
 fresh
 # (interleaved positions, so that this isn't a concatenation job)

@@ -1221,7 +1221,8 @@ static uint32_t ConvnameTaken(char* outname, char* convname_end) {
 // is backed up when the .pgen/.bed output is the same directory entry as the
 // input .pgen/.bed.  Any other output that is an input (a hard link, a
 // symlink, or a file of another type) is an error, except that --make-...
-// may rewrite a same-type .pvar/.bim or .psam/.fam that's already in memory.
+// may rewrite a same-type .pvar/.bim or .psam/.fam that's already in memory,
+// and --export may replace the .psam/.fam with a warning.
 // A backup destination that is a directory, another input, or any file named
 // on the command line (e.g. an --ref-allele or --indiv-sort file, which may
 // not have been read yet) is also an error, as is an output that would reach a
@@ -1241,9 +1242,9 @@ static PglErr PlanFilesetBackup(char* const* in_fnames, uint64_t make_suffix_mas
     }
     *outname_end = '\0';
   }
-  PglErr reterr = CheckOutputsNotInputs(TO_CONSTCPCONSTP(in_fnames), make_suffix_mask, 3, backup_mask, 1, outname, outname_end);
+  PglErr reterr = CheckOutputsNotInputs(TO_CONSTCPCONSTP(in_fnames), make_suffix_mask, 3, backup_mask, 1, 0, outname, outname_end);
   if (!reterr) {
-    reterr = CheckOutputsNotInputs(TO_CONSTCPCONSTP(in_fnames), export_suffix_mask, 3, backup_mask, 0, outname, outname_end);
+    reterr = CheckOutputsNotInputs(TO_CONSTCPCONSTP(in_fnames), export_suffix_mask, 3, backup_mask, 0, 4, outname, outname_end);
   }
   if (reterr) {
     return reterr;
@@ -1273,7 +1274,7 @@ static PglErr PlanFilesetBackup(char* const* in_fnames, uint64_t make_suffix_mas
     char undo_fname[kPglFnamesize];
     CreatePlaceholder(g_textbuf, undo_fname);
     const char* dest_fname = g_textbuf;
-    reterr = CheckOutputsNotInputs(&dest_fname, make_suffix_mask | export_suffix_mask, 1, 0, 0, outname, outname_end);
+    reterr = CheckOutputsNotInputs(&dest_fname, make_suffix_mask | export_suffix_mask, 1, 0, 0, 0, outname, outname_end);
     RemovePlaceholder(undo_fname);
     if (unlikely(reterr)) {
       return reterr;
@@ -16668,33 +16669,35 @@ int main(int argc, char** argv) {
           // inputs against everything later written under the --out prefix
           // (and under the '-merge' prefix for --pmerge[-list] followed by
           // --make-[b]pgen etc.).
-          uint64_t final_suffix_mask = ((pc.command_flags1 & kfCommand1MakePlink2)? MakeOutSuffixMask(make_plink2_flags, pc.pvar_psam_flags) : 0) | ((pc.command_flags1 & kfCommand1Exportf)? ExportOutSuffixMask(pc.exportf_info.flags) : 0);
+          const uint64_t final_suffix_mask = ((pc.command_flags1 & kfCommand1MakePlink2)? MakeOutSuffixMask(make_plink2_flags, pc.pvar_psam_flags) : 0) | ((pc.command_flags1 & kfCommand1Exportf)? ExportOutSuffixMask(pc.exportf_info.flags) : 0);
+          uint64_t conv_suffix_mask = 0;
           if ((!pc.command_flags1) || (import_flags & kfImportKeepAutoconv)) {
-            final_suffix_mask |= (1LLU << kOutSuffixPgen) | (1LLU << ((import_flags & kfImportKeepAutoconvVzs)? kOutSuffixPvarZst : kOutSuffixPvar)) | (1LLU << kOutSuffixPsam);
-          }
-          uint64_t merge_suffix_mask = 0;
-          if (pc.command_flags1 & kfCommand1Pmerge) {
-            merge_suffix_mask = (1LLU << kOutSuffixPgen) | (1LLU << ((pmerge_info.flags & kfPmergeOutputVzs)? kOutSuffixPvarZst : kOutSuffixPvar)) | (1LLU << kOutSuffixPsam);
-            if (!(make_plink2_flags & (kfMakePgen | kfMakePvar | kfMakePsam))) {
-              final_suffix_mask |= merge_suffix_mask;
-              merge_suffix_mask = 0;
-            }
+            conv_suffix_mask = (1LLU << kOutSuffixPgen) | (1LLU << ((import_flags & kfImportKeepAutoconvVzs)? kOutSuffixPvarZst : kOutSuffixPvar)) | (1LLU << kOutSuffixPsam);
           }
           const char* xload_fnames[5] = {pgenname, pvarname, psamname, lgen_reference_fname, pc.twenty_three_info.fname};
           // (A same-type .psam/.fam or .pvar/.bim has been fully read by the
           // conversion before it's rewritten.)
-          reterr = CheckOutputsNotInputs(xload_fnames, final_suffix_mask, 5, 0, 1, outname, outname_end);
-          if ((!reterr) && merge_suffix_mask) {
-            char* merge_outname_end = strcpya_k(outname_end, "-merge");
-            reterr = CheckOutputsNotInputs(xload_fnames, merge_suffix_mask, 5, 0, 1, outname, merge_outname_end);
+          reterr = CheckOutputsNotInputs(xload_fnames, conv_suffix_mask, 5, 0, 1, 0, outname, outname_end);
+          if ((!reterr) && (pc.command_flags1 & kfCommand1Pmerge)) {
+            // --delete-pmerge-result may later delete these.
+            const uint64_t merge_suffix_mask = (1LLU << kOutSuffixPgen) | (1LLU << ((pmerge_info.flags & kfPmergeOutputVzs)? kOutSuffixPvarZst : kOutSuffixPvar)) | (1LLU << kOutSuffixPsam);
+            char* merge_outname_end = outname_end;
+            if (make_plink2_flags & (kfMakePgen | kfMakePvar | kfMakePsam)) {
+              merge_outname_end = strcpya_k(outname_end, "-merge");
+            }
+            reterr = CheckOutputsNotInputs(xload_fnames, merge_suffix_mask, 5, 0, 1, 0, outname, merge_outname_end);
             *outname_end = '\0';
+          }
+          if (!reterr) {
+            // The conversion is done with its inputs before anything else is
+            // written.
+            reterr = CheckOutputsNotInputs(xload_fnames, final_suffix_mask & (~conv_suffix_mask), 5, 0, 1, 31, outname, outname_end);
           }
           if ((!reterr) && pc.command_flags1 && (import_flags & kfImportKeepAutoconv)) {
             // An input .psam may legitimately have the output's name; the
             // conversion doesn't write one then.
-            uint64_t conv_suffix_mask = (1LLU << kOutSuffixPgen) | (1LLU << ((import_flags & kfImportKeepAutoconvVzs)? kOutSuffixPvarZst : kOutSuffixPvar));
-            if (!(load_params & kfLoadParamsPsam)) {
-              conv_suffix_mask |= 1LLU << kOutSuffixPsam;
+            if (load_params & kfLoadParamsPsam) {
+              conv_suffix_mask &= ~(1LLU << kOutSuffixPsam);
             }
             reterr = CheckOutputsNotOnCmdline(conv_suffix_mask, outname, outname_end);
           }

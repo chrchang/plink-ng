@@ -1585,9 +1585,12 @@ HEADER_INLINE uint32_t OutSuffixSlot(uint32_t suffix_idx) {
 // * in_place_ok is set, j < 3, the output's OutSuffixSlot() is j, and the
 //   output is the same directory entry as in_fnames[j] (already in memory
 //   when it's rewritten).
+// If the output is in_fnames[j] and bit j of already_read_mask is set, this
+// only prints a warning: the caller guarantees that in_fnames[j] is no longer
+// needed when the output is written.
 // Outputs that don't exist yet are skipped quickly.  Restores *outname_end
 // to '\0'.
-PglErr CheckOutputsNotInputs(const char* const* in_fnames, uint64_t suffix_mask, uint32_t in_ct, uint32_t vacated_mask, uint32_t in_place_ok, char* outname, char* outname_end);
+PglErr CheckOutputsNotInputs(const char* const* in_fnames, uint64_t suffix_mask, uint32_t in_ct, uint32_t vacated_mask, uint32_t in_place_ok, uint32_t already_read_mask, char* outname, char* outname_end);
 
 // rawval is usually in [1, 32767].  0 and 32768 are unusual, since a dosage
 // equal to its hardcall usually isn't stored, but the .pgen spec permits them.

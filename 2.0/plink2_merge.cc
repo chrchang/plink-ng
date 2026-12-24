@@ -10725,10 +10725,11 @@ PglErr Pmerge(const PmergeInfo* pmip, const char* sample_sort_fname, const char*
           goto Pmerge_ret_1;
         }
       }
-      // No output may be an input: not this merge's .pgen/.pvar/.psam, not
-      // what --make-[b]pgen etc. later write under final_outname_end (which
-      // isn't backed up since there are multiple inputs), and not a
-      // multi-pass merge's intermediate filesets.  Only outputs that already
+      // Neither this merge's .pgen/.pvar/.psam nor a multi-pass merge's
+      // intermediate filesets may replace an input.  What --make-[b]pgen etc.
+      // later write under final_outname_end may, since the inputs have been
+      // fully read by then; we just print a warning, since they aren't backed
+      // up.  Only outputs that already
       // exist can be inputs, so this is usually just a few lstat() calls.
       // Also, a --pmerge[-list] input can't be the main input's temporary
       // conversion: that means it named a file that didn't exist yet.
@@ -10754,6 +10755,10 @@ PglErr Pmerge(const PmergeInfo* pmip, const char* sample_sort_fname, const char*
               const char* in_fnames[3] = {filesets_iter->pgen_fname, filesets_iter->pvar_fname, filesets_iter->psam_fname};
               for (uint32_t in_idx = 0; in_idx != 3; ++in_idx) {
                 if (unlikely(SameExistingFile(outname, in_fnames[in_idx]))) {
+                  if (pass_idx) {
+                    logerrprintfww("Warning: Output file %s will replace --pmerge[-list] input file %s.\n", outname, in_fnames[in_idx]);
+                    continue;
+                  }
                   logerrprintfww("Error: --pmerge[-list] output filename '%s' appears in the input (as %s).\n", outname, in_fnames[in_idx]);
                   goto Pmerge_ret_INCONSISTENT_INPUT;
                 }
