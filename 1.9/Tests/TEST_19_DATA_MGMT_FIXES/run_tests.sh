@@ -328,6 +328,101 @@ plink --file t --make-bed --out z > /dev/null 2>&1 &&
     test -L z-temporary.bed && test ! -e missing && test "$(wc -l < z.bim)" -eq 2
 check "--file autoconversion leaves a dangling z-temporary.bed symlink alone" $?
 
+# --merge-list can be a redirected stream, which can only be opened once.
+merge_setup
+plink --bfile x --recode --out t > /dev/null 2>&1
+echo y > list
+plink --file t --merge-list list --make-bed --out control > /dev/null 2>&1
+plink --file t --merge-list /dev/stdin --make-bed --out out < list > /dev/null 2>&1 &&
+    test "$(wc -l < out.bim)" -eq 3 && cmp -s out.bed control.bed &&
+    cmp -s out.bim control.bim && cmp -s out.fam control.fam
+check "--file t --merge-list /dev/stdin reads the redirected list" $?
+# (a pipe can't be rewound, so it's an error; it must not hang)
+mkfifo pipe
+echo y > pipe &
+writer=$!
+plink --file t --merge-list pipe --make-bed --out out2 > /dev/null 2>&1 &
+reader=$!
+( sleep 20; kill $reader $writer ) > /dev/null 2>&1 &
+watchdog=$!
+wait $reader
+status=$?
+{ kill $watchdog; wait $watchdog; } 2> /dev/null
+test $status -ne 0 && test $status -lt 128
+check "--file t --merge-list {named pipe} fails without hanging" $?
+
+# An output symlinked to a backup destination would overwrite the new backup.
+for how in "missing lgen" "existing lgen" "missing" "existing"; do
+    fresh
+    make_x
+    if [[ $how == existing* ]]; then echo old > 'x.bed~'; fi
+    ln -s 'x.bed~' x.map
+    fmt=${how#*ing}
+    # shellcheck disable=SC2086
+    rejected "--make-bed --recode$fmt rejects x.map linked to ${how%% *} x.bed~" \
+             --bfile x --make-bed --recode $fmt --out x
+done
+merge_setup
+ln -s 'x.bed~' x-merge.bed
+rejected "--bmerge --make-bed rejects x-merge.bed linked to x.bed~" \
+         --bfile x --bmerge y --make-bed --out x
+fresh
+make_x
+rm x.bim
+rejected "--make-bed with a missing .bim renames nothing" \
+         --bfile x --make-bed --out x
+
+# Files written midway through a run must not replace an auxiliary input that
+# hasn't been read yet, or stand in for a missing one.
+for ref in z-merge.bim ref; do
+    merge_setup
+    if [[ $ref == ref ]]; then
+        ln -s z-merge.bim ref
+    else
+        printf '1 a 0 100 G A\n1 b 0 101 T C\n' > $ref
+    fi
+    rejected "--bmerge --make-bed rejects -merge.bim used by --a2-allele $ref" \
+             --bfile x --bmerge y --make-bed --a2-allele $ref 6 2 --out z
+done
+fresh
+make_x
+plink --bfile x --recode --out t > /dev/null 2>&1
+printf '1 a 0 100 G A\n1 b 0 101 T C\n' > z.bim
+rejected "--keep-autoconv rejects an output used by --a2-allele" \
+         --file t --keep-autoconv --freq --a2-allele z.bim 6 2 --out z
+fresh
+make_x
+ln -s 'x.bim~' ref
+rejected "--make-bed rejects a missing --a2-allele file linked to a backup" \
+         --bfile x --a2-allele ref 6 2 --make-bed --out x
+
+# Missing merge inputs that the temporary fileset would supply.
+for how in bmerge merge-list; do
+    fresh
+    make_x
+    plink --bfile x --recode --out t > /dev/null 2>&1
+    for ext in bed bim fam; do ln -s z-temporary.$ext y.$ext; done
+    echo y > list
+    arg=y
+    if [[ $how == merge-list ]]; then arg=list; fi
+    rejected "--$how rejects missing inputs linked to z-temporary" \
+             --file t --$how $arg --make-bed --out z
+done
+merge_setup
+for ext in bed bim fam; do ln -s z-merge.$ext w.$ext; done
+rejected "--bmerge rejects missing inputs linked to z-merge" \
+         --bfile x --bmerge w --make-bed --out z
+fresh
+make_x
+if [[ -e X.bed ]]; then
+    plink --bfile x --recode --out t > /dev/null 2>&1
+    echo Z-temporary > list
+    rejected "--merge-list rejects a missing case variant of z-temporary" \
+             --file t --merge-list list --make-bed --out z
+    rejected "--make-bed rejects a missing case variant of a backup" \
+             --bfile x --a2-allele 'X.bim~' 6 2 --make-bed --out x
+fi
+
 # An earlier backup is replaced only when the new one is complete.
 fresh
 make_x

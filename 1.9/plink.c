@@ -403,62 +403,49 @@ static uint32_t lgen_fam_is_output(const char* famname, char* outname, char* out
   return retval;
 }
 
-// Returns 1 iff the name token refers to the directory entry fname, either
-// directly or as a fileset prefix (token + ".bed" etc.), whether or not that
-// entry exists.
-static uint32_t token_names_entry(const char* token, const char* fname) {
-  if (same_dir_entry(token, fname)) {
-    return 1;
-  }
-  const uint32_t token_slen = strlen(token);
-  if ((!token_slen) || (token_slen + 5 > FNAMESIZE)) {
-    return 0;
-  }
+// Returns 1 iff a command-line argument names fname, whether or not it
+// exists: as a filename, or if check_prefixes is set, also as a fileset
+// prefix.
+static uint32_t name_on_cmdline(const char* fname, uint32_t check_prefixes) {
+  char undo_fname[FNAMESIZE];
   char buf[FNAMESIZE];
-  memcpy(buf, token, token_slen);
-  for (uint32_t ext_idx = 0; ext_idx < 3; ++ext_idx) {
-    memcpy(&(buf[token_slen]), (ext_idx == 0)? ".bed" : ((ext_idx == 1)? ".bim" : ".fam"), 5);
-    if (same_dir_entry(buf, fname)) {
-      return 1;
+  uint32_t found = 0;
+  create_placeholder(fname, undo_fname);
+  for (int32_t arg_idx = 1; arg_idx < g_cmdline_argc; ++arg_idx) {
+    const char* token = g_cmdline_argv[arg_idx];
+    found = same_existing_file(token, fname) || same_dir_entry(token, fname);
+    const uint32_t token_slen = strlen(token);
+    if (check_prefixes && (!found) && token_slen && (token_slen + 5 <= FNAMESIZE)) {
+      memcpy(buf, token, token_slen);
+      for (uint32_t ext_idx = 0; (!found) && (ext_idx < 3); ++ext_idx) {
+	strcpy(&(buf[token_slen]), g_out_suffixes[ext_idx]);
+	found = same_existing_file(buf, fname) || same_dir_entry(buf, fname);
+      }
+    }
+    if (found) {
+      break;
     }
   }
-  return 0;
+  remove_placeholder(undo_fname);
+  return found;
 }
 
-// Returns 1 iff fname could be an input named on the command line or in the
-// --merge-list file (mergelist_fname, may be nullptr), even one that doesn't
-// exist yet.
-static uint32_t name_referenced(const char* fname, const char* mergelist_fname) {
-  for (int32_t arg_idx = 1; arg_idx < g_cmdline_argc; ++arg_idx) {
-    if (token_names_entry(g_cmdline_argv[arg_idx], fname)) {
-      return 1;
-    }
-  }
-  if (mergelist_fname) {
-    FILE* mergelistfile = fopen(mergelist_fname, "r");
-    if (mergelistfile) {
-      uint32_t found = 0;
-      while ((!found) && fgets(g_textbuf, MAXLINELEN, mergelistfile)) {
-        char* token_start = skip_initial_spaces(g_textbuf);
-        while (!is_eoln_kns(*token_start)) {
-          char* token_end = token_endnn(token_start);
-          const char cc = *token_end;
-          *token_end = '\0';
-          if (token_names_entry(token_start, fname)) {
-            found = 1;
-            break;
-          }
-          *token_end = cc;
-          token_start = skip_initial_spaces(token_end);
-        }
-      }
-      fclose(mergelistfile);
-      if (found) {
-        return 1;
+// Checks intermediate outputs, written while files named on the command line
+// (e.g. an --a2-allele file) may still be unread, against those files.
+static int32_t check_outputs_not_on_cmdline(char* outname, char* outname_end, uint32_t suffix_mask) {
+  int32_t retval = 0;
+  for (uint32_t suffix_idx = 0; suffix_idx < OUT_SUFFIX_CT; ++suffix_idx) {
+    if ((suffix_mask >> suffix_idx) & 1) {
+      strcpy(outname_end, g_out_suffixes[suffix_idx]);
+      if (name_on_cmdline(outname, 0)) {
+	LOGERRPRINTFWW("Error: %s would be overwritten by this run, but it is also named on the command line. Use a different --out prefix.\n", outname);
+	retval = RET_INVALID_CMDLINE;
+	break;
       }
     }
   }
-  return 0;
+  *outname_end = '\0';
+  return retval;
 }
 
 // Works out which --make-bed inputs (in_fnames: .bed, .bim, .fam) must be
@@ -468,10 +455,20 @@ static uint32_t name_referenced(const char* fname, const char* mergelist_fname) 
 // is an input (a hard link, a symlink, or another file type) is an error, as
 // is a backup destination that is a directory, another input, or any file
 // named on the command line (e.g. an --a1-allele or --indiv-sort file, which
-// may not have been read yet).  Nothing is renamed here.
-static int32_t plan_make_bed_backup(char* outname, char* outname_end, char** in_fnames, uint32_t* backup_mask_ptr) {
+// may not have been read yet).  Files written after the backup
+// (later_out_mask, plus the '-merge' fileset if with_merge is set) also must
+// not reach a backup destination through a link.  Nothing is renamed here.
+static int32_t plan_make_bed_backup(char* outname, char* outname_end, uint32_t later_out_mask, uint32_t with_merge, char** in_fnames, uint32_t* backup_mask_ptr) {
   static const char suffixes[3][5] = {".bed", ".bim", ".fam"};
   uint32_t backup_mask = 0;
+  // A missing input must not be discovered after others have been renamed.
+  for (uint32_t in_idx = 0; in_idx < 3; ++in_idx) {
+    struct stat in_stat;
+    if (stat(in_fnames[in_idx], &in_stat)) {
+      LOGERRPRINTFWW(g_errstr_fopen, in_fnames[in_idx]);
+      return RET_OPEN_FAIL;
+    }
+  }
   for (uint32_t out_idx = 0; out_idx < 3; ++out_idx) {
     memcpy(outname_end, suffixes[out_idx], 5);
     for (uint32_t in_idx = 0; in_idx < 3; ++in_idx) {
@@ -505,12 +502,22 @@ static int32_t plan_make_bed_backup(char* outname, char* outname_end, char** in_
         return RET_INVALID_CMDLINE;
       }
     }
-    // (by identity, or by name even if the file doesn't exist yet)
-    for (int32_t arg_idx = 1; arg_idx < g_cmdline_argc; ++arg_idx) {
-      if (same_existing_file(g_textbuf, g_cmdline_argv[arg_idx]) || same_dir_entry(g_textbuf, g_cmdline_argv[arg_idx])) {
-        LOGERRPRINTFWW("Error: --make-bed backup destination %s is named on the command line.\n", g_textbuf);
-        return RET_INVALID_CMDLINE;
-      }
+    if (name_on_cmdline(g_textbuf, 0)) {
+      LOGERRPRINTFWW("Error: --make-bed backup destination %s is named on the command line.\n", g_textbuf);
+      return RET_INVALID_CMDLINE;
+    }
+    char undo_fname[FNAMESIZE];
+    create_placeholder(g_textbuf, undo_fname);
+    const char* dest_fname = g_textbuf;
+    int32_t retval = check_outputs_not_inputs(outname, outname_end, later_out_mask, &dest_fname, 1);
+    if ((!retval) && with_merge) {
+      memcpy(outname_end, "-merge", 7);
+      retval = check_outputs_not_inputs(outname, &(outname_end[6]), OUT_SUFFIX_FILESET, &dest_fname, 1);
+      *outname_end = '\0';
+    }
+    remove_placeholder(undo_fname);
+    if (retval) {
+      return retval;
     }
   }
   *backup_mask_ptr = backup_mask;
@@ -714,6 +721,8 @@ int32_t plink(char* outname, char* outname_end, char* bedname, char* bimname, ch
   uintptr_t marker_uidx;
   char* make_bed_in_fnames[3] = {bedname, bimname, famname};
   uint32_t make_bed_backup_mask = 0;
+  // --recode outputs to compare with the binary inputs and their backups
+  uint32_t recode_out_mask = recode_out_suffixes(calculation_type, recode_modifier);
 
   if ((cm_map_fname || update_cm) && (!marker_cms_needed)) {
     LOGERRPRINTF("Error: --%s results would never be used.  (Did you forget --make-bed?)\n", cm_map_fname? "cm-map" : "update-cm");
@@ -729,6 +738,9 @@ int32_t plink(char* outname, char* outname_end, char* bedname, char* bimname, ch
     relip->ibc_type = -1;
   }
 
+  if ((calculation_type & CALC_RECODE) && (recode_modifier & (RECODE_PED | RECODE_COMPOUND))) {
+    recode_out_mask |= OUT_SUFFIX_PED | OUT_SUFFIX_MAP;
+  }
   // famname[0] is nonzero iff we're not in the --merge-list special case
   if ((calculation_type & CALC_MAKE_BED) && famname[0]) {
 #ifdef _WIN32
@@ -746,16 +758,16 @@ int32_t plink(char* outname, char* outname_end, char* bedname, char* bimname, ch
       }
       goto plink_ret_OPEN_FAIL;
     }
-    retval = plan_make_bed_backup(outname, outname_end, make_bed_in_fnames, &make_bed_backup_mask);
+    retval = plan_make_bed_backup(outname, outname_end, recode_out_mask, (calculation_type & CALC_MERGE) && ((merge_type & MERGE_MODE_MASK) < 6), make_bed_in_fnames, &make_bed_backup_mask);
     if (retval) {
       goto plink_ret_1;
     }
   }
-  if (recode_out_suffixes(calculation_type, recode_modifier) && famname[0]) {
+  if (recode_out_mask && famname[0]) {
     // An input that --make-bed backs up is moved out of the way before the
     // same-type output (e.g. the shared .fam) is written.
     const char* in_fnames[3] = {make_bed_in_fnames[0], make_bed_in_fnames[1], make_bed_in_fnames[2]};
-    retval = check_outputs_not_inputs_vacated(outname, outname_end, recode_out_suffixes(calculation_type, recode_modifier), in_fnames, 3, make_bed_backup_mask);
+    retval = check_outputs_not_inputs_vacated(outname, outname_end, recode_out_mask, in_fnames, 3, make_bed_backup_mask);
     if (retval) {
       goto plink_ret_1;
     }
@@ -782,7 +794,14 @@ int32_t plink(char* outname, char* outname_end, char* bedname, char* bimname, ch
     if (ulii) {
       memcpy(outname_end, "-merge", 6);
     }
-    retval = merge_datasets(bedname, bimname, famname, outname, ulii? &(outname_end[6]) : outname_end, outname_end, final_out_mask, make_bed_backup_mask, mergename1, mergename2, mergename3, sample_sort_fname, calculation_type, merge_type, sample_sort, misc_flags, chrom_info_ptr);
+    if (calculation_type & (~CALC_MERGE)) {
+      retval = check_outputs_not_on_cmdline(outname, ulii? &(outname_end[6]) : outname_end, ((merge_type & MERGE_MODE_MASK) < 6)? OUT_SUFFIX_FILESET : OUT_SUFFIX_DIFF);
+      if (retval) {
+	goto plink_ret_1;
+      }
+    }
+    // The reference fileset is on the delete list iff it's temporary.
+    retval = merge_datasets(bedname, bimname, famname, (*file_delete_list_ptr != nullptr), outname, ulii? &(outname_end[6]) : outname_end, outname_end, final_out_mask, make_bed_backup_mask, mergename1, mergename2, mergename3, sample_sort_fname, calculation_type, merge_type, sample_sort, misc_flags, chrom_info_ptr);
     if ((!retval) && make_bed_backup_mask) {
       retval = backup_make_bed_inputs(make_bed_backup_mask, make_bed_in_fnames);
     }
@@ -13901,6 +13920,11 @@ int32_t main(int32_t argc, char** argv) {
 	retval = check_outputs_not_inputs(outname, &(outname_end[6]), merge_prefix_out_mask, text_in_fnames, 5);
 	*outname_end = '\0';
       }
+      if ((!retval) && conversion_is_output && calculation_type) {
+	// text_in_fnames[] was just checked, so anything else is an auxiliary
+	// input; a reused .fam is the one legitimate overlap.
+	retval = check_outputs_not_on_cmdline(outname, outname_end, OUT_SUFFIX_BED | OUT_SUFFIX_BIM | (((load_rare == LOAD_RARE_LGEN) && lgen_fam_is_output(famname, outname, outname_end))? 0 : OUT_SUFFIX_FAM));
+      }
       if (retval) {
 	goto main_ret_1;
       }
@@ -13910,13 +13934,14 @@ int32_t main(int32_t argc, char** argv) {
 	// The temporary fileset is deleted at the end, so it must not replace
 	// anything that already exists, or take the name of an input that
 	// doesn't exist yet (which would then be read from it).
-	const char* mergelist_fname = ((calculation_type & CALC_MERGE) && (merge_type & MERGE_LIST))? mergename1 : nullptr;
+	// merge_datasets() checks the --merge-list entries: that file may be a
+	// stream, so it can only be read once.
 	char* temp_num_start = sptr;
 	for (ujj = 2; ; ujj++) {
 	  uint32_t in_use = 0;
 	  for (ukk = 0; ukk < 3; ukk++) {
 	    memcpy(sptr, (ukk == 0)? ".bed" : ((ukk == 1)? ".bim" : ".fam"), 5);
-	    if (name_in_use(outname) || name_referenced(outname, mergelist_fname)) {
+	    if (name_in_use(outname) || name_on_cmdline(outname, 1)) {
 	      in_use = 1;
 	      break;
 	    }

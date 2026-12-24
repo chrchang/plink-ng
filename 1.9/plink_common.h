@@ -2115,6 +2115,17 @@ uint32_t same_dir_entry(const char* fname1, const char* fname2);
 // errors other than absence count as "in use".
 uint32_t name_in_use(const char* fname);
 
+// If nothing would be found by opening fname, creates an empty file there
+// (following a dangling symlink, like fopen(fname, "w") does), writes the name
+// to pass to unlink() to undo_fname (size FNAMESIZE), and returns 1.
+// Otherwise, returns 0 and sets undo_fname to the empty string.
+// While the placeholder exists, same_existing_file() detects every name that
+// would reach a file later written to fname: symlinks, and case variants on
+// case-insensitive filesystems.
+uint32_t create_placeholder(const char* fname, char* undo_fname);
+
+void remove_placeholder(const char* undo_fname);
+
 // Output filename suffixes, for check_outputs_not_inputs().
 #define OUT_SUFFIX_BED 1
 #define OUT_SUFFIX_BIM 2
@@ -2125,7 +2136,11 @@ uint32_t name_in_use(const char* fname);
 #define OUT_SUFFIX_LGEN 64
 #define OUT_SUFFIX_REF 128
 #define OUT_SUFFIX_RLIST 256
+#define OUT_SUFFIX_PED 512
+#define OUT_SUFFIX_CT 10
 #define OUT_SUFFIX_FILESET (OUT_SUFFIX_BED | OUT_SUFFIX_BIM | OUT_SUFFIX_FAM)
+
+extern const char g_out_suffixes[OUT_SUFFIX_CT][8];
 
 // Prints an error and returns RET_INVALID_CMDLINE if any of the outname
 // prefix + suffix combinations selected by suffix_mask (OUT_SUFFIX_...) names

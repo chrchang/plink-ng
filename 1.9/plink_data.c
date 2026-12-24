@@ -16249,7 +16249,7 @@ int32_t merge_main(char* bedname, char* bimname, char* famname, char* bim_loadbu
   return retval;
 }
 
-int32_t merge_datasets(char* bedname, char* bimname, char* famname, char* outname, char* outname_end, char* final_outname_end, uint32_t final_out_mask, uint32_t ref_backup_mask, char* mergename1, char* mergename2, char* mergename3, char* sample_sort_fname, uint64_t calculation_type, uint32_t merge_type, uint32_t sample_sort, uint64_t misc_flags, Chrom_info* chrom_info_ptr) {
+int32_t merge_datasets(char* bedname, char* bimname, char* famname, uint32_t ref_is_temporary, char* outname, char* outname_end, char* final_outname_end, uint32_t final_out_mask, uint32_t ref_backup_mask, char* mergename1, char* mergename2, char* mergename3, char* sample_sort_fname, uint64_t calculation_type, uint32_t merge_type, uint32_t sample_sort, uint64_t misc_flags, Chrom_info* chrom_info_ptr) {
   FILE* mergelistfile = nullptr;
   FILE* outfile = nullptr;
   unsigned char* bigstack_mark = g_bigstack_base;
@@ -16475,6 +16475,29 @@ int32_t merge_datasets(char* bedname, char* bimname, char* famname, char* outnam
     mergelist_bed[0] = bedname;
     mergelist_bim[0] = bimname;
     mergelist_fam[0] = famname;
+  }
+  // Verify that every input exists before writing anything that could stand in
+  // for it (e.g. through a dangling symlink).  A temporary reference fileset
+  // was already written, with names that weren't in use, so an input that is
+  // the same file didn't exist either.
+  for (mlpos = 0; mlpos <= merge_ct; mlpos++) {
+    for (uii = 0; uii < 3; uii++) {
+      const char* in_fname;
+      if (mlpos < merge_ct) {
+	in_fname = (uii == 0)? mergelist_bed[mlpos] : ((uii == 1)? mergelist_bim[mlpos] : mergelist_fam[mlpos]);
+      } else {
+	in_fname = uii? nullptr : sample_sort_fname;
+      }
+      if (!in_fname) {
+	continue;
+      }
+      struct stat in_stat;
+      if (stat(in_fname, &in_stat) || (ref_is_temporary && mlpos && (same_existing_file(in_fname, bedname) || same_existing_file(in_fname, bimname) || same_existing_file(in_fname, famname)))) {
+	LOGERRPRINTFWW(g_errstr_fopen, in_fname);
+	retval = RET_OPEN_FAIL;
+	goto merge_datasets_ret_1;
+      }
+    }
   }
   // Before anything is written, verify that no output replaces an input:
   // - the merge's own outputs (a .missnp report on failure, plus the merged

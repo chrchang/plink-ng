@@ -18,6 +18,7 @@
 #include "plink_common.h"
 
 #include <errno.h>
+#include <fcntl.h>
 
 // no leading \n since this is used in LOGPRINTFWW expressions
 const char g_errstr_fopen[] = "Error: Failed to open %s.\n";
@@ -4282,7 +4283,7 @@ uint32_t same_existing_file(const char* fname1, const char* fname2) {
     return 0;
   }
   const uint32_t slen2 = GetFullPathName(fname2, FNAMESIZE, fullpath2, nullptr);
-  return slen2 && (slen2 <= FNAMESIZE) && (!strcmp(fullpath1, fullpath2));
+  return slen2 && (slen2 <= FNAMESIZE) && (!_stricmp(fullpath1, fullpath2));
 #else
   struct stat stat1;
   struct stat stat2;
@@ -4353,13 +4354,50 @@ uint32_t name_in_use(const char* fname) {
 #endif
 }
 
+uint32_t create_placeholder(const char* fname, char* undo_fname) {
+  *undo_fname = '\0';
+  if (strlen(fname) >= FNAMESIZE) {
+    return 0;
+  }
+  int32_t fd = open(fname, O_WRONLY | O_CREAT | O_EXCL, 0600);
+  if (fd != -1) {
+    strcpy(undo_fname, fname);
+    close(fd);
+    return 1;
+  }
+#ifndef _WIN32
+  struct stat cur_stat;
+  if ((errno == EEXIST) && stat(fname, &cur_stat) && (errno == ENOENT)) {
+    // dangling symlink
+    fd = open(fname, O_WRONLY | O_CREAT, 0600);
+    if (fd != -1) {
+      close(fd);
+      char* resolved = realpath(fname, nullptr);
+      if (resolved && (strlen(resolved) < FNAMESIZE)) {
+	strcpy(undo_fname, resolved);
+      }
+      free(resolved);
+      return (*undo_fname != '\0');
+    }
+  }
+#endif
+  return 0;
+}
+
+void remove_placeholder(const char* undo_fname) {
+  if (*undo_fname) {
+    unlink(undo_fname);
+  }
+}
+
+const char g_out_suffixes[OUT_SUFFIX_CT][8] = {".bed", ".bim", ".fam", ".map", ".diff", ".missnp", ".lgen", ".ref", ".rlist", ".ped"};
+
 int32_t check_outputs_not_inputs(char* outname, char* outname_end, uint32_t suffix_mask, const char* const* in_fnames, uint32_t in_ct) {
-  static const char suffixes[9][8] = {".bed", ".bim", ".fam", ".map", ".diff", ".missnp", ".lgen", ".ref", ".rlist"};
-  for (uint32_t suffix_idx = 0; suffix_idx < 9; ++suffix_idx) {
+  for (uint32_t suffix_idx = 0; suffix_idx < OUT_SUFFIX_CT; ++suffix_idx) {
     if (!((suffix_mask >> suffix_idx) & 1)) {
       continue;
     }
-    strcpy(outname_end, suffixes[suffix_idx]);
+    strcpy(outname_end, g_out_suffixes[suffix_idx]);
     for (uint32_t in_idx = 0; in_idx < in_ct; ++in_idx) {
       if (in_fnames[in_idx] && same_existing_file(outname, in_fnames[in_idx])) {
         LOGERRPRINTFWW("Error: Output file %s would overwrite input file %s. Use a different --out prefix.\n", outname, in_fnames[in_idx]);
