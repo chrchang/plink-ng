@@ -1158,6 +1158,62 @@ static uint64_t ExportOutSuffixMask(ExportfFlags flags) {
   return suffix_mask;
 }
 
+// Returns 1 iff a command-line argument names fname, whether or not it exists:
+// as a filename, or if check_prefixes is set, also as a fileset prefix.
+static uint32_t NameOnCmdline(const char* fname, uint32_t check_prefixes) {
+  static const char kPrefixExts[7][10] = {".pgen", ".pvar", ".pvar.zst", ".psam", ".bed", ".bim", ".fam"};
+  char undo_fname[kPglFnamesize];
+  char buf[kPglFnamesize];
+  CreatePlaceholder(fname, undo_fname);
+  uint32_t found = 0;
+  for (int32_t arg_idx = 1; (!found) && (arg_idx < g_cmdline_argc); ++arg_idx) {
+    const char* token = g_cmdline_argv[arg_idx];
+    found = SameExistingFile(token, fname) || SameDirEntry(token, fname);
+    const uint32_t token_slen = strlen(token);
+    if (check_prefixes && token_slen && (token_slen + 10 <= kPglFnamesize)) {
+      memcpy(buf, token, token_slen);
+      for (uint32_t ext_idx = 0; (!found) && (ext_idx != 7); ++ext_idx) {
+        strcpy(&(buf[token_slen]), kPrefixExts[ext_idx]);
+        found = SameExistingFile(buf, fname) || SameDirEntry(buf, fname);
+      }
+    }
+  }
+  RemovePlaceholder(undo_fname);
+  return found;
+}
+
+// Checks intermediate outputs, written while files named on the command line
+// (e.g. a --ref-allele file) may still be unread, against those files.
+static PglErr CheckOutputsNotOnCmdline(uint64_t suffix_mask, char* outname, char* outname_end) {
+  PglErr reterr = kPglRetSuccess;
+  for (uint32_t suffix_idx = 0; suffix_idx != kOutSuffixCt; ++suffix_idx) {
+    if ((suffix_mask >> suffix_idx) & 1) {
+      strcpy(outname_end, kOutSuffixStrs[suffix_idx]);
+      if (unlikely(NameOnCmdline(outname, 0))) {
+        logerrprintfww("Error: %s would be overwritten by this run, but it is also named on the command line.  Use a different --out prefix.\n", outname);
+        reterr = kPglRetInvalidCmdline;
+        break;
+      }
+    }
+  }
+  *outname_end = '\0';
+  return reterr;
+}
+
+// Returns 1 iff the autoconversion fileset outname[..convname_end] could
+// replace something that already exists, or an input named on the command
+// line that doesn't exist yet (which would then be read from it).
+static uint32_t ConvnameTaken(char* outname, char* convname_end) {
+  static const char kConvExts[5][10] = {".pgen", ".pgen.pgi", ".pvar", ".pvar.zst", ".psam"};
+  uint32_t taken = 0;
+  for (uint32_t ext_idx = 0; (!taken) && (ext_idx != 5); ++ext_idx) {
+    strcpy(convname_end, kConvExts[ext_idx]);
+    taken = NameInUse(outname) || NameOnCmdline(outname, 1);
+  }
+  *convname_end = '\0';
+  return taken;
+}
+
 // Works out which inputs (in_fnames: .pgen/.bed, .pvar/.bim, .psam/.fam;
 // empty entries are skipped) must be renamed with '~' appended before
 // anything in make_suffix_mask/export_suffix_mask is written under outname;
@@ -1168,7 +1224,8 @@ static uint64_t ExportOutSuffixMask(ExportfFlags flags) {
 // may rewrite a same-type .pvar/.bim or .psam/.fam that's already in memory.
 // A backup destination that is a directory, another input, or any file named
 // on the command line (e.g. an --ref-allele or --indiv-sort file, which may
-// not have been read yet) is also an error.  Nothing is renamed here.
+// not have been read yet) is also an error, as is an output that would reach a
+// backup destination through a link.  Nothing is renamed here.
 static PglErr PlanFilesetBackup(char* const* in_fnames, uint64_t make_suffix_mask, uint64_t export_suffix_mask, char* outname, char* outname_end, uint32_t* backup_mask_ptr) {
   uint32_t backup_mask = 0;
   const uint64_t geno_suffix_mask = (make_suffix_mask | export_suffix_mask) & ((1LLU << kOutSuffixPgen) | (1LLU << kOutSuffixBed));
@@ -1209,12 +1266,17 @@ static PglErr PlanFilesetBackup(char* const* in_fnames, uint64_t make_suffix_mas
         return kPglRetInvalidCmdline;
       }
     }
-    // (by identity, or by name even if the file doesn't exist yet)
-    for (int32_t arg_idx = 1; arg_idx < g_cmdline_argc; ++arg_idx) {
-      if (unlikely(SameExistingFile(g_textbuf, g_cmdline_argv[arg_idx]) || SameDirEntry(g_textbuf, g_cmdline_argv[arg_idx]))) {
-        logerrprintfww("Error: Backup destination %s is named on the command line.\n", g_textbuf);
-        return kPglRetInvalidCmdline;
-      }
+    if (unlikely(NameOnCmdline(g_textbuf, 0))) {
+      logerrprintfww("Error: Backup destination %s is named on the command line.\n", g_textbuf);
+      return kPglRetInvalidCmdline;
+    }
+    char undo_fname[kPglFnamesize];
+    CreatePlaceholder(g_textbuf, undo_fname);
+    const char* dest_fname = g_textbuf;
+    reterr = CheckOutputsNotInputs(&dest_fname, make_suffix_mask | export_suffix_mask, 1, 0, 0, outname, outname_end);
+    RemovePlaceholder(undo_fname);
+    if (unlikely(reterr)) {
+      return reterr;
     }
   }
   *backup_mask_ptr = backup_mask;
@@ -1282,45 +1344,6 @@ static PglErr BackupFilesetInputs(uint32_t backup_mask, char* const* in_fnames) 
     }
   }
   return kPglRetWriteFail;
-}
-
-// Returns 1 iff the command-line token names the directory entry fname,
-// either directly or as a fileset prefix, whether or not it exists.
-static uint32_t TokenNamesEntry(const char* token, const char* fname) {
-  if (SameDirEntry(token, fname)) {
-    return 1;
-  }
-  const uint32_t token_slen = strlen(token);
-  if ((!token_slen) || (token_slen + 10 > kPglFnamesize)) {
-    return 0;
-  }
-  static const char kPrefixExts[7][10] = {".pgen", ".pvar", ".pvar.zst", ".psam", ".bed", ".bim", ".fam"};
-  char buf[kPglFnamesize];
-  memcpy(buf, token, token_slen);
-  for (uint32_t ext_idx = 0; ext_idx != 7; ++ext_idx) {
-    strcpy(&(buf[token_slen]), kPrefixExts[ext_idx]);
-    if (SameDirEntry(buf, fname)) {
-      return 1;
-    }
-  }
-  return 0;
-}
-
-// Returns 1 iff the autoconversion fileset outname[..convname_end] could
-// replace something that already exists, or an input named on the command
-// line that doesn't exist yet (which would then be read from it).
-static uint32_t ConvnameTaken(char* outname, char* convname_end) {
-  static const char kConvExts[5][10] = {".pgen", ".pgen.pgi", ".pvar", ".pvar.zst", ".psam"};
-  uint32_t taken = 0;
-  for (uint32_t ext_idx = 0; (!taken) && (ext_idx != 5); ++ext_idx) {
-    strcpy(convname_end, kConvExts[ext_idx]);
-    taken = NameInUse(outname);
-    for (int32_t arg_idx = 1; (!taken) && (arg_idx < g_cmdline_argc); ++arg_idx) {
-      taken = TokenNamesEntry(g_cmdline_argv[arg_idx], outname);
-    }
-  }
-  *convname_end = '\0';
-  return taken;
 }
 
 // command_flags2 will probably be needed before we're done
@@ -16666,6 +16689,15 @@ int main(int argc, char** argv) {
             reterr = CheckOutputsNotInputs(xload_fnames, merge_suffix_mask, 5, 0, 1, outname, merge_outname_end);
             *outname_end = '\0';
           }
+          if ((!reterr) && pc.command_flags1 && (import_flags & kfImportKeepAutoconv)) {
+            // An input .psam may legitimately have the output's name; the
+            // conversion doesn't write one then.
+            uint64_t conv_suffix_mask = (1LLU << kOutSuffixPgen) | (1LLU << ((import_flags & kfImportKeepAutoconvVzs)? kOutSuffixPvarZst : kOutSuffixPvar));
+            if (!(load_params & kfLoadParamsPsam)) {
+              conv_suffix_mask |= 1LLU << kOutSuffixPsam;
+            }
+            reterr = CheckOutputsNotOnCmdline(conv_suffix_mask, outname, outname_end);
+          }
           if (unlikely(reterr)) {
             goto main_ret_1;
           }
@@ -16863,6 +16895,12 @@ int main(int argc, char** argv) {
         }
         // files written under the --out prefix after the merge
         const uint64_t final_suffix_mask = ((pc.command_flags1 & kfCommand1MakePlink2)? MakeOutSuffixMask(make_plink2_flags, pc.pvar_psam_flags) : 0) | ((pc.command_flags1 & kfCommand1Exportf)? ExportOutSuffixMask(pc.exportf_info.flags) : 0);
+        if (pc.command_flags1 & (~kfCommand1Pmerge)) {
+          reterr = CheckOutputsNotOnCmdline((1LLU << kOutSuffixPgen) | (1LLU << ((pmerge_info.flags & kfPmergeOutputVzs)? kOutSuffixPvarZst : kOutSuffixPvar)) | (1LLU << kOutSuffixPsam), outname, merge_outname_end);
+          if (unlikely(reterr)) {
+            goto main_ret_1;
+          }
+        }
         reterr = Pmerge(&pmerge_info, pc.sample_sort_fname, pc.missing_catname, pc.varid_template_str, pc.varid_multi_template_str, pc.varid_multi_nonsnp_template_str, pc.missing_varid_match, pc.misc_flags, load_filter_log_merge_flags, pc.sample_sort_mode, pc.fam_cols, pc.missing_pheno, pc.new_variant_id_max_allele_slen, pc.input_missing_geno_char, pc.max_thread_ct, pc.sort_vars_mode, final_suffix_mask, (xload && (!(import_flags & kfImportKeepAutoconv)))? pgenname : nullptr, pgenname, psamname, pvarname, outname, merge_outname_end, outname_end, &chr_info);
         if (unlikely(reterr)) {
           goto main_ret_1;

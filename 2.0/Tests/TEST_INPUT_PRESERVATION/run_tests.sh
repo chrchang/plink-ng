@@ -82,6 +82,13 @@ rejected "Backup destination x.fam~ is named on the command line" --bfile x --in
 fresh; make_px; ln x.psam x.pgen~
 rejected "Backup destination x.pgen~ is an input file" --pfile x --make-pgen --out x
 
+# An output that would reach a backup destination through a symlink, whether or
+# not an older backup exists.
+fresh; make_x; ln -s x.bed~ x.map
+rejected "Output file x.map would overwrite" --bfile x --make-bed --export lgen --out x
+echo old > x.bed~
+rejected "Output file x.map would overwrite" --bfile x --make-bed --export lgen --out x
+
 # 4. Autoconversion: the original text inputs, and the temporary fileset.
 fresh; make_x; plink2 --bfile x --export ped --out t > /dev/null
 rejected "Output file t.map would overwrite input file t.map" --pedmap t --export lgen --out t
@@ -107,7 +114,15 @@ if plink2 --pedmap t --pmerge z-temporary --make-pgen --out z > out.txt 2>&1; th
 fi
 test ! -e z.pgen
 
+# --keep-autoconv output that is still needed as an auxiliary input.
+fresh; make_x; plink2 --bfile x --export ped --out t > /dev/null
+printf '1 100 a G A\n1 101 b T C\n' > z.pvar
+rejected "z.pvar would be overwritten by this run" --pedmap t --keep-autoconv --ref-allele z.pvar 4 3 --export vcf --out z
+
 # 5. --pmerge[-list].
+# The merged fileset must not replace an auxiliary input that is still unread.
+fresh; make_px; make_py; printf '1 100 a G A\n1 101 b T C\n' > z-merge.pvar
+rejected "z-merge.pvar would be overwritten by this run" --pfile x --pmerge y --ref-allele z-merge.pvar 4 3 --make-pgen --out z
 for case in "--pfile ./x --pmerge y --out x" "--pfile x --pmerge y --out ./x"; do
     fresh; make_px; make_py
     # shellcheck disable=SC2086

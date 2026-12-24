@@ -16,6 +16,7 @@
 
 #include "plink2_common.h"
 
+#include <fcntl.h>
 #include <math.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -4664,6 +4665,41 @@ uint32_t NameInUse(const char* fname) {
   struct stat cur_stat;
   return (!lstat(fname, &cur_stat)) || (errno != ENOENT);
 #endif
+}
+
+void CreatePlaceholder(const char* fname, char* undo_fname) {
+  undo_fname[0] = '\0';
+  const uint32_t fname_blen = strlen(fname) + 1;
+  if (fname_blen > kPglFnamesize) {
+    return;
+  }
+  int32_t fd = open(fname, O_WRONLY | O_CREAT | O_EXCL, 0600);
+  if (fd != -1) {
+    close(fd);
+    memcpy(undo_fname, fname, fname_blen);
+    return;
+  }
+#ifndef _WIN32
+  struct stat cur_stat;
+  if ((errno == EEXIST) && stat(fname, &cur_stat) && (errno == ENOENT)) {
+    // dangling symlink
+    fd = open(fname, O_WRONLY | O_CREAT, 0600);
+    if (fd != -1) {
+      close(fd);
+      char* resolved = realpath(fname, nullptr);
+      if (resolved && (strlen(resolved) < kPglFnamesize)) {
+        strcpy(undo_fname, resolved);
+      }
+      free(resolved);
+    }
+  }
+#endif
+}
+
+void RemovePlaceholder(const char* undo_fname) {
+  if (undo_fname[0]) {
+    unlink(undo_fname);
+  }
 }
 
 const char kOutSuffixStrs[kOutSuffixCt][10] = {".pgen", ".bed", ".pvar", ".pvar.zst", ".bim", ".bim.zst", ".psam", ".fam", ".map", ".ped", ".tped", ".tfam", ".lgen", ".ref", ".rlist", ".list", ".vcf", ".vcf.gz", ".bcf", ".bgen", ".sample", ".gen", ".gen.gz", ".haps", ".haps.gz", ".legend", ".txt"};

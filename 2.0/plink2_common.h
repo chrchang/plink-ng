@@ -1524,6 +1524,17 @@ uint32_t SameDirEntry(const char* fname1, const char* fname2);
 // Returns 1 unless nothing (not even a dangling symlink) is at fname.
 uint32_t NameInUse(const char* fname);
 
+// If nothing would be found by opening fname, creates an empty file there
+// (following a dangling symlink, like fopen(fname, "w") does), and writes the
+// name to pass to RemovePlaceholder() to undo_fname (size kPglFnamesize).
+// Otherwise, undo_fname is set to the empty string.
+// While the placeholder exists, SameExistingFile() detects every name that
+// would reach a file later written to fname: symlinks, and case variants on
+// case-insensitive filesystems.
+void CreatePlaceholder(const char* fname, char* undo_fname);
+
+void RemovePlaceholder(const char* undo_fname);
+
 // Fixed-name files written under an output prefix that could also be one of
 // the run's input files.  The first seven are fileset files: see
 // OutSuffixSlot().
