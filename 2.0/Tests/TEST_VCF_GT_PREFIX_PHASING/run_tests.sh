@@ -131,9 +131,8 @@ PYEOF
 # Only one leading indicator is allowed.
 printf '##fileformat=VCFv4.4\n##FORMAT=<ID=GT,Number=1,Type=String,Description="g">\n##contig=<ID=1>\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ts1\ts2\n1\t100\tv1\tA\tC\t.\t.\t.\tGT\t0/1\t||0/1\n' > tmp_double.vcf
 rc=0
-# (--out must differ from the input: the export would replace it)
-$PLINK2 --vcf tmp_double.vcf --export vcf --out tmp_double_out > /dev/null 2>&1 || rc=$?
+$PLINK2 --vcf tmp_double.vcf --export vcf --out tmp_double > /dev/null 2>&1 || rc=$?
 [ $rc -ne 0 ] && [ $rc -lt 128 ]
-grep -q 'invalid GT field' tmp_double_out.log
+grep -q 'invalid GT field' tmp_double.log
 
 echo "$case_ct parity cases passed."

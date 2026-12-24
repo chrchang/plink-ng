@@ -18,10 +18,8 @@
 
 #include <math.h>
 #include <stdlib.h>
+#include <sys/stat.h>  // stat()
 #include <unistd.h>
-#ifndef _WIN32
-#  include <sys/stat.h>
-#endif
 
 #include "include/plink2_float.h"
 #include "include/plink2_htable.h"
@@ -4407,116 +4405,13 @@ uint32_t SameExistingFile(const char* fname1, const char* fname2) {
   char fullpath1[kPglFnamesize];
   char fullpath2[kPglFnamesize];
   const uint32_t slen1 = GetFullPathName(fname1, kPglFnamesize, fullpath1, nullptr);
-  if ((!slen1) || (slen1 > kPglFnamesize)) {
-    return 0;
-  }
   const uint32_t slen2 = GetFullPathName(fname2, kPglFnamesize, fullpath2, nullptr);
-  return slen2 && (slen2 <= kPglFnamesize) && (!strcmp(fullpath1, fullpath2)) && (GetFileAttributes(fullpath1) != INVALID_FILE_ATTRIBUTES);
+  return slen1 && (slen1 <= kPglFnamesize) && slen2 && (slen2 <= kPglFnamesize) && (!_stricmp(fullpath1, fullpath2)) && (GetFileAttributes(fullpath1) != INVALID_FILE_ATTRIBUTES);
 #else
   struct stat stat1;
   struct stat stat2;
-  if (stat(fname1, &stat1) || stat(fname2, &stat2)) {
-    return 0;
-  }
-  return (stat1.st_dev == stat2.st_dev) && (stat1.st_ino == stat2.st_ino);
+  return (!stat(fname1, &stat1)) && (!stat(fname2, &stat2)) && (stat1.st_dev == stat2.st_dev) && (stat1.st_ino == stat2.st_ino);
 #endif
-}
-
-BoolErr ResolveDirEntry(const char* fname, char* buf) {
-#ifdef _WIN32
-  const uint32_t slen = GetFullPathName(fname, 2 * kPglFnamesize, buf, nullptr);
-  return (!slen) || (slen >= 2 * kPglFnamesize);
-#else
-  const char* last_slash = strrchr(fname, '/');
-  const char* basename = last_slash? (&(last_slash[1])) : fname;
-  char dirname[kPglFnamesize];
-  if (!last_slash) {
-    strcpy_k(dirname, ".");
-  } else if (last_slash == fname) {
-    strcpy_k(dirname, "/");
-  } else {
-    const uintptr_t dir_slen = last_slash - fname;
-    if (dir_slen >= kPglFnamesize) {
-      return 1;
-    }
-    memcpyx(dirname, fname, dir_slen, '\0');
-  }
-  if (!realpath(dirname, buf)) {
-    return 1;
-  }
-  const uintptr_t buf_slen = strlen(buf);
-  const uintptr_t base_slen = strlen(basename);
-  if (buf_slen + base_slen + 2 > 2 * kPglFnamesize) {
-    return 1;
-  }
-  buf[buf_slen] = '/';
-  memcpy(&(buf[buf_slen + 1]), basename, base_slen + 1);
-  return 0;
-#endif
-}
-
-uint32_t SameDirEntry(const char* fname1, const char* fname2) {
-#ifdef _WIN32
-  char fullpath1[kPglFnamesize];
-  char fullpath2[kPglFnamesize];
-  const uint32_t slen1 = GetFullPathName(fname1, kPglFnamesize, fullpath1, nullptr);
-  if ((!slen1) || (slen1 > kPglFnamesize)) {
-    return 0;
-  }
-  const uint32_t slen2 = GetFullPathName(fname2, kPglFnamesize, fullpath2, nullptr);
-  return slen2 && (slen2 <= kPglFnamesize) && (!strcmp(fullpath1, fullpath2));
-#else
-  char* entry1;
-  if (pgl_malloc(4 * kPglFnamesize, &entry1)) {
-    return 0;
-  }
-  char* entry2 = &(entry1[2 * kPglFnamesize]);
-  const uint32_t retval = (!ResolveDirEntry(fname1, entry1)) && (!ResolveDirEntry(fname2, entry2)) && (!strcmp(entry1, entry2));
-  free(entry1);
-  return retval;
-#endif
-}
-
-uint32_t NameInUse(const char* fname) {
-#ifdef _WIN32
-  if (GetFileAttributes(fname) != INVALID_FILE_ATTRIBUTES) {
-    return 1;
-  }
-  const DWORD err = GetLastError();
-  return (err != ERROR_FILE_NOT_FOUND) && (err != ERROR_PATH_NOT_FOUND);
-#else
-  struct stat cur_stat;
-  return (!lstat(fname, &cur_stat)) || (errno != ENOENT);
-#endif
-}
-
-const char kOutSuffixStrs[kOutSuffixCt][10] = {".pgen", ".bed", ".pvar", ".pvar.zst", ".bim", ".bim.zst", ".psam", ".fam", ".map", ".ped", ".tped", ".tfam", ".lgen", ".ref", ".rlist", ".list", ".vcf", ".vcf.gz", ".bcf", ".bgen", ".sample", ".gen", ".gen.gz", ".haps", ".haps.gz", ".legend", ".txt"};
-
-PglErr CheckOutputsNotInputs(const char* const* in_fnames, uint64_t suffix_mask, uint32_t in_ct, uint32_t vacated_mask, uint32_t in_place_ok, char* outname, char* outname_end) {
-  for (uint32_t suffix_idx = 0; suffix_idx != kOutSuffixCt; ++suffix_idx) {
-    if (!((suffix_mask >> suffix_idx) & 1)) {
-      continue;
-    }
-    strcpy(outname_end, kOutSuffixStrs[suffix_idx]);
-    if (!NameInUse(outname)) {
-      continue;
-    }
-    for (uint32_t in_idx = 0; in_idx != in_ct; ++in_idx) {
-      const char* in_fname = in_fnames[in_idx];
-      if ((!in_fname) || (!in_fname[0]) || (!SameExistingFile(outname, in_fname))) {
-        continue;
-      }
-      const uint32_t same_entry = SameDirEntry(outname, in_fname);
-      if (same_entry && (((vacated_mask >> in_idx) & 1) || (in_place_ok && (OutSuffixSlot(suffix_idx) == in_idx)))) {
-        continue;
-      }
-      logerrprintfww("Error: Output file %s would overwrite input file %s%s.  Use a different --out prefix.\n", outname, in_fname, same_entry? "" : " (they are linked)");
-      *outname_end = '\0';
-      return kPglRetInvalidCmdline;
-    }
-  }
-  *outname_end = '\0';
-  return kPglRetSuccess;
 }
 
 char* PrintMultiallelicHcAsDs(uint32_t hc1, uint32_t hc2, uint32_t allele_ct, char* start) {
