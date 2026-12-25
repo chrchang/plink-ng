@@ -671,6 +671,64 @@ plink --bfile x.tucc --tucc write-bed --out y > /dev/null 2>&1 &&
     test "$(wc -l < y.tucc.fam)" -eq 2
 check "--bfile x.tucc --tucc write-bed --out y works" $?
 
+tucc_setup
+ln x.bed z.tucc.ped
+rejected "--tucc with z.tucc.ped hard-linked to x.bed" --bfile x --tucc --out z
+
+# With a merge, the reference fileset is checked too...
+for mode in 1 6 7; do
+    tucc_setup
+    for ext in bed bim fam; do mv x.$ext x.tucc.$ext; cp x.tucc.$ext y.$ext; done
+    rejected "--bfile x.tucc --bmerge y --merge-mode $mode --tucc write-bed --out x" \
+             --bfile x.tucc --bmerge y --merge-mode $mode --tucc write-bed --out x
+done
+# ...as are links to the merged fileset, whether or not it already exists...
+for infix in "" -merge; do
+    extra=
+    [[ -n "$infix" ]] && extra=--make-bed
+    for old in 0 1; do
+        tucc_setup
+        for ext in bed bim fam; do cp x.$ext y.$ext; done
+        desc=new
+        [[ $old -eq 1 ]] && desc=existing && cp x.fam z$infix.fam
+        ln -s z$infix.fam z.tucc.fam
+        # shellcheck disable=SC2086
+        rejected "--bmerge --tucc $extra with z.tucc.fam linked to $desc z$infix.fam" \
+                 --bfile x --bmerge y --tucc write-bed $extra --out z
+    done
+done
+tucc_setup
+for ext in bed bim fam; do cp x.$ext y.$ext; done
+ln -s z-merge.bed z.lgen
+rejected "--bmerge --recode lgen with z.lgen linked to z-merge.bed" \
+         --bfile x --bmerge y --recode lgen --out z
+# ...while the other merge inputs have been read by then.
+for mode in 1 6; do
+    tucc_setup
+    for ext in bed bim fam; do cp x.$ext z.tucc.$ext; done
+    plink --bfile x --bmerge z.tucc --merge-mode $mode --tucc write-bed --out ref > /dev/null 2>&1
+    plink --bfile x --bmerge z.tucc --merge-mode $mode --tucc write-bed --out z > out.txt 2>&1 &&
+        tr '\n' ' ' < out.txt | grep -q "Warning: Output file z.tucc.fam will replace input file z.tucc.fam" &&
+        cmp -s z.tucc.bed ref.tucc.bed && cmp -s z.tucc.fam ref.tucc.fam
+    check "--bmerge z.tucc --merge-mode $mode --tucc write-bed --out z warns" $?
+done
+
+# Text inputs have been converted by the time --tucc writes anything.
+tucc_setup
+plink --bfile x --recode lgen --out z.tucc > /dev/null 2>&1
+plink --lfile z.tucc --tucc write-bed --out ref > /dev/null 2>&1
+plink --lfile z.tucc --tucc write-bed --out z > out.txt 2>&1 &&
+    tr '\n' ' ' < out.txt | grep -q "Warning: Output file z.tucc.fam will replace input file z.tucc.fam" &&
+    cmp -s z.tucc.bed ref.tucc.bed && cmp -s z.tucc.fam ref.tucc.fam
+check "--lfile z.tucc --tucc write-bed --out z warns" $?
+tucc_setup
+plink --bfile x --recode --out z.tucc > /dev/null 2>&1
+plink --file z.tucc --tucc --out ref > /dev/null 2>&1
+plink --file z.tucc --tucc --out z > out.txt 2>&1 &&
+    tr '\n' ' ' < out.txt | grep -q "Warning: Output file z.tucc.ped will replace input file z.tucc.ped" &&
+    cmp -s z.tucc.ped ref.tucc.ped
+check "--file z.tucc --tucc --out z warns" $?
+
 # A dangling backup link into a missing directory hid links to that backup.
 fresh
 fixture x "$PAIR" '1 a 0 100 A G\n1 b 0 200 C T\n' '\x0a\x05'

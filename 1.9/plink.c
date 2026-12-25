@@ -397,6 +397,14 @@ static uint32_t recode_out_suffixes(uint64_t calculation_type, uint32_t recode_m
   return suffix_mask;
 }
 
+// Files written by --tucc.
+static uint32_t tucc_out_suffixes(uint64_t calculation_type, uint32_t tucc_bed) {
+  if (!(calculation_type & CALC_TUCC)) {
+    return 0;
+  }
+  return tucc_bed? (OUT_SUFFIX_TUCC_BED | OUT_SUFFIX_TUCC_BIM | OUT_SUFFIX_TUCC_FAM) : OUT_SUFFIX_TUCC_PED;
+}
+
 // Returns 1 iff lgen_to_bed() would reuse famname as {outname}.fam instead of
 // copying it (same resolved path).
 static uint32_t lgen_fam_is_output(const char* famname, char* outname, char* outname_end) {
@@ -471,24 +479,9 @@ static uint32_t str_ends_with_nocase(const char* str, uint32_t slen, const char*
 }
 #endif
 
-// Error out if {outname}{suffix} is one of the main input files.
-static int32_t check_output_not_main_input(char* outname, char* outname_end, const char* suffix, char** in_fnames) {
-  int32_t retval = 0;
-  strcpy(outname_end, suffix);
-  for (uint32_t in_idx = 0; in_idx < 3; ++in_idx) {
-    if (same_existing_file(outname, in_fnames[in_idx])) {
-      LOGERRPRINTFWW("Error: Output file %s would overwrite input file %s. Use a different --out prefix.\n", outname, in_fnames[in_idx]);
-      retval = RET_INVALID_CMDLINE;
-      break;
-    }
-  }
-  *outname_end = '\0';
-  return retval;
-}
-
 // If the .bed is sample-major, it will be transposed to {outname}.bed.vmaj.
 // Check that name before --make-bed renames anything.
-static int32_t check_vmaj_output(char* outname, char* outname_end, char** in_fnames) {
+static int32_t check_vmaj_output(char* outname, char* outname_end, const char* const* in_fnames) {
   FILE* bedfile = fopen(in_fnames[0], FOPEN_RB);
   if (!bedfile) {
     // reported later, if the .bed is needed
@@ -500,20 +493,38 @@ static int32_t check_vmaj_output(char* outname, char* outname_end, char** in_fna
   if ((!header_blen) || (header[0] == 1) || ((header_blen == 3) && (!memcmp(header, "l\x1b\x01", 3)))) {
     return 0;
   }
-  int32_t retval = check_output_not_main_input(outname, outname_end, ".bed.vmaj", in_fnames);
+  int32_t retval = check_outputs_not_inputs(outname, outname_end, OUT_SUFFIX_VMAJ, in_fnames, 3, 0);
   if (retval) {
     return retval;
   }
   // A file named on the command line may still be unread at that point.
-  uint32_t found;
-  strcpy(outname_end, ".bed.vmaj");
-  retval = name_on_cmdline(outname, 0, &found);
-  if ((!retval) && found) {
-    LOGERRPRINTFWW("Error: %s would be overwritten by this run, but it is also named on the command line. Use a different --out prefix.\n", outname);
-    retval = RET_INVALID_CMDLINE;
+  return check_outputs_not_on_cmdline(outname, outname_end, OUT_SUFFIX_VMAJ);
+}
+
+// The merged fileset ({outname}{merge_infix}.bed/.bim/.fam) is the active
+// input afterwards.  Check that no later output reaches it through a link.
+static int32_t check_outputs_not_merge_result(char* outname, char* outname_end, const char* merge_infix, uint32_t final_out_mask) {
+  if (!final_out_mask) {
+    return 0;
   }
-  *outname_end = '\0';
-  return retval;
+  char merged_fname[FNAMESIZE];
+  char* merged_fname_end = memcpya(merged_fname, outname, (uintptr_t)(outname_end - outname));
+  merged_fname_end = strcpya(merged_fname_end, merge_infix);
+  for (uint32_t suffix_idx = 0; suffix_idx < 3; ++suffix_idx) {
+    strcpy(merged_fname_end, g_out_suffixes[suffix_idx]);
+    Placeholder placeholder;
+    int32_t retval = create_placeholder(merged_fname, &placeholder);
+    if (retval) {
+      return retval;
+    }
+    const char* merged_fname_ptr = merged_fname;
+    retval = check_outputs_not_inputs(outname, outname_end, final_out_mask, &merged_fname_ptr, 1, 0);
+    const int32_t retval2 = remove_placeholder(&placeholder);
+    if (retval || retval2) {
+      return retval? retval : retval2;
+    }
+  }
+  return 0;
 }
 
 // --make-bed is about to rename in_fname to dest_fname (= in_fname + '~').
@@ -887,6 +898,7 @@ int32_t plink(char* outname, char* outname_end, char* bedname, char* bimname, ch
   uint32_t make_bed_backup_mask = 0;
   // --recode outputs to compare with the binary inputs
   const uint32_t recode_out_mask = recode_out_suffixes(calculation_type, recode_modifier);
+  const uint32_t tucc_out_mask = tucc_out_suffixes(calculation_type, fam_ip->tucc_bed);
 
   if ((cm_map_fname || update_cm) && (!marker_cms_needed)) {
     LOGERRPRINTF("Error: --%s results would never be used.  (Did you forget --make-bed?)\n", cm_map_fname? "cm-map" : "update-cm");
@@ -934,20 +946,16 @@ int32_t plink(char* outname, char* outname_end, char* bedname, char* bimname, ch
       goto plink_ret_1;
     }
   }
-  if (bedname[0] && (!(calculation_type & CALC_MERGE))) {
-    // (merge output is always variant-major)
-    retval = check_vmaj_output(outname, outname_end, make_bed_in_fnames);
+  if (bedname[0]) {
+    const char* in_fnames[3] = {bedname, bimname, famname};
+    // With --merge-mode 6/7, this is still the active fileset after the merge.
+    retval = check_outputs_not_inputs(outname, outname_end, tucc_out_mask, in_fnames, 3, 0);
+    if ((!retval) && (!(calculation_type & CALC_MERGE))) {
+      // (merges require and write variant-major .bed files)
+      retval = check_vmaj_output(outname, outname_end, in_fnames);
+    }
     if (retval) {
       goto plink_ret_1;
-    }
-    if ((calculation_type & CALC_TUCC) && fam_ip->tucc_bed) {
-      static const char tucc_suffixes[3][10] = {".tucc.bed", ".tucc.bim", ".tucc.fam"};
-      for (uii = 0; uii < 3; ++uii) {
-        retval = check_output_not_main_input(outname, outname_end, tucc_suffixes[uii], make_bed_in_fnames);
-        if (retval) {
-          goto plink_ret_1;
-        }
-      }
     }
   }
   // With a merge, the backup waits until the merge has succeeded; see below.
@@ -968,7 +976,13 @@ int32_t plink(char* outname, char* outname_end, char* bedname, char* bimname, ch
     // bugfix: also no need if --merge-mode 6 or 7.
     ulii = ((merge_type & MERGE_MODE_MASK) < 6) && bed_suffix_conflict(calculation_type, recode_modifier);
     // files written after the merge, under the prefix without '-merge'
-    const uint32_t final_out_mask = ((calculation_type & CALC_MAKE_BED)? OUT_SUFFIX_FILESET : 0) | recode_out_mask;
+    const uint32_t final_out_mask = ((calculation_type & CALC_MAKE_BED)? OUT_SUFFIX_FILESET : 0) | recode_out_mask | tucc_out_mask;
+    if ((merge_type & MERGE_MODE_MASK) < 6) {
+      retval = check_outputs_not_merge_result(outname, outname_end, ulii? "-merge" : "", final_out_mask);
+      if (retval) {
+	goto plink_ret_1;
+      }
+    }
     if (ulii) {
       memcpy(outname_end, "-merge", 6);
     }
@@ -14073,7 +14087,7 @@ int32_t main(int32_t argc, char** argv) {
       // write anything, so those may replace them with a warning.  The
       // exception is the '-merge' fileset, since it may be deleted later.
       const uint32_t conv_out_mask = conversion_is_output? OUT_SUFFIX_FILESET : 0;
-      uint32_t final_out_mask = recode_out_suffixes(calculation_type, recode_modifier);
+      uint32_t final_out_mask = recode_out_suffixes(calculation_type, recode_modifier) | tucc_out_suffixes(calculation_type, family_info.tucc_bed);
       uint32_t merge_prefix_out_mask = 0;
       if (calculation_type & CALC_MAKE_BED) {
 	final_out_mask |= OUT_SUFFIX_FILESET;

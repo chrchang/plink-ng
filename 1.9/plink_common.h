@@ -2145,17 +2145,22 @@ int32_t remove_placeholder(Placeholder* php);
 #define OUT_SUFFIX_REF 128
 #define OUT_SUFFIX_RLIST 256
 #define OUT_SUFFIX_PED 512
-#define OUT_SUFFIX_CT 10
+#define OUT_SUFFIX_TUCC_BED 1024
+#define OUT_SUFFIX_TUCC_BIM 2048
+#define OUT_SUFFIX_TUCC_FAM 4096
+#define OUT_SUFFIX_TUCC_PED 8192
+#define OUT_SUFFIX_VMAJ 16384
+#define OUT_SUFFIX_CT 15
 #define OUT_SUFFIX_FILESET (OUT_SUFFIX_BED | OUT_SUFFIX_BIM | OUT_SUFFIX_FAM)
 
-extern const char g_out_suffixes[OUT_SUFFIX_CT][8];
+extern const char g_out_suffixes[OUT_SUFFIX_CT][12];
 
 // Prints an error and returns RET_INVALID_CMDLINE if any of the outname
 // prefix + suffix combinations selected by suffix_mask (OUT_SUFFIX_...) names
 // the same file as one of the in_fnames (nullptr entries are skipped).  If bit
 // i of already_read_mask is set, this is just a warning for in_fnames[i]: the
 // caller guarantees that it's no longer needed when the output is written.
-// outname_end must have room for an 8-byte suffix.
+// outname_end must have room for a 12-byte suffix.
 int32_t check_outputs_not_inputs(char* outname, char* outname_end, uint32_t suffix_mask, const char* const* in_fnames, uint32_t in_ct, uint32_t already_read_mask);
 
 // Like check_outputs_not_inputs(), except that each .bed/.bim/.fam output

@@ -4439,7 +4439,7 @@ int32_t remove_placeholder(Placeholder* php) {
   return 0;
 }
 
-const char g_out_suffixes[OUT_SUFFIX_CT][8] = {".bed", ".bim", ".fam", ".map", ".diff", ".missnp", ".lgen", ".ref", ".rlist", ".ped"};
+const char g_out_suffixes[OUT_SUFFIX_CT][12] = {".bed", ".bim", ".fam", ".map", ".diff", ".missnp", ".lgen", ".ref", ".rlist", ".ped", ".tucc.bed", ".tucc.bim", ".tucc.fam", ".tucc.ped", ".bed.vmaj"};
 
 int32_t check_outputs_not_inputs(char* outname, char* outname_end, uint32_t suffix_mask, const char* const* in_fnames, uint32_t in_ct, uint32_t already_read_mask) {
   for (uint32_t suffix_idx = 0; suffix_idx < OUT_SUFFIX_CT; ++suffix_idx) {
