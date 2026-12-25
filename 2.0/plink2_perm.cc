@@ -402,7 +402,7 @@ PglErr InitPermReportWriter(PermFlags perm_flags, uint32_t perm_adapt, uint32_t 
   return kPglRetSuccess;
 }
 
-BoolErr WritePermReportBody(const uintptr_t* orig_variant_include, const ChrInfo* cip, const uint32_t* variant_bps, const char* const* variant_ids, const uintptr_t* valid_alleles, const uintptr_t* allele_idx_offsets, const char* const* allele_storage, const AlleleCode* omitted_alleles, const uintptr_t* nonref_flags, const double* orig_permstats, const uint32_t* valid_allele_emp1_ctx2s, const uint32_t* valid_allele_emp1_denoms, uint32_t orig_variant_ct, uint32_t all_nonref, uint32_t provref_col, double ln_pfilter, PermFlags perm_flags, uint32_t perms_total, uint32_t lower_stat_is_more_extreme, double* mperm_best_stats, CompressStreamState* css_ptr, char** cswritep_ptr, char* chr_buf) {
+BoolErr WritePermReportBody(const uintptr_t* orig_variant_include, const ChrInfo* cip, const uint32_t* variant_bps, const char* const* variant_ids, const uintptr_t* valid_alleles, const uintptr_t* allele_idx_offsets, const char* const* allele_storage, const AlleleCode* omitted_alleles, const uintptr_t* nonref_flags, const double* orig_permstats, const uint32_t* valid_allele_emp1_ctx2s, const uint32_t* valid_allele_emp1_denoms, uint32_t orig_variant_ct, uint32_t all_nonref, uint32_t provref_col, double ln_pfilter, PermFlags perm_flags, uint32_t perms_total, uint32_t lower_stat_is_more_extreme, uint32_t is_single_prec, double* mperm_best_stats, CompressStreamState* css_ptr, char** cswritep_ptr, char* chr_buf) {
   char* cswritep = *cswritep_ptr;
   const uint32_t ref_col = perm_flags & kfPermColRef;
   const uint32_t alt1_col = perm_flags & kfPermColAlt1;
@@ -526,7 +526,7 @@ BoolErr WritePermReportBody(const uintptr_t* orig_variant_include, const ChrInfo
           const double orig_permstat = orig_permstats[valid_allele_idx];
           // [emp2_lower_bound, emp2_upper_bound) is the range of
           // mperm_best_stats tied with orig_permstat.
-          const double tol = PermstatTieTol(orig_permstat);
+          const double tol = PermstatTieTol(orig_permstat, is_single_prec);
           const uint32_t emp2_lower_bound = LowerBoundNonemptyD(mperm_best_stats, perms_total, orig_permstat - tol);
           uint32_t emp2_upper_bound = emp2_lower_bound;
           while ((emp2_upper_bound != perms_total) && (mperm_best_stats[emp2_upper_bound] <= orig_permstat + tol)) {

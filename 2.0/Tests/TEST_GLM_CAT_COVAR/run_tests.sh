@@ -194,3 +194,26 @@ run_cmp params_partial12 num12 --parameters 1-2,4,6-9,14-16,19 --glm no-firth
 run_cmp params_remap num01 --parameters 2-12,15-20,31 --glm interaction no-firth --threads 2
 run_cmp params_remap_firth num01 --parameters 2-12,15-20,31 --glm interaction firth
 run_cmp params_remap_sp num01 --parameters 2-12,15-20,31 --glm interaction single-prec-cc firth
+
+# Firth permutation test.  It doesn't use the categorical-covariate fast path;
+# in single precision, it used to crash by trying to anyway.
+for prec in "" single-prec-cc; do
+    $plink2 --pfile tmp_data --covar tmp_covar_cat.txt --glm firth $prec hide-covar mperm=20 --seed 1 --out tmp_perm_cat > /dev/null
+    $plink2 --pfile tmp_data --covar tmp_covar_numneg.txt --covar-name $num_names --glm firth $prec hide-covar mperm=20 --seed 1 --out tmp_perm_numneg > /dev/null
+    diff -q tmp_perm_cat.CC.glm.firth.mperm tmp_perm_numneg.CC.glm.firth.mperm
+done
+
+# With one --permute-within category per sample, every permutation is the
+# identity, so every statistic must tie the original one.  Only the original
+# regression uses the fast path, and in single precision, the resulting
+# rounding differences used to exceed the tie tolerance.
+awk 'NR == 1 { print "#IID\tCL"; next } { print $1 "\tcl" $1 }' tmp_data.psam > tmp_identity.txt
+for prec in "" single-prec-cc; do
+    for kind in cat num01; do
+        $plink2 --pfile tmp_data --pheno tmp_identity.txt --permute-within CL --covar tmp_covar_$kind.txt --glm firth $prec hide-covar mperm=20 perm-count --seed 1 --out tmp_identity_$kind > /dev/null
+        python3 ../TEST_GLM_PERM/check_perm.py identity tmp_identity_$kind.CC.glm.firth.mperm 20
+        # adaptive: EMP1_CT must be half the permutation count
+        $plink2 --pfile tmp_data --pheno tmp_identity.txt --permute-within CL --covar tmp_covar_$kind.txt --glm firth $prec hide-covar aperm perm-count --aperm 6 50 --seed 1 --out tmp_identity_$kind > /dev/null
+        awk 'NR == 1 { for (i = 1; i <= NF; ++i) { if ($i == "EMP1_CT") c = i; if ($i == "PERM_CT") p = i } next } $c != "NA" { ++n; if (2 * $c != $p) bad = 1 } END { exit ((!n) || bad) }' tmp_identity_$kind.CC.glm.firth.aperm
+    done
+done
