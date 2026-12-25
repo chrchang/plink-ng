@@ -375,5 +375,66 @@ test ! -e x.bed~
 test "$(wc -l < x.A.fam)" -eq 2
 test "$(wc -l < x.B.fam)" -eq 2
 
+CATS="--pheno cats --pheno-col-nums 3 --loop-cats PHENO1"
+# (--make-just-fam doesn't load the .bed, but still must not replace it.)
+loop_setup; rm x.B.*; ln x.bed z.A.fam
+rejected "Output file z.A.fam would overwrite input file x.bed (they are linked)" --bfile x $CATS --make-just-fam --out z
+loop_setup; rm x.B.*; ln x.bed z.fam; cp x.bed orig.bed
+plink2 --bfile x $CATS --make-just-fam --out z > /dev/null
+cmp x.bed orig.bed
+test "$(wc -l < z.A.fam)" -eq 2
+# Conversion and merge inputs have been fully read, so there's just a warning.
+loop_setup; rm x.B.*; plink2 --bfile x --export vcf --out z.A > /dev/null
+replaces z z.A.vcf --vcf z.A.vcf --id-delim _ $CATS --export vcf
+loop_setup; rm x.B.*; plink2 --bfile x --export vcf --out z > /dev/null; cp z.vcf orig.vcf
+plink2 --vcf z.vcf --id-delim _ $CATS --export vcf --out z > out.txt 2>&1
+cmp z.vcf orig.vcf
+if grep -q "will replace" out.txt; then exit 1; fi
+loop_setup; rm x.B.*; make_py; plink2 --bfile x --make-pgen --out z.A > /dev/null
+replaces z z.A.pgen --pfile z.A --pmerge y $CATS --make-pgen
+loop_setup; rm x.B.*; make_py; plink2 --bfile x --make-pgen --out z.A > /dev/null; printf 'z.A\ny\n' > list
+replaces z z.A.pvar --pmerge-list list $CATS --make-pgen
+# --export hv/fastphase filenames also contain a chromosome.
+fresh; make_x; plink2 --bfile x --export ped --out z.chr-1 > /dev/null
+replaces z z.chr-1.ped --pedmap z.chr-1 --export hv
+loop_setup; rm x.B.*; plink2 --bfile x --export ped --out z.A.chr-1 > /dev/null
+replaces z z.A.chr-1.ped --pedmap z.A.chr-1 $CATS --export hv
+
+# 15. A dangling backup link into a missing directory hid links to that backup.
+fresh; make_x; ln -s missing/path x.bed~; ln -s x.bed~ x.afreq
+rejected "x.bed~ is a symbolic link to a nonexistent directory" --bfile x --make-bed --freq --out x
+
+# 16. A sample-major .bed is transposed to {out}.pgen.vmaj.
+smaj() { fresh; make_x; printf '\x6c\x1b\x00\x00\x03\x0c\x0f' > x.bed; }
+smaj; ln x.bim x.pgen.vmaj
+rejected "Output file x.pgen.vmaj would overwrite input file x.bim (they are linked)" --bfile x --freq --out x
+rejected "x.pgen.vmaj is a link to input file x.bim" --bfile x --snp a --make-bed --out x
+smaj; mv x.bed x.pgen.vmaj
+rejected "Output file x.pgen.vmaj would overwrite input file x.pgen.vmaj" --bed x.pgen.vmaj --bim x.bim --fam x.fam --freq --out x
+smaj; echo a > x.pgen.vmaj
+rejected "x.pgen.vmaj would be overwritten by this run" --bfile x --extract x.pgen.vmaj --freq --out x
+# --loop-cats --make-pgen wrote one {out}.pgen, instead of one per category.
+smaj; printf 'F 4 A\nF 3 A\nF 2 B\nF 1 B\n' > cats
+plink2 --bfile x --make-bed --out vmaj > /dev/null
+plink2 --bfile x $CATS --make-pgen --out z > /dev/null
+plink2 --bfile vmaj $CATS --make-pgen --out ref > /dev/null
+for c in A B; do cmp z.$c.pgen ref.$c.pgen; done
+test ! -e z.pgen
+
+# 17. --tucc writes {out}.tucc.pgen, etc.
+tucc_setup() {
+    fresh
+    fixture x 'F dad 0 0 1 1\nF mom 0 0 2 1\nF kid dad mom 1 2\n' '1 a 0 100 A G\n1 b 0 101 C T\n' '\x2a\x2e'
+}
+tucc_setup; plink2 --bfile x --make-pgen --out x.tucc > /dev/null
+rejected "Output file x.tucc.pgen would overwrite input file x.tucc.pgen" --pfile x.tucc --tucc --out x
+printf 'F dad A\nF mom A\nF kid A\n' > cats
+for e in pgen pvar psam; do mv x.tucc.$e x.A.tucc.$e; done
+rejected "Output file x.A.tucc.pgen would overwrite input file x.A.tucc.pgen" --pfile x.A.tucc $CATS --tucc --out x
+plink2 --pfile x.A.tucc --tucc --out y > /dev/null
+test -s y.tucc.pgen
+tucc_setup; ln -s x.bed~ x.tucc.psam
+rejected "x.tucc.psam is a link to x.bed~" --bfile x --make-bed --tucc --out x
+
 cd "$top"
 rm -rf work

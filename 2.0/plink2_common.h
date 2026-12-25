@@ -1538,7 +1538,9 @@ typedef struct PlaceholderStruct {
 PglErr CreatePlaceholder(const char* fname, Placeholder* php);
 
 // Deletes the file made by CreatePlaceholder(), if any, unless another program
-// has since replaced or written to it; that's an error.
+// is seen to have replaced or written to it; that's an error.  (On non-Windows
+// systems, the check and the deletion are separate steps, so this isn't
+// airtight.)
 PglErr RemovePlaceholder(Placeholder* php);
 
 // Files written under an output prefix by --make-[b]pgen/--make-bed/etc.,
@@ -1595,6 +1597,7 @@ ENUM_U31_DEF_START()
   kOutSuffixBedSmaj,
   kOutSuffixFamTmp,
   kOutSuffixLgenTmp,
+  kOutSuffixPgenVmaj,
   kOutSuffixCt
 ENUM_U31_DEF_END(OutSuffix);
 

@@ -10685,7 +10685,7 @@ PglErr PmergePass(const PmergeInfo* pmip, const SampleIdInfo* siip, const ChrInf
   return reterr;
 }
 
-PglErr Pmerge(const PmergeInfo* pmip, const char* sample_sort_fname, const char* missing_catname, const char* varid_template_str, const char* varid_multi_template_str, const char* varid_multi_nonsnp_template_str, const char* missing_varid_match, MiscFlags misc_flags, LoadFilterLogFlags load_filter_log_merge_flags, SortMode sample_sort_mode, FamCol fam_cols, int32_t missing_pheno, uint32_t new_variant_id_max_allele_slen, char input_missing_geno_char, uint32_t max_thread_ct, SortMode sort_vars_mode, uint64_t final_suffix_mask, uint32_t conv_generated_mask, char* pgenname, char* psamname, char* pvarname, char* outname, char* outname_end, char* final_outname_end, ChrInfo* cip) {
+PglErr Pmerge(const PmergeInfo* pmip, const char* sample_sort_fname, const char* missing_catname, const char* varid_template_str, const char* varid_multi_template_str, const char* varid_multi_nonsnp_template_str, const char* missing_varid_match, MiscFlags misc_flags, LoadFilterLogFlags load_filter_log_merge_flags, SortMode sample_sort_mode, FamCol fam_cols, int32_t missing_pheno, uint32_t new_variant_id_max_allele_slen, char input_missing_geno_char, uint32_t max_thread_ct, SortMode sort_vars_mode, uint64_t final_suffix_mask, uint32_t conv_generated_mask, char* pgenname, char* psamname, char* pvarname, char* outname, char* outname_end, char* final_outname_end, ChrInfo* cip, LlStr** read_fnames_ptr) {
   unsigned char* bigstack_mark = g_bigstack_base;
   unsigned char* bigstack_end_mark = g_bigstack_end;
 
@@ -10794,6 +10794,15 @@ PglErr Pmerge(const PmergeInfo* pmip, const char* sample_sort_fname, const char*
         }
         memcpy(final_outname_end, merge_infix, merge_infix_slen);
         *outname_end = '\0';
+        if (read_fnames_ptr) {
+          for (const PmergeInputFilesetLl* filesets_iter = input_filesets; filesets_iter; filesets_iter = filesets_iter->next) {
+            if (unlikely(PushLlStr(filesets_iter->pgen_fname, read_fnames_ptr) ||
+                         PushLlStr(filesets_iter->pvar_fname, read_fnames_ptr) ||
+                         PushLlStr(filesets_iter->psam_fname, read_fnames_ptr))) {
+              goto Pmerge_ret_NOMEM;
+            }
+          }
+        }
         if (conv_generated_mask) {
           const char* const conv_fnames[3] = {pgenname, pvarname, psamname};
           for (const PmergeInputFilesetLl* filesets_iter = input_filesets->next; filesets_iter; filesets_iter = filesets_iter->next) {
