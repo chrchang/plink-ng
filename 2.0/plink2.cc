@@ -15,6 +15,8 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 
+#include <sys/stat.h>  // lstat()
+
 #include "include/SFMT.h"
 #include "include/pgenlib_misc.h"
 #include "include/pgenlib_read.h"
@@ -1078,6 +1080,182 @@ void UpdateSampleSubsets(const uintptr_t* sample_include, uint32_t raw_sample_ct
   *nosex_ct_ptr = sample_ct - PopcountWords(sex_nm, raw_sample_ctl);
 }
 
+// Fills exts with the extensions of the main fileset outputs, other than
+// --export's (except for ind-major-bed).  First index is 0 = genotype, 1 =
+// variant, 2 = sample; unused entries are nullptr.
+static void GetFilesetOutExts(MakePlink2Flags make_plink2_flags, ExportfFlags exportf_flags, PvarPsamFlags pvar_psam_flags, const char* exts[3][2]) {
+  const uint32_t ind_major_bed = (exportf_flags / kfExportfIndMajorBed) & 1;
+  exts[0][0] = (make_plink2_flags & kfMakePgen)? ".pgen" : nullptr;
+  exts[0][1] = ((make_plink2_flags & kfMakeBed) || ind_major_bed)? ".bed" : nullptr;
+  exts[1][0] = nullptr;
+  if (make_plink2_flags & kfMakePvar) {
+    exts[1][0] = (pvar_psam_flags & kfPvarZs)? ".pvar.zst" : ".pvar";
+  }
+  exts[1][1] = nullptr;
+  if ((make_plink2_flags & kfMakeBim) || ind_major_bed) {
+    exts[1][1] = (make_plink2_flags & kfMakeBimZs)? ".bim.zst" : ".bim";
+  }
+  exts[2][0] = (make_plink2_flags & kfMakePsam)? ".psam" : nullptr;
+  exts[2][1] = ((make_plink2_flags & kfMakeFam) || ind_major_bed)? ".fam" : nullptr;
+}
+
+// Errors out if outname would still lead to the input file after in_fname is
+// renamed: they're hard links to the same file, or in_fname is a symlink that
+// outname isn't.  Also errors out if in_fname and its '~' name are already
+// links to the same file, since renaming wouldn't create a separate backup.
+// (Hard links aren't detected on Windows.)
+static PglErr CheckBackupSuffices(const char* outname, const char* in_fname) {
+#ifndef _WIN32
+  if (!SameExistingFile(outname, in_fname)) {
+    return kPglRetSuccess;
+  }
+  char* backup_fname_end = strcpya(g_textbuf, in_fname);
+  strcpy_k(backup_fname_end, "~");
+  if (SameExistingFile(g_textbuf, in_fname)) {
+    logerrprintfww("Error: Input file %s and backup destination %s are links to the same file.\n", in_fname, g_textbuf);
+    return kPglRetInconsistentInput;
+  }
+  if (realpath(in_fname, g_textbuf) && RealpathIdentical(outname, g_textbuf, &(g_textbuf[kPglFnamesize + 64]))) {
+    struct stat in_stat;
+    struct stat out_stat;
+    if ((!lstat(in_fname, &in_stat)) && (!lstat(outname, &out_stat)) && ((!S_ISLNK(in_stat.st_mode)) || ((in_stat.st_nlink == 1) && (in_stat.st_dev == out_stat.st_dev) && (in_stat.st_ino == out_stat.st_ino)))) {
+      return kPglRetSuccess;
+    }
+  }
+  logerrprintfww("Error: Output file %s and the corresponding input file are links to the same file.\n", outname);
+  return kPglRetInconsistentInput;
+#else
+  return kPglRetSuccess;
+#endif
+}
+
+// Verifies that the .pgen and any index file it requires can be opened, and
+// have valid headers.  Either may be remote.  *has_pgi_ptr is set iff there's
+// a separate index file.
+static PglErr CheckPgenOpens(const char* pgenname, const char* pginame, uint32_t* has_pgi_ptr) {
+  PgenFileInfo pgfi;
+  PreinitPgfi(&pgfi);
+  PgenHeaderCtrl header_ctrl;
+  uintptr_t cur_alloc_cacheline_ct;
+  PglErr reterr = PgfiInitPhase1(pgenname, pginame, UINT32_MAX, UINT32_MAX, &header_ctrl, &pgfi, &cur_alloc_cacheline_ct, g_logbuf);
+  if ((reterr == kPglRetSampleMajorBed) || (reterr == kPglRetImproperFunctionCall)) {
+    // .bed file; dimensions aren't known yet
+    reterr = kPglRetSuccess;
+  } else if (unlikely(reterr)) {
+    WordWrapB(0);
+    logerrputsb();
+  }
+  *has_pgi_ptr = (pgfi.pgi_ff != nullptr);
+  CleanupPgfi(&pgfi, &reterr);
+  return reterr;
+}
+
+// Renames {pgenname}.pgi to {pgenname}~.pgi, which is the index filename
+// inferred for {pgenname}~, or does the reverse if undo is set.
+static PglErr RenameDefaultPgi(const char* pgenname, uint32_t undo) {
+  char orig_fname[kPglFnamesize + 8];
+  char backup_fname[kPglFnamesize + 8];
+  strcpy_k(strcpya(orig_fname, pgenname), ".pgi");
+  strcpy_k(strcpya(backup_fname, pgenname), "~.pgi");
+  if ((!undo) && unlikely(SameExistingFile(orig_fname, backup_fname))) {
+    logerrprintfww("Error: Input file %s and backup destination %s are links to the same file.\n", orig_fname, backup_fname);
+    return kPglRetInconsistentInput;
+  }
+  const char* src_fname = undo? backup_fname : orig_fname;
+  const char* dst_fname = undo? orig_fname : backup_fname;
+  if (unlikely(rename(src_fname, dst_fname))) {
+    logerrprintfww("Error: Failed to rename %s to %s: %s.\n", src_fname, dst_fname, strerror(errno));
+    return kPglRetOpenFail;
+  }
+  return kPglRetSuccess;
+}
+
+// Appends '~' to each filename, both on disk and in fnames[].  Nothing is
+// renamed if a file is missing.  If a rename fails, the earlier ones are
+// undone.
+static PglErr AppendTildes(uint32_t fname_ct, char** fnames) {
+  for (uint32_t fname_idx = 0; fname_idx != fname_ct; ++fname_idx) {
+    if (unlikely(!SameExistingFile(fnames[fname_idx], fnames[fname_idx]))) {
+      logerrprintfww(kErrprintfFopen, fnames[fname_idx], strerror(ENOENT));
+      return kPglRetOpenFail;
+    }
+  }
+  for (uint32_t renamed_ct = 0; renamed_ct != fname_ct; ++renamed_ct) {
+    char* fname = fnames[renamed_ct];
+    uint32_t orig_slen = strlen(fname);
+    memcpy(g_textbuf, fname, orig_slen + 1);
+    strcpy_k(&(fname[orig_slen]), "~");
+    if (likely(!rename(g_textbuf, fname))) {
+      continue;
+    }
+    logerrprintfww("Error: Failed to append '~' to input filename %s: %s.\n", g_textbuf, strerror(errno));
+    fname[orig_slen] = '\0';
+    while (renamed_ct) {
+      fname = fnames[--renamed_ct];
+      orig_slen = strlen(fname) - 1;
+      memcpy(g_textbuf, fname, orig_slen);
+      g_textbuf[orig_slen] = '\0';
+      if (unlikely(rename(fname, g_textbuf))) {
+        logerrprintfww("Error: Failed to rename %s back to %s: %s.\n", fname, g_textbuf, strerror(errno));
+      }
+      fname[orig_slen] = '\0';
+    }
+    return kPglRetOpenFail;
+  }
+  return kPglRetSuccess;
+}
+
+// Prints a warning for each input file that will be replaced by an --export
+// (or, for .fam, --make-bed/--make-bpgen) output of the same type.  This isn't an error
+// since the inputs have been fully read by then.
+static void WarnExportReplacesInputs(const char* const* in_fnames, ExportfFlags flags, uint32_t is_import, uint32_t fam_backup, char* outname, char* outname_end) {
+  const ExportfFlags lgen_flags = kfExportfLgen | kfExportfLgenRef;
+  const ExportfFlags haps_flags = kfExportfHaps | kfExportfHapsLegend;
+  const ExportfFlags bgen_flags = kfExportfBgen11 | kfExportfBgen12 | kfExportfBgen13;
+  const ExportfFlags eig_flags = kfExportfEig | kfExportfEigt;
+  const struct {
+    ExportfFlags flags;
+    const char* ext;
+    uint32_t bgz_ok;
+  } kExportExts[] = {
+    {lgen_flags | kfExportfRlist, ".fam", 0},
+    {lgen_flags | kfExportfRlist | kfExportfPed | kfExportfCompound, ".map", 0},
+    {lgen_flags, ".lgen", 0},
+    {kfExportfPed | kfExportfCompound, ".ped", 0},
+    {kfExportfTped, ".tped", 0},
+    {kfExportfTped, ".tfam", 0},
+    {kfExportfVcf, ".vcf", 1},
+    {kfExportfBcf, ".bcf", 0},
+    {bgen_flags, ".bgen", 0},
+    {kfExportfOxGen, ".gen", 1},
+    {haps_flags, ".haps", 1},
+    {kfExportfHapsLegend, ".legend", 0},
+    {bgen_flags | kfExportfOxGen | haps_flags, ".sample", 0},
+    {eig_flags, ".geno", 0},
+    {eig_flags, ".snp", 0},
+    {eig_flags, ".ind", 0}};
+  for (uint32_t ext_idx = 0; ext_idx != sizeof(kExportExts) / sizeof(kExportExts[0]); ++ext_idx) {
+    uint32_t is_output = ((flags & kExportExts[ext_idx].flags) != 0);
+    if ((!ext_idx) && fam_backup) {
+      // Plink2Core() backs up the .fam in the no-import case.
+      is_output = is_import;
+    }
+    if (!is_output) {
+      continue;
+    }
+    char* ext_end = Stpcpy(outname_end, kExportExts[ext_idx].ext);
+    if (kExportExts[ext_idx].bgz_ok && (flags & kfExportfBgz)) {
+      strcpy_k(ext_end, ".gz");
+    }
+    for (uint32_t in_idx = 0; in_idx != 3; ++in_idx) {
+      if (SameExistingFile(outname, in_fnames[in_idx])) {
+        logerrprintfww("Warning: Output file %s will replace input file %s.\n", outname, in_fnames[in_idx]);
+      }
+    }
+  }
+  *outname_end = '\0';
+}
+
 // command_flags2 will probably be needed before we're done
 static_assert(kPglMaxAlleleCt == 255, "Plink2Core() --maj-ref needs to be updated.");
 PglErr Plink2Core(const Plink2Cmdline* pcp, MakePlink2Flags make_plink2_flags, const PmergeInfo* pmip, char* pgenname, char* psamname, char* pvarname, char* outname, char* outname_end, char* king_cutoff_fprefix, ChrInfo* cip, sfmt_t* sfmtp) {
@@ -1099,57 +1277,93 @@ PglErr Plink2Core(const Plink2Cmdline* pcp, MakePlink2Flags make_plink2_flags, c
   ext_slot.contents = nullptr;
   {
     uint32_t pvar_renamed = 0;
-    // An S3 input can never collide with the local output, and realpath() does
-    // not accept an s3:// URI, so skip the collision check entirely there.
-    if (((make_plink2_flags & (kfMakeBed | kfMakePgen)) ||
-         (pcp->exportf_info.flags & kfExportfIndMajorBed)) &&
-        (!IsS3Uri(pgenname))) {
-      uint32_t fname_slen;
+    if ((make_plink2_flags & (kfMakeBed | kfMakePgen)) ||
+        (pcp->exportf_info.flags & kfExportfIndMajorBed)) {
+      // A remote input can never collide with a local output, and realpath()
+      // does not accept a URI.  The .pvar and .psam may still be local.
 #ifdef _WIN32
-      fname_slen = GetFullPathName(pgenname, kPglFnamesize, g_textbuf, nullptr);
-      if (unlikely((!fname_slen) || (fname_slen > kPglFnamesize)))
+      const uint32_t fname_slen = GetFullPathName(pgenname, kPglFnamesize, g_textbuf, nullptr);
+      if (unlikely((!IsS3Uri(pgenname)) && ((!fname_slen) || (fname_slen > kPglFnamesize))))
 #else
-      if (unlikely(!realpath(pgenname, g_textbuf)))
+      if (unlikely((!IsS3Uri(pgenname)) && (!realpath(pgenname, g_textbuf))))
 #endif
       {
         logerrprintfww(kErrprintfFopen, pgenname, strerror(errno));
         goto Plink2Core_ret_OPEN_FAIL;
       }
-      uint32_t pgen_rename = 0;
-      if (make_plink2_flags & kfMakePgen) {
-        snprintf(outname_end, kMaxOutfnameExtBlen, ".pgen");
-        pgen_rename = RealpathIdentical(outname, g_textbuf, &(g_textbuf[kPglFnamesize + 64]));
-      }
-      if ((!pgen_rename) && ((make_plink2_flags & kfMakeBed) || (pcp->exportf_info.flags & kfExportfIndMajorBed))) {
-        snprintf(outname_end, kMaxOutfnameExtBlen, ".bed");
-        pgen_rename = RealpathIdentical(outname, g_textbuf, &(g_textbuf[kPglFnamesize + 64]));
-      }
-      if (pgen_rename) {
-        logerrprintf("Warning: --make-%s input and output filenames match.  Appending '~' to input\nfilenames.\n", (make_plink2_flags & kfMakeBed)? "bed" : ((make_plink2_flags & kfMakePvar)? "pgen" : "bpgen"));
-        fname_slen = strlen(pgenname);
-        memcpy(g_textbuf, pgenname, fname_slen + 1);
-        snprintf(&(pgenname[fname_slen]), 2, "~");
-        if (unlikely(rename(g_textbuf, pgenname))) {
-          logerrprintf("Error: Failed to append '~' to input .bed/.pgen filename: %s.\n", strerror(errno));
-          goto Plink2Core_ret_OPEN_FAIL;
+      const char* out_exts[3][2];
+      GetFilesetOutExts(make_plink2_flags, pcp->exportf_info.flags, pcp->pvar_psam_flags, out_exts);
+      // Each file is checked separately, since e.g. .bed and "bpgen" filesets
+      // share .bim and .fam names.
+      char* fnames[3] = {pgenname, pvarname, psamname};
+      uint32_t rename_mask = 0;
+      for (uint32_t type_idx = 0; type_idx != 3; ++type_idx) {
+        if ((type_idx == 1) && (!rename_mask) && pcp->loop_cats_phenoname) {
+          // actual output names have a category infix
+          break;
         }
+        for (uint32_t uii = 0; uii != 2; ++uii) {
+          if ((!out_exts[type_idx][uii]) || IsS3Uri(fnames[type_idx])) {
+            continue;
+          }
+          strcpy(outname_end, out_exts[type_idx][uii]);
+          if (SameExistingFile(outname, fnames[type_idx])) {
+            reterr = CheckBackupSuffices(outname, fnames[type_idx]);
+            if (unlikely(reterr)) {
+              goto Plink2Core_ret_1;
+            }
+            rename_mask |= 1U << type_idx;
+          }
+        }
+      }
+      if (rename_mask) {
+        logerrprintf("Warning: --make-%s input and output filenames match.  Appending '~' to input\nfilenames.\n", (make_plink2_flags & kfMakeBed)? "bed" : ((make_plink2_flags & kfMakePvar)? "pgen" : "bpgen"));
         // if/when --make-pgen can generate .pgen.pgi files, change pginame to
         // a Plink2Core() parameter, and conditionally rename the file here
-        fname_slen = strlen(pvarname);
-        memcpy(g_textbuf, pvarname, fname_slen + 1);
-        snprintf(&(pvarname[fname_slen]), 2, "~");
-        if (unlikely(rename(g_textbuf, pvarname))) {
-          logerrprintf("Error: Failed to append '~' to input .bim/.pvar filename: %s.\n", strerror(errno));
-          goto Plink2Core_ret_OPEN_FAIL;
+        char* rename_fnames[3];
+        uint32_t rename_ct = 0;
+        uint32_t has_pgi;
+        reterr = CheckPgenOpens(pgenname, pcp->pginame, &has_pgi);
+        if (unlikely(reterr)) {
+          goto Plink2Core_ret_1;
         }
-        pvar_renamed = 1;
-        fname_slen = strlen(psamname);
-        memcpy(g_textbuf, psamname, fname_slen + 1);
-        snprintf(&(psamname[fname_slen]), 2, "~");
-        if (unlikely(rename(g_textbuf, psamname))) {
-          logerrprintf("Error: Failed to append '~' to input .fam/.psam filename: %s.\n", strerror(errno));
-          goto Plink2Core_ret_OPEN_FAIL;
+        for (uint32_t type_idx = 0; type_idx != 3; ++type_idx) {
+          if ((rename_mask >> type_idx) & 1) {
+            rename_fnames[rename_ct++] = fnames[type_idx];
+            continue;
+          }
+          // don't rename anything if another input is missing
+          if (type_idx == 0) {
+            continue;
+          }
+          if (IsS3Uri(fnames[type_idx])) {
+            FILE* remote_file = OpenMaybeS3(fnames[type_idx]);
+            if (unlikely(!remote_file)) {
+              logerrprintfww(kErrprintfFopen, fnames[type_idx], InputErrorMessage(1));
+              goto Plink2Core_ret_OPEN_FAIL;
+            }
+            fclose(remote_file);
+          } else if (unlikely(!SameExistingFile(fnames[type_idx], fnames[type_idx]))) {
+            logerrprintfww(kErrprintfFopen, fnames[type_idx], strerror(ENOENT));
+            goto Plink2Core_ret_OPEN_FAIL;
+          }
         }
+        // An explicitly specified index filename remains valid.
+        const uint32_t rename_pgi = has_pgi && (rename_mask & 1) && (!pcp->pginame);
+        if (rename_pgi) {
+          reterr = RenameDefaultPgi(pgenname, 0);
+          if (unlikely(reterr)) {
+            goto Plink2Core_ret_1;
+          }
+        }
+        reterr = AppendTildes(rename_ct, rename_fnames);
+        if (unlikely(reterr)) {
+          if (rename_pgi) {
+            RenameDefaultPgi(pgenname, 1);
+          }
+          goto Plink2Core_ret_1;
+        }
+        pvar_renamed = (rename_mask / 2) & 1;
       }
     }
     uint32_t raw_sample_ct = 0;
@@ -1356,42 +1570,31 @@ PglErr Plink2Core(const Plink2Cmdline* pcp, MakePlink2Flags make_plink2_flags, c
       }
       if (info_reload_slen && (make_plink2_flags & (kfMakeBim | kfMakePvar)) && (!pvar_renamed)) {
         // need to be careful with .pvar in this case
-        uint32_t fname_slen;
-#ifdef _WIN32
-        fname_slen = GetFullPathName(pvarname, kPglFnamesize, g_textbuf, nullptr);
-        if (unlikely((!fname_slen) || (fname_slen > kPglFnamesize)))
-#else
-        if (unlikely(!realpath(pvarname, g_textbuf)))
-#endif
-        {
-          logerrprintfww(kErrprintfFopen, pvarname, strerror(errno));
-          goto Plink2Core_ret_OPEN_FAIL;
-        }
         if (make_plink2_flags & kfMakeBim) {
           OutnameZstSet(".bim", make_plink2_flags & kfMakeBimZs, outname_end);
-          pvar_renamed = RealpathIdentical(outname, g_textbuf, &(g_textbuf[kPglFnamesize + 64]));
+          pvar_renamed = SameExistingFile(outname, pvarname);
           if (pvar_renamed) {
             logerrputs("Warning: .bim input and output filenames match.  Appending '~' to input\nfilename.\n");
-            fname_slen = strlen(pvarname);
-            memcpy(g_textbuf, pvarname, fname_slen + 1);
-            snprintf(&(pvarname[fname_slen]), 2, "~");
-            if (unlikely(rename(g_textbuf, pvarname))) {
-              logerrprintf("Error: Failed to append '~' to input .bim filename: %s.\n", strerror(errno));
-              goto Plink2Core_ret_OPEN_FAIL;
+            reterr = CheckBackupSuffices(outname, pvarname);
+            if (likely(!reterr)) {
+              reterr = AppendTildes(1, &pvarname);
+            }
+            if (unlikely(reterr)) {
+              goto Plink2Core_ret_1;
             }
           }
         }
         if ((!pvar_renamed) && (make_plink2_flags & kfMakePvar)) {
           OutnameZstSet(".pvar", pcp->pvar_psam_flags & kfPvarZs, outname_end);
-          // pvar_renamed = RealpathIdentical();
-          if (RealpathIdentical(outname, g_textbuf, &(g_textbuf[kPglFnamesize + 64]))) {
+          pvar_renamed = SameExistingFile(outname, pvarname);
+          if (pvar_renamed) {
             logerrputs("Warning: .pvar input and output filenames match.  Appending '~' to input\nfilename.\n");
-            fname_slen = strlen(pvarname);
-            memcpy(g_textbuf, pvarname, fname_slen + 1);
-            snprintf(&(pvarname[fname_slen]), 2, "~");
-            if (unlikely(rename(g_textbuf, pvarname))) {
-              logerrprintf("Error: Failed to append '~' to input .pvar filename: %s.\n", strerror(errno));
-              goto Plink2Core_ret_OPEN_FAIL;
+            reterr = CheckBackupSuffices(outname, pvarname);
+            if (likely(!reterr)) {
+              reterr = AppendTildes(1, &pvarname);
+            }
+            if (unlikely(reterr)) {
+              goto Plink2Core_ret_1;
             }
           }
         }
@@ -16435,6 +16638,12 @@ int main(int argc, char** argv) {
           goto main_ret_INVALID_CMDLINE_A;
         }
       }
+      if (xload || (!(pc.command_flags1 & kfCommand1Pmerge))) {
+        // (Pmerge() checks its binary input files)
+        const char* in_fnames[3] = {pgenname, pvarname, psamname};
+        const uint32_t fam_backup = ((make_plink2_flags & kfMakeFam) && (make_plink2_flags & (kfMakeBed | kfMakePgen))) || (pc.exportf_info.flags & kfExportfIndMajorBed);
+        WarnExportReplacesInputs(in_fnames, pc.exportf_info.flags, xload != 0, fam_backup, outname, outname_end);
+      }
       if (xload) {
         char* convname_end = outname_end;
         if (pc.command_flags1) {
@@ -16616,7 +16825,12 @@ int main(int argc, char** argv) {
         if (make_plink2_flags & (kfMakePgen | kfMakePvar | kfMakePsam)) {
           merge_outname_end = strcpya_k(merge_outname_end, "-merge");
         }
-        reterr = Pmerge(&pmerge_info, pc.sample_sort_fname, pc.missing_catname, pc.varid_template_str, pc.varid_multi_template_str, pc.varid_multi_nonsnp_template_str, pc.missing_varid_match, pc.misc_flags, load_filter_log_merge_flags, pc.sample_sort_mode, pc.fam_cols, pc.missing_pheno, pc.new_variant_id_max_allele_slen, pc.input_missing_geno_char, pc.max_thread_ct, pc.sort_vars_mode, pgenname, psamname, pvarname, outname, merge_outname_end, &chr_info);
+        const char* final_exts[3][2];
+        GetFilesetOutExts(make_plink2_flags, pc.exportf_info.flags, pc.pvar_psam_flags, final_exts);
+        if (pc.exportf_info.flags & (kfExportfLgen | kfExportfLgenRef | kfExportfRlist)) {
+          final_exts[2][1] = ".fam";
+        }
+        reterr = Pmerge(&pmerge_info, pc.sample_sort_fname, pc.missing_catname, pc.varid_template_str, pc.varid_multi_template_str, pc.varid_multi_nonsnp_template_str, pc.missing_varid_match, pc.misc_flags, load_filter_log_merge_flags, pc.sample_sort_mode, pc.fam_cols, pc.missing_pheno, pc.new_variant_id_max_allele_slen, pc.input_missing_geno_char, pc.max_thread_ct, pc.sort_vars_mode, pgenname, psamname, pvarname, outname, merge_outname_end, outname_end, final_exts, &chr_info);
         if (unlikely(reterr)) {
           goto main_ret_1;
         }

@@ -858,6 +858,11 @@ cd TEST_MULTIDOSAGE_WRITER
 cd ..
 echo "TEST_MULTIDOSAGE_WRITER passed."
 
+cd TEST_INPUT_PRESERVATION
+./run_tests.sh $d $2 $3 > TEST_INPUT_PRESERVATION.log
+cd ..
+echo "TEST_INPUT_PRESERVATION passed."
+
 cd TEST_SMAJ_MAKE_PGEN
 ./run_tests.sh $d $2 $3 > TEST_SMAJ_MAKE_PGEN.log
 cd ..

@@ -228,6 +228,8 @@ echo "=== generating test data ==="
 cd "$WORK"
 "$PLINK2" --dummy 200 2000 --make-pgen --out ref --silent > /dev/null
 "$BUILD_DIR/pgen_compress" -i ref.pgen indexed.pgen > /dev/null
+# (uploaded without its index)
+cp indexed.pgen indexed_no_pgi.pgen
 "$PLINK2" --pfile ref --make-pgen vzs --out zstd_ref --silent > /dev/null
 "$PLINK2" --zst-decompress zstd_ref.pvar.zst zstd_ref.pvar > /dev/null
 "$PLINK2" --pfile ref --export bcf --out bcf_ref --silent > /dev/null
@@ -261,7 +263,7 @@ mc mb --ignore-existing "test/$PUBLIC_BUCKET" > /dev/null
 head -51 ref.psam > keep50.txt
 : > empty.txt
 upload_paths=()
-for f in ref.pgen ref.pvar ref.psam indexed.pgen indexed.pgen.pgi zstd_ref.pvar.zst bcf_ref.bcf mgf_ref.mgf mgf_ref.pos.txt mgf_ref.pheno.txt big.pgen big.pvar big.psam keep50.txt empty.txt; do
+for f in ref.pgen ref.pvar ref.psam indexed.pgen indexed.pgen.pgi indexed_no_pgi.pgen zstd_ref.pvar.zst bcf_ref.bcf mgf_ref.mgf mgf_ref.pos.txt mgf_ref.pheno.txt big.pgen big.pvar big.psam keep50.txt empty.txt; do
     upload_paths+=("$(stage "$f")")
 done
 for b in "$PRIVATE_BUCKET" "$PUBLIC_BUCKET"; do
@@ -456,6 +458,40 @@ plink2_s3 "AWS_ACCESS_KEY_ID=$RO_USER" "AWS_SECRET_ACCESS_KEY=$RO_SECRET" \
     fail "mixed local/S3 inputs: plink2 exited nonzero"
 diff -q local_ref.afreq mixed.afreq > /dev/null || fail "mixed local/S3 inputs: output mismatch"
 pass "mixed local and S3 inputs"
+
+# Local .pvar/.psam files are still backed up when the .pgen is remote.
+cp ref.pvar mixed_inplace.pvar
+cp ref.psam mixed_inplace.psam
+plink2_s3 "AWS_ACCESS_KEY_ID=$RO_USER" "AWS_SECRET_ACCESS_KEY=$RO_SECRET" \
+    "$PLINK2" --pgen "s3://$PRIVATE_BUCKET/data/ref.pgen" \
+    --pvar mixed_inplace.pvar --psam mixed_inplace.psam \
+    --make-pgen --out mixed_inplace --silent > /dev/null 2>&1 ||
+    fail "in-place conversion with remote .pgen: plink2 exited nonzero"
+for ext in pvar psam; do
+    cmp ref.$ext mixed_inplace.$ext~ || fail "remote .pgen: .$ext not backed up"
+done
+pass "local .pvar/.psam are backed up when the .pgen is remote"
+
+# ...but nothing is renamed if the remote .pgen, or an index file it requires,
+# can't be opened.
+for obj in no_such_object indexed_no_pgi; do
+    for ext in pvar psam; do
+        cp ref.$ext mixed_missing.$ext
+        echo previous > mixed_missing.$ext~
+    done
+    if plink2_s3 "AWS_ACCESS_KEY_ID=$RO_USER" "AWS_SECRET_ACCESS_KEY=$RO_SECRET" \
+        "$PLINK2" --pgen "s3://$PRIVATE_BUCKET/data/$obj.pgen" \
+        --pvar mixed_missing.pvar --psam mixed_missing.psam \
+        --make-pgen --out mixed_missing > mixed_missing.stdout 2>&1; then
+        fail "in-place conversion with remote $obj.pgen: plink2 succeeded"
+    fi
+    grep -q "Failed to open" mixed_missing.stdout || fail "remote $obj.pgen: unexpected error"
+    for ext in pvar psam; do
+        cmp ref.$ext mixed_missing.$ext || fail "remote $obj.pgen: input .$ext changed"
+        [[ $(cat mixed_missing.$ext~) == previous ]] || fail "remote $obj.pgen: earlier .$ext backup changed"
+    done
+    pass "local .pvar/.psam and earlier backups are left alone with unreadable remote $obj.pgen"
+done
 
 printf 's3://%s/data/ref\n' "$PRIVATE_BUCKET" > "$WORK/pmerge-nosign-list.txt"
 if plink2_s3 "AWS_ACCESS_KEY_ID=$RO_USER" "AWS_SECRET_ACCESS_KEY=$RO_SECRET" \

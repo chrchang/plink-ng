@@ -1508,6 +1508,10 @@ HEADER_INLINE PglErr WriteSampleIds(const uintptr_t* sample_include, const Sampl
 // read_realpath must be a buffer of size >= kPglFnamesize bytes
 uint32_t RealpathIdentical(const char* outname, const char* read_realpath, char* write_realpath_buf);
 
+// Returns 1 iff both names refer to the same existing file (same device and
+// inode, so hard links count; same full path on Windows).
+uint32_t SameExistingFile(const char* fname1, const char* fname2);
+
 // rawval is usually in [1, 32767].  0 and 32768 are unusual, since a dosage
 // equal to its hardcall usually isn't stored, but the .pgen spec permits them.
 static_assert(kDosageMax == 32768, "PrintHaploidNonintDosage() needs to be updated.");

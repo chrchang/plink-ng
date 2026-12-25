@@ -10661,7 +10661,7 @@ PglErr PmergePass(const PmergeInfo* pmip, const SampleIdInfo* siip, const ChrInf
   return reterr;
 }
 
-PglErr Pmerge(const PmergeInfo* pmip, const char* sample_sort_fname, const char* missing_catname, const char* varid_template_str, const char* varid_multi_template_str, const char* varid_multi_nonsnp_template_str, const char* missing_varid_match, MiscFlags misc_flags, LoadFilterLogFlags load_filter_log_merge_flags, SortMode sample_sort_mode, FamCol fam_cols, int32_t missing_pheno, uint32_t new_variant_id_max_allele_slen, char input_missing_geno_char, uint32_t max_thread_ct, SortMode sort_vars_mode, char* pgenname, char* psamname, char* pvarname, char* outname, char* outname_end, ChrInfo* cip) {
+PglErr Pmerge(const PmergeInfo* pmip, const char* sample_sort_fname, const char* missing_catname, const char* varid_template_str, const char* varid_multi_template_str, const char* varid_multi_nonsnp_template_str, const char* missing_varid_match, MiscFlags misc_flags, LoadFilterLogFlags load_filter_log_merge_flags, SortMode sample_sort_mode, FamCol fam_cols, int32_t missing_pheno, uint32_t new_variant_id_max_allele_slen, char input_missing_geno_char, uint32_t max_thread_ct, SortMode sort_vars_mode, char* pgenname, char* psamname, char* pvarname, char* outname, char* outname_end, char* final_outname_end, const char* const (*final_exts)[2], ChrInfo* cip) {
   unsigned char* bigstack_mark = g_bigstack_base;
   unsigned char* bigstack_end_mark = g_bigstack_end;
 
@@ -10726,17 +10726,39 @@ PglErr Pmerge(const PmergeInfo* pmip, const char* sample_sort_fname, const char*
         }
       }
       // Sanity check: output .pgen filename must not overlap an input .pgen
-      // filename.  This doesn't catch all possible input clobbering, but it
-      // should catch ~all accidents.
+      // file, even if it's named differently.  This doesn't catch all possible
+      // input clobbering, but it should catch ~all accidents.
       strcpy_k(outname_end, ".pgen");
       PmergeInputFilesetLl* filesets_iter = input_filesets;
       do {
-        if (unlikely(!strcmp(filesets_iter->pgen_fname, outname))) {
+        if (unlikely(SameExistingFile(filesets_iter->pgen_fname, outname))) {
           logerrprintfww("Error: --pmerge[-list] output filename '%s' appears in the input.\n", outname);
           goto Pmerge_ret_INCONSISTENT_INPUT;
         }
         filesets_iter = filesets_iter->next;
       } while (filesets_iter);
+      // --make-... may replace an input afterward, since the inputs have been
+      // fully read by then; just print a warning.  (final_outname_end may
+      // precede a "-merge" infix.)
+      const uint32_t merge_infix_slen = outname_end - final_outname_end;
+      for (uint32_t ext_idx = 0; ext_idx != 6; ++ext_idx) {
+        const uint32_t type_idx = ext_idx / 2;
+        const char* ext = final_exts[type_idx][ext_idx % 2];
+        if (!ext) {
+          continue;
+        }
+        strcpy(final_outname_end, ext);
+        for (filesets_iter = input_filesets; filesets_iter; filesets_iter = filesets_iter->next) {
+          const char* in_fname = (type_idx == 0)? filesets_iter->pgen_fname : ((type_idx == 1)? filesets_iter->pvar_fname : filesets_iter->psam_fname);
+          if (SameExistingFile(in_fname, outname)) {
+            logerrprintfww("Warning: Output file %s will replace input file %s.\n", outname, in_fname);
+            break;
+          }
+        }
+      }
+      if (merge_infix_slen) {
+        memcpy(final_outname_end, "-merge", merge_infix_slen);
+      }
     }
 
     SampleIdInfo sii;
