@@ -16483,7 +16483,12 @@ int32_t merge_datasets(char* bedname, char* bimname, char* famname, char* outnam
   for (mlpos = 0; mlpos < merge_ct; mlpos++) {
     const char* in_fnames[3] = {mergelist_bed[mlpos], mergelist_bim[mlpos], mergelist_fam[mlpos]};
     if (mlpos || (!famname[0])) {
-      check_outputs_not_inputs(outname, &(outname_end[-((int32_t)merge_infix_slen)]), final_out_mask, in_fnames, 3, 1);
+      const char* final_in_fnames[3];
+      for (uii = 0; uii < 3; uii++) {
+	// skip files shared with the reference fileset
+	final_in_fnames[uii] = (in_fnames[uii] && famname[0] && (same_existing_file(in_fnames[uii], bedname) || same_existing_file(in_fnames[uii], bimname) || same_existing_file(in_fnames[uii], famname)))? nullptr : in_fnames[uii];
+      }
+      check_outputs_not_inputs(outname, &(outname_end[-((int32_t)merge_infix_slen)]), final_out_mask, final_in_fnames, 3, 1);
       if (merge_infix_slen) {
 	memcpy(&(outname_end[-((int32_t)merge_infix_slen)]), "-merge", 6);
       }

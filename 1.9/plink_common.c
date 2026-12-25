@@ -4286,9 +4286,9 @@ uint32_t same_existing_file(const char* fname1, const char* fname2) {
 }
 
 int32_t check_outputs_not_inputs(char* outname, char* outname_end, uint32_t suffix_mask, const char* const* in_fnames, uint32_t in_ct, uint32_t already_read) {
-  static const char suffixes[6][6] = {".bed", ".bim", ".fam", ".map", ".ped", ".lgen"};
+  static const char suffixes[8][8] = {".bed", ".bim", ".fam", ".map", ".ped", ".lgen", ".vcf", ".vcf.gz"};
   int32_t retval = 0;
-  for (uint32_t suffix_idx = 0; suffix_idx < 6; suffix_idx++) {
+  for (uint32_t suffix_idx = 0; suffix_idx < 8; suffix_idx++) {
     if (!((suffix_mask >> suffix_idx) & 1)) {
       continue;
     }

@@ -176,6 +176,53 @@ plink --bed other.bed --bim x.bim --fam x.fam --snp a --filter-females \
     cmp -s x.bim~ orig.bim && cmp -s x.fam~ orig.fam && test ! -e x.bed~
 check "--make-bed backs up a .bim and .fam that go with another .bed" $?
 
+# A hard link would still lead to the renamed input.
+for ext in bed bim fam; do
+    fresh
+    make_x
+    ln x.$ext z.$ext
+    rejected "--make-bed rejects an output .$ext hard-linked to an input" \
+             --bfile x --snp a --make-bed --out z
+done
+
+# Nothing is renamed if an input is missing.
+fresh
+make_x
+mv x.bed other.bed
+mv x.fam saved.fam
+echo old > x.bim~
+rejected "--make-bed with a missing .fam renames nothing" \
+         --bed other.bed --bim x.bim --fam x.fam --make-bed --out x
+
+# The reference and second fileset may share a .fam: the backup must wait until
+# the merge has read it.
+for mode in 1 7; do
+    merge_setup
+    mv x.bed other.bed
+    for ext in bim fam; do cp x.$ext orig.$ext; done
+    ok=0
+    for out in ref x; do
+        plink --bed other.bed --bim x.bim --fam x.fam --bmerge y.bed y.bim x.fam \
+              --merge-mode $mode --make-bed --out $out > /dev/null 2>&1 || ok=1
+    done
+    for ext in bed bim fam; do cmp -s ref.$ext x.$ext || ok=1; done
+    for ext in bim fam; do cmp -s x.$ext~ orig.$ext || ok=1; done
+    check "--merge-mode $mode --make-bed backs up a shared .fam after the merge" $ok
+done
+
+# --keep-autoconv writes its fileset before the merge inputs are read.
+merge_setup
+cp x.bim y.bim
+printf '\x6c\x1b\x01\x00\x00' > y.bed
+plink --bfile x --recode --out t > /dev/null 2>&1
+rejected "--keep-autoconv --bmerge rejects a kept fileset over a merge input" \
+         --file t --keep-autoconv --bmerge y --merge-mode 6 --out y
+rejected "--keep-autoconv --merge-list is rejected" \
+         --file t --keep-autoconv --merge-list inputs --recode lgen --out y
+plink --file t --keep-autoconv --bmerge y --merge-mode 6 --out z > /dev/null 2>&1 &&
+    grep -q 'for a concordance rate of 0.28' z.log
+check "--keep-autoconv --bmerge --merge-mode 6 works with another prefix" $?
+
 # --recode lgen, lgen-ref and rlist write a filtered .fam over the input .fam,
 # which is already in memory: just a warning.
 for fmt in lgen lgen-ref rlist; do
@@ -197,6 +244,16 @@ make_x
 plink --bfile x --recode --out t > /dev/null 2>&1
 replaces "--file t --recode --out t warns when it replaces t.ped" \
          t t.ped --file t --snp a --recode
+for bgz in "" bgz; do
+    fresh
+    make_x
+    # shellcheck disable=SC2086
+    plink --bfile x --recode vcf $bgz --out t > /dev/null 2>&1
+    f=t.vcf${bgz:+.gz}
+    # shellcheck disable=SC2086
+    replaces "--vcf $f --recode vcf${bgz:+ $bgz} --out t warns when it replaces $f" \
+             t $f --vcf $f --snp a --recode vcf $bgz
+done
 fresh
 make_x
 plink --bfile x --recode lgen --out t > /dev/null 2>&1

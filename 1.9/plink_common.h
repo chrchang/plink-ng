@@ -2111,6 +2111,8 @@ uint32_t same_existing_file(const char* fname1, const char* fname2);
 #define OUT_SUFFIX_MAP 8
 #define OUT_SUFFIX_PED 16
 #define OUT_SUFFIX_LGEN 32
+#define OUT_SUFFIX_VCF 64
+#define OUT_SUFFIX_VCF_GZ 128
 
 // Checks whether any outname + suffix file is one of the in_fnames (nullptr
 // entries are skipped).  If already_read is set, this just prints a warning;
