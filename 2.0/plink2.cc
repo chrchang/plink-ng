@@ -1131,6 +1131,10 @@ static PglErr AppendTildes(uint32_t fname_ct, char** fnames) {
     uint32_t orig_slen = strlen(fname);
     memcpy(g_textbuf, fname, orig_slen + 1);
     strcpy_k(&(fname[orig_slen]), "~");
+    if (SameExistingFile(g_textbuf, fname)) {
+      // rename() does nothing if both names are hard links to the same file
+      unlink(fname);
+    }
     if (likely(!rename(g_textbuf, fname))) {
       continue;
     }
@@ -1152,9 +1156,9 @@ static PglErr AppendTildes(uint32_t fname_ct, char** fnames) {
 }
 
 // Prints a warning for each input file that will be replaced by an --export
-// (or, for .fam, --make-bed) output of the same type.  This isn't an error
+// (or, for .fam, --make-bed/--make-bpgen) output of the same type.  This isn't an error
 // since the inputs have been fully read by then.
-static void WarnExportReplacesInputs(const char* const* in_fnames, ExportfFlags flags, uint32_t is_import, uint32_t make_bed, char* outname, char* outname_end) {
+static void WarnExportReplacesInputs(const char* const* in_fnames, ExportfFlags flags, uint32_t is_import, uint32_t fam_backup, char* outname, char* outname_end) {
   const ExportfFlags lgen_flags = kfExportfLgen | kfExportfLgenRef;
   const ExportfFlags haps_flags = kfExportfHaps | kfExportfHapsLegend;
   const ExportfFlags bgen_flags = kfExportfBgen11 | kfExportfBgen12 | kfExportfBgen13;
@@ -1182,7 +1186,7 @@ static void WarnExportReplacesInputs(const char* const* in_fnames, ExportfFlags 
     {eig_flags, ".ind", 0}};
   for (uint32_t ext_idx = 0; ext_idx != sizeof(kExportExts) / sizeof(kExportExts[0]); ++ext_idx) {
     uint32_t is_output = ((flags & kExportExts[ext_idx].flags) != 0);
-    if ((!ext_idx) && make_bed) {
+    if ((!ext_idx) && fam_backup) {
       // Plink2Core() backs up the .fam in the no-import case.
       is_output = is_import;
     }
@@ -1240,34 +1244,49 @@ PglErr Plink2Core(const Plink2Cmdline* pcp, MakePlink2Flags make_plink2_flags, c
       }
       const char* out_exts[3][2];
       GetFilesetOutExts(make_plink2_flags, pcp->exportf_info.flags, pcp->pvar_psam_flags, out_exts);
-      uint32_t pgen_rename = 0;
-      for (uint32_t uii = 0; uii != 2; ++uii) {
-        if (out_exts[0][uii]) {
-          strcpy(outname_end, out_exts[0][uii]);
-          pgen_rename |= SameExistingFile(outname, pgenname);
+      // Each file is checked separately, since e.g. .bed and "bpgen" filesets
+      // share .bim and .fam names.
+      char* fnames[3] = {pgenname, pvarname, psamname};
+      uint32_t rename_mask = 0;
+      for (uint32_t type_idx = 0; type_idx != 3; ++type_idx) {
+        if ((type_idx == 1) && (!rename_mask) && pcp->loop_cats_phenoname) {
+          // actual output names have a category infix
+          break;
+        }
+        for (uint32_t uii = 0; uii != 2; ++uii) {
+          if (!out_exts[type_idx][uii]) {
+            continue;
+          }
+          strcpy(outname_end, out_exts[type_idx][uii]);
+          if (SameExistingFile(outname, fnames[type_idx])) {
+            reterr = CheckBackupSuffices(outname, fnames[type_idx]);
+            if (unlikely(reterr)) {
+              goto Plink2Core_ret_1;
+            }
+            rename_mask |= 1U << type_idx;
+          }
         }
       }
-      if (pgen_rename) {
+      if (rename_mask) {
         logerrprintf("Warning: --make-%s input and output filenames match.  Appending '~' to input\nfilenames.\n", (make_plink2_flags & kfMakeBed)? "bed" : ((make_plink2_flags & kfMakePvar)? "pgen" : "bpgen"));
         // if/when --make-pgen can generate .pgen.pgi files, change pginame to
         // a Plink2Core() parameter, and conditionally rename the file here
-        char* fnames[3] = {pgenname, pvarname, psamname};
+        char* rename_fnames[3];
+        uint32_t rename_ct = 0;
         for (uint32_t type_idx = 0; type_idx != 3; ++type_idx) {
-          for (uint32_t uii = 0; uii != 2; ++uii) {
-            if (out_exts[type_idx][uii]) {
-              strcpy(outname_end, out_exts[type_idx][uii]);
-              reterr = CheckBackupSuffices(outname, fnames[type_idx]);
-              if (unlikely(reterr)) {
-                goto Plink2Core_ret_1;
-              }
-            }
+          if ((rename_mask >> type_idx) & 1) {
+            rename_fnames[rename_ct++] = fnames[type_idx];
+          } else if (unlikely((!IsS3Uri(fnames[type_idx])) && (!SameExistingFile(fnames[type_idx], fnames[type_idx])))) {
+            // don't rename anything if another input is missing
+            logerrprintfww(kErrprintfFopen, fnames[type_idx], strerror(ENOENT));
+            goto Plink2Core_ret_OPEN_FAIL;
           }
         }
-        reterr = AppendTildes(3, fnames);
+        reterr = AppendTildes(rename_ct, rename_fnames);
         if (unlikely(reterr)) {
           goto Plink2Core_ret_1;
         }
-        pvar_renamed = 1;
+        pvar_renamed = (rename_mask / 2) & 1;
       }
     }
     uint32_t raw_sample_ct = 0;
@@ -16525,9 +16544,11 @@ int main(int argc, char** argv) {
           goto main_ret_INVALID_CMDLINE_A;
         }
       }
-      {
+      if (xload || (!(pc.command_flags1 & kfCommand1Pmerge))) {
+        // (Pmerge() checks its binary input files)
         const char* in_fnames[3] = {pgenname, pvarname, psamname};
-        WarnExportReplacesInputs(in_fnames, pc.exportf_info.flags, xload != 0, (make_plink2_flags & kfMakeBed) || (pc.exportf_info.flags & kfExportfIndMajorBed), outname, outname_end);
+        const uint32_t fam_backup = ((make_plink2_flags & kfMakeFam) && (make_plink2_flags & (kfMakeBed | kfMakePgen))) || (pc.exportf_info.flags & kfExportfIndMajorBed);
+        WarnExportReplacesInputs(in_fnames, pc.exportf_info.flags, xload != 0, fam_backup, outname, outname_end);
       }
       if (xload) {
         char* convname_end = outname_end;
@@ -16712,6 +16733,9 @@ int main(int argc, char** argv) {
         }
         const char* final_exts[3][2];
         GetFilesetOutExts(make_plink2_flags, pc.exportf_info.flags, pc.pvar_psam_flags, final_exts);
+        if (pc.exportf_info.flags & (kfExportfLgen | kfExportfLgenRef | kfExportfRlist)) {
+          final_exts[2][1] = ".fam";
+        }
         reterr = Pmerge(&pmerge_info, pc.sample_sort_fname, pc.missing_catname, pc.varid_template_str, pc.varid_multi_template_str, pc.varid_multi_nonsnp_template_str, pc.missing_varid_match, pc.misc_flags, load_filter_log_merge_flags, pc.sample_sort_mode, pc.fam_cols, pc.missing_pheno, pc.new_variant_id_max_allele_slen, pc.input_missing_geno_char, pc.max_thread_ct, pc.sort_vars_mode, pgenname, psamname, pvarname, outname, merge_outname_end, outname_end, final_exts, &chr_info);
         if (unlikely(reterr)) {
           goto main_ret_1;
