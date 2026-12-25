@@ -69,6 +69,18 @@ for ext in bed bim fam; do
 done
 test $(wc -l < x.bim) -eq 2
 
+# Each file is checked separately: .bed and "bpgen" filesets share .bim/.fam.
+fresh
+rm x.pgen
+plink2 --bfile x --thin-count 2 --seed 1 --make-bpgen --out x > /dev/null
+test ! -e x.bed~
+cmp x.bed orig/x.bed
+for ext in bim fam; do
+    cmp x.$ext~ orig/x.$ext
+done
+plink2 --bed x.bed --bim x.bim~ --fam x.fam~ --freq --out f > /dev/null
+plink2 --bpfile x --freq --out f > /dev/null
+
 # 2. If one rename fails, the others are undone.
 fresh
 mkdir x.fam~
@@ -88,6 +100,11 @@ fresh
 ln x.pvar z.pvar
 rejected "Output file z.pvar and the corresponding input file are links to the same file" --pfile x --make-just-pvar --out z
 
+fresh
+mv x.bed other.bed
+cp orig/x.bed x.bed
+ln x.bim z.bim
+rejected "Output file x.bim and the corresponding input file are links to the same file" --bed other.bed --bim z.bim --fam x.fam --make-bed --out x
 # This applies to every file in the fileset, and earlier backups are kept.
 for ext in bed bim fam; do
     fresh

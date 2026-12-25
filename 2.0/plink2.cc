@@ -1187,34 +1187,49 @@ PglErr Plink2Core(const Plink2Cmdline* pcp, MakePlink2Flags make_plink2_flags, c
       }
       const char* out_exts[3][2];
       GetFilesetOutExts(make_plink2_flags, pcp->exportf_info.flags, pcp->pvar_psam_flags, out_exts);
-      uint32_t pgen_rename = 0;
-      for (uint32_t uii = 0; uii != 2; ++uii) {
-        if (out_exts[0][uii]) {
-          strcpy(outname_end, out_exts[0][uii]);
-          pgen_rename |= SameExistingFile(outname, pgenname);
+      // Each file is checked separately, since e.g. .bed and "bpgen" filesets
+      // share .bim and .fam names.
+      char* fnames[3] = {pgenname, pvarname, psamname};
+      uint32_t rename_mask = 0;
+      for (uint32_t type_idx = 0; type_idx != 3; ++type_idx) {
+        if ((type_idx == 1) && (!rename_mask) && pcp->loop_cats_phenoname) {
+          // actual output names have a category infix
+          break;
+        }
+        for (uint32_t uii = 0; uii != 2; ++uii) {
+          if (!out_exts[type_idx][uii]) {
+            continue;
+          }
+          strcpy(outname_end, out_exts[type_idx][uii]);
+          if (SameExistingFile(outname, fnames[type_idx])) {
+            reterr = CheckBackupSuffices(outname, fnames[type_idx]);
+            if (unlikely(reterr)) {
+              goto Plink2Core_ret_1;
+            }
+            rename_mask |= 1U << type_idx;
+          }
         }
       }
-      if (pgen_rename) {
+      if (rename_mask) {
         logerrprintf("Warning: --make-%s input and output filenames match.  Appending '~' to input\nfilenames.\n", (make_plink2_flags & kfMakeBed)? "bed" : ((make_plink2_flags & kfMakePvar)? "pgen" : "bpgen"));
         // if/when --make-pgen can generate .pgen.pgi files, change pginame to
         // a Plink2Core() parameter, and conditionally rename the file here
-        char* fnames[3] = {pgenname, pvarname, psamname};
+        char* rename_fnames[3];
+        uint32_t rename_ct = 0;
         for (uint32_t type_idx = 0; type_idx != 3; ++type_idx) {
-          for (uint32_t uii = 0; uii != 2; ++uii) {
-            if (out_exts[type_idx][uii]) {
-              strcpy(outname_end, out_exts[type_idx][uii]);
-              reterr = CheckBackupSuffices(outname, fnames[type_idx]);
-              if (unlikely(reterr)) {
-                goto Plink2Core_ret_1;
-              }
-            }
+          if ((rename_mask >> type_idx) & 1) {
+            rename_fnames[rename_ct++] = fnames[type_idx];
+          } else if (unlikely(!SameExistingFile(fnames[type_idx], fnames[type_idx]))) {
+            // don't rename anything if another input is missing
+            logerrprintfww(kErrprintfFopen, fnames[type_idx], strerror(ENOENT));
+            goto Plink2Core_ret_OPEN_FAIL;
           }
         }
-        reterr = AppendTildes(3, fnames);
+        reterr = AppendTildes(rename_ct, rename_fnames);
         if (unlikely(reterr)) {
           goto Plink2Core_ret_1;
         }
-        pvar_renamed = 1;
+        pvar_renamed = (rename_mask / 2) & 1;
       }
     }
     uint32_t raw_sample_ct = 0;
