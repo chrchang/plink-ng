@@ -1333,8 +1333,10 @@ int32_t disp_help(uint32_t param_ct, char** argv) {
 "      is omitted from the output file in this case; use 'include-cnt' to keep\n"
 "      it.  Also, note that scores are multiplied by 0..1 dosages, not 0..2\n"
 "      diploid allele counts, unless the 'double-dosage' modifier is present.\n"
-"      When positive and negative terms almost cancel out, leaving a sum smaller\n"
-"      than ~6e-14, this is assumed to be rounding error, and 0 is reported.\n\n"
+"      To hide rounding error when positive and negative terms cancel out, a sum\n"
+"      is replaced with 0 (before any averaging) if its absolute value is less\n"
+"      than 2^{-44} times the smaller of 1 and the sum of the terms' absolute\n"
+"      values.  This can also erase a tiny exact remainder.\n\n"
 	       );
 #if defined __cplusplus && !defined _WIN32
     help_print("R\tR-debug", &help_ctrl, 1,
