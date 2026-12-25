@@ -457,6 +457,19 @@ plink2_s3 "AWS_ACCESS_KEY_ID=$RO_USER" "AWS_SECRET_ACCESS_KEY=$RO_SECRET" \
 diff -q local_ref.afreq mixed.afreq > /dev/null || fail "mixed local/S3 inputs: output mismatch"
 pass "mixed local and S3 inputs"
 
+# Local .pvar/.psam files are still backed up when the .pgen is remote.
+cp ref.pvar mixed_inplace.pvar
+cp ref.psam mixed_inplace.psam
+plink2_s3 "AWS_ACCESS_KEY_ID=$RO_USER" "AWS_SECRET_ACCESS_KEY=$RO_SECRET" \
+    "$PLINK2" --pgen "s3://$PRIVATE_BUCKET/data/ref.pgen" \
+    --pvar mixed_inplace.pvar --psam mixed_inplace.psam \
+    --make-pgen --out mixed_inplace --silent > /dev/null 2>&1 ||
+    fail "in-place conversion with remote .pgen: plink2 exited nonzero"
+for ext in pvar psam; do
+    cmp ref.$ext mixed_inplace.$ext~ || fail "remote .pgen: .$ext not backed up"
+done
+pass "local .pvar/.psam are backed up when the .pgen is remote"
+
 printf 's3://%s/data/ref\n' "$PRIVATE_BUCKET" > "$WORK/pmerge-nosign-list.txt"
 if plink2_s3 "AWS_ACCESS_KEY_ID=$RO_USER" "AWS_SECRET_ACCESS_KEY=$RO_SECRET" \
     "$PLINK2" --pmerge-list "$WORK/pmerge-nosign-list.txt" \
