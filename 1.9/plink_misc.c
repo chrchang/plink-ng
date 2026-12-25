@@ -3127,13 +3127,16 @@ int32_t write_freqs(char* outname, char* outname_end, uint32_t plink_maxsnp, uin
   return retval;
 }
 
-int32_t sexcheck(FILE* bedfile, uintptr_t bed_offset, char* outname, char* outname_end, uintptr_t unfiltered_marker_ct, uintptr_t* marker_exclude, uintptr_t unfiltered_sample_ct, uintptr_t* sample_exclude, uintptr_t sample_ct, char* sample_ids, uint32_t plink_maxfid, uint32_t plink_maxiid, uintptr_t max_sample_id_len, uintptr_t* sex_nm, uintptr_t* sex_male, uint64_t misc_flags, double check_sex_fthresh, double check_sex_mthresh, uint32_t max_f_yobs, uint32_t min_m_yobs, Chrom_info* chrom_info_ptr, double* set_allele_freqs, uint32_t* gender_unk_ct_ptr) {
+int32_t sexcheck(FILE* bedfile, uintptr_t bed_offset, char* outname, char* outname_end, uintptr_t unfiltered_marker_ct, uintptr_t* marker_exclude, uintptr_t unfiltered_sample_ct, uintptr_t* sample_exclude, uintptr_t sample_ct, char* sample_ids, uint32_t plink_maxfid, uint32_t plink_maxiid, uintptr_t max_sample_id_len, uintptr_t* sex_nm, uintptr_t* sex_male, uint64_t misc_flags, double check_sex_fthresh, double check_sex_mthresh, uint32_t max_f_yobs, uint32_t min_m_yobs, Chrom_info* chrom_info_ptr, double* set_allele_freqs, uint32_t* gender_unk_ct_ptr, uint32_t* hh_exists_ptr) {
+  // If --impute-sex is in effect and hh_exists_ptr is non-null, *hh_exists_ptr
+  // is updated to reflect the new sexes.
   unsigned char* bigstack_mark = g_bigstack_base;
   FILE* outfile = nullptr;
   uint32_t* het_cts = nullptr;
   uint32_t* missing_cts = nullptr;
   double* nei_offsets = nullptr;
   uint32_t* ymiss_cts = nullptr;
+  uintptr_t* sample_male_include2 = nullptr;
   uintptr_t unfiltered_sample_ct4 = (unfiltered_sample_ct + 3) / 4;
   uintptr_t unfiltered_sample_ctl = BITCT_TO_WORDCT(unfiltered_sample_ct);
   uintptr_t unfiltered_sample_ctl2 = QUATERCT_TO_WORDCT(unfiltered_sample_ct);
@@ -3398,6 +3401,49 @@ int32_t sexcheck(FILE* bedfile, uintptr_t bed_offset, char* outname, char* outna
       LOGPREPRINTFWW("--impute-sex: %" PRIuPTR " Xchr and %" PRIuPTR " Ychr variant(s) scanned, %" PRIuPTR "/%" PRIuPTR " sex%s imputed. Report written to %s .\n", x_variant_ct, ytotal, (sample_ct - gender_unk_ct), sample_ct, (sample_ct == 1)? "" : "es", outname);
     }
     *gender_unk_ct_ptr = gender_unk_ct;
+    if (hh_exists_ptr) {
+      // The initial scan used the original sexes.
+      *hh_exists_ptr &= ~(XMHH_EXISTS | Y_FIX_NEEDED);
+      if (alloc_collapsed_haploid_filters(sample_exclude, sex_male, unfiltered_sample_ct, sample_ct, XMHH_EXISTS, 0, nullptr, &sample_male_include2)) {
+	goto sexcheck_ret_NOMEM;
+      }
+      for (uint32_t is_y = 0; is_y < 2; is_y++) {
+	const int32_t chrom_code = is_y? y_code : x_code;
+	const uint32_t hh_flag = is_y? Y_FIX_NEEDED : XMHH_EXISTS;
+	if ((chrom_code == -2) || (!is_set(chrom_info_ptr->chrom_mask, (uint32_t)chrom_code))) {
+	  continue;
+	}
+	marker_uidx_end = get_chrom_end_vidx(chrom_info_ptr, (uint32_t)chrom_code);
+	uintptr_t prev_uidx = ~ONELU; // force initial seek
+	for (marker_uidx = next_unset_ul(marker_exclude, get_chrom_start_vidx(chrom_info_ptr, (uint32_t)chrom_code), marker_uidx_end); (marker_uidx < marker_uidx_end) && (!((*hh_exists_ptr) & hh_flag)); marker_uidx = next_unset_ul(marker_exclude, marker_uidx + 1, marker_uidx_end)) {
+	  if (marker_uidx != prev_uidx + 1) {
+	    if (fseeko(bedfile, bed_offset + ((uint64_t)marker_uidx) * unfiltered_sample_ct4, SEEK_SET)) {
+	      goto sexcheck_ret_READ_FAIL;
+	    }
+	  }
+	  prev_uidx = marker_uidx;
+	  if (load_and_collapse(unfiltered_sample_ct, sample_ct, sample_exclude, final_mask, 0, bedfile, loadbuf_raw, loadbuf)) {
+	    goto sexcheck_ret_READ_FAIL;
+	  }
+	  for (ulii = 0; ulii < sample_ctl2; ulii++) {
+	    const uintptr_t male_word = sample_male_include2[ulii];
+	    cur_word = loadbuf[ulii];
+	    // male het, or nonmissing nonmale chrY call
+	    uintptr_t fix_word = (cur_word >> 1) & (~cur_word) & male_word;
+	    if (is_y) {
+	      fix_word |= ((cur_word >> 1) | (~cur_word)) & (~male_word) & FIVEMASK;
+	      if (ulii + 1 == sample_ctl2) {
+		fix_word &= final_mask;
+	      }
+	    }
+	    if (fix_word) {
+	      *hh_exists_ptr |= hh_flag;
+	      break;
+	    }
+	  }
+	}
+      }
+    }
   } else {
     if (!problem_ct) {
       LOGPREPRINTFWW("--check-sex: %" PRIuPTR " Xchr and %" PRIuPTR " Ychr variant(s) scanned, no problems detected. Report written to %s .\n", x_variant_ct, ytotal, outname);
@@ -4343,6 +4389,13 @@ int32_t fst_report(FILE* bedfile, uintptr_t bed_offset, char* outname, char* out
   return retval;
 }
 
+typedef struct qrange_entry_struct {
+  struct qrange_entry_struct* next;
+  double lbound;
+  double ubound;
+  char name[];
+} Qrange_entry;
+
 int32_t score_report(Score_info* sc_ip, FILE* bedfile, uintptr_t bed_offset, uintptr_t marker_ct, uintptr_t unfiltered_marker_ct, uintptr_t* marker_exclude_orig, uintptr_t* marker_reverse, char* marker_ids, uintptr_t max_marker_id_len, char** marker_allele_ptrs, double* set_allele_freqs, uintptr_t sample_ct, uintptr_t unfiltered_sample_ct, uintptr_t* sample_exclude, char* sample_ids, uint32_t plink_maxfid, uint32_t plink_maxiid, uintptr_t max_sample_id_len, uintptr_t* sex_male, uintptr_t* pheno_nm, uintptr_t* pheno_c, double* pheno_d, char* output_missing_pheno, uint32_t hh_exists, Chrom_info* chrom_info_ptr, char* outname, char* outname_end) {
   // Note that there is a dosage-only implementation of this logic in
   // plink_dosage.c.
@@ -4367,7 +4420,8 @@ int32_t score_report(Score_info* sc_ip, FILE* bedfile, uintptr_t bed_offset, uin
   uintptr_t* sample_male_include2 = nullptr;
   double* qrange_keys = nullptr;
   double* effect_sizes_cur = nullptr;
-  double abs_score_sum = 0.0;
+  Qrange_entry* qrange_list = nullptr;
+  Qrange_entry** qrange_list_end = &qrange_list;
   double ploidy_d = 0.0;
   double lbound = 0.0;
   double ubound = 0.0;
@@ -4405,6 +4459,7 @@ int32_t score_report(Score_info* sc_ip, FILE* bedfile, uintptr_t bed_offset, uin
   double missing_effect;
   double cur_effect_offset;
   double score_base;
+  double abs_score_sum;
   double female_y_offset;
   double dxx;
   uintptr_t loadbuf_size;
@@ -4521,7 +4576,7 @@ int32_t score_report(Score_info* sc_ip, FILE* bedfile, uintptr_t bed_offset, uin
       bufptr_arr[allele_idx][strlen_se(bufptr_arr[allele_idx])] = '\0';
       uii = strcmp(bufptr_arr[allele_idx], marker_allele_ptrs[2 * marker_uidx]);
       if ((!uii) || (!strcmp(bufptr_arr[allele_idx], marker_allele_ptrs[2 * marker_uidx + 1]))) {
-        if (scan_double(bufptr_arr[effect_idx], &dxx) || (dxx != dxx)) {
+        if (scan_finite_doublex(bufptr_arr[effect_idx], &dxx)) {
 	  if (!miss_ct) {
 	    if (fopen_checked(outname, "w", &outfile)) {
 	      goto score_report_ret_OPEN_FAIL;
@@ -4655,7 +4710,7 @@ int32_t score_report(Score_info* sc_ip, FILE* bedfile, uintptr_t bed_offset, uin
       marker_uidx = id_htable_find(bufptr_arr[varid_idx], strlen_se(bufptr_arr[varid_idx]), marker_id_htable, marker_id_htable_size, marker_ids, max_marker_id_len);
       if (marker_uidx != 0xffffffffU) {
         if (!IS_SET(marker_exclude, marker_uidx)) {
-	  if (scan_double(bufptr_arr[1 - varid_idx], &dxx) || (dxx != dxx) || (dxx == INFINITY) || (dxx == -INFINITY)) {
+	  if (scan_finite_doublex(bufptr_arr[1 - varid_idx], &dxx)) {
 	    miss_ct++;
 	  } else {
 	    dptr[marker_uidx] = dxx;
@@ -4718,6 +4773,70 @@ int32_t score_report(Score_info* sc_ip, FILE* bedfile, uintptr_t bed_offset, uin
     }
     max_rangename_len = (FNAMESIZE - 10) - ((uintptr_t)(outname_end - outname));
     g_textbuf[MAXLINELEN - 1] = ' ';
+    // Load the whole range file before writing any reports, so that errors in
+    // it are caught first.
+    line_idx = 0;
+    ulii = 0; // range count
+    uljj = 0; // max name length, including null
+    while (fgets(g_textbuf, MAXLINELEN, infile)) {
+      line_idx++;
+      if (!g_textbuf[MAXLINELEN - 1]) {
+	snprintf(g_logbuf, LOGBUFLEN, "Error: Line %" PRIuPTR " of --q-score-range range file is pathologically long.\n", line_idx);
+	goto score_report_ret_INVALID_FORMAT_2;
+      }
+      bufptr = skip_initial_spaces(g_textbuf);
+      if (is_eoln_kns(*bufptr)) {
+	continue;
+      }
+      rangename_len = strlen_se(bufptr);
+      bufptr_arr[1] = skip_initial_spaces(&(bufptr[rangename_len]));
+      bufptr_arr[2] = next_token(bufptr_arr[1]);
+      // infinite bounds are ok
+      if ((!bufptr_arr[2]) || scan_doublex(bufptr_arr[1], &lbound) || scan_doublex(bufptr_arr[2], &ubound) || (lbound != lbound) || (ubound != ubound) || (lbound > ubound)) {
+	continue;
+      }
+      if (rangename_len > max_rangename_len) {
+	snprintf(g_logbuf, LOGBUFLEN, "Error: Excessively long range name on line %" PRIuPTR " of --q-score-range range\nfile.\n", line_idx);
+	goto score_report_ret_INVALID_FORMAT_2;
+      }
+      Qrange_entry* new_entry = (Qrange_entry*)bigstack_alloc(sizeof(Qrange_entry) + rangename_len + 1);
+      if (!new_entry) {
+	goto score_report_ret_NOMEM;
+      }
+      new_entry->next = nullptr;
+      new_entry->lbound = lbound;
+      new_entry->ubound = ubound;
+      memcpyx(new_entry->name, bufptr, rangename_len, '\0');
+      *qrange_list_end = new_entry;
+      qrange_list_end = &(new_entry->next);
+      ulii++;
+      if (rangename_len >= uljj) {
+	uljj = rangename_len + 1;
+      }
+    }
+    if ((!feof(infile)) || fclose_null(&infile)) {
+      goto score_report_ret_READ_FAIL;
+    }
+    if (ulii > 1) {
+      unsigned char* bigstack_mark2 = g_bigstack_base;
+      char* sorted_names;
+      if (bigstack_alloc_c(ulii * uljj, &sorted_names)) {
+	goto score_report_ret_NOMEM;
+      }
+      bufptr = sorted_names;
+      for (Qrange_entry* cur_entry = qrange_list; cur_entry; cur_entry = cur_entry->next) {
+	strcpy(bufptr, cur_entry->name);
+	bufptr = &(bufptr[uljj]);
+      }
+      normalize_fname_case(ulii * uljj, sorted_names);
+      qsort(sorted_names, ulii, uljj, strcmp_casted);
+      bufptr = scan_for_duplicate_ids(sorted_names, ulii, uljj);
+      if (bufptr) {
+	LOGPREPRINTFWW("Error: Duplicate range name '%s' in --q-score-range range file.\n", bufptr);
+	goto score_report_ret_INVALID_FORMAT_2;
+      }
+      bigstack_reset(bigstack_mark2);
+    }
     *outname_end = '.';
   } else {
     effect_sizes = (double*)alloc_and_init_collapsed_arr((char*)dptr, sizeof(double), unfiltered_marker_ct, marker_exclude, cur_marker_ct, 0);
@@ -4747,46 +4866,23 @@ int32_t score_report(Score_info* sc_ip, FILE* bedfile, uintptr_t bed_offset, uin
   } else {
     memcpy(missing_pheno_str, output_missing_pheno, missing_pheno_len);
   }
-  line_idx = 0;
   if (marker_exclude_main) {
   score_report_qrange_next:
-    while (1) {
-      line_idx++;
-      if (!fgets(g_textbuf, MAXLINELEN, infile)) {
-	if (fclose_null(&infile)) {
-	  goto score_report_ret_READ_FAIL;
-	}
-	*outname_end = '\0';
-	LOGPRINTF("--score: %" PRIuPTR " range%s processed", range_ct, (range_ct == 1)? "" : "s");
-	if (range_skip) {
-	  LOGPRINTF(" (%" PRIuPTR " empty range%s skipped)", range_skip, (range_skip == 1)? "" : "s");
-	}
-	logprint(".\n");
-	LOGPREPRINTFWW("Results written to %s.*.profile.\n", outname);
-	fputs(g_logbuf, stdout);
-	goto score_report_ret_1;
+    if (!qrange_list) {
+      *outname_end = '\0';
+      LOGPRINTF("--score: %" PRIuPTR " range%s processed", range_ct, (range_ct == 1)? "" : "s");
+      if (range_skip) {
+	LOGPRINTF(" (%" PRIuPTR " empty range%s skipped)", range_skip, (range_skip == 1)? "" : "s");
       }
-      if (!g_textbuf[MAXLINELEN - 1]) {
-	snprintf(g_logbuf, LOGBUFLEN, "Error: Line %" PRIuPTR " of --q-score-range range file is pathologically long.\n", line_idx);
-	goto score_report_ret_INVALID_FORMAT_2;
-      }
-      bufptr = skip_initial_spaces(g_textbuf);
-      if (is_eoln_kns(*bufptr)) {
-	continue;
-      }
-      rangename_len = strlen_se(bufptr);
-      bufptr_arr[1] = skip_initial_spaces(&(bufptr[rangename_len]));
-      bufptr_arr[2] = next_token(bufptr_arr[1]);
-      if ((!bufptr_arr[2]) || scan_double(bufptr_arr[1], &lbound) || scan_double(bufptr_arr[2], &ubound) || (lbound != lbound) || (ubound != ubound) || (lbound > ubound)) {
-	continue;
-      }
-      if (rangename_len > max_rangename_len) {
-	snprintf(g_logbuf, LOGBUFLEN, "Error: Excessively long range name on line %" PRIuPTR " of --q-score-range range\nfile.\n", line_idx);
-	goto score_report_ret_INVALID_FORMAT_2;
-      }
-      bufptr_arr[0] = bufptr;
-      break;
+      logprint(".\n");
+      LOGPREPRINTFWW("Results written to %s.*.profile.\n", outname);
+      fputs(g_logbuf, stdout);
+      goto score_report_ret_1;
     }
+    lbound = qrange_list->lbound;
+    ubound = qrange_list->ubound;
+    bufptr_arr[0] = qrange_list->name;
+    qrange_list = qrange_list->next;
     fill_all_bits(unfiltered_marker_ct, marker_exclude);
     marker_uidx = next_unset_unsafe(marker_exclude_main, 0);
     dptr = effect_sizes_cur;
@@ -4816,6 +4912,7 @@ int32_t score_report(Score_info* sc_ip, FILE* bedfile, uintptr_t bed_offset, uin
   fill_uint_zero(sample_ct, miss_cts);
   fill_int_zero(sample_ct, named_allele_ct_deltas);
   score_base = 0.0;
+  abs_score_sum = 0.0;
   female_y_offset = 0.0;
   obs_expected = 0;
   named_allele_ct_expected = 0;
@@ -4971,7 +5068,7 @@ int32_t score_report(Score_info* sc_ip, FILE* bedfile, uintptr_t bed_offset, uin
     }
   }
   if (marker_exclude_main) {
-    bufptr = memcpya(&(outname_end[1]), bufptr_arr[0], rangename_len);
+    bufptr = strcpya(&(outname_end[1]), bufptr_arr[0]);
     memcpy(bufptr, ".profile", 9);
   } else {
     memcpy(outname_end, ".profile", 9);
@@ -5008,7 +5105,10 @@ int32_t score_report(Score_info* sc_ip, FILE* bedfile, uintptr_t bed_offset, uin
     }
     bufptr = uint32toa_w6x(((int32_t)named_allele_ct_expected) - ujj * named_allele_ct_female_delta + named_allele_ct_deltas[sample_idx], ' ', bufptr);
     dxx = (score_base + ((int32_t)ujj) * female_y_offset + score_deltas[sample_idx]);
-    if (fabs(dxx) < abs_score_sum * RECIP_2_53) {
+    if (report_average && (!uii)) {
+      // no observations to average
+      dxx = NAN;
+    } else if (fabs(dxx) < abs_score_sum * RECIP_2_53) {
       dxx = 0;
     } else if (report_average) {
       dxx /= ((double)((int32_t)uii));

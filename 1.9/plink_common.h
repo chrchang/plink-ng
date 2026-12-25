@@ -1341,6 +1341,11 @@ HEADER_INLINE uint32_t scan_doublex(const char* ss, double* valp) {
   return (ss == ss2) || (!is_space_or_eoln(ss2[0]));
 }
 
+// Whole token must be a finite number.
+HEADER_INLINE uint32_t scan_finite_doublex(const char* ss, double* valp) {
+  return scan_doublex(ss, valp) || (*valp != *valp) || (*valp == INFINITY) || (*valp == -INFINITY);
+}
+
 uint32_t scan_posint_cappedx(const char* ss, uint64_t cap, uint32_t* valp);
 
 uint32_t scan_uint_cappedx(const char* ss, uint64_t cap, uint32_t* valp);
@@ -2102,6 +2107,18 @@ HEADER_INLINE int32_t filename_exists(const char* __restrict fname_append, char*
 // Returns 1 iff both names refer to the same existing file (same device and
 // inode, so symlinks and hard links count; same full path on Windows).
 uint32_t same_existing_file(const char* fname1, const char* fname2);
+
+// For checking whether filenames collide: macOS and Windows filesystems are
+// case-insensitive by default.  Only ASCII letters are handled.
+HEADER_INLINE void normalize_fname_case(uintptr_t len, char* fnames) {
+#if defined(__APPLE__) || defined(_WIN32)
+  for (uintptr_t ulii = 0; ulii < len; ulii++) {
+    if ((fnames[ulii] >= 'A') && (fnames[ulii] <= 'Z')) {
+      fnames[ulii] += 32;
+    }
+  }
+#endif
+}
 
 // Main output file suffixes, for check_outputs_not_inputs().
 #define OUT_SUFFIX_BED 1

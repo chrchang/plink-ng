@@ -518,6 +518,10 @@ uint32_t erase_mendel_errors(uintptr_t unfiltered_sample_ct, uintptr_t* loadbuf,
       ukk = 2 * (ukk % BITCT2);
       ulii = (workbuf[unn] >> uqq) & 3;
       uljj = ((workbuf[uoo] >> ujj) & 3) | (((workbuf[upp] >> ukk) & 3) << 2);
+      if (is_x && is_set(sex_male, uii)) {
+	// son's X comes from his mother, so ignore the father
+	uljj = (uljj >> 2) * 5;
+      }
       if (ulii != 1) {
         // bugfix (10 Apr 2018): is_set(sex_male, uii) didn't work since we had
         // replaced the value with twice the low-order bits
@@ -927,6 +931,10 @@ int32_t mendel_error_scan(Family_info* fam_ip, FILE* bedfile, uintptr_t bed_offs
 	  ukk = *uiptr++;
           trio_idx = *uiptr++;
           uljj = EXTRACT_2BIT_GENO(loadbuf, ujj) | (EXTRACT_2BIT_GENO(loadbuf, ukk) << 2);
+	  if (is_x && is_set(sex_male, uii)) {
+	    // son's X comes from his mother, so ignore the father
+	    uljj = (uljj >> 2) * 5;
+	  }
 	  umm = uii / BITCT2;
 	  ujj = 2 * (uii % BITCT2);
 	  ulii = (loadbuf[umm] >> ujj) & 3;
