@@ -16,14 +16,10 @@
 
 #include "plink2_common.h"
 
-#include <errno.h>
-#include <fcntl.h>
 #include <math.h>
 #include <stdlib.h>
+#include <sys/stat.h>  // stat()
 #include <unistd.h>
-#ifndef _WIN32
-#  include <sys/stat.h>
-#endif
 
 #include "include/plink2_float.h"
 #include "include/plink2_htable.h"
@@ -4580,239 +4576,18 @@ uint32_t RealpathIdentical(const char* outname, const char* read_realpath, char*
 #endif
 }
 
-#ifdef _WIN32
-static BoolErr GetFileId(const char* fname, BY_HANDLE_FILE_INFORMATION* infop) {
-  HANDLE file_handle = CreateFileA(fname, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-  if (file_handle == INVALID_HANDLE_VALUE) {
-    return 1;
-  }
-  const BoolErr reterr = !GetFileInformationByHandle(file_handle, infop);
-  CloseHandle(file_handle);
-  return reterr;
-}
-#endif
-
 uint32_t SameExistingFile(const char* fname1, const char* fname2) {
-#ifdef _WIN32
-  BY_HANDLE_FILE_INFORMATION info1;
-  BY_HANDLE_FILE_INFORMATION info2;
-  if (GetFileId(fname1, &info1) || GetFileId(fname2, &info2)) {
-    return 0;
-  }
-  return (info1.dwVolumeSerialNumber == info2.dwVolumeSerialNumber) && (info1.nFileIndexHigh == info2.nFileIndexHigh) && (info1.nFileIndexLow == info2.nFileIndexLow);
-#else
-  struct stat stat1;
-  struct stat stat2;
-  if (stat(fname1, &stat1) || stat(fname2, &stat2)) {
-    return 0;
-  }
-  return (stat1.st_dev == stat2.st_dev) && (stat1.st_ino == stat2.st_ino);
-#endif
-}
-
-#ifndef _WIN32
-// Writes the full name of fname's directory entry (symlinks are only resolved
-// in the directory part) to buf, which must have room for 2 * kPglFnamesize
-// bytes.  Returns 1 on failure.
-static BoolErr ResolveDirEntry(const char* fname, char* buf) {
-  const char* last_slash = strrchr(fname, '/');
-  const char* basename = last_slash? (&(last_slash[1])) : fname;
-  char dirname[kPglFnamesize];
-  if (!last_slash) {
-    strcpy_k(dirname, ".");
-  } else if (last_slash == fname) {
-    strcpy_k(dirname, "/");
-  } else {
-    const uintptr_t dir_slen = last_slash - fname;
-    if (dir_slen >= kPglFnamesize) {
-      return 1;
-    }
-    memcpyx(dirname, fname, dir_slen, '\0');
-  }
-  if (!realpath(dirname, buf)) {
-    return 1;
-  }
-  const uintptr_t buf_slen = strlen(buf);
-  const uintptr_t base_slen = strlen(basename);
-  if (buf_slen + base_slen + 2 > 2 * kPglFnamesize) {
-    return 1;
-  }
-  buf[buf_slen] = '/';
-  memcpy(&(buf[buf_slen + 1]), basename, base_slen + 1);
-  return 0;
-}
-#endif
-
-uint32_t SameDirEntry(const char* fname1, const char* fname2) {
 #ifdef _WIN32
   char fullpath1[kPglFnamesize];
   char fullpath2[kPglFnamesize];
   const uint32_t slen1 = GetFullPathName(fname1, kPglFnamesize, fullpath1, nullptr);
-  if ((!slen1) || (slen1 > kPglFnamesize)) {
-    return 0;
-  }
   const uint32_t slen2 = GetFullPathName(fname2, kPglFnamesize, fullpath2, nullptr);
-  return slen2 && (slen2 <= kPglFnamesize) && (!_stricmp(fullpath1, fullpath2));
+  return slen1 && (slen1 <= kPglFnamesize) && slen2 && (slen2 <= kPglFnamesize) && (!_stricmp(fullpath1, fullpath2)) && (GetFileAttributes(fullpath1) != INVALID_FILE_ATTRIBUTES);
 #else
-  char* entry1;
-  if (pgl_malloc(4 * kPglFnamesize, &entry1)) {
-    return 0;
-  }
-  char* entry2 = &(entry1[2 * kPglFnamesize]);
-  const uint32_t retval = (!ResolveDirEntry(fname1, entry1)) && (!ResolveDirEntry(fname2, entry2)) && (!strcmp(entry1, entry2));
-  free(entry1);
-  return retval;
+  struct stat stat1;
+  struct stat stat2;
+  return (!stat(fname1, &stat1)) && (!stat(fname2, &stat2)) && (stat1.st_dev == stat2.st_dev) && (stat1.st_ino == stat2.st_ino);
 #endif
-}
-
-uint32_t NameInUse(const char* fname) {
-#ifdef _WIN32
-  if (GetFileAttributes(fname) != INVALID_FILE_ATTRIBUTES) {
-    return 1;
-  }
-  const DWORD err = GetLastError();
-  return (err != ERROR_FILE_NOT_FOUND) && (err != ERROR_PATH_NOT_FOUND);
-#else
-  struct stat cur_stat;
-  return (!lstat(fname, &cur_stat)) || (errno != ENOENT);
-#endif
-}
-
-uint32_t IsSymlink(const char* fname) {
-#ifdef _WIN32
-  const DWORD attributes = GetFileAttributes(fname);
-  return (attributes != INVALID_FILE_ATTRIBUTES) && (attributes & FILE_ATTRIBUTE_REPARSE_POINT);
-#else
-  struct stat cur_stat;
-  return (!lstat(fname, &cur_stat)) && S_ISLNK(cur_stat.st_mode);
-#endif
-}
-
-PglErr CreatePlaceholder(const char* fname, Placeholder* php) {
-  php->fd = -1;
-  if (likely(strlen(fname) < kPglFnamesize)) {
-    strcpy(php->fname, fname);
-    // Follow dangling symlinks by hand, so that the file can be created with
-    // O_EXCL: it's then certain that nobody else made it.
-    for (uint32_t link_ct = 0; link_ct != 40; ++link_ct) {
-      php->fd = open(php->fname, O_WRONLY | O_CREAT | O_EXCL, 0600);
-      if (php->fd != -1) {
-        return kPglRetSuccess;
-      }
-      const int32_t open_errno = errno;
-#ifdef _WIN32
-      if (GetFileAttributes(php->fname) != INVALID_FILE_ATTRIBUTES) {
-        // no placeholder needed (links are not followed here)
-        return kPglRetSuccess;
-      }
-#else
-      struct stat cur_stat;
-      if (!stat(php->fname, &cur_stat)) {
-        // no placeholder needed
-        return kPglRetSuccess;
-      }
-#endif
-      if ((open_errno == ENOENT) || (open_errno == ENOTDIR)) {
-        if (!link_ct) {
-          // missing directory, so no name can reach a file here
-          return kPglRetSuccess;
-        }
-        // fname's own directory entry exists, and other links may lead to it
-        logerrprintfww("Error: %s is a symbolic link to a nonexistent directory.  Remove it, or use a different --out prefix.\n", fname);
-        return kPglRetOpenFail;
-      }
-#ifdef _WIN32
-      break;
-#else
-      if (open_errno != EEXIST) {
-        break;
-      }
-      char target[kPglFnamesize];
-      const ssize_t target_slen = readlink(php->fname, target, kPglFnamesize);
-      if ((target_slen <= 0) || (target_slen >= S_CAST(ssize_t, kPglFnamesize))) {
-        break;
-      }
-      char* write_start = php->fname;
-      if (target[0] != '/') {
-        char* last_slash = strrchr(php->fname, '/');
-        if (last_slash) {
-          write_start = &(last_slash[1]);
-        }
-      }
-      if (S_CAST(uintptr_t, write_start - php->fname) + target_slen >= kPglFnamesize) {
-        break;
-      }
-      memcpyx(write_start, target, target_slen, '\0');
-#endif
-    }
-  }
-  logerrprintfww("Error: Failed to check whether %s conflicts with another file.\n", fname);
-  return kPglRetOpenFail;
-}
-
-PglErr RemovePlaceholder(Placeholder* php) {
-  if (php->fd == -1) {
-    return kPglRetSuccess;
-  }
-  uint32_t is_ok = 0;
-#ifdef _WIN32
-  // Nobody can delete or replace the file while it's open.
-  const uint32_t still_empty = !_lseeki64(php->fd, 0, SEEK_END);
-  close(php->fd);
-  is_ok = still_empty && (!unlink(php->fname));
-#else
-  // The descriptor is still open, so the inode number can't have been reused.
-  struct stat fd_stat;
-  struct stat name_stat;
-  if (!fstat(php->fd, &fd_stat)) {
-    if (lstat(php->fname, &name_stat)) {
-      is_ok = (errno == ENOENT);
-    } else if ((fd_stat.st_dev == name_stat.st_dev) && (fd_stat.st_ino == name_stat.st_ino) && (!fd_stat.st_size)) {
-      is_ok = !unlink(php->fname);
-    }
-    // otherwise, another program has replaced or written to the file
-  }
-  close(php->fd);
-#endif
-  php->fd = -1;
-  if (unlikely(!is_ok)) {
-    logerrprintfww("Error: Failed to remove temporary file %s, or another program is using it.\n", php->fname);
-    return kPglRetWriteFail;
-  }
-  return kPglRetSuccess;
-}
-
-const char kOutSuffixStrs[kOutSuffixCt][16] = {".pgen", ".bed", ".pvar", ".pvar.zst", ".bim", ".bim.zst", ".psam", ".fam", ".map", ".ped", ".tped", ".tfam", ".lgen", ".ref", ".rlist", ".list", ".vcf", ".vcf.gz", ".bcf", ".bgen", ".sample", ".gen", ".gen.gz", ".haps", ".haps.gz", ".legend", ".txt", ".raw", ".traw", ".snp", ".ind", ".geno", ".mgf", ".mgf.gz", ".pheno.txt", ".pos.txt", ".dat", ".dat.phased", ".info", ".phase.inp", ".phy", ".used_sites.tsv", ".strct_in", ".tucc.pgen", ".tucc.pvar", ".tucc.pvar.zst", ".tucc.psam", ".pgen.pgi", ".pgen.tmp", ".bed.smaj", ".fam.tmp", ".lgen.tmp", ".pgen.vmaj"};
-
-PglErr CheckOutputsNotInputs(const char* const* in_fnames, uint64_t suffix_mask, uint32_t in_ct, uint32_t vacated_mask, uint32_t in_place_mask, uint32_t already_read_mask, char* outname, char* outname_end) {
-  for (uint32_t suffix_idx = 0; suffix_idx != kOutSuffixCt; ++suffix_idx) {
-    if (!((suffix_mask >> suffix_idx) & 1)) {
-      continue;
-    }
-    strcpy(outname_end, kOutSuffixStrs[suffix_idx]);
-    if (!NameInUse(outname)) {
-      continue;
-    }
-    for (uint32_t in_idx = 0; in_idx != in_ct; ++in_idx) {
-      const char* in_fname = in_fnames[in_idx];
-      if ((!in_fname) || (!in_fname[0]) || (!SameExistingFile(outname, in_fname))) {
-        continue;
-      }
-      const uint32_t same_entry = SameDirEntry(outname, in_fname);
-      if (same_entry && (((vacated_mask >> in_idx) & 1) || (((in_place_mask >> in_idx) & 1) && (OutSuffixSlot(suffix_idx) == in_idx)))) {
-        continue;
-      }
-      if ((already_read_mask >> in_idx) & 1) {
-        logerrprintfww("Warning: Output file %s will replace input file %s%s.\n", outname, in_fname, same_entry? "" : " (they are linked)");
-        continue;
-      }
-      logerrprintfww("Error: Output file %s would overwrite input file %s%s.  Use a different --out prefix.\n", outname, in_fname, same_entry? "" : " (they are linked)");
-      *outname_end = '\0';
-      return kPglRetInvalidCmdline;
-    }
-  }
-  *outname_end = '\0';
-  return kPglRetSuccess;
 }
 
 char* PrintMultiallelicHcAsDs(uint32_t hc1, uint32_t hc2, uint32_t allele_ct, char* start) {

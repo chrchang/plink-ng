@@ -204,3 +204,20 @@ test ! -e plink2_out.vcf.pgen
 $P2 --pfile tmp_uniq --make-pgen --allow-misleading-out-arg --out plink2_out.vcf
 test -e plink2_out.vcf.pgen
 $P2 --pfile tmp_uniq --make-pgen --out plink2_out.vcf2
+
+# --loop-cats --make-pgen with a sample-major .bed wrote a single tmp_smaj.pgen
+# instead of one .pgen per category.
+printf '1 1 0 0 1 -9\n1 2 0 0 2 -9\n1 3 0 0 1 -9\n1 4 0 0 2 -9\n' > tmp_lc.fam
+printf '1 a 0 100 A G\n1 b 0 200 C T\n' > tmp_lc.bim
+# the same genotypes, variant-major and sample-major
+printf '\x6c\x1b\x01\xe0\x2f' > tmp_lc_vmaj.bed
+printf '\x6c\x1b\x00\x0c\x0c\x0a\x03' > tmp_lc_smaj.bed
+printf '1 1 A\n1 2 A\n1 3 B\n1 4 B\n' > tmp_lc_cats.txt
+rm -f tmp_vmaj.* tmp_smaj.*
+for major in vmaj smaj; do
+    $1/plink2 $2 $3 --bed tmp_lc_$major.bed --bim tmp_lc.bim --fam tmp_lc.fam --pheno tmp_lc_cats.txt --pheno-col-nums 3 --loop-cats PHENO1 --make-pgen --out tmp_$major
+done
+for c in A B; do
+    cmp tmp_vmaj.$c.pgen tmp_smaj.$c.pgen
+done
+test ! -e tmp_smaj.pgen

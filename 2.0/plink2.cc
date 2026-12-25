@@ -59,9 +59,6 @@
 #include <string.h>
 #include <time.h>  // time()
 #include <unistd.h>  // unlink()
-#include <dirent.h>
-#include <strings.h>  // strncasecmp()
-#include <sys/stat.h>  // S_ISDIR()
 
 #ifdef __cplusplus
 namespace plink2 {
@@ -1076,693 +1073,98 @@ void UpdateSampleSubsets(const uintptr_t* sample_include, uint32_t raw_sample_ct
   *nosex_ct_ptr = sample_ct - PopcountWords(sex_nm, raw_sample_ctl);
 }
 
-// The command line after --script/--rerun expansion, for
-// PlanFilesetBackup() and the autoconversion temporary-name search.
-static int32_t g_cmdline_argc = 0;
-static const char* const* g_cmdline_argv = nullptr;
-
-// Files written by --make-bed/--make-[b]pgen/--make-just-....
-static uint64_t MakeOutSuffixMask(MakePlink2Flags make_plink2_flags, PvarPsamFlags pvar_psam_flags) {
-  uint64_t suffix_mask = 0;
-  if (make_plink2_flags & kfMakeBed) {
-    suffix_mask |= 1LLU << kOutSuffixBed;
-  }
-  if (make_plink2_flags & kfMakeBim) {
-    suffix_mask |= 1LLU << ((make_plink2_flags & kfMakeBimZs)? kOutSuffixBimZst : kOutSuffixBim);
-  }
-  if (make_plink2_flags & kfMakeFam) {
-    suffix_mask |= 1LLU << kOutSuffixFam;
-  }
-  if (make_plink2_flags & kfMakePgen) {
-    suffix_mask |= 1LLU << kOutSuffixPgen;
-  }
-  if (make_plink2_flags & kfMakePvar) {
-    suffix_mask |= 1LLU << ((pvar_psam_flags & kfPvarZs)? kOutSuffixPvarZst : kOutSuffixPvar);
-  }
-  if (make_plink2_flags & kfMakePsam) {
-    suffix_mask |= 1LLU << kOutSuffixPsam;
-  }
-  return suffix_mask;
-}
-
-// --export formats which write {outname}.chr-... files.
-static const uint64_t kExportfPerChrMask = kfExportfHv | kfExportfFastphase;
-
-// Files written by --export, except for the {outname}.chr-... ones.
-static uint64_t ExportOutSuffixMask(ExportfFlags flags) {
-  uint64_t suffix_mask = 0;
-  if (flags & kfExportfIndMajorBed) {
-    suffix_mask |= (1LLU << kOutSuffixBed) | (1LLU << kOutSuffixBim) | (1LLU << kOutSuffixFam);
-  }
-  if (flags & (kfExportfLgen | kfExportfLgenRef)) {
-    suffix_mask |= (1LLU << kOutSuffixLgen) | (1LLU << kOutSuffixFam) | (1LLU << kOutSuffixMap);
-    if (flags & kfExportfLgenRef) {
-      suffix_mask |= 1LLU << kOutSuffixRef;
+// Appends '~' to each filename, both on disk and in fnames[], so that outname
+// can be written without replacing fnames[0].  If a rename fails, or outname
+// still reaches fnames[0] afterward (hard link, or fnames[0] was a symlink),
+// everything is put back.
+static PglErr AppendTildes(const char* outname, uint32_t fname_ct, char** fnames) {
+  PglErr reterr = kPglRetSuccess;
+  uint32_t renamed_ct = 0;
+  for (; renamed_ct != fname_ct; ++renamed_ct) {
+    char* fname = fnames[renamed_ct];
+    const uint32_t orig_slen = strlen(fname);
+    memcpy(g_textbuf, fname, orig_slen + 1);
+    strcpy_k(&(fname[orig_slen]), "~");
+    if (unlikely(rename(g_textbuf, fname))) {
+      logerrprintfww("Error: Failed to append '~' to input filename %s: %s.\n", g_textbuf, strerror(errno));
+      fname[orig_slen] = '\0';
+      reterr = kPglRetOpenFail;
+      break;
     }
   }
-  if (flags & kfExportfRlist) {
-    suffix_mask |= (1LLU << kOutSuffixRlist) | (1LLU << kOutSuffixFam) | (1LLU << kOutSuffixMap);
+  if (unlikely((!reterr) && SameExistingFile(outname, fnames[0]))) {
+    logerrprintfww("Error: Output file %s and the corresponding input file are links to the same file.\n", outname);
+    reterr = kPglRetInconsistentInput;
   }
-  if (flags & kfExportfList) {
-    suffix_mask |= 1LLU << kOutSuffixList;
-  }
-  if (flags & (kfExportfPed | kfExportfCompound)) {
-    suffix_mask |= (1LLU << kOutSuffixPed) | (1LLU << kOutSuffixMap);
-  }
-  if (flags & kfExportfTped) {
-    suffix_mask |= (1LLU << kOutSuffixTped) | (1LLU << kOutSuffixTfam);
-  }
-  const uint32_t bgz = (flags / kfExportfBgz) & 1;
-  if (flags & kfExportfVcf) {
-    suffix_mask |= 1LLU << (bgz? kOutSuffixVcfGz : kOutSuffixVcf);
-  }
-  if (flags & kfExportfBcf) {
-    suffix_mask |= 1LLU << kOutSuffixBcf;
-  }
-  if (flags & (kfExportfBgen11 | kfExportfBgen12 | kfExportfBgen13)) {
-    suffix_mask |= 1LLU << kOutSuffixBgen;
-  }
-  if (flags & kfExportfOxGen) {
-    suffix_mask |= 1LLU << (bgz? kOutSuffixGenGz : kOutSuffixGen);
-  }
-  if (flags & (kfExportfHaps | kfExportfHapsLegend)) {
-    suffix_mask |= 1LLU << (bgz? kOutSuffixHapsGz : kOutSuffixHaps);
-    if (flags & kfExportfHapsLegend) {
-      suffix_mask |= 1LLU << kOutSuffixLegend;
-    }
-  }
-  if (flags & (kfExportfOxGen | kfExportfBgen11 | kfExportfBgen12 | kfExportfBgen13 | kfExportfHaps | kfExportfHapsLegend)) {
-    suffix_mask |= 1LLU << kOutSuffixSample;
-  }
-  if (flags & kfExportf23) {
-    suffix_mask |= 1LLU << kOutSuffixTxt;
-  }
-  if (flags & (kfExportfA | kfExportfAD)) {
-    suffix_mask |= 1LLU << kOutSuffixRaw;
-  }
-  if (flags & kfExportfAv) {
-    suffix_mask |= 1LLU << kOutSuffixTraw;
-  }
-  if (flags & (kfExportfEig | kfExportfEigt)) {
-    suffix_mask |= (1LLU << kOutSuffixSnp) | (1LLU << kOutSuffixInd) | (1LLU << kOutSuffixGeno);
-  }
-  if (flags & kfExportfMgf) {
-    suffix_mask |= (1LLU << (bgz? kOutSuffixMgfGz : kOutSuffixMgf)) | (1LLU << kOutSuffixPhenoTxt) | (1LLU << kOutSuffixPosTxt);
-  }
-  if (flags & kfExportfBeagleUnphased) {
-    suffix_mask |= 1LLU << kOutSuffixDat;
-  }
-  if (flags & kfExportfBeaglePhased) {
-    suffix_mask |= 1LLU << kOutSuffixDatPhased;
-  }
-  if (flags & kfExportfHv1chr) {
-    suffix_mask |= (1LLU << kOutSuffixPed) | (1LLU << kOutSuffixInfo);
-  }
-  if (flags & kfExportfFastphase1chr) {
-    suffix_mask |= 1LLU << kOutSuffixPhaseInp;
-  }
-  if (flags & (kfExportfPhylip | kfExportfPhylipPhased)) {
-    suffix_mask |= 1LLU << kOutSuffixPhy;
-    if (flags & kfExportfPhylipUsedSites) {
-      suffix_mask |= 1LLU << kOutSuffixUsedSitesTsv;
-    }
-  }
-  if (flags & kfExportfStructure) {
-    suffix_mask |= 1LLU << kOutSuffixStrctIn;
-  }
-  return suffix_mask;
-}
-
-// Files written by --tucc.
-static uint64_t TuccOutSuffixMask(uint32_t output_zst) {
-  return (1LLU << kOutSuffixTuccPgen) | (1LLU << (output_zst? kOutSuffixTuccPvarZst : kOutSuffixTuccPvar)) | (1LLU << kOutSuffixTuccPsam);
-}
-
-// Sets *found_ptr to 1 iff a command-line argument names fname, whether or not
-// it exists: as a filename, or if check_prefixes is set, also as a fileset
-// prefix.
-static PglErr NameOnCmdline(const char* fname, uint32_t check_prefixes, uint32_t* found_ptr) {
-  static const char kPrefixExts[7][10] = {".pgen", ".pvar", ".pvar.zst", ".psam", ".bed", ".bim", ".fam"};
-  Placeholder placeholder;
-  PglErr reterr = CreatePlaceholder(fname, &placeholder);
   if (unlikely(reterr)) {
-    return reterr;
-  }
-  char buf[kPglFnamesize];
-  uint32_t found = 0;
-  for (int32_t arg_idx = 1; (!found) && (arg_idx < g_cmdline_argc); ++arg_idx) {
-    const char* token = g_cmdline_argv[arg_idx];
-    found = SameExistingFile(token, fname) || SameDirEntry(token, fname);
-    const uint32_t token_slen = strlen(token);
-    if (check_prefixes && token_slen && (token_slen + 10 <= kPglFnamesize)) {
-      memcpy(buf, token, token_slen);
-      for (uint32_t ext_idx = 0; (!found) && (ext_idx != 7); ++ext_idx) {
-        strcpy(&(buf[token_slen]), kPrefixExts[ext_idx]);
-        found = SameExistingFile(buf, fname) || SameDirEntry(buf, fname);
+    while (renamed_ct) {
+      char* fname = fnames[--renamed_ct];
+      const uint32_t orig_slen = strlen(fname) - 1;
+      memcpy(g_textbuf, fname, orig_slen);
+      g_textbuf[orig_slen] = '\0';
+      if (unlikely(rename(fname, g_textbuf))) {
+        logerrprintfww("Error: Failed to rename %s back to %s: %s.\n", fname, g_textbuf, strerror(errno));
       }
+      fname[orig_slen] = '\0';
     }
   }
-  *found_ptr = found;
-  return RemovePlaceholder(&placeholder);
-}
-
-// Checks intermediate outputs, written while files named on the command line
-// (e.g. a --ref-allele file) may still be unread, against those files.
-static PglErr CheckOutputsNotOnCmdline(uint64_t suffix_mask, char* outname, char* outname_end) {
-  PglErr reterr = kPglRetSuccess;
-  for (uint32_t suffix_idx = 0; suffix_idx != kOutSuffixCt; ++suffix_idx) {
-    if ((suffix_mask >> suffix_idx) & 1) {
-      strcpy(outname_end, kOutSuffixStrs[suffix_idx]);
-      uint32_t found;
-      reterr = NameOnCmdline(outname, 0, &found);
-      if (unlikely(reterr)) {
-        break;
-      }
-      if (unlikely(found)) {
-        logerrprintfww("Error: %s would be overwritten by this run, but it is also named on the command line.  Use a different --out prefix.\n", outname);
-        reterr = kPglRetInvalidCmdline;
-        break;
-      }
-    }
-  }
-  *outname_end = '\0';
   return reterr;
 }
 
-// Files that some conversion to .pgen writes, including scratch files that are
-// deleted before it ends.
-static const uint64_t kConvSuffixMask = (1LLU << kOutSuffixPgen) | (1LLU << kOutSuffixPgenPgi) | (1LLU << kOutSuffixPvar) | (1LLU << kOutSuffixPvarZst) | (1LLU << kOutSuffixPsam) | (1LLU << kOutSuffixPgenTmp) | (1LLU << kOutSuffixBedSmaj) | (1LLU << kOutSuffixFamTmp) | (1LLU << kOutSuffixLgenTmp);
-
-// Sets *taken_ptr to 1 iff the autoconversion fileset outname[..convname_end]
-// could replace something that already exists, or an input named on the command
-// line that doesn't exist yet (which would then be read from it).
-static PglErr ConvnameTaken(char* outname, char* convname_end, uint32_t* taken_ptr) {
-  uint32_t taken = 0;
-  PglErr reterr = kPglRetSuccess;
-  for (uint32_t suffix_idx = 0; (!taken) && (!reterr) && (suffix_idx != kOutSuffixCt); ++suffix_idx) {
-    if ((kConvSuffixMask >> suffix_idx) & 1) {
-      strcpy(convname_end, kOutSuffixStrs[suffix_idx]);
-      taken = NameInUse(outname);
-      if (!taken) {
-        reterr = NameOnCmdline(outname, 1, &taken);
-      }
+// Prints a warning for each input file that will be replaced by an --export
+// (or, for .fam, --make-bed) output of the same type.  This isn't an error
+// since the inputs have been fully read by then.
+static void WarnExportReplacesInputs(const char* const* in_fnames, ExportfFlags flags, uint32_t is_import, uint32_t make_bed, char* outname, char* outname_end) {
+  const ExportfFlags lgen_flags = kfExportfLgen | kfExportfLgenRef;
+  const ExportfFlags haps_flags = kfExportfHaps | kfExportfHapsLegend;
+  const ExportfFlags bgen_flags = kfExportfBgen11 | kfExportfBgen12 | kfExportfBgen13;
+  const ExportfFlags eig_flags = kfExportfEig | kfExportfEigt;
+  const struct {
+    ExportfFlags flags;
+    const char* ext;
+    uint32_t bgz_ok;
+  } kExportExts[] = {
+    {lgen_flags | kfExportfRlist, ".fam", 0},
+    {lgen_flags | kfExportfRlist | kfExportfPed | kfExportfCompound, ".map", 0},
+    {lgen_flags, ".lgen", 0},
+    {kfExportfPed | kfExportfCompound, ".ped", 0},
+    {kfExportfTped, ".tped", 0},
+    {kfExportfTped, ".tfam", 0},
+    {kfExportfVcf, ".vcf", 1},
+    {kfExportfBcf, ".bcf", 0},
+    {bgen_flags, ".bgen", 0},
+    {kfExportfOxGen, ".gen", 1},
+    {haps_flags, ".haps", 1},
+    {kfExportfHapsLegend, ".legend", 0},
+    {bgen_flags | kfExportfOxGen | haps_flags, ".sample", 0},
+    {eig_flags, ".geno", 0},
+    {eig_flags, ".snp", 0},
+    {eig_flags, ".ind", 0}};
+  for (uint32_t ext_idx = 0; ext_idx != sizeof(kExportExts) / sizeof(kExportExts[0]); ++ext_idx) {
+    uint32_t is_output = ((flags & kExportExts[ext_idx].flags) != 0);
+    if ((!ext_idx) && make_bed) {
+      // Plink2Core() backs up the .fam in the no-import case.
+      is_output = is_import;
     }
-  }
-  *convname_end = '\0';
-  *taken_ptr = taken;
-  return reterr;
-}
-
-static uint32_t StrEndsWithCase(const char* str, uint32_t slen, const char* ext) {
-  const uint32_t ext_slen = strlen(ext);
-  return (slen >= ext_slen) && (!strcasecmp(&(str[slen - ext_slen]), ext));
-}
-
-// Looks for existing links that would let this run destroy in_fname through an
-// output name that CheckOutputsNotInputs() doesn't know about.
-// * If backup_fname is non-null, in_fname is about to be renamed to it, and
-//   everything starting with "{outname}." that reaches the backup is an error,
-//   since PLINK has too many output names to list.  Names that end in a
-//   fileset extension (x.old.bed), or look like a user's own backup
-//   (x.bed.bak, x.bed~), are skipped: the ones which are outputs are covered
-//   by CheckOutputsNotInputs().  (A fileset extension in the middle doesn't
-//   count, since a phenotype can be named 'bed'.)  If backup_fname doesn't
-//   exist, the caller should have created a placeholder.
-//   --tucc's {outname}.tucc.pgen etc. are not skipped.
-// * Otherwise, only the {outname}.chr-... files from --export are considered.
-//   in_fname can be null in this case.  There's just a warning when one of
-//   these files is in read_fnames.
-static PglErr CheckOutputLinks(const char* outname, const char* in_fname, const char* backup_fname, const LlStr* read_fnames) {
-  static const char kUserBackupExts[4][8] = {".bak", ".old", ".orig", ".backup"};
-  const char* last_slash = strrchr(outname, '/');
-#ifdef _WIN32
-  const char* last_backslash = strrchr(outname, '\\');
-  if ((!last_slash) || (last_backslash && (last_backslash > last_slash))) {
-    last_slash = last_backslash;
-  }
-#endif
-  const char* basename = last_slash? (&(last_slash[1])) : outname;
-  const uint32_t dir_slen = basename - outname;
-  const uint32_t base_slen = strlen(basename);
-  char path[2 * kPglFnamesize];
-  memcpyx(path, outname, dir_slen, '\0');
-  DIR* dirp = opendir(dir_slen? path : ".");
-  if (unlikely(!dirp)) {
-    logerrprintfww("Error: Failed to list the directory containing %s: %s.\n", outname, strerror(errno));
-    return kPglRetOpenFail;
-  }
-  memcpy(path, outname, dir_slen + base_slen);
-  PglErr reterr = kPglRetSuccess;
-  while (1) {
-    errno = 0;
-    const struct dirent* entry = readdir(dirp);
-    if (!entry) {
-      if (unlikely(errno)) {
-        logerrprintfww("Error: Failed to list the directory containing %s: %s.\n", outname, strerror(errno));
-        reterr = kPglRetReadFail;
-      }
-      break;
-    }
-    // Ignore case here, and put the original prefix in path: a case variant is
-    // then found iff the filesystem ignores case.
-    if (strncasecmp(entry->d_name, basename, base_slen)) {
+    if (!is_output) {
       continue;
     }
-    const char* suffix = &(entry->d_name[base_slen]);
-    const uint32_t suffix_slen = strlen(suffix);
-    if ((suffix[0] != '.') || (suffix[suffix_slen - 1] == '~') || (dir_slen + base_slen + suffix_slen >= 2 * kPglFnamesize)) {
-      continue;
-    }
-    if (!backup_fname) {
-      if (strncasecmp(suffix, ".chr-", 5)) {
-        continue;
-      }
-    } else {
-      uint32_t skip = 0;
-      for (uint32_t suffix_idx = 0; suffix_idx <= kOutSuffixFam; ++suffix_idx) {
-        skip |= StrEndsWithCase(suffix, suffix_slen, kOutSuffixStrs[suffix_idx]) && strncasecmp(suffix, ".tucc.", 6);
-      }
-      for (uint32_t ext_idx = 0; ext_idx != 4; ++ext_idx) {
-        skip |= StrEndsWithCase(suffix, suffix_slen, kUserBackupExts[ext_idx]);
-      }
-      if (skip) {
-        continue;
-      }
-    }
-    memcpy(&(path[dir_slen + base_slen]), suffix, suffix_slen + 1);
-    for (const LlStr* read_iter = read_fnames; read_iter; read_iter = read_iter->next) {
-      if (SameExistingFile(path, read_iter->str)) {
-        logerrprintfww("Warning: Output file %s will replace input file %s%s if it is written.\n", path, read_iter->str, SameDirEntry(path, read_iter->str)? "" : " (they are linked)");
-      }
-    }
-    if (unlikely(in_fname && SameExistingFile(path, in_fname))) {
-      logerrprintfww("Error: %s is a link to input file %s, so writing to it could destroy that file.  Remove the link, or use a different --out prefix.\n", path, in_fname);
-      reterr = kPglRetInvalidCmdline;
-      break;
-    }
-    // A hard link to an existing backup_fname is fine: it's to the previous
-    // backup, not the new one.
-    if (unlikely(backup_fname && IsSymlink(path) && SameExistingFile(path, backup_fname))) {
-      logerrprintfww("Error: %s is a link to %s, where input file %s is about to be backed up, so writing to it could destroy the backup.  Remove the link, or use a different --out prefix.\n", path, backup_fname, in_fname);
-      reterr = kPglRetInvalidCmdline;
-      break;
-    }
-  }
-  closedir(dirp);
-  return reterr;
-}
-
-// Checks the backup destinations of the in_fnames selected by backup_mask.  A
-// directory, another input, or any file named on the command line (e.g. an
-// --ref-allele or --indiv-sort file, which may not have been read yet) is an
-// error, as is an output that would reach a backup through a link.
-static PglErr CheckBackupDests(char* const* in_fnames, uint64_t suffix_mask, uint32_t backup_mask, char* outname, char* outname_end) {
-  for (uint32_t backup_idx = 0; backup_idx != 3; ++backup_idx) {
-    if (!((backup_mask >> backup_idx) & 1)) {
-      continue;
-    }
-    char dest_buf[kPglFnamesize + 2];
-    snprintf(dest_buf, kPglFnamesize + 2, "%s~", in_fnames[backup_idx]);
-    // A missing input must be found before older backups are replaced: a
-    // dangling symlink can still be renamed.
-    struct stat cur_stat;
-    errno = 0;
-    if (unlikely(stat(in_fnames[backup_idx], &cur_stat) || S_ISDIR(cur_stat.st_mode) || access(in_fnames[backup_idx], R_OK))) {
-      logerrprintfww(kErrprintfFopen, in_fnames[backup_idx], strerror(errno? errno : EISDIR));
-      return kPglRetOpenFail;
-    }
-    if (unlikely((!stat(dest_buf, &cur_stat)) && S_ISDIR(cur_stat.st_mode))) {
-      logerrprintfww("Error: Backup destination %s is a directory.\n", dest_buf);
-      return kPglRetInvalidCmdline;
+    char* ext_end = Stpcpy(outname_end, kExportExts[ext_idx].ext);
+    if (kExportExts[ext_idx].bgz_ok && (flags & kfExportfBgz)) {
+      strcpy_k(ext_end, ".gz");
     }
     for (uint32_t in_idx = 0; in_idx != 3; ++in_idx) {
-      if (unlikely(in_fnames[in_idx][0] && SameExistingFile(dest_buf, in_fnames[in_idx]))) {
-        logerrprintfww("Error: Backup destination %s is an input file.\n", dest_buf);
-        return kPglRetInvalidCmdline;
+      if (SameExistingFile(outname, in_fnames[in_idx])) {
+        logerrprintfww("Warning: Output file %s will replace input file %s.\n", outname, in_fnames[in_idx]);
       }
-    }
-    uint32_t found;
-    PglErr reterr = NameOnCmdline(dest_buf, 0, &found);
-    if (unlikely(reterr)) {
-      return reterr;
-    }
-    if (unlikely(found)) {
-      logerrprintfww("Error: Backup destination %s is named on the command line.\n", dest_buf);
-      return kPglRetInvalidCmdline;
-    }
-    Placeholder placeholder;
-    reterr = CreatePlaceholder(dest_buf, &placeholder);
-    if (unlikely(reterr)) {
-      return reterr;
-    }
-    const char* dest_fname = dest_buf;
-    reterr = CheckOutputsNotInputs(&dest_fname, suffix_mask, 1, 0, 0, 0, outname, outname_end);
-    if (!reterr) {
-      reterr = CheckOutputLinks(outname, in_fnames[backup_idx], dest_fname, nullptr);
-    }
-    const PglErr reterr2 = RemovePlaceholder(&placeholder);
-    if (unlikely(reterr || reterr2)) {
-      return reterr? reterr : reterr2;
-    }
-  }
-  return kPglRetSuccess;
-}
-
-// Works out which inputs (in_fnames: .pgen/.bed, .pvar/.bim, .psam/.fam;
-// empty entries are skipped) must be renamed with '~' appended before
-// anything in make_suffix_mask/export_suffix_mask is written under outname;
-// bit i of *backup_mask_ptr is set for in_fnames[i].  As before, every input
-// is backed up when the .pgen/.bed output is the same directory entry as the
-// input .pgen/.bed.  Any other output that is an input (a hard link, a
-// symlink, or a file of another type) is an error, except that --make-...
-// may rewrite a same-type .pvar/.bim or .psam/.fam that's already in memory,
-// and --export may replace the .psam/.fam with a warning.  Backup destinations
-// are also checked.  Nothing is renamed here.
-static PglErr PlanFilesetBackup(char* const* in_fnames, uint64_t make_suffix_mask, uint64_t export_suffix_mask, uint32_t export_per_chr, char* outname, char* outname_end, uint32_t* backup_mask_ptr) {
-  uint32_t backup_mask = 0;
-  const uint64_t geno_suffix_mask = (make_suffix_mask | export_suffix_mask) & ((1LLU << kOutSuffixPgen) | (1LLU << kOutSuffixBed));
-  if (in_fnames[0][0] && geno_suffix_mask) {
-    for (uint32_t suffix_idx = kOutSuffixPgen; suffix_idx <= kOutSuffixBed; ++suffix_idx) {
-      if ((geno_suffix_mask >> suffix_idx) & 1) {
-        strcpy(outname_end, kOutSuffixStrs[suffix_idx]);
-        if (SameExistingFile(outname, in_fnames[0]) && SameDirEntry(outname, in_fnames[0])) {
-          backup_mask = (in_fnames[0][0]? 1 : 0) | (in_fnames[1][0]? 2 : 0) | (in_fnames[2][0]? 4 : 0);
-          break;
-        }
-      }
-    }
-    *outname_end = '\0';
-  }
-  PglErr reterr = CheckOutputsNotInputs(TO_CONSTCPCONSTP(in_fnames), make_suffix_mask, 3, backup_mask, 6, 0, outname, outname_end);
-  if (!reterr) {
-    reterr = CheckOutputsNotInputs(TO_CONSTCPCONSTP(in_fnames), export_suffix_mask, 3, backup_mask, 0, 4, outname, outname_end);
-  }
-  for (uint32_t in_idx = 0; (!reterr) && export_per_chr && (in_idx != 3); ++in_idx) {
-    if (in_fnames[in_idx][0]) {
-      reterr = CheckOutputLinks(outname, in_fnames[in_idx], nullptr, nullptr);
-    }
-  }
-  if (!reterr) {
-    reterr = CheckBackupDests(in_fnames, make_suffix_mask | export_suffix_mask, backup_mask, outname, outname_end);
-  }
-  *backup_mask_ptr = backup_mask;
-  return reterr;
-}
-
-typedef struct OrigInputsStruct {
-  // .pgen/.bed, .pvar/.bim, .psam/.fam passed to Plink2Core(), including any
-  // which don't need to be loaded.
-  char fnames[3][kPglFnamesize];
-  // Inputs which were fully read by a conversion or merge.  Only filled when
-  // Plink2Core() needs to compare these against its outputs.
-  LlStr* read_fnames;
-} OrigInputs;
-
-// Main outputs under a single prefix, by the operation which writes them.
-// These run in the order tucc, make, export.
-typedef struct MainOutMasksStruct {
-  uint64_t tucc;
-  uint64_t make;
-  uint64_t exportf;
-  uint32_t export_per_chr;  // {outname}.chr-... files
-} MainOutMasks;
-
-static PglErr CheckOutputsNotUnread(const char* fname, uint64_t suffix_mask, uint32_t per_chr, char* outname, char* outname_end) {
-  if ((!fname) || (!fname[0])) {
-    return kPglRetSuccess;
-  }
-  PglErr reterr = CheckOutputsNotInputs(&fname, suffix_mask, 1, 0, 0, 0, outname, outname_end);
-  if ((!reterr) && per_chr) {
-    reterr = CheckOutputLinks(outname, fname, nullptr, nullptr);
-  }
-  return reterr;
-}
-
-// Checks --tucc/--make-.../--export outputs against auxiliary inputs which are
-// read after they're written.  Auxiliary inputs which are never read inside
-// Plink2Core()'s --loop-cats loop (--extract, --keep, --pheno, etc.) can be
-// replaced, and are not checked.
-// will_repeat should be set iff another --loop-cats iteration follows: all of
-// these files are then read again.
-// This must be kept in sync with the order of operations in Plink2Core().
-static PglErr CheckOutputsNotUnreadAux(const Plink2Cmdline* pcp, const char* king_cutoff_fprefix, const MainOutMasks* masksp, uint32_t will_repeat, char* outname, char* outname_end) {
-  const uint32_t is_sort_vars = (pcp->sort_vars_mode > kSortNone);
-  const uint32_t is_flip_subset = (pcp->flip_info.subset_fname != nullptr);
-  // Before --tucc.  (--gene and --gene-all also read the set file here, but
-  // it's always read again later.)
-  const char* const pre_tucc_fnames[] = {
-    pcp->read_eigvec_fname,
-    pcp->read_freq_fname,
-    pcp->king_table_subset_fname,
-    (pcp->king_flags & kfKingCutoffTable)? king_cutoff_fprefix : nullptr,
-    ((pcp->command_flags1 & kfCommand1Sdiff) && (!pcp->sdiff_info.other_id_ct))? pcp->sdiff_info.first_id_or_fname : nullptr};
-  // Between --tucc and --make-....
-  const char* const pre_make_fnames[] = {
-    pcp->ref_allele_flag? pcp->ref_allele_flag->fname : nullptr,
-    pcp->alt_allele_flag? pcp->alt_allele_flag->fname : nullptr,
-    pcp->fa_fname,
-    pcp->sample_sort_fname,
-    pcp->info_from_cols_params.fname,
-    (is_sort_vars && pcp->update_chr_flag)? pcp->update_chr_flag->fname : nullptr,
-    is_sort_vars? pcp->rename_chrs_fname : nullptr};
-  // After the variant and sample files have been written by --make-..., but
-  // before the genotype file is opened.
-  const char* const mid_make_fnames[] = {
-    is_flip_subset? pcp->flip_info.fname : nullptr,
-    pcp->flip_info.subset_fname,
-    pcp->zero_cluster_fname};
-  // After --export.
-  const char* const post_export_fnames[] = {
-    pcp->set_info.fname,
-    pcp->set_info.subset_fname,
-    pcp->pgen_diff_info.pgen_fname,
-    pcp->pgen_diff_info.pvar_fname,
-    pcp->pgen_diff_info.psam_fname,
-    pcp->tag_info.tag_fname,
-    pcp->indep_preferred_fname,
-    pcp->ld_info.flipscan_ref_freq_fname,
-    pcp->ld_info.flipscan_ref_pgen_fname,
-    pcp->ld_info.flipscan_ref_pvar_fname,
-    pcp->ld_info.flipscan_ref_psam_fname,
-    pcp->vcor_info.ld_snp_list_fname,
-    pcp->ld_score_info.annot_fname,
-    (pcp->fst_info.flags & kfFstPopPairFile)? pcp->fst_info.first_id_or_fname : nullptr,
-    pcp->score_info.input_fname,
-    pcp->score_info.qsr_range_fname,
-    pcp->score_info.qsr_data_fname,
-    pcp->vscore_fname,
-    pcp->glm_info.condition_list_fname,
-    pcp->glm_local_covar_fname,
-    pcp->glm_local_pvar_fname,
-    pcp->glm_local_psam_fname,
-    pcp->clump_info.range_fname};
-  const uint64_t make_geno_mask = masksp->make & ((1LLU << kOutSuffixPgen) | (1LLU << kOutSuffixBed));
-  const uint64_t all_mask = masksp->tucc | masksp->make | masksp->exportf;
-  const uint64_t pre_make_mask = will_repeat? all_mask : masksp->tucc;
-  const uint64_t mid_make_mask = will_repeat? all_mask : (masksp->tucc | (masksp->make & (~make_geno_mask)));
-  const uint64_t pre_export_mask = will_repeat? all_mask : (masksp->tucc | masksp->make);
-  const uint32_t repeat_per_chr = will_repeat && masksp->export_per_chr;
-  PglErr reterr = kPglRetSuccess;
-  if (will_repeat) {
-    for (uint32_t uii = 0; (!reterr) && (uii != sizeof(pre_tucc_fnames) / sizeof(intptr_t)); ++uii) {
-      reterr = CheckOutputsNotUnread(pre_tucc_fnames[uii], all_mask, repeat_per_chr, outname, outname_end);
-    }
-    for (const char* fnames_iter = pcp->king_table_require_fnames; (!reterr) && fnames_iter && fnames_iter[0]; fnames_iter = &(fnames_iter[strlen(fnames_iter) + 1])) {
-      reterr = CheckOutputsNotUnread(fnames_iter, all_mask, repeat_per_chr, outname, outname_end);
-    }
-  }
-  for (uint32_t uii = 0; (!reterr) && (uii != sizeof(pre_make_fnames) / sizeof(intptr_t)); ++uii) {
-    reterr = CheckOutputsNotUnread(pre_make_fnames[uii], pre_make_mask, repeat_per_chr, outname, outname_end);
-  }
-  for (uint32_t uii = 0; (!reterr) && (uii != sizeof(mid_make_fnames) / sizeof(intptr_t)); ++uii) {
-    reterr = CheckOutputsNotUnread(mid_make_fnames[uii], mid_make_mask, repeat_per_chr, outname, outname_end);
-  }
-  if (!reterr) {
-    reterr = CheckOutputsNotUnread(pcp->exportf_info.export_allele_fname, pre_export_mask, repeat_per_chr, outname, outname_end);
-  }
-  for (uint32_t uii = 0; (!reterr) && (uii != sizeof(post_export_fnames) / sizeof(intptr_t)); ++uii) {
-    reterr = CheckOutputsNotUnread(post_export_fnames[uii], all_mask, masksp->export_per_chr, outname, outname_end);
-  }
-  for (const char* fnames_iter = pcp->clump_info.fnames_flattened; (!reterr) && fnames_iter && fnames_iter[0]; fnames_iter = &(fnames_iter[strlen(fnames_iter) + 1])) {
-    reterr = CheckOutputsNotUnread(fnames_iter, all_mask, masksp->export_per_chr, outname, outname_end);
-  }
-  return reterr;
-}
-
-// --loop-cats writes {outname}.{category name}.bed, etc.  There is no '~'
-// backup for these, so a collision with an input is an error, except that a
-// .psam/.fam (or a .pvar/.bim, if it won't be reread) may be rewritten, and
-// there's just a warning for files that were converted or merged.
-// active_pgenname is the genotype file being read: it differs from the
-// original when a sample-major .bed was transposed.
-static PglErr CheckLoopCatsOutputs(const Plink2Cmdline* pcp, const OrigInputs* orig_inputsp, const char* active_pgenname, const char* king_cutoff_fprefix, const char* const* category_names, const uintptr_t* cat_include, const MainOutMasks* masksp, uint32_t cat_ct, uint32_t info_reload_slen, char* outname, char* outname_end) {
-  const uint64_t tucc_suffix_mask = masksp->tucc;
-  const uint64_t make_suffix_mask = masksp->make;
-  const uint64_t export_suffix_mask = masksp->exportf;
-  const uint32_t export_per_chr = masksp->export_per_chr;
-  // The masks below don't exempt in_fnames[3].
-  const char* in_fnames[4] = {orig_inputsp->fnames[0], orig_inputsp->fnames[1], orig_inputsp->fnames[2], active_pgenname};
-  const uint32_t in_ct = strcmp(active_pgenname, in_fnames[0])? 4 : 3;
-  PglErr reterr = kPglRetSuccess;
-  uint32_t cat_uidx = 0;
-  for (uint32_t cat_idx = 0; (!reterr) && (cat_idx != cat_ct); ++cat_idx) {
-    // null category is skipped
-    cat_uidx = AdvTo1Bit(cat_include, cat_uidx + 1);
-    const char* catname = category_names[cat_uidx];
-    const uint32_t catname_slen = strlen(catname);
-    if (catname_slen + 1 + S_CAST(uintptr_t, outname_end - outname) > (kPglFnamesize - kMaxOutfnameExtBlen)) {
-      // main loop errors out
-      break;
-    }
-    *outname_end = '.';
-    char* cat_outname_end = memcpya(&(outname_end[1]), catname, catname_slen);
-    *cat_outname_end = '\0';
-    reterr = CheckOutputsNotInputs(in_fnames, make_suffix_mask, in_ct, 0, info_reload_slen? 4 : 6, 0, outname, cat_outname_end);
-    if (!reterr) {
-      reterr = CheckOutputsNotInputs(in_fnames, export_suffix_mask, in_ct, 0, 0, 4, outname, cat_outname_end);
-    }
-    if (!reterr) {
-      reterr = CheckOutputsNotInputs(in_fnames, tucc_suffix_mask, in_ct, 0, 0, 0, outname, cat_outname_end);
-    }
-    for (uint32_t in_idx = 0; (!reterr) && export_per_chr && (in_idx != in_ct); ++in_idx) {
-      if (in_fnames[in_idx][0]) {
-        reterr = CheckOutputLinks(outname, in_fnames[in_idx], nullptr, nullptr);
-      }
-    }
-    for (const LlStr* read_iter = orig_inputsp->read_fnames; (!reterr) && read_iter; read_iter = read_iter->next) {
-      const char* read_fname = read_iter->str;
-      if (strcmp(read_fname, in_fnames[0]) && strcmp(read_fname, in_fnames[1]) && strcmp(read_fname, in_fnames[2])) {
-        reterr = CheckOutputsNotInputs(&read_fname, make_suffix_mask | export_suffix_mask | tucc_suffix_mask, 1, 0, 0, 1, outname, cat_outname_end);
-      }
-    }
-    if ((!reterr) && export_per_chr && orig_inputsp->read_fnames) {
-      reterr = CheckOutputLinks(outname, nullptr, nullptr, orig_inputsp->read_fnames);
-    }
-    if (!reterr) {
-      reterr = CheckOutputsNotUnreadAux(pcp, king_cutoff_fprefix, masksp, cat_idx + 1 != cat_ct, outname, cat_outname_end);
     }
   }
   *outname_end = '\0';
-  return reterr;
-}
-
-// A PLINK 1 sample-major .bed is transposed to {outname}.pgen.vmaj, or to
-// {outname}.pgen if is_direct is set, before phenotypes, etc. are loaded.
-// The transposed file is then the active genotype input, so this also checks
-// whether anything in later_suffix_mask would reach it through a link.
-// (CheckLoopCatsOutputs() takes care of that in the --loop-cats case.)
-// PlanFilesetBackup() has already compared {outname}.pgen with in_fnames.
-static PglErr CheckVmajOutput(const char* const* in_fnames, uint32_t is_direct, uint32_t backup_mask, uint64_t later_suffix_mask, uint32_t later_per_chr, char* outname, char* outname_end) {
-  if (!in_fnames[0][0]) {
-    return kPglRetSuccess;
-  }
-  FILE* bedfile = fopen(in_fnames[0], FOPEN_RB);
-  if (!bedfile) {
-    // reported later
-    return kPglRetSuccess;
-  }
-  unsigned char header[3];
-  const uint32_t is_smaj = fread_unlocked(header, 3, 1, bedfile) && memequal_k(header, "l\x1b\0", 3);
-  fclose(bedfile);
-  if (!is_smaj) {
-    return kPglRetSuccess;
-  }
-  const uint64_t vmaj_suffix_mask = 1LLU << (is_direct? kOutSuffixPgen : kOutSuffixPgenVmaj);
-  char vmaj_fname[kPglFnamesize];
-  strcpy(memcpya(vmaj_fname, outname, outname_end - outname), kOutSuffixStrs[is_direct? kOutSuffixPgen : kOutSuffixPgenVmaj]);
-  PglErr reterr = kPglRetSuccess;
-  if (!is_direct) {
-    reterr = CheckOutputsNotInputs(in_fnames, vmaj_suffix_mask, 3, 0, 0, 0, outname, outname_end);
-  }
-  // The input itself may have this name on the command line, if it's about to
-  // be backed up.
-  if ((!reterr) && (!(is_direct && (backup_mask & 1) && SameDirEntry(vmaj_fname, in_fnames[0])))) {
-    reterr = CheckOutputsNotOnCmdline(vmaj_suffix_mask, outname, outname_end);
-  }
-  later_suffix_mask &= ~vmaj_suffix_mask;
-  if (reterr || ((!later_suffix_mask) && (!later_per_chr))) {
-    return reterr;
-  }
-  Placeholder placeholder;
-  reterr = CreatePlaceholder(vmaj_fname, &placeholder);
-  if (unlikely(reterr)) {
-    return reterr;
-  }
-  const char* vmaj_fname_ptr = vmaj_fname;
-  reterr = CheckOutputsNotInputs(&vmaj_fname_ptr, later_suffix_mask, 1, 0, 0, 0, outname, outname_end);
-  if ((!reterr) && later_per_chr) {
-    reterr = CheckOutputLinks(outname, vmaj_fname, nullptr, nullptr);
-  }
-  const PglErr reterr2 = RemovePlaceholder(&placeholder);
-  return reterr? reterr : reterr2;
-}
-
-// Appends '~' to the in_fnames selected by backup_mask, both on disk and in
-// in_fnames.  Existing backups are first moved aside, and are only deleted
-// once every input has been moved; if anything fails, everything is put back.
-static PglErr BackupFilesetInputs(uint32_t backup_mask, char* const* in_fnames) {
-  char dest_fnames[3][kPglFnamesize + 2];
-  char stash_fnames[3][kPglFnamesize + 16];
-  uint32_t stash_mask = 0;
-  uint32_t moved_mask = 0;
-  for (uint32_t idx = 0; idx != 3; ++idx) {
-    if (!((backup_mask >> idx) & 1)) {
-      continue;
-    }
-    snprintf(dest_fnames[idx], kPglFnamesize + 2, "%s~", in_fnames[idx]);
-    if (!NameInUse(dest_fnames[idx])) {
-      continue;
-    }
-    char* stash_end = strcpya_k(strcpya(stash_fnames[idx], dest_fnames[idx]), ".old");
-    *stash_end = '\0';
-    for (uint32_t suffix_num = 2; NameInUse(stash_fnames[idx]); ++suffix_num) {
-      if (unlikely(suffix_num == 1000)) {
-        logerrprintfww("Error: Failed to find an unused name to move %s to.\n", dest_fnames[idx]);
-        goto BackupFilesetInputs_ret_ROLLBACK;
-      }
-      *u32toa(suffix_num, stash_end) = '\0';
-    }
-    if (unlikely(rename(dest_fnames[idx], stash_fnames[idx]))) {
-      logerrprintfww("Error: Failed to rename %s to %s: %s.\n", dest_fnames[idx], stash_fnames[idx], strerror(errno));
-      goto BackupFilesetInputs_ret_ROLLBACK;
-    }
-    stash_mask |= 1U << idx;
-  }
-  for (uint32_t idx = 0; idx != 3; ++idx) {
-    if ((backup_mask >> idx) & 1) {
-      if (unlikely(rename(in_fnames[idx], dest_fnames[idx]))) {
-        logerrprintfww("Error: Failed to append '~' to %s: %s.\n", in_fnames[idx], strerror(errno));
-        goto BackupFilesetInputs_ret_ROLLBACK;
-      }
-      moved_mask |= 1U << idx;
-    }
-  }
-  for (uint32_t idx = 0; idx != 3; ++idx) {
-    if ((backup_mask >> idx) & 1) {
-      strcpy(in_fnames[idx], dest_fnames[idx]);
-    }
-    if (((stash_mask >> idx) & 1) && unlink(stash_fnames[idx])) {
-      logerrprintfww("Warning: Failed to delete old backup %s.\n", stash_fnames[idx]);
-    }
-  }
-  return kPglRetSuccess;
- BackupFilesetInputs_ret_ROLLBACK:
-  for (uint32_t idx = 0; idx != 3; ++idx) {
-    if (((moved_mask >> idx) & 1) && rename(dest_fnames[idx], in_fnames[idx])) {
-      logerrprintfww("Error: Failed to rename %s back to %s.\n", dest_fnames[idx], in_fnames[idx]);
-    }
-  }
-  for (uint32_t idx = 0; idx != 3; ++idx) {
-    if (((stash_mask >> idx) & 1) && rename(stash_fnames[idx], dest_fnames[idx])) {
-      logerrprintfww("Error: Failed to rename %s back to %s.\n", stash_fnames[idx], dest_fnames[idx]);
-    }
-  }
-  return kPglRetWriteFail;
 }
 
 // command_flags2 will probably be needed before we're done
 static_assert(kPglMaxAlleleCt == 255, "Plink2Core() --maj-ref needs to be updated.");
-PglErr Plink2Core(const Plink2Cmdline* pcp, MakePlink2Flags make_plink2_flags, const PmergeInfo* pmip, const OrigInputs* orig_inputsp, char* pgenname, char* psamname, char* pvarname, char* outname, char* outname_end, char* king_cutoff_fprefix, ChrInfo* cip, sfmt_t* sfmtp) {
+PglErr Plink2Core(const Plink2Cmdline* pcp, MakePlink2Flags make_plink2_flags, const PmergeInfo* pmip, char* pgenname, char* psamname, char* pvarname, char* outname, char* outname_end, char* king_cutoff_fprefix, ChrInfo* cip, sfmt_t* sfmtp) {
   ObligMissingData oblig_missing_data;
   PreinitObligMissingData(&oblig_missing_data);
   PhenoCol* pheno_cols = nullptr;
@@ -1781,65 +1183,40 @@ PglErr Plink2Core(const Plink2Cmdline* pcp, MakePlink2Flags make_plink2_flags, c
   ext_slot.contents = nullptr;
   {
     uint32_t pvar_renamed = 0;
-    // With --loop-cats, nothing is written directly under outname; see
-    // CheckLoopCatsOutputs() call below.
-    const uint32_t is_loop_cats = (pcp->loop_cats_phenoname != nullptr);
-    const uint64_t loop_make_suffix_mask = (pcp->command_flags1 & kfCommand1MakePlink2)? MakeOutSuffixMask(make_plink2_flags, pcp->pvar_psam_flags) : 0;
-    const uint64_t loop_export_suffix_mask = (pcp->command_flags1 & kfCommand1Exportf)? ExportOutSuffixMask(pcp->exportf_info.flags) : 0;
-    const uint32_t loop_export_per_chr = (pcp->command_flags1 & kfCommand1Exportf) && (pcp->exportf_info.flags & kExportfPerChrMask);
-    const uint64_t loop_tucc_suffix_mask = (pcp->command_flags1 & kfCommand1Tucc)? TuccOutSuffixMask((pcp->misc_flags / kfMiscTuccVzs) & 1) : 0;
-    const MainOutMasks main_out_masks = {loop_tucc_suffix_mask, loop_make_suffix_mask, loop_export_suffix_mask, loop_export_per_chr};
-    const uint64_t make_suffix_mask = is_loop_cats? 0 : loop_make_suffix_mask;
-    const uint64_t export_suffix_mask = is_loop_cats? 0 : loop_export_suffix_mask;
-    const uint64_t tucc_suffix_mask = is_loop_cats? 0 : loop_tucc_suffix_mask;
-    // If --make-pgen only needs to transpose a sample-major .bed, that's
-    // written directly to {outname}.pgen.
-    // bugfix (25 Dec 2026): this shortcut can't be taken with --loop-cats
-    const uint32_t no_vmaj_ext = (pcp->command_flags1 & kfCommand1MakePlink2) && (!pcp->filter_flags) && (!is_loop_cats) && ((make_plink2_flags & (kfMakePgen | kfMakePlink2MJoin | (kfMakePgenFormatBase * 3) | kfMakePgenWriterVer)) == kfMakePgen);
-    {
-      // An S3 input can never collide with a local output, and realpath()
-      // does not accept an s3:// URI, so S3 inputs are left out here.
-      char no_fname = '\0';
-      char* in_fnames[3] = {pgenname, pvarname, psamname};
-      for (uint32_t in_idx = 0; in_idx != 3; ++in_idx) {
-        if (IsS3Uri(in_fnames[in_idx])) {
-          in_fnames[in_idx] = &no_fname;
-        }
+    // An S3 input can never collide with the local output, and realpath() does
+    // not accept an s3:// URI, so skip the collision check entirely there.
+    if (((make_plink2_flags & (kfMakeBed | kfMakePgen)) ||
+         (pcp->exportf_info.flags & kfExportfIndMajorBed)) &&
+        (!IsS3Uri(pgenname))) {
+#ifdef _WIN32
+      const uint32_t fname_slen = GetFullPathName(pgenname, kPglFnamesize, g_textbuf, nullptr);
+      if (unlikely((!fname_slen) || (fname_slen > kPglFnamesize)))
+#else
+      if (unlikely(!realpath(pgenname, g_textbuf)))
+#endif
+      {
+        logerrprintfww(kErrprintfFopen, pgenname, strerror(errno));
+        goto Plink2Core_ret_OPEN_FAIL;
       }
-      uint32_t backup_mask = 0;
-      reterr = PlanFilesetBackup(in_fnames, make_suffix_mask, export_suffix_mask, loop_export_per_chr && (!is_loop_cats), outname, outname_end, &backup_mask);
-      if (unlikely(reterr)) {
-        goto Plink2Core_ret_1;
+      uint32_t pgen_rename = 0;
+      if (make_plink2_flags & kfMakePgen) {
+        snprintf(outname_end, kMaxOutfnameExtBlen, ".pgen");
+        pgen_rename = SameExistingFile(outname, pgenname);
       }
-      reterr = CheckVmajOutput(TO_CONSTCPCONSTP(in_fnames), no_vmaj_ext, backup_mask, make_suffix_mask | export_suffix_mask | tucc_suffix_mask, loop_export_per_chr && (!is_loop_cats), outname, outname_end);
-      if (unlikely(reterr)) {
-        goto Plink2Core_ret_1;
+      if ((!pgen_rename) && ((make_plink2_flags & kfMakeBed) || (pcp->exportf_info.flags & kfExportfIndMajorBed))) {
+        snprintf(outname_end, kMaxOutfnameExtBlen, ".bed");
+        pgen_rename = SameExistingFile(outname, pgenname);
       }
-      if (!is_loop_cats) {
-        reterr = CheckOutputsNotInputs(TO_CONSTCPCONSTP(in_fnames), tucc_suffix_mask, 3, 0, 0, 0, outname, outname_end);
-        if (unlikely(reterr)) {
-          goto Plink2Core_ret_1;
-        }
-        reterr = CheckOutputsNotUnreadAux(pcp, king_cutoff_fprefix, &main_out_masks, 0, outname, outname_end);
-        if (unlikely(reterr)) {
-          goto Plink2Core_ret_1;
-        }
-        if (loop_export_per_chr && orig_inputsp->read_fnames) {
-          reterr = CheckOutputLinks(outname, nullptr, nullptr, orig_inputsp->read_fnames);
-          if (unlikely(reterr)) {
-            goto Plink2Core_ret_1;
-          }
-        }
-      }
-      if (backup_mask) {
+      if (pgen_rename) {
+        logerrprintf("Warning: --make-%s input and output filenames match.  Appending '~' to input\nfilenames.\n", (make_plink2_flags & kfMakeBed)? "bed" : ((make_plink2_flags & kfMakePvar)? "pgen" : "bpgen"));
         // if/when --make-pgen can generate .pgen.pgi files, change pginame to
         // a Plink2Core() parameter, and conditionally rename the file here
-        logerrprintf("Warning: --make-%s input and output filenames match.  Appending '~' to input\nfilenames.\n", (make_plink2_flags & kfMakeBed)? "bed" : ((make_plink2_flags & kfMakePvar)? "pgen" : "bpgen"));
-        reterr = BackupFilesetInputs(backup_mask, in_fnames);
+        char* fnames[3] = {pgenname, pvarname, psamname};
+        reterr = AppendTildes(outname, 3, fnames);
         if (unlikely(reterr)) {
           goto Plink2Core_ret_1;
         }
-        pvar_renamed = (backup_mask / 2) & 1;
+        pvar_renamed = 1;
       }
     }
     uint32_t raw_sample_ct = 0;
@@ -2045,33 +1422,27 @@ PglErr Plink2Core(const Plink2Cmdline* pcp, MakePlink2Flags make_plink2_flags, c
         logputsb();
       }
       if (info_reload_slen && (make_plink2_flags & (kfMakeBim | kfMakePvar)) && (!pvar_renamed)) {
-        // The .pvar is read again while the new one is written.
-        const uint64_t pvar_suffix_mask = make_suffix_mask & ((1LLU << kOutSuffixPvar) | (1LLU << kOutSuffixPvarZst) | (1LLU << kOutSuffixBim) | (1LLU << kOutSuffixBimZst));
-        uint32_t suffix_idx = kOutSuffixPvar;
-        for (; suffix_idx <= kOutSuffixBimZst; ++suffix_idx) {
-          if ((pvar_suffix_mask >> suffix_idx) & 1) {
-            strcpy(outname_end, kOutSuffixStrs[suffix_idx]);
-            if (SameExistingFile(outname, pvarname) && SameDirEntry(outname, pvarname)) {
-              break;
+        // need to be careful with .pvar in this case
+        if (make_plink2_flags & kfMakeBim) {
+          OutnameZstSet(".bim", make_plink2_flags & kfMakeBimZs, outname_end);
+          pvar_renamed = SameExistingFile(outname, pvarname);
+          if (pvar_renamed) {
+            logerrputs("Warning: .bim input and output filenames match.  Appending '~' to input\nfilename.\n");
+            reterr = AppendTildes(outname, 1, &pvarname);
+            if (unlikely(reterr)) {
+              goto Plink2Core_ret_1;
             }
           }
         }
-        *outname_end = '\0';
-        if (suffix_idx <= kOutSuffixBimZst) {
-          logerrprintfww("Warning: %s input and output filenames match.  Appending '~' to input filename.\n", (suffix_idx >= kOutSuffixBim)? ".bim" : ".pvar");
-          char no_fname = '\0';
-          char* in_fnames[3] = {pgenname, pvarname, psamname};
-          for (uint32_t in_idx = 0; in_idx != 3; ++in_idx) {
-            if (IsS3Uri(in_fnames[in_idx])) {
-              in_fnames[in_idx] = &no_fname;
+        if ((!pvar_renamed) && (make_plink2_flags & kfMakePvar)) {
+          OutnameZstSet(".pvar", pcp->pvar_psam_flags & kfPvarZs, outname_end);
+          pvar_renamed = SameExistingFile(outname, pvarname);
+          if (pvar_renamed) {
+            logerrputs("Warning: .pvar input and output filenames match.  Appending '~' to input\nfilename.\n");
+            reterr = AppendTildes(outname, 1, &pvarname);
+            if (unlikely(reterr)) {
+              goto Plink2Core_ret_1;
             }
-          }
-          reterr = CheckBackupDests(in_fnames, make_suffix_mask | export_suffix_mask, 2, outname, outname_end);
-          if (likely(!reterr)) {
-            reterr = BackupFilesetInputs(2, in_fnames);
-          }
-          if (unlikely(reterr)) {
-            goto Plink2Core_ret_1;
           }
         }
       }
@@ -2115,6 +1486,8 @@ PglErr Plink2Core(const Plink2Cmdline* pcp, MakePlink2Flags make_plink2_flags, c
         }
         char* pgenname_end = memcpya(pgenname, outname, outname_end - outname);
         pgenname_end = strcpya_k(pgenname_end, ".pgen");
+        // bugfix (25 Dec 2026): this shortcut can't be taken with --loop-cats
+        const uint32_t no_vmaj_ext = (pcp->command_flags1 & kfCommand1MakePlink2) && (!pcp->filter_flags) && (!pcp->loop_cats_phenoname) && ((make_plink2_flags & (kfMakePgen | kfMakePlink2MJoin | (kfMakePgenFormatBase * 3) | kfMakePgenWriterVer)) == kfMakePgen);
         if (no_vmaj_ext) {
           *pgenname_end = '\0';
           make_plink2_flags &= ~kfMakePgen;
@@ -3025,10 +2398,6 @@ PglErr Plink2Core(const Plink2Cmdline* pcp, MakePlink2Flags make_plink2_flags, c
       BitvecAndCopy(sample_include, founder_info, raw_sample_ctl, loop_cats_founder_info_backup);
       BitvecAndCopy(sample_include, sex_nm, raw_sample_ctl, loop_cats_sex_nm_backup);
       BitvecAndCopy(sample_include, sex_male, raw_sample_ctl, loop_cats_sex_male_backup);
-      reterr = CheckLoopCatsOutputs(pcp, orig_inputsp, pgenname, king_cutoff_fprefix, loop_cats_pheno_col->category_names, loop_cats_cat_include, &main_out_masks, loop_cats_ct, info_reload_slen, outname, outname_end);
-      if (unlikely(reterr)) {
-        goto Plink2Core_ret_1;
-      }
       *outname_end = '.';
     }
     const uintptr_t raw_allele_ct = allele_idx_offsets? allele_idx_offsets[raw_variant_ct] : (2 * raw_variant_ct);
@@ -4424,6 +3793,9 @@ PglErr Plink2Core(const Plink2Cmdline* pcp, MakePlink2Flags make_plink2_flags, c
   Plink2Core_ret_NOMEM:
     reterr = kPglRetNomem;
     break;
+  Plink2Core_ret_OPEN_FAIL:
+    reterr = kPglRetOpenFail;
+    break;
   Plink2Core_ret_INVALID_CMDLINE:
     reterr = kPglRetInvalidCmdline;
     break;
@@ -5124,8 +4496,6 @@ int main(int argc, char** argv) {
   char* vcf_dosage_import_field = nullptr;
   uint32_t* rseeds = nullptr;
   LlStr* file_delete_list = nullptr;
-  OrigInputs orig_inputs;
-  orig_inputs.read_fnames = nullptr;
   uint32_t s3_no_sign_request = 0;
   uint32_t s3_requester_pays = 0;
   uint32_t s3_flags_seen = 0;
@@ -5296,8 +4666,6 @@ int main(int argc, char** argv) {
 
     // No modifications to argv past this point.
     const char* const* argvk = TO_CONSTCPCONSTP(argv);
-    g_cmdline_argc = argc;
-    g_cmdline_argv = argvk;
 
     char* flagname_write_iter = pcm.flag_buf;
     uint32_t cur_flag_idx = 0;
@@ -17100,98 +16468,15 @@ int main(int argc, char** argv) {
           goto main_ret_INVALID_CMDLINE_A;
         }
       }
-      // bits 0-2: pgenname, pvarname, psamname were written by a conversion,
-      // under names that weren't in use
-      uint32_t conv_generated_mask = 0;
-      // Files written under the --out prefix after any conversion and merge.
-      // With --loop-cats, there aren't any: the names contain a category,
-      // and Plink2Core() checks them once the categories are known.
-      const uint64_t final_suffix_mask = pc.loop_cats_phenoname? 0 : (((pc.command_flags1 & kfCommand1MakePlink2)? MakeOutSuffixMask(make_plink2_flags, pc.pvar_psam_flags) : 0) | ((pc.command_flags1 & kfCommand1Exportf)? ExportOutSuffixMask(pc.exportf_info.flags) : 0) | ((pc.command_flags1 & kfCommand1Tucc)? TuccOutSuffixMask((pc.misc_flags / kfMiscTuccVzs) & 1) : 0));
-      const uint32_t record_read_fnames = pc.loop_cats_phenoname || ((pc.command_flags1 & kfCommand1Exportf) && (pc.exportf_info.flags & kExportfPerChrMask));
+      {
+        const char* in_fnames[3] = {pgenname, pvarname, psamname};
+        WarnExportReplacesInputs(in_fnames, pc.exportf_info.flags, xload != 0, (make_plink2_flags & kfMakeBed) || (pc.exportf_info.flags & kfExportfIndMajorBed), outname, outname_end);
+      }
       if (xload) {
-        {
-          // The converted fileset gets new names, so check the original
-          // inputs against everything later written under the --out prefix
-          // (and under the '-merge' prefix for --pmerge[-list] followed by
-          // --make-[b]pgen etc.).
-          uint64_t conv_suffix_mask = 0;
-          if ((!pc.command_flags1) || (import_flags & kfImportKeepAutoconv)) {
-            if (xload & kfXloadPed) {
-              conv_suffix_mask = (1LLU << kOutSuffixBedSmaj) | (1LLU << kOutSuffixFamTmp);
-            } else if (xload & kfXloadLgen) {
-              conv_suffix_mask = 1LLU << kOutSuffixLgenTmp;
-            } else if (xload & kfXloadOxHaps) {
-              // (.pgen.pgi is only written for a temporary conversion)
-              conv_suffix_mask = 1LLU << kOutSuffixPgenTmp;
-            }
-            conv_suffix_mask |= (1LLU << kOutSuffixPgen) | (1LLU << ((import_flags & kfImportKeepAutoconvVzs)? kOutSuffixPvarZst : kOutSuffixPvar)) | (1LLU << kOutSuffixPsam);
-          }
-          const char* xload_fnames[6] = {pgenname, pvarname, psamname, lgen_reference_fname, pc.twenty_three_info.fname, mgf_pheno_fname};
-          // A .psam/.fam has been fully read by the conversion before it's
-          // rewritten.  The other inputs, including Oxford .sample and
-          // EIGENSOFT .ind files, are of a different type than any file that
-          // the conversion could replace them with.
-          const uint32_t in_place_mask = (xload & (kfXloadOxGen | kfXloadOxBgen | kfXloadOxHaps | kfXloadEigGeno))? 0 : 4;
-          reterr = CheckOutputsNotInputs(xload_fnames, conv_suffix_mask, 6, 0, in_place_mask, 0, outname, outname_end);
-          if ((!reterr) && (pc.command_flags1 & kfCommand1Pmerge)) {
-            // --delete-pmerge-result may later delete these.
-            const uint64_t merge_suffix_mask = (1LLU << kOutSuffixPgen) | (1LLU << ((pmerge_info.flags & kfPmergeOutputVzs)? kOutSuffixPvarZst : kOutSuffixPvar)) | (1LLU << kOutSuffixPsam);
-            char* merge_outname_end = outname_end;
-            if (make_plink2_flags & (kfMakePgen | kfMakePvar | kfMakePsam)) {
-              merge_outname_end = strcpya_k(outname_end, "-merge");
-            }
-            reterr = CheckOutputsNotInputs(xload_fnames, merge_suffix_mask, 6, 0, 0, 0, outname, merge_outname_end);
-            *outname_end = '\0';
-          }
-          if (!reterr) {
-            // The conversion is done with its inputs before anything else is
-            // written.
-            reterr = CheckOutputsNotInputs(xload_fnames, final_suffix_mask & (~conv_suffix_mask), 6, 0, in_place_mask, 63, outname, outname_end);
-          }
-          if ((!reterr) && pc.command_flags1 && (import_flags & kfImportKeepAutoconv)) {
-            // An input .psam may legitimately have the output's name; the
-            // conversion doesn't write one then.
-            if (load_params & kfLoadParamsPsam) {
-              conv_suffix_mask &= ~(1LLU << kOutSuffixPsam);
-            }
-            reterr = CheckOutputsNotOnCmdline(conv_suffix_mask, outname, outname_end);
-          }
-          if (unlikely(reterr)) {
-            goto main_ret_1;
-          }
-          if (record_read_fnames) {
-            for (uint32_t in_idx = 0; in_idx != 6; ++in_idx) {
-              if (xload_fnames[in_idx] && xload_fnames[in_idx][0]) {
-                if (unlikely(PushLlStr(xload_fnames[in_idx], &orig_inputs.read_fnames))) {
-                  goto main_ret_NOMEM;
-                }
-              }
-            }
-          }
-        }
         char* convname_end = outname_end;
         if (pc.command_flags1) {
           if (!(import_flags & kfImportKeepAutoconv)) {
             convname_end = Stpcpy(convname_end, "-temporary");
-            // The temporary fileset is deleted at the end, so it must not
-            // replace anything, or take the name of a missing input.
-            char* temp_num_start = convname_end;
-            for (uint32_t temp_num = 2; ; ++temp_num) {
-              uint32_t taken;
-              reterr = ConvnameTaken(outname, convname_end, &taken);
-              if (unlikely(reterr)) {
-                goto main_ret_1;
-              }
-              if (!taken) {
-                break;
-              }
-              if (unlikely(temp_num == 1000)) {
-                logerrputs("Error: Failed to find an unused name for the temporary fileset.\n");
-                goto main_ret_INVALID_CMDLINE;
-              }
-              convname_end = u32toa(temp_num, temp_num_start);
-              *convname_end = '\0';
-            }
           }
         } else {
           import_flags |= kfImportKeepAutoconv;
@@ -17284,9 +16569,6 @@ int main(int argc, char** argv) {
         if (reterr || (!pc.command_flags1)) {
           goto main_ret_1;
         }
-        if (!(import_flags & kfImportKeepAutoconv)) {
-          conv_generated_mask = pgen_generated | 2 | (psam_generated * 4);
-        }
 
         if (load_filter_log_import_flags) {
           pc.load_filter_log_flags |= kfLoadFilterLogImportMergeAlreadyApplied;
@@ -17328,9 +16610,6 @@ int main(int argc, char** argv) {
         *outname_end = '\0';
       }
     main_reinterpret_vcf_instead_of_converting:
-      strcpy(orig_inputs.fnames[0], pgenname);
-      strcpy(orig_inputs.fnames[1], pvarname);
-      strcpy(orig_inputs.fnames[2], psamname);
       if ((pc.dependency_flags & kfFilterOpportunisticPgen) && (pgenname[0] != '\0')) {
         pc.dependency_flags |= kfFilterAllReq;
       }
@@ -17346,15 +16625,6 @@ int main(int argc, char** argv) {
         }
       } else {
         // no genotype file required
-        if ((pc.command_flags1 & kfCommand1MakePlink2) && (!pc.loop_cats_phenoname)) {
-          // PlanFilesetBackup() won't see the filenames cleared below, but
-          // --make-just-... still must not replace those files.
-          const char* in_fnames[3] = {pgenname, pvarname, psamname};
-          reterr = CheckOutputsNotInputs(in_fnames, MakeOutSuffixMask(make_plink2_flags, pc.pvar_psam_flags), 3, 0, 6, 0, outname, outname_end);
-          if (unlikely(reterr)) {
-            goto main_ret_1;
-          }
-        }
         if (!(pc.dependency_flags & kfFilterOpportunisticPgen)) {
           pgenname[0] = '\0';
         }
@@ -17383,19 +16653,10 @@ int main(int argc, char** argv) {
         if (make_plink2_flags & (kfMakePgen | kfMakePvar | kfMakePsam)) {
           merge_outname_end = strcpya_k(merge_outname_end, "-merge");
         }
-        if (pc.command_flags1 & (~kfCommand1Pmerge)) {
-          reterr = CheckOutputsNotOnCmdline((1LLU << kOutSuffixPgen) | (1LLU << ((pmerge_info.flags & kfPmergeOutputVzs)? kOutSuffixPvarZst : kOutSuffixPvar)) | (1LLU << kOutSuffixPsam), outname, merge_outname_end);
-          if (unlikely(reterr)) {
-            goto main_ret_1;
-          }
-        }
-        reterr = Pmerge(&pmerge_info, pc.sample_sort_fname, pc.missing_catname, pc.varid_template_str, pc.varid_multi_template_str, pc.varid_multi_nonsnp_template_str, pc.missing_varid_match, pc.misc_flags, load_filter_log_merge_flags, pc.sample_sort_mode, pc.fam_cols, pc.missing_pheno, pc.new_variant_id_max_allele_slen, pc.input_missing_geno_char, pc.max_thread_ct, pc.sort_vars_mode, final_suffix_mask, conv_generated_mask, pgenname, psamname, pvarname, outname, merge_outname_end, outname_end, &chr_info, record_read_fnames? (&orig_inputs.read_fnames) : nullptr);
+        reterr = Pmerge(&pmerge_info, pc.sample_sort_fname, pc.missing_catname, pc.varid_template_str, pc.varid_multi_template_str, pc.varid_multi_nonsnp_template_str, pc.missing_varid_match, pc.misc_flags, load_filter_log_merge_flags, pc.sample_sort_mode, pc.fam_cols, pc.missing_pheno, pc.new_variant_id_max_allele_slen, pc.input_missing_geno_char, pc.max_thread_ct, pc.sort_vars_mode, pgenname, psamname, pvarname, outname, merge_outname_end, outname_end, make_plink2_flags & kfMakePgen, (make_plink2_flags & kfMakeBed) || (pc.exportf_info.flags & kfExportfIndMajorBed), &chr_info);
         if (unlikely(reterr)) {
           goto main_ret_1;
         }
-        strcpy(orig_inputs.fnames[0], pgenname);
-        strcpy(orig_inputs.fnames[1], pvarname);
-        strcpy(orig_inputs.fnames[2], psamname);
         pc.command_flags1 ^= kfCommand1Pmerge;
         if (!pc.command_flags1) {
           goto main_ret_1;
@@ -17434,7 +16695,7 @@ int main(int argc, char** argv) {
         goto main_ret_1;
       }
       BLAS_SET_NUM_THREADS(1);
-      reterr = Plink2Core(&pc, make_plink2_flags, &pmerge_info, &orig_inputs, pgenname, psamname, pvarname, outname, outname_end, king_cutoff_fprefix, &chr_info, &main_sfmt);
+      reterr = Plink2Core(&pc, make_plink2_flags, &pmerge_info, pgenname, psamname, pvarname, outname, outname_end, king_cutoff_fprefix, &chr_info, &main_sfmt);
     }
   }
   while (0) {
@@ -17552,7 +16813,6 @@ int main(int argc, char** argv) {
   free_cond(pc.king_table_subset_fname);
   free_cond(pc.fa_fname);
   free_cond(pc.loop_cats_phenoname);
-  llstr_free_cond(orig_inputs.read_fnames);
   free_cond(pc.covar_quantnorm_flattened);
   free_cond(pc.quantnorm_flattened);
   free_cond(pc.vstd_flattened);

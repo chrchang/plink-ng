@@ -3509,8 +3509,18 @@ PglErr CmdlineParsePhase2(const char* ver_str, const char* errstr_append, const 
 PglErr CmdlineParsePhase3(uintptr_t max_default_mib, uintptr_t malloc_size_mib, uint32_t memory_require, Plink2CmdlineMeta* pcmp, unsigned char** bigstack_ua_ptr) {
   PglErr reterr = kPglRetSuccess;
   {
-    // subst_argv, script_buf and rerun_buf back argv, which the caller may
-    // still read; CleanupPlink2CmdlineMeta() frees them.
+    if (pcmp->subst_argv) {
+      free(pcmp->subst_argv);
+      pcmp->subst_argv = nullptr;
+    }
+    if (pcmp->script_buf) {
+      free(pcmp->script_buf);
+      pcmp->script_buf = nullptr;
+    }
+    if (pcmp->rerun_buf) {
+      free(pcmp->rerun_buf);
+      pcmp->rerun_buf = nullptr;
+    }
     if (pcmp->flag_buf) {
       free(pcmp->flag_buf);
       pcmp->flag_buf = nullptr;
