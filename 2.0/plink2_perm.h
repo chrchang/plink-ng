@@ -72,8 +72,10 @@ void InitPermConfig(PermConfig* perm_config_ptr);
 // reordering the samples (e.g. another permutation with the same genotype x
 // phenotype table) has been observed to change the statistic by ~1e-5, or a
 // relative ~1e-4 when it's small.  True differences can be smaller than this
-// tolerance, but they're just counted as half-wins, so the effect on the
-// p-value is negligible.
+// tolerance; they're then counted as half-wins.  This normally has a negligible
+// effect on the p-value, but not when the entire permutation distribution is
+// about as narrow as the tolerance (possible with --permute-within).  That's a
+// documented limitation of 'single-prec-cc'.
 HEADER_INLINE double PermstatTieTol(double orig_permstat, uint32_t is_single_prec) {
   const double abs_permstat = fabs(orig_permstat);
   if (is_single_prec) {
