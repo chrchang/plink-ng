@@ -58,6 +58,17 @@ fresh
 plink2 --pfile x --make-just-pvar --out x > /dev/null
 cmp x.pvar~ orig/x.pvar
 
+# rename() does nothing when the backup is already a hard link to the input.
+fresh
+for ext in bed bim fam; do
+    ln x.$ext x.$ext~
+done
+plink2 --bfile x --thin-count 2 --seed 1 --make-bed --out x > /dev/null
+for ext in bed bim fam; do
+    cmp x.$ext~ orig/x.$ext
+done
+test $(wc -l < x.bim) -eq 2
+
 # 2. If one rename fails, the others are undone.
 fresh
 mkdir x.fam~

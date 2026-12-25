@@ -1128,6 +1128,10 @@ static PglErr AppendTildes(uint32_t fname_ct, char** fnames) {
     uint32_t orig_slen = strlen(fname);
     memcpy(g_textbuf, fname, orig_slen + 1);
     strcpy_k(&(fname[orig_slen]), "~");
+    if (SameExistingFile(g_textbuf, fname)) {
+      // rename() does nothing if both names are hard links to the same file
+      unlink(fname);
+    }
     if (likely(!rename(g_textbuf, fname))) {
       continue;
     }
