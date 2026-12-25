@@ -729,6 +729,70 @@ plink --file z.tucc --tucc --out z > out.txt 2>&1 &&
     cmp -s z.tucc.ped ref.tucc.ped
 check "--file z.tucc --tucc --out z warns" $?
 
+# --tucc and --make-bed run before --recode reads the --recode-allele file.
+for args in "z.tucc.fam --tucc write-bed" "z.bim --make-bed" "z.bim --make-just-bim"; do
+    tucc_setup
+    file=${args%% *}
+    printf 'a G\nb T\n' > "$file"
+    # shellcheck disable=SC2086
+    plink --bfile x ${args#* } --recode A --recode-allele $file --out ref > /dev/null 2>&1 &&
+        head -1 ref.raw | grep -q 'a_G b_T'
+    check "${args#* } --recode-allele $file --out ref works" $?
+    rm -f ref.*
+    # shellcheck disable=SC2086
+    rejected "${args#* } --recode-allele $file --out z" \
+             --bfile x ${args#* } --recode A --recode-allele $file --out z
+done
+# Other files that are read after --make-bed or --recode has written something.
+tucc_setup
+printf 'a A 1\nb C 1\n' > z.bim
+rejected "--make-bed --score z.bim --out z" --bfile x --make-bed --score z.bim --out z
+tucc_setup
+printf 'F dad 1 2\nF mom 1 3\nF kid 2 4\n' > z.fam
+rejected "--make-bed --all-pheno --pheno z.fam --out z" --bfile x --pheno z.fam --all-pheno --make-bed --assoc --out z
+tucc_setup
+printf 'SNP P\na 0.00001\n' > z.map
+echo 'SNP P' > other
+rejected "--recode --clump other,z.map --out z" --bfile x --recode --clump other,z.map --out z
+tucc_setup
+printf 'a 2\n' > z.bed
+rejected "--make-bed --update-chr z.bed --out z" --bfile x --update-chr z.bed --make-bed --out z
+# Files that are read first may still be replaced.
+tucc_setup
+echo a > z.bim
+plink --bfile x --extract z.bim --make-bed --out z > /dev/null 2>&1 &&
+    test "$(wc -l < z.bim)" -eq 1 && grep -q 100 z.bim
+check "--extract z.bim --make-bed --out z works" $?
+
+# --make-just-bim/--make-just-fam may only replace the same-type input.
+tucc_setup
+ln x.bed z.fam
+rejected "--make-just-fam with z.fam hard-linked to x.bed" --bfile x --make-just-fam --out z
+tucc_setup
+plink --bfile x --snp a --make-just-bim --out x > /dev/null 2>&1 && test "$(wc -l < x.bim)" -eq 1
+check "--bfile x --make-just-bim --out x works" $?
+tucc_setup
+for ext in bed bim fam; do cp x.$ext y.$ext; done
+plink --bfile x --bmerge y --make-just-bim --out z > /dev/null 2>&1 && test "$(wc -l < z.bim)" -eq 2
+check "--bmerge --make-just-bim works" $?
+
+# Later outputs may not reach a transposed sample-major .bed through a link.
+# (With few variants, PLINK reads the whole file before it's damaged.)
+tucc_smaj() {
+    tucc_setup
+    awk 'BEGIN{for(i=1;i<=20000;i++) print 1,"a"i,0,i,"A","G"}' > x.bim
+    { printf '\x6c\x1b\x00'; head -c 15000 /dev/zero | LC_ALL=C tr '\0' '\252'; } > x.bed
+}
+tucc_smaj
+plink --bfile x --tucc write-bed --make-bed --out ref > /dev/null 2>&1 &&
+    test "$(wc -c < ref.bed.vmaj)" -eq 20003 && test "$(wc -c < ref.bed)" -eq 20003
+check "sample-major --tucc write-bed --make-bed works" $?
+rm -f ref.*
+ln -s z.bed.vmaj z.tucc.fam
+rejected "--tucc with z.tucc.fam linked to z.bed.vmaj" --bfile x --tucc write-bed --make-bed --out z
+mv z.tucc.fam z.map
+rejected "--recode with z.map linked to z.bed.vmaj" --bfile x --recode --out z
+
 # A dangling backup link into a missing directory hid links to that backup.
 fresh
 fixture x "$PAIR" '1 a 0 100 A G\n1 b 0 200 C T\n' '\x0a\x05'

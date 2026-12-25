@@ -397,6 +397,14 @@ static uint32_t recode_out_suffixes(uint64_t calculation_type, uint32_t recode_m
   return suffix_mask;
 }
 
+// Files written by --make-bed/--make-just-bim/--make-just-fam.
+static uint32_t make_out_suffixes(uint64_t calculation_type) {
+  if (calculation_type & CALC_MAKE_BED) {
+    return OUT_SUFFIX_FILESET;
+  }
+  return ((calculation_type & CALC_MAKE_BIM)? OUT_SUFFIX_BIM : 0) | ((calculation_type & CALC_MAKE_FAM)? OUT_SUFFIX_FAM : 0);
+}
+
 // Files written by --tucc.
 static uint32_t tucc_out_suffixes(uint64_t calculation_type, uint32_t tucc_bed) {
   if (!(calculation_type & CALC_TUCC)) {
@@ -479,9 +487,26 @@ static uint32_t str_ends_with_nocase(const char* str, uint32_t slen, const char*
 }
 #endif
 
+// active_fname is about to be created, and then used as an input.  Check that
+// no later output (later_out_mask) reaches it through a link.
+static int32_t check_outputs_not_active(char* outname, char* outname_end, const char* active_fname, uint32_t later_out_mask) {
+  if (!later_out_mask) {
+    return 0;
+  }
+  Placeholder placeholder;
+  int32_t retval = create_placeholder(active_fname, &placeholder);
+  if (retval) {
+    return retval;
+  }
+  retval = check_outputs_not_inputs(outname, outname_end, later_out_mask, &active_fname, 1, 0);
+  const int32_t retval2 = remove_placeholder(&placeholder);
+  return retval? retval : retval2;
+}
+
 // If the .bed is sample-major, it will be transposed to {outname}.bed.vmaj.
-// Check that name before --make-bed renames anything.
-static int32_t check_vmaj_output(char* outname, char* outname_end, const char* const* in_fnames) {
+// Check that name before --make-bed renames anything.  The transposed file is
+// then the active .bed, so later outputs may not reach it through a link.
+static int32_t check_vmaj_output(char* outname, char* outname_end, const char* const* in_fnames, uint32_t later_out_mask) {
   FILE* bedfile = fopen(in_fnames[0], FOPEN_RB);
   if (!bedfile) {
     // reported later, if the .bed is needed
@@ -498,33 +523,39 @@ static int32_t check_vmaj_output(char* outname, char* outname_end, const char* c
     return retval;
   }
   // A file named on the command line may still be unread at that point.
-  return check_outputs_not_on_cmdline(outname, outname_end, OUT_SUFFIX_VMAJ);
+  retval = check_outputs_not_on_cmdline(outname, outname_end, OUT_SUFFIX_VMAJ);
+  if (retval) {
+    return retval;
+  }
+  char vmaj_fname[FNAMESIZE];
+  strcpy(memcpya(vmaj_fname, outname, (uintptr_t)(outname_end - outname)), ".bed.vmaj");
+  return check_outputs_not_active(outname, outname_end, vmaj_fname, later_out_mask);
 }
 
-// The merged fileset ({outname}{merge_infix}.bed/.bim/.fam) is the active
-// input afterwards.  Check that no later output reaches it through a link.
+// Same check for the merged fileset, {outname}{merge_infix}.bed/.bim/.fam.
 static int32_t check_outputs_not_merge_result(char* outname, char* outname_end, const char* merge_infix, uint32_t final_out_mask) {
-  if (!final_out_mask) {
-    return 0;
-  }
   char merged_fname[FNAMESIZE];
   char* merged_fname_end = memcpya(merged_fname, outname, (uintptr_t)(outname_end - outname));
   merged_fname_end = strcpya(merged_fname_end, merge_infix);
   for (uint32_t suffix_idx = 0; suffix_idx < 3; ++suffix_idx) {
     strcpy(merged_fname_end, g_out_suffixes[suffix_idx]);
-    Placeholder placeholder;
-    int32_t retval = create_placeholder(merged_fname, &placeholder);
+    // Without an infix, --make-just-bim/--make-just-fam deliberately rewrite
+    // part of the merged fileset.
+    const uint32_t exempt_mask = merge_infix[0]? 0 : (1U << suffix_idx);
+    int32_t retval = check_outputs_not_active(outname, outname_end, merged_fname, final_out_mask & (~exempt_mask));
     if (retval) {
       return retval;
     }
-    const char* merged_fname_ptr = merged_fname;
-    retval = check_outputs_not_inputs(outname, outname_end, final_out_mask, &merged_fname_ptr, 1, 0);
-    const int32_t retval2 = remove_placeholder(&placeholder);
-    if (retval || retval2) {
-      return retval? retval : retval2;
-    }
   }
   return 0;
+}
+
+// Check outputs against an auxiliary input that is read after they're written.
+static int32_t check_outputs_not_unread(char* outname, char* outname_end, uint32_t earlier_out_mask, const char* fname) {
+  if (!fname) {
+    return 0;
+  }
+  return check_outputs_not_inputs(outname, outname_end, earlier_out_mask, &fname, 1, 0);
 }
 
 // --make-bed is about to rename in_fname to dest_fname (= in_fname + '~').
@@ -899,6 +930,7 @@ int32_t plink(char* outname, char* outname_end, char* bedname, char* bimname, ch
   // --recode outputs to compare with the binary inputs
   const uint32_t recode_out_mask = recode_out_suffixes(calculation_type, recode_modifier);
   const uint32_t tucc_out_mask = tucc_out_suffixes(calculation_type, fam_ip->tucc_bed);
+  const uint32_t make_out_mask = make_out_suffixes(calculation_type);
 
   if ((cm_map_fname || update_cm) && (!marker_cms_needed)) {
     LOGERRPRINTF("Error: --%s results would never be used.  (Did you forget --make-bed?)\n", cm_map_fname? "cm-map" : "update-cm");
@@ -952,7 +984,50 @@ int32_t plink(char* outname, char* outname_end, char* bedname, char* bimname, ch
     retval = check_outputs_not_inputs(outname, outname_end, tucc_out_mask, in_fnames, 3, 0);
     if ((!retval) && (!(calculation_type & CALC_MERGE))) {
       // (merges require and write variant-major .bed files)
-      retval = check_vmaj_output(outname, outname_end, in_fnames);
+      retval = check_vmaj_output(outname, outname_end, in_fnames, make_out_mask | recode_out_mask | tucc_out_mask);
+    }
+    if ((!retval) && (!(calculation_type & CALC_MAKE_BED))) {
+      // --make-just-bim/--make-just-fam may rewrite the same-type input, but
+      // not another one.
+      retval = check_outputs_not_inputs_vacated(outname, outname_end, make_out_mask, in_fnames, 3, 0, make_out_mask);
+    }
+    if (retval) {
+      goto plink_ret_1;
+    }
+  }
+  {
+    // Auxiliary inputs which are read after some of these outputs have been
+    // written.  --tucc runs first, then --make-bed etc., then --recode.
+    // (Most others, e.g. --extract, are read before all of them, so it's fine
+    // to replace those.)
+    if (flip_subset_fname) {
+      retval = check_outputs_not_unread(outname, outname_end, tucc_out_mask, flip_fname);
+      if (!retval) {
+        retval = check_outputs_not_unread(outname, outname_end, tucc_out_mask, flip_subset_fname);
+      }
+    }
+    if (!retval) {
+      retval = check_outputs_not_unread(outname, outname_end, tucc_out_mask, cluster_ptr->zerofname);
+    }
+    if ((!retval) && update_chr) {
+      retval = check_outputs_not_unread(outname, outname_end, tucc_out_mask | (make_out_mask & OUT_SUFFIX_BED), update_chr->fname);
+    }
+    if (!retval) {
+      retval = check_outputs_not_unread(outname, outname_end, tucc_out_mask | make_out_mask, recode_allele_name);
+    }
+    const uint32_t all_out_mask = tucc_out_mask | make_out_mask | recode_out_mask;
+    // --all-pheno rereads the phenotype file for each phenotype.
+    const char* late_fnames[17] = {pheno_all? phenoname : nullptr, loop_assoc_fname, condition_fname, read_genome_fname, read_dists_fname, read_dists_id_fname, distance_wts_fname, rplugin_fname, ldip->show_tags_fname, (ldip->modifier & LD_SNP_LIST_FILE)? ldip->snpstr : nullptr, sc_ip->fname, sc_ip->range_fname, sc_ip->data_fname, cluster_ptr->match_fname, cluster_ptr->match_type_fname, cluster_ptr->qmatch_fname, cluster_ptr->qt_fname};
+    for (uii = 0; (!retval) && (uii < 17); ++uii) {
+      retval = check_outputs_not_unread(outname, outname_end, all_out_mask, late_fnames[uii]);
+    }
+    if (!retval) {
+      retval = check_outputs_not_unread(outname, outname_end, all_out_mask, clump_ip->range_fname);
+    }
+    const char* clump_fname_iter = clump_ip->fnames_flattened;
+    while ((!retval) && clump_fname_iter && (*clump_fname_iter)) {
+      retval = check_outputs_not_unread(outname, outname_end, all_out_mask, clump_fname_iter);
+      clump_fname_iter = &(clump_fname_iter[strlen(clump_fname_iter) + 1]);
     }
     if (retval) {
       goto plink_ret_1;
@@ -976,7 +1051,7 @@ int32_t plink(char* outname, char* outname_end, char* bedname, char* bimname, ch
     // bugfix: also no need if --merge-mode 6 or 7.
     ulii = ((merge_type & MERGE_MODE_MASK) < 6) && bed_suffix_conflict(calculation_type, recode_modifier);
     // files written after the merge, under the prefix without '-merge'
-    const uint32_t final_out_mask = ((calculation_type & CALC_MAKE_BED)? OUT_SUFFIX_FILESET : 0) | recode_out_mask | tucc_out_mask;
+    const uint32_t final_out_mask = make_out_mask | recode_out_mask | tucc_out_mask;
     if ((merge_type & MERGE_MODE_MASK) < 6) {
       retval = check_outputs_not_merge_result(outname, outname_end, ulii? "-merge" : "", final_out_mask);
       if (retval) {
@@ -14087,11 +14162,8 @@ int32_t main(int32_t argc, char** argv) {
       // write anything, so those may replace them with a warning.  The
       // exception is the '-merge' fileset, since it may be deleted later.
       const uint32_t conv_out_mask = conversion_is_output? OUT_SUFFIX_FILESET : 0;
-      uint32_t final_out_mask = recode_out_suffixes(calculation_type, recode_modifier) | tucc_out_suffixes(calculation_type, family_info.tucc_bed);
+      uint32_t final_out_mask = recode_out_suffixes(calculation_type, recode_modifier) | tucc_out_suffixes(calculation_type, family_info.tucc_bed) | make_out_suffixes(calculation_type);
       uint32_t merge_prefix_out_mask = 0;
-      if (calculation_type & CALC_MAKE_BED) {
-	final_out_mask |= OUT_SUFFIX_FILESET;
-      }
       if (calculation_type & CALC_MERGE) {
 	if ((merge_type & MERGE_MODE_MASK) >= 6) {
 	  final_out_mask |= OUT_SUFFIX_DIFF | OUT_SUFFIX_MISSNP;
