@@ -176,7 +176,8 @@ plink --bed other.bed --bim x.bim --fam x.fam --snp a --filter-females \
     cmp -s x.bim~ orig.bim && cmp -s x.fam~ orig.fam && test ! -e x.bed~
 check "--make-bed backs up a .bim and .fam that go with another .bed" $?
 
-# A hard link would still lead to the renamed input.
+# A hard link would still lead to the renamed input.  (These aren't detected on
+# Windows, where only full paths are compared.)
 for ext in bed bim fam; do
     fresh
     make_x
@@ -184,6 +185,38 @@ for ext in bed bim fam; do
     rejected "--make-bed rejects an output .$ext hard-linked to an input" \
              --bfile x --snp a --make-bed --out z
 done
+
+# So would the output, if the input name is a symlink to it.
+fresh
+make_x
+ln -s x.bim z.bim
+rejected "--make-bed rejects an input .bim symlinked to the output" \
+         --bed x.bed --bim z.bim --fam x.fam --snp a --make-bed --out x
+# The reverse is fine, as is an input symlink with the output's own name.
+fresh
+make_x
+cp x.bim orig.bim
+ln -s x.bim z.bim
+plink --bed x.bed --bim x.bim --fam x.fam --snp a --make-bed --out z > /dev/null 2>&1 &&
+    cmp -s x.bim~ orig.bim && test "$(wc -l < z.bim)" -eq 1
+check "--make-bed with an output .bim symlinked to the input backs it up" $?
+fresh
+make_x
+cp x.bim orig.bim
+mv x.bim real.bim
+ln -s real.bim x.bim
+plink --bfile x --snp a --make-bed --out x > /dev/null 2>&1 &&
+    cmp -s x.bim~ orig.bim && test "$(wc -l < x.bim)" -eq 1
+check "--bfile x --make-bed --out x works when x.bim is a symlink" $?
+
+# rename() does nothing when the backup is already a hard link to the input.
+fresh
+make_x
+cp x.bim orig.bim
+ln x.bim x.bim~
+plink --bfile x --snp a --make-bed --out x > /dev/null 2>&1 &&
+    cmp -s x.bim~ orig.bim && test "$(wc -l < x.bim)" -eq 1
+check "--make-bed separates a backup that was hard-linked to the input" $?
 
 # Nothing is renamed if an input is missing.
 fresh
@@ -217,6 +250,10 @@ printf '\x6c\x1b\x01\x00\x00' > y.bed
 plink --bfile x --recode --out t > /dev/null 2>&1
 rejected "--keep-autoconv --bmerge rejects a kept fileset over a merge input" \
          --file t --keep-autoconv --bmerge y --merge-mode 6 --out y
+rejected "--keep-autoconv --bmerge rejects a missing fileset" \
+         --file t --keep-autoconv --bmerge missing --merge-mode 6 --out missing
+rejected "--keep-autoconv --bmerge rejects a missing .bed" \
+         --file t --keep-autoconv --bmerge new.bed x.bim x.fam --merge-mode 6 --out new
 rejected "--keep-autoconv --merge-list is rejected" \
          --file t --keep-autoconv --merge-list inputs --recode lgen --out y
 plink --file t --keep-autoconv --bmerge y --merge-mode 6 --out z > /dev/null 2>&1 &&

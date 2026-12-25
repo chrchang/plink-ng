@@ -353,6 +353,22 @@ static uint32_t final_out_suffixes(uint64_t calculation_type, uint32_t recode_mo
   return suffix_mask;
 }
 
+// Assumes both names have the same realpath.  Returns 0 if outname would still
+// lead to the input file after in_fname is renamed, because in_fname is a
+// symlink and outname isn't the same directory entry.
+static uint32_t rename_protects_input(const char* in_fname, const char* outname) {
+#ifdef _WIN32
+  return 1;
+#else
+  struct stat in_stat;
+  struct stat out_stat;
+  if (lstat(in_fname, &in_stat) || lstat(outname, &out_stat)) {
+    return 0;
+  }
+  return (!S_ISLNK(in_stat.st_mode)) || ((in_stat.st_dev == out_stat.st_dev) && (in_stat.st_ino == out_stat.st_ino));
+#endif
+}
+
 // Appends '~' to each selected filename, both on disk and in fnames[].
 static int32_t append_tildes(uint32_t fname_mask, char** fnames) {
   if (fname_mask) {
@@ -366,6 +382,10 @@ static int32_t append_tildes(uint32_t fname_mask, char** fnames) {
     const uint32_t slen = strlen(fname);
     memcpy(g_textbuf, fname, slen + 1);
     memcpy(&(fname[slen]), "~", 2);
+    if (same_existing_file(g_textbuf, fname)) {
+      // rename() does nothing if both names are hard links to the same file
+      unlink(fname);
+    }
     if (rename(g_textbuf, fname)) {
       LOGERRPRINTFWW("Error: Failed to append '~' to input filename %s.\n", g_textbuf);
       return 1;
@@ -583,9 +603,9 @@ int32_t plink(char* outname, char* outname_end, char* bedname, char* bimname, ch
       memcpy(outname_end, (uii == 0)? ".bed" : ((uii == 1)? ".bim" : ".fam"), 5);
 #ifdef _WIN32
       ujj = GetFullPathName(in_fname, FNAMESIZE, g_textbuf, nullptr);
-      if (ujj && (ujj <= FNAMESIZE) && realpath_identical(outname, g_textbuf, &(g_textbuf[FNAMESIZE + 64])))
+      if (ujj && (ujj <= FNAMESIZE) && realpath_identical(outname, g_textbuf, &(g_textbuf[FNAMESIZE + 64])) && rename_protects_input(in_fname, outname))
 #else
-      if (realpath(in_fname, g_textbuf) && realpath_identical(outname, g_textbuf, &(g_textbuf[FNAMESIZE + 64])))
+      if (realpath(in_fname, g_textbuf) && realpath_identical(outname, g_textbuf, &(g_textbuf[FNAMESIZE + 64])) && rename_protects_input(in_fname, outname))
 #endif
       {
 	backup_mask |= 1U << uii;
@@ -13700,12 +13720,20 @@ int32_t main(int32_t argc, char** argv) {
     }
     if (is_text_input) {
       if ((calculation_type & CALC_MERGE) && (misc_flags & MISC_KEEP_AUTOCONV)) {
-	// The kept fileset is written before the merge reads its inputs.
+	// The kept fileset is written before the merge reads its inputs, so it
+	// must not replace one, or stand in for a missing one.
 	if (merge_type & MERGE_LIST) {
 	  logerrprint("Error: --keep-autoconv cannot be used with --merge-list.  Convert the text\nfileset in a separate run.\n");
 	  goto main_ret_INVALID_CMDLINE;
 	}
 	const char* merge_fnames[3] = {mergename1, mergename2, mergename3};
+	for (uint32_t fname_idx = 0; fname_idx < ((merge_type & MERGE_BINARY)? 3 : 2); fname_idx++) {
+	  if (!same_existing_file(merge_fnames[fname_idx], merge_fnames[fname_idx])) {
+	    LOGERRPRINTFWW(g_errstr_fopen, merge_fnames[fname_idx]);
+	    retval = RET_OPEN_FAIL;
+	    goto main_ret_1;
+	  }
+	}
 	retval = check_outputs_not_inputs(outname, outname_end, OUT_SUFFIX_FILESET, merge_fnames, 3, 0);
 	if (retval) {
 	  goto main_ret_1;
