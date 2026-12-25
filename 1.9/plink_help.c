@@ -537,7 +537,7 @@ int32_t disp_help(uint32_t param_ct, char** argv) {
 "    modifier is present) report.  This can be combined with --within/--family\n"
 "    to produce a cluster-stratified allele frequency/count report instead, or\n"
 "    the 'case-control' modifier to report case and control allele frequencies\n"
-"    separately.\n"
+"    separately.  (--within/--family and 'case-control' cannot be combined.)\n"
 "    --freqx generates a more detailed genotype count report, designed for use\n"
 "    with --read-freq.\n\n"
 		);

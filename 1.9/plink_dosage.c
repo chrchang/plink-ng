@@ -90,6 +90,10 @@ int32_t dosage_load_score_files(Score_info* sc_ip, char* outname, char* outname_
   uint32_t rangename_len_limit;
   uint32_t slen;
   int32_t ii;
+  retval = check_score_output(sc_ip, outname, outname_end);
+  if (retval) {
+    goto dosage_load_score_files_ret_1;
+  }
   loadbuf_size = bigstack_left();
   if (loadbuf_size > MAXLINEBUFLEN) {
     loadbuf_size = MAXLINEBUFLEN;
@@ -159,7 +163,7 @@ int32_t dosage_load_score_files(Score_info* sc_ip, char* outname, char* outname_
     if (!bufptr_arr[2]) {
       goto dosage_load_score_files_ret_MISSING_TOKENS;
     }
-    if (scan_double(bufptr_arr[effect_idx], &dxx)) {
+    if (scan_finite_doublex(bufptr_arr[effect_idx], &dxx)) {
       miss_ct++;
     } else {
       ulii = strlen_se(bufptr_arr[varid_idx]) + 1;
@@ -241,7 +245,7 @@ int32_t dosage_load_score_files(Score_info* sc_ip, char* outname, char* outname_
     bufptr_arr[0] = next_token_multz(bufptr, first_col_m1);
     bufptr_arr[1] = next_token_mult(bufptr_arr[0], col_01_delta);
     bufptr_arr[2] = next_token_mult(bufptr_arr[1], col_12_delta);
-    if (!scan_double(bufptr_arr[effect_idx], &dxx)) {
+    if (!scan_finite_doublex(bufptr_arr[effect_idx], &dxx)) {
       slen = strlen_se(bufptr_arr[varid_idx]);
       memcpyx(&(score_marker_ids[marker_idx * max_score_marker_id_len]), bufptr_arr[varid_idx], slen, '\0');
       if (++marker_idx == score_marker_ct) {
@@ -283,7 +287,7 @@ int32_t dosage_load_score_files(Score_info* sc_ip, char* outname, char* outname_
     bufptr_arr[0] = next_token_multz(bufptr, first_col_m1);
     bufptr_arr[1] = next_token_mult(bufptr_arr[0], col_01_delta);
     bufptr_arr[2] = next_token_mult(bufptr_arr[1], col_12_delta);
-    if (!scan_double(bufptr_arr[effect_idx], &dxx)) {
+    if (!scan_finite_doublex(bufptr_arr[effect_idx], &dxx)) {
       // guaranteed to succeed unless the user is overwriting the file between
       // load passes, which we won't bother defending against
       marker_idx = (uint32_t)bsearch_str(bufptr_arr[varid_idx], strlen_se(bufptr_arr[varid_idx]), score_marker_ids, max_score_marker_id_len, score_marker_ct);
@@ -347,7 +351,7 @@ int32_t dosage_load_score_files(Score_info* sc_ip, char* outname, char* outname_
       }
       ii = bsearch_str(bufptr_arr[varid_idx], strlen_se(bufptr_arr[varid_idx]), score_marker_ids, max_score_marker_id_len, score_marker_ct);
       if (ii != -1) {
-        if (scan_double(bufptr_arr[1 - varid_idx], &dxx) || (dxx != dxx)) {
+        if (scan_finite_doublex(bufptr_arr[1 - varid_idx], &dxx)) {
 	  miss_ct++;
 	} else {
 	  if (is_set(score_qrange_key_exists, ii)) {
@@ -401,7 +405,7 @@ int32_t dosage_load_score_files(Score_info* sc_ip, char* outname, char* outname_
       slen = strlen_se(bufptr);
       bufptr_arr[1] = skip_initial_spaces(&(bufptr[slen]));
       bufptr_arr[2] = next_token(bufptr_arr[1]);
-      if ((!bufptr_arr[2]) || scan_double(bufptr_arr[1], &lbound) || scan_double(bufptr_arr[2], &ubound) || (lbound != lbound) || (ubound != ubound) || (lbound > ubound)) {
+      if ((!bufptr_arr[2]) || scan_doublex(bufptr_arr[1], &lbound) || scan_doublex(bufptr_arr[2], &ubound) || (lbound != lbound) || (ubound != ubound) || (lbound > ubound)) {
 	// count these skips?
 	continue;
       }
@@ -437,7 +441,7 @@ int32_t dosage_load_score_files(Score_info* sc_ip, char* outname, char* outname_
       slen = strlen_se(bufptr);
       bufptr_arr[1] = skip_initial_spaces(&(bufptr[slen]));
       bufptr_arr[2] = next_token(bufptr_arr[1]);
-      if ((!bufptr_arr[2]) || scan_double(bufptr_arr[1], &lbound) || scan_double(bufptr_arr[2], &ubound) || (lbound != lbound) || (ubound != ubound) || (lbound > ubound)) {
+      if ((!bufptr_arr[2]) || scan_doublex(bufptr_arr[1], &lbound) || scan_doublex(bufptr_arr[2], &ubound) || (lbound != lbound) || (ubound != ubound) || (lbound > ubound)) {
 	continue;
       }
       memcpyx(&(score_qrange_names[ulii * max_qrange_name_len]), bufptr, slen, '\0');
@@ -451,6 +455,21 @@ int32_t dosage_load_score_files(Score_info* sc_ip, char* outname, char* outname_
     }
     if (fclose_null(&infile)) {
       goto dosage_load_score_files_ret_READ_FAIL;
+    }
+    if (qrange_ct > 1) {
+      unsigned char* bigstack_mark = g_bigstack_base;
+      char* sorted_names;
+      if (bigstack_alloc_c(qrange_ct * max_qrange_name_len, &sorted_names)) {
+	goto dosage_load_score_files_ret_NOMEM;
+      }
+      memcpy(sorted_names, score_qrange_names, qrange_ct * max_qrange_name_len);
+      qsort(sorted_names, qrange_ct, max_qrange_name_len, strcmp_casted);
+      bufptr = scan_for_duplicate_ids(sorted_names, qrange_ct, max_qrange_name_len);
+      if (bufptr) {
+	LOGPREPRINTFWW("Error: Duplicate range name '%s' in --q-score-range range file.\n", bufptr);
+	goto dosage_load_score_files_ret_INVALID_FORMAT_2;
+      }
+      bigstack_reset(bigstack_mark);
     }
     LOGPRINTF("--q-score-range: %" PRIuPTR " range%s loaded.\n", qrange_ct, (qrange_ct == 1)? "" : "s");
     *qrange_ct_ptr = qrange_ct;
@@ -527,6 +546,7 @@ int32_t plink1_dosage(Dosage_info* doip, char* famname, char* mapname, char* out
   double* score_qrange_bounds = nullptr;
   double* cur_scores = nullptr;
   double* score_bases = nullptr;
+  double* score_abs_sums = nullptr;
 #ifndef NOLAPACK
   double* pheno_d2 = nullptr;
   double* covars_cov_major_buf = nullptr;
@@ -1143,6 +1163,7 @@ int32_t plink1_dosage(Dosage_info* doip, char* famname, char* mapname, char* out
       // be zero-initialized
       if (bigstack_calloc_d(sample_ct * qrange_ct, &cur_scores) ||
           bigstack_calloc_d(qrange_ct, &score_bases) ||
+          bigstack_calloc_d(qrange_ct, &score_abs_sums) ||
           bigstack_calloc_ui(qrange_ct, &score_range_obs_cts) ||
           bigstack_calloc_ui(sample_ct * qrange_ct, &score_miss_cts)) {
 	goto plink1_dosage_ret_NOMEM;
@@ -1151,6 +1172,7 @@ int32_t plink1_dosage(Dosage_info* doip, char* famname, char* mapname, char* out
     } else {
       if (bigstack_calloc_d(sample_ct, &cur_scores) ||
           bigstack_calloc_d(1, &score_bases) ||
+          bigstack_calloc_d(1, &score_abs_sums) ||
           bigstack_calloc_ui(1, &score_range_obs_cts) ||
           bigstack_calloc_ui(sample_ct, &score_miss_cts)) {
 	goto plink1_dosage_ret_NOMEM;
@@ -2073,6 +2095,7 @@ int32_t plink1_dosage(Dosage_info* doip, char* famname, char* mapname, char* out
 	      }
 	    }
 	    score_range_obs_cts[qrange_idx] += 1;
+	    score_abs_sums[qrange_idx] += fabs(score_cur_effect_size);
 	    dptr = &(cur_scores[sample_ct * qrange_idx]);
 	    if (score_center) {
 	      score_bases[qrange_idx] -= score_missing_effect;
@@ -2237,13 +2260,16 @@ int32_t plink1_dosage(Dosage_info* doip, char* famname, char* mapname, char* out
         *bufptr++ = ' ';
 	ujj = uii - uiptr[sample_idx];
 	if (dosage_score_cnt) {
-	  bufptr = uint32toa_w6x(uii, ' ', bufptr);
+	  bufptr = uint32toa_w6x(ujj, ' ', bufptr);
 	}
         if (score_mean_impute) {
 	  ujj = uii;
 	}
 	dyy = dxx + dptr[sample_idx];
-	if (fabs(dyy) < SMALL_EPSILON) {
+	if (score_report_average && (!ujj)) {
+	  // no observations to average
+	  dyy = NAN;
+	} else if (fabs(dyy) < score_abs_sums[qrange_idx] * RECIP_2_53) {
 	  dyy = 0;
 	} else if (score_report_average) {
 	  dyy /= ((double)((int32_t)ujj));

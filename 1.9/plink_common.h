@@ -1341,6 +1341,11 @@ HEADER_INLINE uint32_t scan_doublex(const char* ss, double* valp) {
   return (ss == ss2) || (!is_space_or_eoln(ss2[0]));
 }
 
+// Whole token must be a finite number.
+HEADER_INLINE uint32_t scan_finite_doublex(const char* ss, double* valp) {
+  return scan_doublex(ss, valp) || (*valp != *valp) || (*valp == INFINITY) || (*valp == -INFINITY);
+}
+
 uint32_t scan_posint_cappedx(const char* ss, uint64_t cap, uint32_t* valp);
 
 uint32_t scan_uint_cappedx(const char* ss, uint64_t cap, uint32_t* valp);
