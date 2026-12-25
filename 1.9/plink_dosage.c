@@ -2275,8 +2275,9 @@ int32_t plink1_dosage(Dosage_info* doip, char* famname, char* mapname, char* out
 	if (score_report_average && (!ujj)) {
 	  // no observations to average
 	  dyy = NAN;
-	} else if (fabs(dyy) < SMALL_EPSILON * (score_base_abs_sums[qrange_idx] + dptr2[sample_idx])) {
-	  // This sample's terms cancel out, up to rounding error.
+	} else if (fabs(dyy) < SMALL_EPSILON * MINV(1.0, score_base_abs_sums[qrange_idx] + dptr2[sample_idx])) {
+	  // This sample's terms cancel out, up to rounding error.  (Cutoff is
+	  // capped since a larger remainder may be meaningful.)
 	  dyy = 0;
 	} else if (score_report_average) {
 	  dyy /= ((double)((int32_t)ujj));

@@ -198,6 +198,17 @@ plink --fam x.fam --dosage dos_cancel format=1 --score w_cancel sum --out out > 
 test "$(last_col out.profile | awk '{ print $1, ($2 > 0) }')" = "0 1"
 check "dosage --score still rounds cancelled scores to zero" $?
 
+# ...but a remainder which isn't tiny is kept, no matter how large the weights.
+printf 'SNP A1 A2 F 1 F 2 F 3 F 4\na A G 2 0 0 0\nb A G 2 0 0 0\n' > dos_two
+printf 'a A 100000000000000\nb A -99999999999999\n' > w_cancel
+plink --fam x.fam --dosage dos_two format=1 --score w_cancel sum --out out > /dev/null 2>&1
+test "$(awk 'NR == 2 { print $NF }' out.profile)" = 1
+check "dosage --score keeps the difference between large weights" $?
+printf 'a A 1e308\nb A -9e307\n' > w_cancel
+plink --fam x.fam --dosage dos_two format=1 --score w_cancel sum --out out > /dev/null 2>&1
+test "$(awk 'NR == 2 { print $NF }' out.profile)" = 1e+307
+check "dosage --score handles an overflowing sum of absolute values" $?
+
 # --q-score-range can be read from a pipe.
 printf 'r1 1 1\n' | plink --bfile x --score w --q-score-range /dev/stdin q --out out > /dev/null 2>&1 &&
     test -s out.r1.profile
