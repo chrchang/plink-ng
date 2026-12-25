@@ -459,6 +459,7 @@ int32_t dosage_load_score_files(Score_info* sc_ip, char* outname, char* outname_
 	goto dosage_load_score_files_ret_NOMEM;
       }
       memcpy(sorted_names, score_qrange_names, qrange_ct * max_qrange_name_len);
+      normalize_fname_case(qrange_ct * max_qrange_name_len, sorted_names);
       qsort(sorted_names, qrange_ct, max_qrange_name_len, strcmp_casted);
       bufptr = scan_for_duplicate_ids(sorted_names, qrange_ct, max_qrange_name_len);
       if (bufptr) {
@@ -2265,7 +2266,10 @@ int32_t plink1_dosage(Dosage_info* doip, char* famname, char* mapname, char* out
 	if (score_report_average && (!ujj)) {
 	  // no observations to average
 	  dyy = NAN;
-	} else if (fabs(dyy) < score_abs_sums[qrange_idx] * RECIP_2_53) {
+	} else if ((fabs(dyy) < SMALL_EPSILON) && (fabs(dyy) < score_abs_sums[qrange_idx] * RECIP_2_53)) {
+	  // Second condition keeps valid scores when all weights are tiny.  First
+	  // condition is needed since large weights may not have contributed to
+	  // this sample's score.
 	  dyy = 0;
 	} else if (score_report_average) {
 	  dyy /= ((double)((int32_t)ujj));

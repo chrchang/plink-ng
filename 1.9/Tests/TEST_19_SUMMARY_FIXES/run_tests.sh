@@ -95,6 +95,18 @@ for mode in genotype dosage; do
     test -z "$(ls | grep '^dup.*profile$')"
     check "$mode --q-score-range writes nothing on duplicate names" $?
 
+    # On macOS, these are the same file by default.
+    printf 'lo 1 1\nLO 2 2\n' > r
+    if [[ "$(uname)" == Darwin ]]; then
+        rejected "$mode --q-score-range rejects names differing only in case" \
+            "Duplicate range name 'lo'" \
+            $src --score w $avg --q-score-range r q --out dup
+    else
+        plink $src --score w $avg --q-score-range r q --out dup > /dev/null 2>&1 &&
+            test -s dup.lo.profile && test -s dup.LO.profile
+        check "$mode --q-score-range allows names differing only in case" $?
+    fi
+
     # Numeric prefixes and nonfinite values were accepted as weights.
     for bad in 1,5 1e400 nan inf 0.5x; do
         printf 'a A %s\n' "$bad" > w_bad
@@ -158,6 +170,15 @@ for impute in "" no-mean-imputation; do
     check "dosage include-cnt excludes missing dosages ($impute)" $?
 done
 
+# A large weight shouldn't affect samples with zero dosage there, like sample 3.
+printf 'a A 1e20\nb A 1\n' > w_big
+plink --fam x.fam --dosage dos format=1 --score w_big sum --out out > /dev/null 2>&1
+printf 'b A 1\n' > w_b
+plink --fam x.fam --dosage dos format=1 --score w_b sum --out good > /dev/null 2>&1
+test "$(awk 'NR == 4 { print ($NF > 0), $NF }' out.profile)" = \
+     "$(awk 'NR == 4 { print 1, $NF }' good.profile)"
+check "dosage --score keeps scores much smaller than an unused weight" $?
+
 # --q-score-range can be read from a pipe.
 printf 'r1 1 1\n' | plink --bfile x --score w --q-score-range /dev/stdin q --out out > /dev/null 2>&1 &&
     test -s out.r1.profile
@@ -206,6 +227,19 @@ done
 test "$(awk '$3 == "v1" { print $10, $11 }' het.vcf)" = "0/1 1/1" &&
     test "$(awk '$3 == "v1" { print $10, $11 }' hom.vcf)" = "1 1"
 check "--impute-sex --recode vcf keeps newly haploid het calls" $?
+
+# Conversely, the original sexes' het. haploids don't matter when the sample is
+# now female: this must match imputing and exporting separately.
+fixture old 'F 1 0 0 1 1\nF 2 0 0 2 1\nF 3 0 0 2 1\n' "$bim" \
+    '\x32\x32\x32\x32\x32\x32\x32\x32\x32'
+plink --bfile old --impute-sex 0.2 0.5 --recode vcf --keep-allele-order \
+      --out direct > /dev/null 2>&1
+plink --bfile old --impute-sex 0.2 0.5 --make-bed --keep-allele-order \
+      --out step1 > /dev/null 2>&1
+plink --bfile step1 --recode vcf --keep-allele-order --out step2 > /dev/null 2>&1
+test "$(awk '$3 == "v1" { print $10, $11, $12 }' direct.vcf)" = "0/1 1 0" &&
+    test "$(grep -v '^##' direct.vcf)" = "$(grep -v '^##' step2.vcf)"
+check "--impute-sex --recode vcf ignores obsolete het. haploids" $?
 
 # A missing male's X genotype was only inferred when his father matched his
 # mother.

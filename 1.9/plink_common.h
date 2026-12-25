@@ -2108,6 +2108,18 @@ HEADER_INLINE int32_t filename_exists(const char* __restrict fname_append, char*
 // inode, so symlinks and hard links count; same full path on Windows).
 uint32_t same_existing_file(const char* fname1, const char* fname2);
 
+// For checking whether filenames collide: macOS and Windows filesystems are
+// case-insensitive by default.
+HEADER_INLINE void normalize_fname_case(uintptr_t len, char* fnames) {
+#if defined(__APPLE__) || defined(_WIN32)
+  for (uintptr_t ulii = 0; ulii < len; ulii++) {
+    if ((fnames[ulii] >= 'A') && (fnames[ulii] <= 'Z')) {
+      fnames[ulii] += 32;
+    }
+  }
+#endif
+}
+
 // Main output file suffixes, for check_outputs_not_inputs().
 #define OUT_SUFFIX_BED 1
 #define OUT_SUFFIX_BIM 2

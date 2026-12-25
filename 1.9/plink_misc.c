@@ -3403,6 +3403,7 @@ int32_t sexcheck(FILE* bedfile, uintptr_t bed_offset, char* outname, char* outna
     *gender_unk_ct_ptr = gender_unk_ct;
     if (hh_exists_ptr) {
       // The initial scan used the original sexes.
+      *hh_exists_ptr &= ~(XMHH_EXISTS | Y_FIX_NEEDED);
       if (alloc_collapsed_haploid_filters(sample_exclude, sex_male, unfiltered_sample_ct, sample_ct, XMHH_EXISTS, 0, nullptr, &sample_male_include2)) {
 	goto sexcheck_ret_NOMEM;
       }
@@ -4827,6 +4828,7 @@ int32_t score_report(Score_info* sc_ip, FILE* bedfile, uintptr_t bed_offset, uin
 	strcpy(bufptr, cur_entry->name);
 	bufptr = &(bufptr[uljj]);
       }
+      normalize_fname_case(ulii * uljj, sorted_names);
       qsort(sorted_names, ulii, uljj, strcmp_casted);
       bufptr = scan_for_duplicate_ids(sorted_names, ulii, uljj);
       if (bufptr) {
