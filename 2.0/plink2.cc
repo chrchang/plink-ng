@@ -243,7 +243,9 @@ FLAGSET64_DEF_START()
   kfFilterExcludeBed0 = (1 << 16),
   kfFilterExcludeBed1 = (1 << 17),
   kfFilterSelectSidRepresentatives = (1 << 18),
-  kfFilterMendel = (1 << 19)
+  kfFilterMendel = (1 << 19),
+  // Genotypes may be reordered or edited.  Doesn't imply a dependency.
+  kfFilterPgenChange = (1 << 20)
 FLAGSET64_DEF_END(FilterFlags);
 
 // Bit indices are self-numbering, so two branches that each append a
@@ -525,11 +527,14 @@ typedef struct Plink2CmdlineStruct {
   // filter_flags tracks some info about flags which may cause the .pgen part
   // of --make-pgen's output to change (affects sample_include/variant_include,
   // etc.)  other .psam/.pvar/.pgen dependency info is now tracked by
-  // dependency_flags (which is set to a superset of filter_flags at the end of
-  // command-line parsing).
+  // dependency_flags (which is set to a superset of filter_flags, excluding
+  // kfFilterPgenChange, at the end of command-line parsing).
   // (filter_flags & kfFilterPsamReq) and (filter_flags & kfFilterPvarReq) can
   // now be used to detect whether sample_include or variant_include may be
   // modified.
+  // Chromosome filters are a special case: they're already applied to
+  // imported/merged data, so they aren't reflected here until just before
+  // Plink2Core() is called.
   FilterFlags filter_flags;
   FilterFlags dependency_flags;
 
@@ -1509,8 +1514,9 @@ PglErr Plink2Core(const Plink2Cmdline* pcp, MakePlink2Flags make_plink2_flags, c
         }
         char* pgenname_end = memcpya(pgenname, outname, outname_end - outname);
         pgenname_end = strcpya_k(pgenname_end, ".pgen");
-        // bugfix (25 Dec 2026): this shortcut can't be taken with --loop-cats
-        const uint32_t no_vmaj_ext = (pcp->command_flags1 & kfCommand1MakePlink2) && (!pcp->filter_flags) && (!pcp->loop_cats_phenoname) && ((make_plink2_flags & (kfMakePgen | kfMakePlink2MJoin | (kfMakePgenFormatBase * 3) | kfMakePgenWriterVer)) == kfMakePgen);
+        // bugfix (25 Dec 2026): LoadPvar() skips variants with negative positions
+        // even when there's no command-line filter.
+        const uint32_t no_vmaj_ext = (pcp->command_flags1 & kfCommand1MakePlink2) && (!pcp->filter_flags) && (variant_ct == raw_variant_ct) && ((make_plink2_flags & (kfMakePgen | kfMakePlink2MJoin | (kfMakePgenFormatBase * 3) | kfMakePgenWriterVer)) == kfMakePgen);
         if (no_vmaj_ext) {
           *pgenname_end = '\0';
           make_plink2_flags &= ~kfMakePgen;
@@ -5518,6 +5524,7 @@ int main(int argc, char** argv) {
           if (flagname_p2[2] == '1') {
             pc.misc_flags |= kfMiscAlt1Allele;
           }
+          pc.filter_flags |= kfFilterPgenChange;
           pc.dependency_flags |= kfFilterPvarReq;
         } else if (strequal_k_unsafe(flagname_p2, "f-pseudocount")) {
           if (unlikely(EnforceParamCtRange(argvk[arg_idx], param_ct, 1, 1))) {
@@ -7925,6 +7932,7 @@ int main(int argc, char** argv) {
           pc.dependency_flags |= kfFilterAllReq;
         } else if (strequal_k_unsafe(flagname_p2, "ill-missing-with-ref")) {
           make_plink2_flags |= kfMakePlink2FillMissingWithRef;
+          pc.filter_flags |= kfFilterPgenChange;
           goto main_param_zero;
         } else if (strequal_k_unsafe(flagname_p2, "lip")) {
           if (unlikely(EnforceParamCtRange(argvk[arg_idx], param_ct, 1, 2))) {
@@ -8247,7 +8255,7 @@ int main(int argc, char** argv) {
           if (unlikely(reterr)) {
             goto main_ret_1;
           }
-          pc.dependency_flags |= kfFilterPvarReq;
+          pc.filter_flags |= kfFilterPvarReq;
         } else if (strequal_k_unsafe(flagname_p2, "ene-all")) {
           if (unlikely(EnforceParamCtRange(argvk[arg_idx], param_ct, 0, 0))) {
             goto main_ret_INVALID_CMDLINE_2A;
@@ -8258,7 +8266,7 @@ int main(int argc, char** argv) {
             goto main_ret_INVALID_CMDLINE_A;
           }
           pc.set_info.flags |= kfSetGeneAll;
-          pc.dependency_flags |= kfFilterPvarReq;
+          pc.filter_flags |= kfFilterPvarReq;
         } else if (strequal_k_unsafe(flagname_p2, "eno-counts")) {
           if (unlikely(EnforceParamCtRange(argvk[arg_idx], param_ct, 0, 2))) {
             goto main_ret_INVALID_CMDLINE_2A;
@@ -9262,6 +9270,9 @@ int main(int argc, char** argv) {
             snprintf(g_logbuf, kLogbufSize, "Error: '%s' is not a valid mode for --indiv-sort.\n", mode_str);
             goto main_ret_INVALID_CMDLINE_WWA;
           }
+          if (pc.sample_sort_mode > kSortNone) {
+            pc.filter_flags |= kfFilterPgenChange;
+          }
           if (unlikely((param_ct > 1) && (pc.sample_sort_mode != kSortFile))) {
             snprintf(g_logbuf, kLogbufSize, "Error: '--indiv-sort %s' does not accept additional arguments.\n", mode_str);
             goto main_ret_INVALID_CMDLINE_2A;
@@ -9845,6 +9856,7 @@ int main(int argc, char** argv) {
             goto main_ret_INVALID_CMDLINE_WWA;
           }
           pc.command_flags1 |= kfCommand1KingCutoff;
+          pc.filter_flags |= kfFilterPsamReq;
         } else if (strequal_k_unsafe(flagname_p2, "ing-table-filter")) {
           if (unlikely(EnforceParamCtRange(argvk[arg_idx], param_ct, 1, 1))) {
             goto main_ret_INVALID_CMDLINE_2A;
@@ -10101,6 +10113,7 @@ int main(int argc, char** argv) {
           if (unlikely(reterr)) {
             goto main_ret_1;
           }
+          pc.filter_flags |= kfFilterPsamReq;
         } else if (strequal_k_unsafe(flagname_p2, "ax-chrx-import")) {
           import_flags |= kfImportLaxChrX;
           goto main_param_zero;
@@ -11174,6 +11187,7 @@ int main(int argc, char** argv) {
             }
           }
           pc.misc_flags |= kfMiscMajRef;
+          pc.filter_flags |= kfFilterPgenChange;
           pc.dependency_flags |= kfFilterAllReq | kfFilterNoSplitChr;
         } else if (strequal_k_unsafe(flagname_p2, "af")) {
           if (unlikely(pc.flip_info.subset_fname || (make_plink2_flags & kfMakePlink2FillMissingWithRef))) {
@@ -13566,6 +13580,7 @@ int main(int argc, char** argv) {
           if (unlikely(reterr)) {
             goto main_ret_1;
           }
+          pc.filter_flags |= kfFilterPgenChange;
           pc.dependency_flags |= kfFilterPvarReq;
         } else if (strequal_k_unsafe(flagname_p2, "ef-from-fa")) {
           if (unlikely((pc.misc_flags & kfMiscMajRef) || pc.alt_allele_flag)) {
@@ -13600,6 +13615,7 @@ int main(int argc, char** argv) {
             goto main_ret_INVALID_CMDLINE_A;
           }
           pc.fa_flags |= kfFaRefFrom;
+          pc.filter_flags |= kfFilterPgenChange;
           pc.dependency_flags |= kfFilterPvarReq | kfFilterNonrefFlagsNeededSet;
         } else if (strequal_k_unsafe(flagname_p2, "m-dup")) {
           if (unlikely(EnforceParamCtRange(argvk[arg_idx], param_ct, 0, 2))) {
@@ -13636,7 +13652,7 @@ int main(int argc, char** argv) {
             pc.dependency_flags |= kfFilterOpportunisticPgen;
           }
           pc.rmdup_mode = rmdup_mode;
-          pc.dependency_flags |= kfFilterPvarReq;
+          pc.filter_flags |= kfFilterPvarReq;
         } else if (strequal_k_unsafe(flagname_p2, "eference")) {
           if (unlikely(EnforceParamCtRange(argvk[arg_idx], param_ct, 1, 1))) {
             goto main_ret_INVALID_CMDLINE_2A;
@@ -14087,6 +14103,7 @@ int main(int argc, char** argv) {
             }
           }
           make_plink2_flags |= kfMakePlink2SetInvalidHaploidMissing;
+          pc.filter_flags |= kfFilterPgenChange;
         } else if (strequal_k_unsafe(flagname_p2, "et-mixed-mt-missing")) {
           if (unlikely(!(pc.command_flags1 & kfCommand1MakePlink2))) {
             logerrputs("Error: --set-mixed-mt-missing must be used with --make-[b]pgen/--make-bed.\n");
@@ -14114,6 +14131,7 @@ int main(int argc, char** argv) {
             }
           }
           make_plink2_flags |= kfMakePlink2SetMixedMtMissing;
+          pc.filter_flags |= kfFilterPgenChange;
         } else if (strequal_k_unsafe(flagname_p2, "ample")) {
           if (unlikely(load_params || (xload & (~(kfXloadOxGen | kfXloadOxBgen | kfXloadOxHaps | kfXloadOxLegend | kfXloadOxSample))))) {
             goto main_ret_INVALID_CMDLINE_INPUT_CONFLICT;
@@ -14378,6 +14396,7 @@ int main(int argc, char** argv) {
           } else {
             pc.sort_vars_mode = kSortNatural;
           }
+          pc.filter_flags |= kfFilterPgenChange;
         } else if (strequal_k_unsafe(flagname_p2, "ample-diff")) {
           if (unlikely(EnforceParamCtRange(argvk[arg_idx], param_ct, 1, 0x7fffffff))) {
             goto main_ret_INVALID_CMDLINE_2A;
@@ -14676,6 +14695,7 @@ int main(int argc, char** argv) {
             goto main_ret_INVALID_CMDLINE_A;
           }
           make_plink2_flags |= kfMakePlink2SetMeMissing;
+          pc.filter_flags |= kfFilterPgenChange;
           goto main_param_zero;
         } else if (unlikely(!strequal_k_unsafe(flagname_p2, "ilent"))) {
           goto main_ret_INVALID_CMDLINE_UNRECOGNIZED;
@@ -15110,7 +15130,8 @@ int main(int argc, char** argv) {
           if (unlikely(reterr)) {
             goto main_ret_1;
           }
-          pc.dependency_flags |= kfFilterPvarReq;
+          // variants with negative positions are removed
+          pc.filter_flags |= kfFilterPvarReq;
         } else if (strequal_k_unsafe(flagname_p2, "pdate-name")) {
           if (unlikely(pc.recover_var_ids_fname)) {
             logerrputs("Error: --update-name cannot be used with --recover-var-ids.\n");
@@ -15706,6 +15727,7 @@ int main(int argc, char** argv) {
               goto main_ret_1;
             }
           }
+          pc.filter_flags |= kfFilterPgenChange;
         } else {
           goto main_ret_INVALID_CMDLINE_UNRECOGNIZED;
         }
@@ -15779,7 +15801,7 @@ int main(int argc, char** argv) {
       }
     }
 
-    pc.dependency_flags |= pc.filter_flags;
+    pc.dependency_flags |= pc.filter_flags & (~kfFilterPgenChange);
     if (pc.command_flags1 & kfCommand1InfoToCols) {
       // When no other command, filter, or variant-modifying flag needs the
       // variant file loaded, --info-to-cols just streams it once.
@@ -16471,6 +16493,12 @@ int main(int argc, char** argv) {
         // split-chromosome prohibited for all commands unless explicitly
         // permitted here
         pc.dependency_flags |= kfFilterNoSplitChr;
+      }
+
+      // Imported/merged data has already been filtered by chromosome.
+      if (pvarname[0] && (pc.load_filter_log_flags & (kfLoadFilterLogAutosome | kfLoadFilterLogAutosomePar | kfLoadFilterLogChr | kfLoadFilterLogNotChr)) && (!(pc.load_filter_log_flags & kfLoadFilterLogImportMergeAlreadyApplied))) {
+        pc.filter_flags |= kfFilterPvarReq;
+        pc.dependency_flags |= kfFilterPvarReq;
       }
 
       if (pc.info_cols_info.flags & kfInfoColsStream) {

@@ -773,4 +773,9 @@ cd TEST_INPUT_PRESERVATION
 cd ..
 echo "TEST_INPUT_PRESERVATION passed."
 
+cd TEST_SMAJ_MAKE_PGEN
+./run_tests.sh $d $2 $3 > TEST_SMAJ_MAKE_PGEN.log
+cd ..
+echo "TEST_SMAJ_MAKE_PGEN passed."
+
 echo "All tests passed."

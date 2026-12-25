@@ -109,7 +109,7 @@ static const char ver_str[] =
 #else
   " 32-bit"
 #endif
-  " (15 Dec 2026)";
+  " (25 Dec 2026)";
 static const char ver_str2[] =
   // include leading space if day < 10, so character length stays the same
   ""
@@ -332,6 +332,64 @@ void swap_reversed_marker_alleles(uintptr_t unfiltered_marker_ct, uintptr_t* mar
   }
 }
 
+// Main --make-bed/--recode outputs which may have the same name as an input
+// file of the same type.
+static uint32_t final_out_suffixes(uint64_t calculation_type, uint32_t recode_modifier) {
+  uint32_t suffix_mask = (calculation_type & CALC_MAKE_BED)? OUT_SUFFIX_FILESET : 0;
+  if (calculation_type & CALC_RECODE) {
+    if (recode_modifier & (RECODE_LGEN | RECODE_LGEN_REF)) {
+      suffix_mask |= OUT_SUFFIX_FAM | OUT_SUFFIX_MAP | OUT_SUFFIX_LGEN;
+    }
+    if (recode_modifier & RECODE_RLIST) {
+      suffix_mask |= OUT_SUFFIX_FAM | OUT_SUFFIX_MAP;
+    }
+    if (recode_modifier & (RECODE_PED | RECODE_COMPOUND)) {
+      suffix_mask |= OUT_SUFFIX_PED | OUT_SUFFIX_MAP;
+    }
+    if (recode_modifier & RECODE_VCF) {
+      suffix_mask |= (recode_modifier & RECODE_BGZ)? OUT_SUFFIX_VCF_GZ : OUT_SUFFIX_VCF;
+    }
+  }
+  return suffix_mask;
+}
+
+// Assumes both names have the same realpath.  Returns 0 if outname would still
+// lead to the input file after in_fname is renamed, because in_fname is a
+// symlink and outname isn't the same directory entry.
+static uint32_t rename_protects_input(const char* in_fname, const char* outname) {
+#ifdef _WIN32
+  return 1;
+#else
+  struct stat in_stat;
+  struct stat out_stat;
+  if (lstat(in_fname, &in_stat) || lstat(outname, &out_stat)) {
+    return 0;
+  }
+  return (!S_ISLNK(in_stat.st_mode)) || ((in_stat.st_nlink == 1) && (in_stat.st_dev == out_stat.st_dev) && (in_stat.st_ino == out_stat.st_ino));
+#endif
+}
+
+// Appends '~' to each selected filename, both on disk and in fnames[].
+static int32_t append_tildes(uint32_t fname_mask, char** fnames) {
+  if (fname_mask) {
+    logerrprint("Warning: --make-bed input and output filenames match.  Appending '~' to input\nfilenames.\n");
+  }
+  for (uint32_t uii = 0; uii < 3; uii++) {
+    if (!((fname_mask >> uii) & 1)) {
+      continue;
+    }
+    char* fname = fnames[uii];
+    const uint32_t slen = strlen(fname);
+    memcpy(g_textbuf, fname, slen + 1);
+    memcpy(&(fname[slen]), "~", 2);
+    if (rename(g_textbuf, fname)) {
+      LOGERRPRINTFWW("Error: Failed to append '~' to input filename %s.\n", g_textbuf);
+      return 1;
+    }
+  }
+  return 0;
+}
+
 static inline int32_t bed_suffix_conflict(uint64_t calculation_type, uint32_t recode_modifier) {
   return (calculation_type & CALC_MAKE_BED) || ((calculation_type & CALC_RECODE) && (recode_modifier & (RECODE_LGEN | RECODE_LGEN_REF | RECODE_RLIST)));
 }
@@ -496,6 +554,8 @@ int32_t plink(char* outname, char* outname_end, char* bedname, char* bimname, ch
   int64_t llzz;
   Pedigree_rel_info pri;
   uintptr_t marker_uidx;
+  char* make_bed_in_fnames[3] = {bedname, bimname, famname};
+  uint32_t backup_mask = 0;
 
   if ((cm_map_fname || update_cm) && (!marker_cms_needed)) {
     LOGERRPRINTF("Error: --%s results would never be used.  (Did you forget --make-bed?)\n", cm_map_fname? "cm-map" : "update-cm");
@@ -528,31 +588,36 @@ int32_t plink(char* outname, char* outname_end, char* bedname, char* bimname, ch
       }
       goto plink_ret_OPEN_FAIL;
     }
-    memcpy(outname_end, ".bed", 5);
-    if (realpath_identical(outname, g_textbuf, &(g_textbuf[FNAMESIZE + 64]))) {
-      logerrprint("Warning: --make-bed input and output filenames match.  Appending '~' to input\nfilenames.\n");
-      uii = strlen(bedname);
-      memcpy(g_textbuf, bedname, uii + 1);
-      memcpy(&(bedname[uii]), "~", 2);
-      if (rename(g_textbuf, bedname)) {
-	logerrprint("Error: Failed to append '~' to input .bed filename.\n");
+    // Determine which input files would be replaced.  Nothing is renamed until
+    // we know all of them exist and any merge has read them.
+    for (uii = 0; uii < 3; uii++) {
+      const char* in_fname = make_bed_in_fnames[uii];
+      if (!same_existing_file(in_fname, in_fname)) {
+	LOGERRPRINTFWW(g_errstr_fopen, in_fname);
 	goto plink_ret_OPEN_FAIL;
       }
-      uii = strlen(bimname);
-      memcpy(g_textbuf, bimname, uii + 1);
-      memcpy(&(bimname[uii]), "~", 2);
-      if (rename(g_textbuf, bimname)) {
-	logerrprint("Error: Failed to append '~' to input .bim filename.\n");
-	goto plink_ret_OPEN_FAIL;
-      }
-      uii = strlen(famname);
-      memcpy(g_textbuf, famname, uii + 1);
-      memcpy(&(famname[uii]), "~", 2);
-      if (rename(g_textbuf, famname)) {
-	logerrprint("Error: Failed to append '~' to input .fam filename.\n");
-	goto plink_ret_OPEN_FAIL;
+      memcpy(outname_end, (uii == 0)? ".bed" : ((uii == 1)? ".bim" : ".fam"), 5);
+#ifdef _WIN32
+      ujj = GetFullPathName(in_fname, FNAMESIZE, g_textbuf, nullptr);
+      if (ujj && (ujj <= FNAMESIZE) && realpath_identical(outname, g_textbuf, &(g_textbuf[FNAMESIZE + 64])) && rename_protects_input(in_fname, outname))
+#else
+      if (realpath(in_fname, g_textbuf) && realpath_identical(outname, g_textbuf, &(g_textbuf[FNAMESIZE + 64])) && rename_protects_input(in_fname, outname))
+#endif
+      {
+	memcpy(memcpya(g_textbuf, in_fname, strlen(in_fname)), "~", 2);
+	if (same_existing_file(g_textbuf, in_fname)) {
+	  // rename() wouldn't create a separate backup
+	  LOGERRPRINTFWW("Error: --make-bed input file %s and backup destination %s are links to the same file.\n", in_fname, g_textbuf);
+	  goto plink_ret_INVALID_CMDLINE;
+	}
+	backup_mask |= 1U << uii;
+      } else if (same_existing_file(outname, in_fname)) {
+	// renaming the input wouldn't protect it
+	LOGERRPRINTFWW("Error: --make-bed output file %s and input file %s are links to the same file. Use a different --out prefix.\n", outname, in_fname);
+	goto plink_ret_INVALID_CMDLINE;
       }
     }
+    *outname_end = '\0';
   }
 
   if (calculation_type & CALC_MERGE) {
@@ -567,9 +632,12 @@ int32_t plink(char* outname, char* outname_end, char* bedname, char* bimname, ch
     if (ulii) {
       memcpy(outname_end, "-merge", 6);
     }
-    retval = merge_datasets(bedname, bimname, famname, outname, ulii? &(outname_end[6]) : outname_end, mergename1, mergename2, mergename3, sample_sort_fname, calculation_type, merge_type, sample_sort, misc_flags, chrom_info_ptr);
+    retval = merge_datasets(bedname, bimname, famname, outname, ulii? &(outname_end[6]) : outname_end, ulii? 6 : 0, final_out_suffixes(calculation_type, recode_modifier), mergename1, mergename2, mergename3, sample_sort_fname, calculation_type, merge_type, sample_sort, misc_flags, chrom_info_ptr);
     if (retval || (!(calculation_type & (~CALC_MERGE)))) {
       goto plink_ret_1;
+    }
+    if (append_tildes(backup_mask, make_bed_in_fnames)) {
+      goto plink_ret_OPEN_FAIL;
     }
     if ((merge_type & MERGE_MODE_MASK) < 6) {
       uljj = (uintptr_t)(outname_end - outname) + (ulii? 6 : 0);
@@ -584,6 +652,8 @@ int32_t plink(char* outname, char* outname_end, char* bedname, char* bimname, ch
     }
     // do we want to permit other operations with --merge-mode 6/7 at all?
     // seems like a recipe for confusion...
+  } else if (append_tildes(backup_mask, make_bed_in_fnames)) {
+    goto plink_ret_OPEN_FAIL;
   }
 
   // don't use fopen_checked() here, since we want to customize the error
@@ -1615,16 +1685,18 @@ int32_t plink(char* outname, char* outname_end, char* bedname, char* bimname, ch
     }
   }
 
+  if (calculation_type & CALC_WRITE_SNPLIST) {
+    // an empty list is still written under --allow-no-vars, so that a stale
+    // list from an earlier run doesn't survive
+    retval = write_snplist(outname, outname_end, unfiltered_marker_ct, marker_exclude, marker_ct, marker_ids, max_marker_id_blen, nullptr, 0);
+    if (retval) {
+      goto plink_ret_1;
+    }
+  }
+
   if (marker_ct) {
     if (calculation_type & CALC_WRITE_SET) {
       retval = write_set(sip, outname, outname_end, marker_ct, unfiltered_marker_ct, marker_exclude, marker_ids, max_marker_id_blen, marker_pos, chrom_info_ptr);
-      if (retval) {
-	goto plink_ret_1;
-      }
-    }
-
-    if (calculation_type & CALC_WRITE_SNPLIST) {
-      retval = write_snplist(outname, outname_end, unfiltered_marker_ct, marker_exclude, marker_ct, marker_ids, max_marker_id_blen, nullptr, 0);
       if (retval) {
 	goto plink_ret_1;
       }
@@ -13642,7 +13714,34 @@ int32_t main(int32_t argc, char** argv) {
 	goto main_ret_INVALID_CMDLINE;
       }
     }
-    if (load_rare || (load_params & (LOAD_PARAMS_TEXT_ALL | LOAD_PARAMS_OX_ALL))) {
+    const uint32_t is_text_input = load_rare || (load_params & (LOAD_PARAMS_TEXT_ALL | LOAD_PARAMS_OX_ALL));
+    if (is_text_input || (!(calculation_type & CALC_MAKE_BED))) {
+      // (--make-bed backs up binary input files)
+      const char* in_fnames[3] = {pedname, mapname, famname};
+      check_outputs_not_inputs(outname, outname_end, final_out_suffixes(calculation_type, recode_modifier), in_fnames, 3, 1);
+    }
+    if (is_text_input) {
+      if ((calculation_type & CALC_MERGE) && (misc_flags & MISC_KEEP_AUTOCONV)) {
+	// The kept fileset is written before the merge reads its inputs, so it
+	// must not replace one, or stand in for a missing one.
+	if (merge_type & MERGE_LIST) {
+	  logerrprint("Error: --keep-autoconv cannot be used with --merge-list.  Convert the text\nfileset in a separate run.\n");
+	  goto main_ret_INVALID_CMDLINE;
+	}
+	const char* merge_fnames[3] = {mergename1, mergename2, mergename3};
+	const uint32_t merge_fname_ct = (merge_type & MERGE_BINARY)? 3 : 2;
+	for (uint32_t fname_idx = 0; fname_idx < merge_fname_ct; fname_idx++) {
+	  if (!same_existing_file(merge_fnames[fname_idx], merge_fnames[fname_idx])) {
+	    LOGERRPRINTFWW(g_errstr_fopen, merge_fnames[fname_idx]);
+	    retval = RET_OPEN_FAIL;
+	    goto main_ret_1;
+	  }
+	}
+	retval = check_outputs_not_inputs(outname, outname_end, OUT_SUFFIX_FILESET, merge_fnames, merge_fname_ct, 0);
+	if (retval) {
+	  goto main_ret_1;
+	}
+      }
       sptr = outname_end;
       if (calculation_type && (!(misc_flags & MISC_KEEP_AUTOCONV))) {
         sptr = memcpyb(sptr, "-temporary", 11);

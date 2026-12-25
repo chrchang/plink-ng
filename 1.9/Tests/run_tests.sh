@@ -187,4 +187,9 @@ cd TEST_19_LD_PRUNE_FIXES
 cd ..
 echo "TEST_19_LD_PRUNE_FIXES passed."
 
+cd TEST_19_DATA_MGMT_FIXES
+./run_tests.sh "$p19" > TEST_19_DATA_MGMT_FIXES.log
+cd ..
+echo "TEST_19_DATA_MGMT_FIXES passed."
+
 echo "All tests passed."
