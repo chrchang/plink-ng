@@ -1285,6 +1285,184 @@ uintptr_t GetLogisticWorkspaceSizeF(uint32_t sample_ct, uint32_t biallelic_predi
   return workspace_size;
 }
 
+static const double kLogisticStartMaxStep = 1.0;
+
+// Permutation tests, variants with missing genotypes: *start can't be used
+// directly, since it depends on the phenotypes of the samples with missing
+// genotypes.  Two permutations which only differ there yield the same
+// regression, so they must have the same starting point or the tie won't be
+// recognized.  Instead, we recompute the linear regression from the nonmissing
+// samples, except that (X'X)^{-1} (which doesn't depend on the phenotype) is
+// approximated by rescaling the all-sample matrix.
+//
+// xtg[] and xty[] are the dot products of {intercept, genotype, covariates...}
+// with the genotype column and the mean-centered phenotype, respectively.
+// ab_buf must have space for 2 * start->pred_ct doubles.
+static uint32_t LogisticStartLinearNm(const LogisticStart* start, const double* xtg, const double* xty, uint32_t nm_sample_ct, double pbar, double* ab_buf, double* coef) {
+  const uint32_t null_pred_ct = start->pred_ct;
+  const double vbar = pbar * (1.0 - pbar);
+  if (!(vbar > 0.0)) {
+    return 0;
+  }
+  // bb := (X'X)^{-1} X'g, cc := (X'X)^{-1} X'y
+  double* bb = ab_buf;
+  double* cc = &(ab_buf[null_pred_ct]);
+  const double inv_mult = u31tod(start->sample_ct) / u31tod(nm_sample_ct);
+  const double* inv_row = start->inv_info;
+  const double gg = xtg[1];
+  double schur = gg;
+  double score = xty[1];
+  for (uint32_t row_idx = 0; row_idx != null_pred_ct; ++row_idx) {
+    double cur_bb = inv_row[0] * xtg[0];
+    double cur_cc = inv_row[0] * xty[0];
+    for (uint32_t col_idx = 1; col_idx != null_pred_ct; ++col_idx) {
+      cur_bb += inv_row[col_idx] * xtg[col_idx + 1];
+      cur_cc += inv_row[col_idx] * xty[col_idx + 1];
+    }
+    bb[row_idx] = cur_bb * inv_mult;
+    cc[row_idx] = cur_cc * inv_mult;
+    const double cur_xtg = xtg[row_idx + (row_idx != 0)];
+    schur -= bb[row_idx] * cur_xtg;
+    score -= cc[row_idx] * cur_xtg;
+    inv_row = &(inv_row[null_pred_ct]);
+  }
+  // Same criteria as LogisticStartStep{F,D}().
+  if (!((schur > 1e-4 * gg) && (schur * vbar > 1.0))) {
+    return 0;
+  }
+  const double linear_beta = score / schur;
+  const double vbar_recip = 1.0 / vbar;
+  if (!(fabs(linear_beta * vbar_recip) < kLogisticStartMaxStep)) {
+    return 0;
+  }
+  coef[0] = log(pbar / (1.0 - pbar)) + (cc[0] - linear_beta * bb[0]) * vbar_recip;
+  coef[1] = linear_beta * vbar_recip;
+  for (uint32_t pred_idx = 1; pred_idx != null_pred_ct; ++pred_idx) {
+    coef[pred_idx + 1] = (cc[pred_idx] - linear_beta * bb[pred_idx]) * vbar_recip;
+  }
+  return 1;
+}
+
+// Fills coef[] with a starting point for the regression on
+// nm_predictors_pmaj, and returns 1; or returns 0 with coef[] zeroed out if
+// the usual cold start should be used.
+// The starting point is one Newton step away from the covariate-only model in
+// *start, computed in O(sample_ct * predictor_ct) time since the
+// covariate-only information matrix has already been inverted.  With missing
+// genotypes, that matrix is slightly off, but we only need an approximation.
+//
+// With unbalanced case/control counts, a full Newton step from the null model
+// can drastically overshoot: if p ~= 0.01 and all carriers are cases, the step
+// is ~100 when the log-odds ratio estimate should be ~5-10.  Iterating from
+// zero (p = 0.5) doesn't have this problem, so we leave variants with large
+// or very uncertain steps to the cold start.
+//
+// vg_buf must have space for sample_ct elements, and ab_buf must have space
+// for 5 * predictor_ct doubles.
+static uint32_t LogisticStartStepF(const LogisticStart* start, const float* nm_predictors_pmaj, const float* nm_pheno, const uintptr_t* sample_nm, uint32_t nm_sample_ct, uint32_t missing_ct, uint32_t predictor_ct, float* vg_buf, float* dot_buf, double* ab_buf, float* coef) {
+  ZeroFArr(RoundUpPow2(predictor_ct, kFloatPerFVec), coef);
+  const uint32_t null_pred_ct = start->pred_ct;
+  if ((!start->is_ok) || (predictor_ct != null_pred_ct + 1)) {
+    return 0;
+  }
+  const uintptr_t nm_sample_ctav = RoundUpPow2(nm_sample_ct, kFloatPerFVec);
+  const float* geno_col = &(nm_predictors_pmaj[nm_sample_ctav]);
+  const float* resid = start->resid_f;
+  const float* vv = start->vv_f;
+  if (missing_ct && start->is_linear) {
+    double case_ct = 0.0;
+    for (uint32_t sample_idx = 0; sample_idx != nm_sample_ct; ++sample_idx) {
+      case_ct += S_CAST(double, nm_pheno[sample_idx]);
+    }
+    const double pbar = case_ct / u31tod(nm_sample_ct);
+    const float pbar_f = S_CAST(float, pbar);
+    for (uint32_t sample_idx = 0; sample_idx != nm_sample_ct; ++sample_idx) {
+      vg_buf[sample_idx] = nm_pheno[sample_idx] - pbar_f;
+    }
+    ZeroFArr(nm_sample_ctav - nm_sample_ct, &(vg_buf[nm_sample_ct]));
+    double* xtg = ab_buf;
+    double* xty = &(ab_buf[predictor_ct]);
+    double* coef_d = &(ab_buf[2 * predictor_ct]);
+    ColMajorFvectorMatrixMultiplyStrided(geno_col, nm_predictors_pmaj, nm_sample_ct, nm_sample_ctav, predictor_ct, dot_buf);
+    for (uint32_t pred_idx = 0; pred_idx != predictor_ct; ++pred_idx) {
+      xtg[pred_idx] = S_CAST(double, dot_buf[pred_idx]);
+    }
+    ColMajorFvectorMatrixMultiplyStrided(vg_buf, nm_predictors_pmaj, nm_sample_ct, nm_sample_ctav, predictor_ct, dot_buf);
+    for (uint32_t pred_idx = 0; pred_idx != predictor_ct; ++pred_idx) {
+      xty[pred_idx] = S_CAST(double, dot_buf[pred_idx]);
+    }
+    if (!LogisticStartLinearNm(start, xtg, xty, nm_sample_ct, pbar, &(ab_buf[3 * predictor_ct]), coef_d)) {
+      return 0;
+    }
+    for (uint32_t pred_idx = 0; pred_idx != predictor_ct; ++pred_idx) {
+      coef[pred_idx] = S_CAST(float, coef_d[pred_idx]);
+    }
+    return 1;
+  }
+  double score = 0.0;
+  double gvg = 0.0;
+  double vg_sum = 0.0;
+  if (!missing_ct) {
+    for (uint32_t sample_idx = 0; sample_idx != nm_sample_ct; ++sample_idx) {
+      vg_buf[sample_idx] = vv[sample_idx] * geno_col[sample_idx];
+    }
+    ZeroFArr(nm_sample_ctav - nm_sample_ct, &(vg_buf[nm_sample_ct]));
+    score = S_CAST(double, DotprodF(resid, geno_col, nm_sample_ct));
+  } else {
+    uintptr_t sample_midx_base = 0;
+    uintptr_t sample_nm_bits = sample_nm[0];
+    for (uint32_t sample_idx = 0; sample_idx != nm_sample_ct; ++sample_idx) {
+      const uintptr_t sample_midx = BitIter1(sample_nm, &sample_midx_base, &sample_nm_bits);
+      const float cur_geno = geno_col[sample_idx];
+      vg_buf[sample_idx] = vv[sample_midx] * cur_geno;
+      score += S_CAST(double, resid[sample_midx] * cur_geno);
+    }
+    ZeroFArr(nm_sample_ctav - nm_sample_ct, &(vg_buf[nm_sample_ct]));
+  }
+  // dot_buf[0] = intercept . Vg, dot_buf[1] = g . Vg, dot_buf[2..] =
+  // covariates . Vg
+  ColMajorFvectorMatrixMultiplyStrided(vg_buf, nm_predictors_pmaj, nm_sample_ct, nm_sample_ctav, predictor_ct, dot_buf);
+  vg_sum = S_CAST(double, dot_buf[0]);
+  gvg = S_CAST(double, dot_buf[1]);
+  double* aa = ab_buf;
+  double* bb = &(ab_buf[null_pred_ct]);
+  aa[0] = vg_sum;
+  for (uint32_t pred_idx = 1; pred_idx != null_pred_ct; ++pred_idx) {
+    aa[pred_idx] = S_CAST(double, dot_buf[pred_idx + 1]);
+  }
+  const double* inv_row = start->inv_info;
+  const double inv_mult = start->inv_mult;
+  double explained = 0.0;
+  for (uint32_t row_idx = 0; row_idx != null_pred_ct; ++row_idx) {
+    double dxx = 0.0;
+    for (uint32_t col_idx = 0; col_idx != null_pred_ct; ++col_idx) {
+      dxx += inv_row[col_idx] * aa[col_idx];
+    }
+    bb[row_idx] = dxx * inv_mult;
+    explained += bb[row_idx] * aa[row_idx];
+    inv_row = &(inv_row[null_pred_ct]);
+  }
+  const double schur = gvg - explained;
+  // (schur < 1) corresponds to a standard error greater than 1; that's e.g. a
+  // handful of carriers who are all expected to be controls.  One-step
+  // estimates are useless there, and Firth regression, which doesn't perform
+  // step-halving, may even enter a cycle.
+  if (!((schur > 1e-4 * gvg) && (schur > 1.0))) {
+    return 0;
+  }
+  const double beta = score / schur;
+  if (!(fabs(beta) < kLogisticStartMaxStep)) {
+    return 0;
+  }
+  const double* null_coefs = start->coefs;
+  coef[0] = S_CAST(float, null_coefs[0] - beta * bb[0]);
+  coef[1] = S_CAST(float, beta);
+  for (uint32_t pred_idx = 1; pred_idx != null_pred_ct; ++pred_idx) {
+    coef[pred_idx + 1] = S_CAST(float, null_coefs[pred_idx] - beta * bb[pred_idx]);
+  }
+  return 1;
+}
+
 static const float kSmallFloats[4] = {0.0, 1.0, 2.0, 3.0};
 
 THREAD_FUNC_DECL GlmLogisticThreadF(void* raw_arg) {
@@ -1402,6 +1580,7 @@ THREAD_FUNC_DECL GlmLogisticThreadF(void* raw_arg) {
       const uintptr_t* cur_parameter_subset;
       const uintptr_t* cur_joint_test_params;
       const CcResidualizeCtx* cur_cc_residualize;
+      const LogisticStart* start_info;
       uint32_t cur_sample_ct;
       uint32_t cur_covar_ct;
       uint32_t cur_constraint_ct;
@@ -1417,6 +1596,7 @@ THREAD_FUNC_DECL GlmLogisticThreadF(void* raw_arg) {
         cur_parameter_subset = common->parameter_subset_y;
         cur_joint_test_params = common->joint_test_params_y;
         cur_cc_residualize = ctx->cc_residualize_y;
+        start_info = &(ctx->start_y);
         cur_sample_ct = common->sample_ct_y;
         cur_covar_ct = common->covar_ct_y;
         cur_constraint_ct = common->constraint_ct_y;
@@ -1432,6 +1612,7 @@ THREAD_FUNC_DECL GlmLogisticThreadF(void* raw_arg) {
         cur_parameter_subset = common->parameter_subset_x;
         cur_joint_test_params = common->joint_test_params_x;
         cur_cc_residualize = ctx->cc_residualize_x;
+        start_info = &(ctx->start_x);
         cur_sample_ct = common->sample_ct_x;
         cur_covar_ct = common->covar_ct_x;
         cur_constraint_ct = common->constraint_ct_x;
@@ -1447,6 +1628,7 @@ THREAD_FUNC_DECL GlmLogisticThreadF(void* raw_arg) {
         cur_parameter_subset = common->parameter_subset;
         cur_joint_test_params = common->joint_test_params;
         cur_cc_residualize = ctx->cc_residualize;
+        start_info = &(ctx->start);
         cur_sample_ct = common->sample_ct;
         cur_covar_ct = common->covar_ct;
         cur_constraint_ct = common->constraint_ct;
@@ -2274,6 +2456,7 @@ THREAD_FUNC_DECL GlmLogisticThreadF(void* raw_arg) {
             float* main_vals = &(nm_predictors_pmaj_buf[nm_sample_ctav]);
             float* domdev_vals = nullptr;
             uint32_t is_unfinished = 0;
+            uint32_t warm_start = 0;
             uint32_t is_residualized = 0;
             // _stop instead of _ct since, in the residualized case, the
             // intercept (predictor index 0) is not included; we iterate over
@@ -2406,7 +2589,7 @@ THREAD_FUNC_DECL GlmLogisticThreadF(void* raw_arg) {
                 goto GlmLogisticThreadF_skip_regression;
               }
             }
-            ZeroFArr(cur_predictor_ctav, coef_return);
+            warm_start = LogisticStartStepF(start_info, nm_predictors_pmaj_buf, nm_pheno_buf, sample_nm, nm_sample_ct, missing_ct, cur_predictor_ct, sample_variance_buf, gradient_buf, dbl_2d_buf, coef_return);
             if (!cur_is_always_firth) {
               // Does any genotype column have zero case or zero control
               // dosage?  If yes, faster to skip logistic regression than
@@ -2432,7 +2615,19 @@ THREAD_FUNC_DECL GlmLogisticThreadF(void* raw_arg) {
                   CatSetVariantLayout(cat_layout, &cat_set, sample_nm, cur_sample_ct, missing_ct, cat_scratch, &cat_pl);
                   cur_cat = &cat_pl;
                 }
-                if (LogisticRegressionCatF(nm_pheno_buf, nm_predictors_pmaj_buf, nullptr, cur_cat, nm_sample_ct, cur_predictor_ct, coef_return, &is_unfinished, cholesky_decomp_return, pp_buf, sample_variance_buf, hh_return, gradient_buf, dcoef_buf)) {
+                BoolErr fit_fail = LogisticRegressionCatF(nm_pheno_buf, nm_predictors_pmaj_buf, nullptr, cur_cat, nm_sample_ct, cur_predictor_ct, coef_return, &is_unfinished, cholesky_decomp_return, pp_buf, sample_variance_buf, hh_return, gradient_buf, dcoef_buf);
+                // is_unfinished is not grounds for a retry here: on large
+                // datasets, it usually means that single precision isn't
+                // enough to satisfy the convergence criteria, and the cold
+                // start has the same problem.
+                if (warm_start && fit_fail) {
+                  // Don't let the warm start introduce new failures.
+                  ZeroFArr(cur_predictor_ctav, coef_return);
+                  warm_start = 0;
+                  is_unfinished = 0;
+                  fit_fail = LogisticRegressionCatF(nm_pheno_buf, nm_predictors_pmaj_buf, nullptr, cur_cat, nm_sample_ct, cur_predictor_ct, coef_return, &is_unfinished, cholesky_decomp_return, pp_buf, sample_variance_buf, hh_return, gradient_buf, dcoef_buf);
+                }
+                if (fit_fail) {
                   if (is_sometimes_firth) {
                     ZeroFArr(cur_predictor_ctav, coef_return);
                     goto GlmLogisticThreadF_firth_fallback;
@@ -2503,7 +2698,26 @@ THREAD_FUNC_DECL GlmLogisticThreadF(void* raw_arg) {
                   CatSetVariantLayout(cat_layout, &cat_set, sample_nm, cur_sample_ct, missing_ct, cat_scratch, &firth_cat_pl);
                   firth_cat = &firth_cat_pl;
                 }
-                if (FirthRegressionCatF(nm_pheno_buf, nm_predictors_pmaj_buf, nullptr, firth_cat, nm_sample_ct, cur_predictor_ct, coef_return, &is_unfinished, hh_return, inverse_corr_buf, inv_1d_buf, dbl_2d_buf, pp_buf, sample_variance_buf, gradient_buf, dcoef_buf, hdiag_buf, score_buf, hh0_buf, tmpnxk_buf)) {
+                BoolErr fit_fail = FirthRegressionCatF(nm_pheno_buf, nm_predictors_pmaj_buf, nullptr, firth_cat, nm_sample_ct, cur_predictor_ct, coef_return, &is_unfinished, hh_return, inverse_corr_buf, inv_1d_buf, dbl_2d_buf, pp_buf, sample_variance_buf, gradient_buf, dcoef_buf, hdiag_buf, score_buf, hh0_buf, tmpnxk_buf);
+                if (warm_start && is_unfinished) {
+                  // If the last step (still in dcoef_buf) was larger than
+                  // FirthRegressionCatF()'s xconv, we're in a cycle or close
+                  // to one, and a retry is warranted.  Otherwise, single
+                  // precision just isn't enough to satisfy the gradient
+                  // criterion, and a retry would be a waste of time.
+                  for (uint32_t pred_idx = 0; pred_idx != cur_predictor_ct; ++pred_idx) {
+                    if (fabsf(dcoef_buf[pred_idx]) > S_CAST(float, 0.0001)) {
+                      fit_fail = 1;
+                      break;
+                    }
+                  }
+                }
+                if (warm_start && fit_fail) {
+                  ZeroFArr(cur_predictor_ctav, coef_return);
+                  is_unfinished = 0;
+                  fit_fail = FirthRegressionCatF(nm_pheno_buf, nm_predictors_pmaj_buf, nullptr, firth_cat, nm_sample_ct, cur_predictor_ct, coef_return, &is_unfinished, hh_return, inverse_corr_buf, inv_1d_buf, dbl_2d_buf, pp_buf, sample_variance_buf, gradient_buf, dcoef_buf, hdiag_buf, score_buf, hh0_buf, tmpnxk_buf);
+                }
+                if (fit_fail) {
                   glm_err = SetGlmErr0(kGlmErrcodeFirthConvergeFail);
                   goto GlmLogisticThreadF_skip_regression;
                 }
@@ -3632,7 +3846,7 @@ static void CatFirthHdiagWeightsF(const CatPredLayout* cat, CatWork* cw, const f
 
 // ---- end categorical-covariate structure ----
 
-BoolErr LogisticRegressionCatD(const double* yy, const double* xx, const double* sample_offsets, const CatPredLayout* cat, uint32_t sample_ct, uint32_t predictor_ct, uint32_t* is_unfinished_ptr, double* __restrict coef, double* __restrict ll, double* __restrict pp, double* __restrict vv, double* __restrict hh, double* __restrict grad, double* __restrict dcoef, MatrixInvertBuf1* __restrict mi_buf, double* __restrict dbl_2d_buf) {
+BoolErr LogisticRegressionCatD(const double* yy, const double* xx, const double* sample_offsets, const CatPredLayout* cat, uint32_t sample_ct, uint32_t predictor_ct, uint32_t warm_start, uint32_t* is_unfinished_ptr, double* __restrict coef, double* __restrict ll, double* __restrict pp, double* __restrict vv, double* __restrict hh, double* __restrict grad, double* __restrict dcoef, MatrixInvertBuf1* __restrict mi_buf, double* __restrict dbl_2d_buf) {
   // cat: if non-null, categorical-covariate structure of xx; see CatPredLayout.
   CatWork cw;
   if (cat) {
@@ -3666,6 +3880,8 @@ BoolErr LogisticRegressionCatD(const double* yy, const double* xx, const double*
   // xx    = covariate (and usually genotype) matrix, covariate-major, rows are
   //         vector-aligned, trailing row elements must be zeroed out
   // yy    = case/control phenotype; trailing elements must be zeroed out
+  // warm_start = if nonzero, coef[] contains a starting point, and it's used
+  //              instead of glm.fit()'s.
   //
   // Outputs:
   // coef  = main result.
@@ -3684,7 +3900,7 @@ BoolErr LogisticRegressionCatD(const double* yy, const double* xx, const double*
   const uintptr_t predictor_ctav = RoundUpPow2(predictor_ct, kDoublePerDVec);
   // some room to optimize this initialization
   double loglik_old;
-  {
+  if (!warm_start) {
     // Initial loglik_old computation deliberately omitted, since it doesn't
     // correspond to a coef[] setting.  It's very unlikely for R glm.fit to
     // "converge" on the first iteration, but when it does, it doesn't have the
@@ -3716,7 +3932,8 @@ BoolErr LogisticRegressionCatD(const double* yy, const double* xx, const double*
       CholeskyDecompositionD(hh, predictor_ct, ll);
       SolveLinearSystemD(ll, grad, predictor_ct, coef);
     }
-
+  }
+  {
     // P[i] = \sum_j X[i][j] * coef[j];
     if (!cat) {
       ColMajorMatrixVectorMultiplyStrided(xx, coef, sample_ct, sample_ctav, predictor_ct, pp);
@@ -3770,7 +3987,10 @@ BoolErr LogisticRegressionCatD(const double* yy, const double* xx, const double*
 
     SolveLinearSystemD(ll, grad, predictor_ct, dcoef);
 
+    // Squared length of this step, in standard-error units.
+    double decrement = 0.0;
     for (uint32_t pred_idx = 0; pred_idx != predictor_ct; ++pred_idx) {
+      decrement += dcoef[pred_idx] * grad[pred_idx];
       coef[pred_idx] -= dcoef[pred_idx];
     }
     // P[i] = \sum_j X[i][j] * coef[j];
@@ -3791,7 +4011,11 @@ BoolErr LogisticRegressionCatD(const double* yy, const double* xx, const double*
     }
 
     // TODO: determine other non-convergence criteria
-    if (fabs(loglik - loglik_old) < 1e-8 * (0.05 + fabs(loglik))) {
+    // glm.fit()'s criterion is relative to the total log-likelihood, so on a
+    // large dataset it can be satisfied by a good starting point before the
+    // coefficients have settled.  The cold start is far enough away for this
+    // not to matter in practice.
+    if ((fabs(loglik - loglik_old) < 1e-8 * (0.05 + fabs(loglik))) && ((!warm_start) || (decrement < 1e-6))) {
       break;
     }
     loglik_old = loglik;
@@ -3812,7 +4036,7 @@ BoolErr LogisticRegressionCatD(const double* yy, const double* xx, const double*
 }
 
 BoolErr LogisticRegressionD(const double* yy, const double* xx, const double* sample_offsets, uint32_t sample_ct, uint32_t predictor_ct, uint32_t* is_unfinished_ptr, double* __restrict coef, double* __restrict ll, double* __restrict pp, double* __restrict vv, double* __restrict hh, double* __restrict grad, double* __restrict dcoef, MatrixInvertBuf1* __restrict mi_buf, double* __restrict dbl_2d_buf) {
-  return LogisticRegressionCatD(yy, xx, sample_offsets, nullptr, sample_ct, predictor_ct, is_unfinished_ptr, coef, ll, pp, vv, hh, grad, dcoef, mi_buf, dbl_2d_buf);
+  return LogisticRegressionCatD(yy, xx, sample_offsets, nullptr, sample_ct, predictor_ct, 0, is_unfinished_ptr, coef, ll, pp, vv, hh, grad, dcoef, mi_buf, dbl_2d_buf);
 }
 
 #ifdef __LP64__
@@ -4730,6 +4954,112 @@ uintptr_t GetLogisticWorkspaceSizeD(uint32_t sample_ct, uint32_t biallelic_predi
 }
 
 
+// Fills coef[] with a starting point for the regression on
+// nm_predictors_pmaj, and returns 1; or returns 0 with coef[] zeroed out if
+// the usual cold start should be used.
+// The starting point is one Newton step away from the covariate-only model in
+// *start, computed in O(sample_ct * predictor_ct) time since the
+// covariate-only information matrix has already been inverted.  With missing
+// genotypes, that matrix is slightly off, but we only need an approximation.
+//
+// With unbalanced case/control counts, a full Newton step from the null model
+// can drastically overshoot: if p ~= 0.01 and all carriers are cases, the step
+// is ~100 when the log-odds ratio estimate should be ~5-10.  Iterating from
+// zero (p = 0.5) doesn't have this problem, so we leave variants with large
+// or very uncertain steps to the cold start.
+//
+// vg_buf must have space for sample_ct elements, and ab_buf must have space
+// for 5 * predictor_ct doubles.
+static uint32_t LogisticStartStepD(const LogisticStart* start, const double* nm_predictors_pmaj, const double* nm_pheno, const uintptr_t* sample_nm, uint32_t nm_sample_ct, uint32_t missing_ct, uint32_t predictor_ct, double* vg_buf, double* dot_buf, double* ab_buf, double* coef) {
+  ZeroDArr(RoundUpPow2(predictor_ct, kDoublePerDVec), coef);
+  const uint32_t null_pred_ct = start->pred_ct;
+  if ((!start->is_ok) || (predictor_ct != null_pred_ct + 1)) {
+    return 0;
+  }
+  const uintptr_t nm_sample_ctav = RoundUpPow2(nm_sample_ct, kDoublePerDVec);
+  const double* geno_col = &(nm_predictors_pmaj[nm_sample_ctav]);
+  const double* resid = start->resid_d;
+  const double* vv = start->vv_d;
+  if (missing_ct && start->is_linear) {
+    double case_ct = 0.0;
+    for (uint32_t sample_idx = 0; sample_idx != nm_sample_ct; ++sample_idx) {
+      case_ct += nm_pheno[sample_idx];
+    }
+    const double pbar = case_ct / u31tod(nm_sample_ct);
+    for (uint32_t sample_idx = 0; sample_idx != nm_sample_ct; ++sample_idx) {
+      vg_buf[sample_idx] = nm_pheno[sample_idx] - pbar;
+    }
+    ZeroDArr(nm_sample_ctav - nm_sample_ct, &(vg_buf[nm_sample_ct]));
+    double* xtg = ab_buf;
+    double* xty = &(ab_buf[predictor_ct]);
+    ColMajorVectorMatrixMultiplyStrided(geno_col, nm_predictors_pmaj, nm_sample_ct, nm_sample_ctav, predictor_ct, xtg);
+    ColMajorVectorMatrixMultiplyStrided(vg_buf, nm_predictors_pmaj, nm_sample_ct, nm_sample_ctav, predictor_ct, xty);
+    return LogisticStartLinearNm(start, xtg, xty, nm_sample_ct, pbar, &(ab_buf[2 * predictor_ct]), coef);
+  }
+  double score = 0.0;
+  double gvg = 0.0;
+  double vg_sum = 0.0;
+  if (!missing_ct) {
+    for (uint32_t sample_idx = 0; sample_idx != nm_sample_ct; ++sample_idx) {
+      vg_buf[sample_idx] = vv[sample_idx] * geno_col[sample_idx];
+    }
+    ZeroDArr(nm_sample_ctav - nm_sample_ct, &(vg_buf[nm_sample_ct]));
+    score = S_CAST(double, DotprodD(resid, geno_col, nm_sample_ct));
+  } else {
+    uintptr_t sample_midx_base = 0;
+    uintptr_t sample_nm_bits = sample_nm[0];
+    for (uint32_t sample_idx = 0; sample_idx != nm_sample_ct; ++sample_idx) {
+      const uintptr_t sample_midx = BitIter1(sample_nm, &sample_midx_base, &sample_nm_bits);
+      const double cur_geno = geno_col[sample_idx];
+      vg_buf[sample_idx] = vv[sample_midx] * cur_geno;
+      score += S_CAST(double, resid[sample_midx] * cur_geno);
+    }
+    ZeroDArr(nm_sample_ctav - nm_sample_ct, &(vg_buf[nm_sample_ct]));
+  }
+  // dot_buf[0] = intercept . Vg, dot_buf[1] = g . Vg, dot_buf[2..] =
+  // covariates . Vg
+  ColMajorVectorMatrixMultiplyStrided(vg_buf, nm_predictors_pmaj, nm_sample_ct, nm_sample_ctav, predictor_ct, dot_buf);
+  vg_sum = S_CAST(double, dot_buf[0]);
+  gvg = S_CAST(double, dot_buf[1]);
+  double* aa = ab_buf;
+  double* bb = &(ab_buf[null_pred_ct]);
+  aa[0] = vg_sum;
+  for (uint32_t pred_idx = 1; pred_idx != null_pred_ct; ++pred_idx) {
+    aa[pred_idx] = S_CAST(double, dot_buf[pred_idx + 1]);
+  }
+  const double* inv_row = start->inv_info;
+  const double inv_mult = start->inv_mult;
+  double explained = 0.0;
+  for (uint32_t row_idx = 0; row_idx != null_pred_ct; ++row_idx) {
+    double dxx = 0.0;
+    for (uint32_t col_idx = 0; col_idx != null_pred_ct; ++col_idx) {
+      dxx += inv_row[col_idx] * aa[col_idx];
+    }
+    bb[row_idx] = dxx * inv_mult;
+    explained += bb[row_idx] * aa[row_idx];
+    inv_row = &(inv_row[null_pred_ct]);
+  }
+  const double schur = gvg - explained;
+  // (schur < 1) corresponds to a standard error greater than 1; that's e.g. a
+  // handful of carriers who are all expected to be controls.  One-step
+  // estimates are useless there, and Firth regression, which doesn't perform
+  // step-halving, may even enter a cycle.
+  if (!((schur > 1e-4 * gvg) && (schur > 1.0))) {
+    return 0;
+  }
+  const double beta = score / schur;
+  if (!(fabs(beta) < kLogisticStartMaxStep)) {
+    return 0;
+  }
+  const double* null_coefs = start->coefs;
+  coef[0] = S_CAST(double, null_coefs[0] - beta * bb[0]);
+  coef[1] = S_CAST(double, beta);
+  for (uint32_t pred_idx = 1; pred_idx != null_pred_ct; ++pred_idx) {
+    coef[pred_idx + 1] = S_CAST(double, null_coefs[pred_idx] - beta * bb[pred_idx]);
+  }
+  return 1;
+}
+
 THREAD_FUNC_DECL GlmLogisticThreadD(void* raw_arg) {
   ThreadGroupFuncArg* arg = S_CAST(ThreadGroupFuncArg*, raw_arg);
   const uintptr_t tidx = arg->tidx;
@@ -4844,6 +5174,7 @@ THREAD_FUNC_DECL GlmLogisticThreadD(void* raw_arg) {
       const uintptr_t* cur_parameter_subset;
       const uintptr_t* cur_joint_test_params;
       const CcResidualizeCtx* cur_cc_residualize;
+      const LogisticStart* start_info;
       uint32_t cur_sample_ct;
       uint32_t cur_covar_ct;
       uint32_t cur_constraint_ct;
@@ -4859,6 +5190,7 @@ THREAD_FUNC_DECL GlmLogisticThreadD(void* raw_arg) {
         cur_parameter_subset = common->parameter_subset_y;
         cur_joint_test_params = common->joint_test_params_y;
         cur_cc_residualize = ctx->cc_residualize_y;
+        start_info = &(ctx->start_y);
         cur_sample_ct = common->sample_ct_y;
         cur_covar_ct = common->covar_ct_y;
         cur_constraint_ct = common->constraint_ct_y;
@@ -4874,6 +5206,7 @@ THREAD_FUNC_DECL GlmLogisticThreadD(void* raw_arg) {
         cur_parameter_subset = common->parameter_subset_x;
         cur_joint_test_params = common->joint_test_params_x;
         cur_cc_residualize = ctx->cc_residualize_x;
+        start_info = &(ctx->start_x);
         cur_sample_ct = common->sample_ct_x;
         cur_covar_ct = common->covar_ct_x;
         cur_constraint_ct = common->constraint_ct_x;
@@ -4889,6 +5222,7 @@ THREAD_FUNC_DECL GlmLogisticThreadD(void* raw_arg) {
         cur_parameter_subset = common->parameter_subset;
         cur_joint_test_params = common->joint_test_params;
         cur_cc_residualize = ctx->cc_residualize;
+        start_info = &(ctx->start);
         cur_sample_ct = common->sample_ct;
         cur_covar_ct = common->covar_ct;
         cur_constraint_ct = common->constraint_ct;
@@ -5705,6 +6039,7 @@ THREAD_FUNC_DECL GlmLogisticThreadD(void* raw_arg) {
             double* main_vals = &(nm_predictors_pmaj_buf[nm_sample_ctav]);
             double* domdev_vals = nullptr;
             uint32_t is_unfinished = 0;
+            uint32_t warm_start = 0;
             uint32_t is_residualized = 0;
             // _stop instead of _ct since, in the residualized case, the
             // intercept (predictor index 0) is not included; we iterate over
@@ -5879,7 +6214,7 @@ THREAD_FUNC_DECL GlmLogisticThreadD(void* raw_arg) {
                 goto GlmLogisticThreadD_skip_regression;
               }
             }
-            ZeroDArr(cur_predictor_ctav, coef_return);
+            warm_start = LogisticStartStepD(start_info, nm_predictors_pmaj_buf, nm_pheno_buf, sample_nm, nm_sample_ct, missing_ct, cur_predictor_ct, sample_variance_buf, gradient_buf, dbl_2d_buf, coef_return);
             if (!cur_is_always_firth) {
               // Does any genotype column have zero case or zero control
               // dosage?  If yes, faster to skip logistic regression than
@@ -5905,7 +6240,15 @@ THREAD_FUNC_DECL GlmLogisticThreadD(void* raw_arg) {
                   CatSetVariantLayout(cat_layout, &cat_set, sample_nm, cur_sample_ct, missing_ct, cat_scratch, &cat_pl);
                   cur_cat = &cat_pl;
                 }
-                if (LogisticRegressionCatD(nm_pheno_buf, nm_predictors_pmaj_buf, nullptr, cur_cat, nm_sample_ct, cur_predictor_ct, &is_unfinished, coef_return, cholesky_decomp_return, pp_buf, sample_variance_buf, hh_return, gradient_buf, dcoef_buf, inv_1d_buf, dbl_2d_buf)) {
+                BoolErr fit_fail = LogisticRegressionCatD(nm_pheno_buf, nm_predictors_pmaj_buf, nullptr, cur_cat, nm_sample_ct, cur_predictor_ct, warm_start, &is_unfinished, coef_return, cholesky_decomp_return, pp_buf, sample_variance_buf, hh_return, gradient_buf, dcoef_buf, inv_1d_buf, dbl_2d_buf);
+                if (warm_start && (fit_fail || is_unfinished)) {
+                  // Don't let the warm start introduce new failures.
+                  ZeroDArr(cur_predictor_ctav, coef_return);
+                  warm_start = 0;
+                  is_unfinished = 0;
+                  fit_fail = LogisticRegressionCatD(nm_pheno_buf, nm_predictors_pmaj_buf, nullptr, cur_cat, nm_sample_ct, cur_predictor_ct, warm_start, &is_unfinished, coef_return, cholesky_decomp_return, pp_buf, sample_variance_buf, hh_return, gradient_buf, dcoef_buf, inv_1d_buf, dbl_2d_buf);
+                }
+                if (fit_fail) {
                   if (is_sometimes_firth) {
                     ZeroDArr(cur_predictor_ctav, coef_return);
                     goto GlmLogisticThreadD_firth_fallback;
@@ -5976,7 +6319,13 @@ THREAD_FUNC_DECL GlmLogisticThreadD(void* raw_arg) {
                   CatSetVariantLayout(cat_layout, &cat_set, sample_nm, cur_sample_ct, missing_ct, cat_scratch, &firth_cat_pl);
                   firth_cat = &firth_cat_pl;
                 }
-                if (FirthRegressionCatD(nm_pheno_buf, nm_predictors_pmaj_buf, nullptr, firth_cat, nm_sample_ct, cur_predictor_ct, coef_return, &is_unfinished, hh_return, inv_1d_buf, dbl_2d_buf, pp_buf, sample_variance_buf, gradient_buf, dcoef_buf, hdiag_buf, score_buf, hh0_buf, tmpnxk_buf)) {
+                BoolErr fit_fail = FirthRegressionCatD(nm_pheno_buf, nm_predictors_pmaj_buf, nullptr, firth_cat, nm_sample_ct, cur_predictor_ct, coef_return, &is_unfinished, hh_return, inv_1d_buf, dbl_2d_buf, pp_buf, sample_variance_buf, gradient_buf, dcoef_buf, hdiag_buf, score_buf, hh0_buf, tmpnxk_buf);
+                if (warm_start && (fit_fail || is_unfinished)) {
+                  ZeroDArr(cur_predictor_ctav, coef_return);
+                  is_unfinished = 0;
+                  fit_fail = FirthRegressionCatD(nm_pheno_buf, nm_predictors_pmaj_buf, nullptr, firth_cat, nm_sample_ct, cur_predictor_ct, coef_return, &is_unfinished, hh_return, inv_1d_buf, dbl_2d_buf, pp_buf, sample_variance_buf, gradient_buf, dcoef_buf, hdiag_buf, score_buf, hh0_buf, tmpnxk_buf);
+                }
+                if (fit_fail) {
                   glm_err = SetGlmErr0(kGlmErrcodeFirthConvergeFail);
                   goto GlmLogisticThreadD_skip_regression;
                 }
@@ -6162,6 +6511,296 @@ THREAD_FUNC_DECL GlmLogisticThreadD(void* raw_arg) {
 
 // only pass the parameters which aren't also needed by the compute threads,
 // for now
+// xx := intercept, followed by the covariates in the regression.
+static void LogisticStartFillX(const float* covars_cmaj_f, const double* covars_cmaj_d, const uintptr_t* parameter_subset, uint32_t sample_ct, uint32_t covar_ct, uint32_t domdev_third, double* xx) {
+  const uintptr_t sample_ctav = RoundUpPow2(sample_ct, kDoublePerDVec);
+  // unlike the double-precision matrix, covars_cmaj_f has vector-aligned
+  // columns
+  const uintptr_t covar_stride = covars_cmaj_f? RoundUpPow2(sample_ct, kFloatPerFVec) : sample_ct;
+  FillDVec(sample_ct, 1.0, xx);
+  double* xx_iter = &(xx[sample_ctav]);
+  for (uint32_t covar_idx = 0; covar_idx != covar_ct; ++covar_idx) {
+    if (parameter_subset && (!IsSet(parameter_subset, 2 + domdev_third + covar_idx))) {
+      continue;
+    }
+    for (uint32_t sample_idx = 0; sample_idx != sample_ct; ++sample_idx) {
+      const uintptr_t ulii = covar_idx * covar_stride + sample_idx;
+      xx_iter[sample_idx] = covars_cmaj_f? S_CAST(double, covars_cmaj_f[ulii]) : covars_cmaj_d[ulii];
+    }
+    ZeroDArr(sample_ctav - sample_ct, &(xx_iter[sample_ct]));
+    xx_iter = &(xx_iter[sample_ctav]);
+  }
+}
+
+// Allocates everything in *start, which describes a sample set with sample_ct
+// samples.  If is_linear is set, the parts which don't depend on the phenotype
+// are also computed.
+static BoolErr LogisticStartAlloc(const float* covars_cmaj_f, const double* covars_cmaj_d, const uintptr_t* parameter_subset, uint32_t sample_ct, uint32_t covar_ct, uint32_t domdev_third, uint32_t is_single_prec, uint32_t is_linear, LogisticStart* start) {
+  start->is_ok = 0;
+  start->is_linear = is_linear;
+  start->sample_ct = sample_ct;
+  const uint32_t kept_covar_ct = parameter_subset? PopcountBitRange(parameter_subset, 2 + domdev_third, 2 + domdev_third + covar_ct) : covar_ct;
+  const uintptr_t pred_ct = kept_covar_ct + 1;
+  start->pred_ct = pred_ct;
+  start->inv_mult = 1.0;
+  start->resid_f = nullptr;
+  start->vv_f = nullptr;
+  start->resid_d = nullptr;
+  start->vv_d = nullptr;
+  if (unlikely(bigstack_alloc_d(pred_ct, &start->coefs) ||
+               bigstack_alloc_d(pred_ct * pred_ct, &start->inv_info) ||
+               bigstack_alloc_d(pred_ct, &start->xty))) {
+    return 1;
+  }
+  if (is_single_prec) {
+    const uintptr_t sample_ctav = RoundUpPow2(sample_ct, kFloatPerFVec);
+    if (unlikely(bigstack_calloc_f(sample_ctav, &start->resid_f) ||
+                 bigstack_calloc_f(sample_ctav, &start->vv_f))) {
+      return 1;
+    }
+  } else {
+    const uintptr_t sample_ctav = RoundUpPow2(sample_ct, kDoublePerDVec);
+    if (unlikely(bigstack_calloc_d(sample_ctav, &start->resid_d) ||
+                 bigstack_calloc_d(sample_ctav, &start->vv_d))) {
+      return 1;
+    }
+  }
+  if (!is_linear) {
+    return 0;
+  }
+  unsigned char* bigstack_mark = g_bigstack_base;
+  double* xx;
+  double* dbl_2d_buf;
+  MatrixInvertBuf1* inv_1d_buf = S_CAST(MatrixInvertBuf1*, bigstack_alloc(pred_ct * kMatrixInvertBuf1CheckedAlloc));
+  if (unlikely((!inv_1d_buf) ||
+               bigstack_alloc_d(pred_ct * RoundUpPow2(sample_ct, kDoublePerDVec), &xx) ||
+               bigstack_alloc_d(pred_ct * MAXV(pred_ct, 7), &dbl_2d_buf))) {
+    return 1;
+  }
+  LogisticStartFillX(covars_cmaj_f, covars_cmaj_d, parameter_subset, sample_ct, covar_ct, domdev_third, xx);
+  MultiplySelfTransposeStrided(xx, pred_ct, sample_ct, RoundUpPow2(sample_ct, kDoublePerDVec), start->inv_info);
+  if (!InvertSymmdefStridedMatrix(pred_ct, pred_ct, start->inv_info, inv_1d_buf, dbl_2d_buf)) {
+    ReflectStridedMatrix0(pred_ct, pred_ct, start->inv_info);
+    start->is_ok = 1;
+  }
+  BigstackReset(bigstack_mark);
+  return 0;
+}
+
+// Ordinary analysis: *start describes the covariate-only logistic regression.
+// If that regression fails, start->is_ok is left at 0.
+static BoolErr LogisticStartFitNull(const float* pheno_f, const double* pheno_d, const float* covars_cmaj_f, const double* covars_cmaj_d, const uintptr_t* parameter_subset, uint32_t sample_ct, uint32_t covar_ct, uint32_t domdev_third, LogisticStart* start) {
+  unsigned char* bigstack_mark = g_bigstack_base;
+  const uintptr_t sample_ctav = RoundUpPow2(sample_ct, kDoublePerDVec);
+  const uintptr_t pred_ct = start->pred_ct;
+  const uintptr_t pred_ctav = RoundUpPow2(pred_ct, kDoublePerDVec);
+  double* xx;
+  double* yy;
+  double* coefs;
+  double* ll;
+  double* pp;
+  double* vv;
+  double* hh;
+  double* grad;
+  double* dcoef;
+  double* dbl_2d_buf;
+  MatrixInvertBuf1* inv_1d_buf = S_CAST(MatrixInvertBuf1*, bigstack_alloc(pred_ct * kMatrixInvertBuf1CheckedAlloc));
+  if (unlikely((!inv_1d_buf) ||
+               bigstack_alloc_d(pred_ct * sample_ctav, &xx) ||
+               bigstack_calloc_d(sample_ctav, &yy) ||
+               bigstack_calloc_d(pred_ctav, &coefs) ||
+               bigstack_alloc_d(pred_ct * pred_ctav, &ll) ||
+               bigstack_alloc_d(sample_ctav, &pp) ||
+               bigstack_alloc_d(sample_ctav, &vv) ||
+               bigstack_alloc_d(pred_ct * pred_ctav, &hh) ||
+               bigstack_alloc_d(pred_ctav, &grad) ||
+               bigstack_alloc_d(pred_ctav, &dcoef) ||
+               bigstack_alloc_d(pred_ct * MAXV(pred_ct, 7), &dbl_2d_buf))) {
+    return 1;
+  }
+  LogisticStartFillX(covars_cmaj_f, covars_cmaj_d, parameter_subset, sample_ct, covar_ct, domdev_third, xx);
+  for (uint32_t sample_idx = 0; sample_idx != sample_ct; ++sample_idx) {
+    yy[sample_idx] = pheno_f? S_CAST(double, pheno_f[sample_idx]) : pheno_d[sample_idx];
+  }
+  uint32_t is_unfinished = 0;
+  start->is_ok = 0;
+  if ((!LogisticRegressionD(yy, xx, nullptr, sample_ct, pred_ct, &is_unfinished, coefs, ll, pp, vv, hh, grad, dcoef, inv_1d_buf, dbl_2d_buf)) && (!is_unfinished) && (!InvertSymmdefStridedMatrix(pred_ct, pred_ctav, hh, inv_1d_buf, dbl_2d_buf))) {
+    ReflectStridedMatrix0(pred_ct, pred_ctav, hh);
+    for (uintptr_t pred_idx = 0; pred_idx != pred_ct; ++pred_idx) {
+      memcpy(&(start->inv_info[pred_idx * pred_ct]), &(hh[pred_idx * pred_ctav]), pred_ct * sizeof(double));
+    }
+    memcpy(start->coefs, coefs, pred_ct * sizeof(double));
+    // pp currently contains p - y
+    if (start->resid_f) {
+      for (uint32_t sample_idx = 0; sample_idx != sample_ct; ++sample_idx) {
+        start->resid_f[sample_idx] = S_CAST(float, -pp[sample_idx]);
+        start->vv_f[sample_idx] = S_CAST(float, vv[sample_idx]);
+      }
+    } else {
+      for (uint32_t sample_idx = 0; sample_idx != sample_ct; ++sample_idx) {
+        start->resid_d[sample_idx] = -pp[sample_idx];
+        start->vv_d[sample_idx] = vv[sample_idx];
+      }
+    }
+    start->is_ok = 1;
+  }
+  BigstackReset(bigstack_mark);
+  return 0;
+}
+
+// Permutation tests: *start describes the first Newton step from the
+// intercept-only model, i.e. a rescaled linear regression.  Covariate effects
+// on a permuted phenotype are small, so this is about as good a starting point
+// as the covariate-only fit; and since the (X'X)^{-1} computed by
+// LogisticStartAlloc() applies to every permutation, it's cheap enough to use
+// even when only one variant is left.
+// The original phenotype must be processed in the same way: a permutation
+// which is equivalent to it should yield the same statistic up to rounding
+// error, not just up to the convergence tolerance, or ties won't be recognized.
+// (Variants with missing genotypes only use inv_info; see
+// LogisticStartLinearNm().)
+static void LogisticStartFillLinear(const float* pheno_f, const double* pheno_d, const float* covars_cmaj_f, const double* covars_cmaj_d, const uintptr_t* parameter_subset, uint32_t sample_ct, uint32_t covar_ct, uint32_t domdev_third, LogisticStart* start) {
+  if (!start->is_ok) {
+    return;
+  }
+  const uintptr_t pred_ct = start->pred_ct;
+  double case_ct = 0.0;
+  for (uint32_t sample_idx = 0; sample_idx != sample_ct; ++sample_idx) {
+    case_ct += pheno_f? S_CAST(double, pheno_f[sample_idx]) : pheno_d[sample_idx];
+  }
+  const double pbar = case_ct / u31tod(sample_ct);
+  const double vbar = pbar * (1.0 - pbar);
+  double* xty = start->xty;
+  double* coefs = start->coefs;
+  // y - pbar is orthogonal to the intercept
+  xty[0] = 0.0;
+  const uintptr_t covar_stride = covars_cmaj_f? RoundUpPow2(sample_ct, kFloatPerFVec) : sample_ct;
+  uintptr_t pred_idx = 1;
+  for (uint32_t covar_idx = 0; covar_idx != covar_ct; ++covar_idx) {
+    if (parameter_subset && (!IsSet(parameter_subset, 2 + domdev_third + covar_idx))) {
+      continue;
+    }
+    double dxx = 0.0;
+    if (covars_cmaj_f) {
+      const float* covar_col = &(covars_cmaj_f[covar_idx * covar_stride]);
+      for (uint32_t sample_idx = 0; sample_idx != sample_ct; ++sample_idx) {
+        dxx += S_CAST(double, covar_col[sample_idx]) * (S_CAST(double, pheno_f[sample_idx]) - pbar);
+      }
+    } else {
+      const double* covar_col = &(covars_cmaj_d[covar_idx * covar_stride]);
+      for (uint32_t sample_idx = 0; sample_idx != sample_ct; ++sample_idx) {
+        dxx += covar_col[sample_idx] * (pheno_d[sample_idx] - pbar);
+      }
+    }
+    xty[pred_idx++] = dxx;
+  }
+  for (uintptr_t row_idx = 0; row_idx != pred_ct; ++row_idx) {
+    const double* inv_row = &(start->inv_info[row_idx * pred_ct]);
+    double dxx = 0.0;
+    for (uintptr_t col_idx = 0; col_idx != pred_ct; ++col_idx) {
+      dxx += inv_row[col_idx] * xty[col_idx];
+    }
+    coefs[row_idx] = dxx;
+  }
+  // resid := y - pbar - X * (linear coefficients)
+  if (start->resid_f) {
+    const float base = S_CAST(float, pbar + coefs[0]);
+    for (uint32_t sample_idx = 0; sample_idx != sample_ct; ++sample_idx) {
+      start->resid_f[sample_idx] = pheno_f[sample_idx] - base;
+      start->vv_f[sample_idx] = S_CAST(float, vbar);
+    }
+  } else {
+    const double base = pbar + coefs[0];
+    for (uint32_t sample_idx = 0; sample_idx != sample_ct; ++sample_idx) {
+      start->resid_d[sample_idx] = pheno_d[sample_idx] - base;
+      start->vv_d[sample_idx] = vbar;
+    }
+  }
+  pred_idx = 1;
+  for (uint32_t covar_idx = 0; covar_idx != covar_ct; ++covar_idx) {
+    if (parameter_subset && (!IsSet(parameter_subset, 2 + domdev_third + covar_idx))) {
+      continue;
+    }
+    if (start->resid_f) {
+      const float* covar_col = &(covars_cmaj_f[covar_idx * covar_stride]);
+      const float cur_coef = S_CAST(float, coefs[pred_idx]);
+      for (uint32_t sample_idx = 0; sample_idx != sample_ct; ++sample_idx) {
+        start->resid_f[sample_idx] -= covar_col[sample_idx] * cur_coef;
+      }
+    } else {
+      const double* covar_col = &(covars_cmaj_d[covar_idx * covar_stride]);
+      const double cur_coef = coefs[pred_idx];
+      for (uint32_t sample_idx = 0; sample_idx != sample_ct; ++sample_idx) {
+        start->resid_d[sample_idx] -= covar_col[sample_idx] * cur_coef;
+      }
+    }
+    ++pred_idx;
+  }
+  const double vbar_recip = 1.0 / vbar;
+  for (uintptr_t ulii = 0; ulii != pred_ct; ++ulii) {
+    coefs[ulii] *= vbar_recip;
+  }
+  coefs[0] += log(pbar / (1.0 - pbar));
+  start->inv_mult = vbar_recip;
+}
+
+static void GlmLogisticStartFillLinear(GlmLogisticCtx* ctx) {
+  const GlmCtx* common = ctx->common;
+  LogisticStartFillLinear(ctx->pheno_f, ctx->pheno_d, ctx->covars_cmaj_f, ctx->covars_cmaj_d, common->parameter_subset, common->sample_ct, common->covar_ct, 0, &ctx->start);
+  LogisticStartFillLinear(ctx->pheno_x_f, ctx->pheno_x_d, ctx->covars_cmaj_x_f, ctx->covars_cmaj_x_d, common->parameter_subset_x, common->sample_ct_x, common->covar_ct_x, 0, &ctx->start_x);
+  LogisticStartFillLinear(ctx->pheno_y_f, ctx->pheno_y_d, ctx->covars_cmaj_y_f, ctx->covars_cmaj_y_d, common->parameter_subset_y, common->sample_ct_y, common->covar_ct_y, 0, &ctx->start_y);
+}
+
+// Allocates and fills ctx->start{,_x,_y}.
+static BoolErr GlmLogisticStartInit(uint32_t is_perm, GlmLogisticCtx* ctx) {
+  ctx->start.is_ok = 0;
+  ctx->start_x.is_ok = 0;
+  ctx->start_y.is_ok = 0;
+  ctx->start.pred_ct = 0;
+  ctx->start_x.pred_ct = 0;
+  ctx->start_y.pred_ct = 0;
+  const GlmCtx* common = ctx->common;
+  const GlmFlags glm_flags = common->glm_flags;
+  // Residualized regressions already start from the covariate-only fit.
+  // Cases with more than one genotype-dependent predictor aren't handled yet
+  // (except that multiallelic variants just fall back on the cold start).
+  if (common->local_covar_ct || (glm_flags & (kfGlmFirthResidualize | kfGlmCcResidualize | kfGlmInteraction | kfGlmGenotypic | kfGlmHethom)) || (common->parameter_subset && (!IsSet(common->parameter_subset, 1)))) {
+    return 0;
+  }
+  const uint32_t is_single_prec = (glm_flags / kfGlmSinglePrecCc) & 1;
+  if (unlikely(LogisticStartAlloc(ctx->covars_cmaj_f, ctx->covars_cmaj_d, common->parameter_subset, common->sample_ct, common->covar_ct, 0, is_single_prec, is_perm, &ctx->start))) {
+    return 1;
+  }
+  if (common->sample_ct_x) {
+    if (unlikely(LogisticStartAlloc(ctx->covars_cmaj_x_f, ctx->covars_cmaj_x_d, common->parameter_subset_x, common->sample_ct_x, common->covar_ct_x, 0, is_single_prec, is_perm, &ctx->start_x))) {
+      return 1;
+    }
+  }
+  if (common->sample_ct_y) {
+    if (unlikely(LogisticStartAlloc(ctx->covars_cmaj_y_f, ctx->covars_cmaj_y_d, common->parameter_subset_y, common->sample_ct_y, common->covar_ct_y, 0, is_single_prec, is_perm, &ctx->start_y))) {
+      return 1;
+    }
+  }
+  if (is_perm) {
+    GlmLogisticStartFillLinear(ctx);
+    return 0;
+  }
+  if (unlikely(LogisticStartFitNull(ctx->pheno_f, ctx->pheno_d, ctx->covars_cmaj_f, ctx->covars_cmaj_d, common->parameter_subset, common->sample_ct, common->covar_ct, 0, &ctx->start))) {
+    return 1;
+  }
+  if (common->sample_ct_x) {
+    if (unlikely(LogisticStartFitNull(ctx->pheno_x_f, ctx->pheno_x_d, ctx->covars_cmaj_x_f, ctx->covars_cmaj_x_d, common->parameter_subset_x, common->sample_ct_x, common->covar_ct_x, 0, &ctx->start_x))) {
+      return 1;
+    }
+  }
+  if (common->sample_ct_y) {
+    if (unlikely(LogisticStartFitNull(ctx->pheno_y_f, ctx->pheno_y_d, ctx->covars_cmaj_y_f, ctx->covars_cmaj_y_d, common->parameter_subset_y, common->sample_ct_y, common->covar_ct_y, 0, &ctx->start_y))) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
 PglErr GlmLogistic(const char* cur_pheno_name, const char* const* test_names, const char* const* test_names_x, const char* const* test_names_y, const uint32_t* variant_bps, const char* const* variant_ids, const char* const* allele_storage, const GlmInfo* glm_info_ptr, const uint32_t* local_sample_uidx_order, const uintptr_t* local_variant_include, const char* outname, uint32_t raw_variant_ct, uint32_t variant_ct, uint32_t max_chr_blen, double ci_size, double ln_pfilter, double output_min_ln, uint32_t max_thread_ct, uintptr_t pgr_alloc_cacheline_ct, uintptr_t overflow_buf_size, uint32_t local_sample_ct, PgenFileInfo* pgfip, GlmLogisticCtx* ctx, TextStream* local_covar_txsp, LlStr** outfnames_ll_ptr, uintptr_t* valid_variants, uintptr_t* valid_alleles, uintptr_t* maxt_variants, uintptr_t* maxt_alleles, double* orig_ln_pvals, double* orig_permstats, uintptr_t* valid_allele_ct_ptr, uintptr_t* maxt_allele_ct_ptr) {
   unsigned char* bigstack_mark = g_bigstack_base;
   char* cswritep = nullptr;
@@ -6362,6 +7001,9 @@ PglErr GlmLogistic(const char* cur_pheno_name, const char* const* test_names, co
           workspace_alloc = workspace_alloc_y;
         }
       }
+    }
+    if (unlikely(GlmLogisticStartInit((glm_info_ptr->perm_flags & kfGlmPermAdaptive) || glm_info_ptr->mperm_ct, ctx))) {
+      goto GlmLogistic_ret_NOMEM;
     }
     ctx->cat_enabled = 0;
     if (!local_covar_ct) {
@@ -7442,6 +8084,10 @@ PglErr GlmFirthPerm(const char* cur_pheno_name, const uintptr_t* orig_pheno_cc, 
       }
     }
 
+    if (unlikely(GlmLogisticStartInit(1, ctx))) {
+      goto GlmFirthPerm_ret_NOMEM;
+    }
+
     // Firth regression is slow enough that we may as well just process only
     // one permutation at a time
     const uint32_t is_firth_residualize = !!(glm_flags & (kfGlmFirthResidualize | kfGlmCcResidualize));
@@ -7746,6 +8392,7 @@ PglErr GlmFirthPerm(const char* cur_pheno_name, const uintptr_t* orig_pheno_cc, 
         }
         break;
       }
+      GlmLogisticStartFillLinear(ctx);
 
       // Main workflow:
       // 1. Set n=0, load/skip block 0

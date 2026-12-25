@@ -68,6 +68,25 @@ typedef struct CcResidualizeCtxStruct {
   uint32_t sample_ct;
 } CcResidualizeCtx;
 
+// Warm-start information for one sample set (main, chrX, or chrY): a
+// covariate-only model, and what's needed to take a single Newton step from it
+// after a genotype column is added.  See LogisticStartFill().
+typedef struct LogisticStartStruct {
+  uint32_t is_ok;  // 0 = start from scratch
+  uint32_t is_linear;  // permutation test; see LogisticStartFillLinear()
+  uint32_t sample_ct;
+  uint32_t pred_ct;  // intercept + covariates which survive --parameters
+  double inv_mult;
+  double* coefs;  // length pred_ct
+  double* inv_info;  // pred_ct^2; times inv_mult = (X'VX)^{-1}
+  double* xty;  // linear-model case only
+  // Exactly one of {resid_f, vv_f} and {resid_d, vv_d} is non-null.
+  float* resid_f;  // y - p
+  float* vv_f;  // p * (1 - p)
+  double* resid_d;
+  double* vv_d;
+} LogisticStart;
+
 typedef struct GlmLogisticCtxStruct {
   GlmCtx *common;
 
@@ -106,6 +125,9 @@ typedef struct GlmLogisticCtxStruct {
   CatCovarLayout cat_layout_x;
   CatCovarLayout cat_layout_y;
   uint32_t cat_enabled;
+  LogisticStart start;
+  LogisticStart start_x;
+  LogisticStart start_y;
 } GlmLogisticCtx;
 
 BoolErr GlmAllocFillAndTestPhenoCovarsCc(const uintptr_t* sample_include, const uintptr_t* pheno_cc, const uintptr_t* covar_include, const PhenoCol* covar_cols, const char* covar_names, uintptr_t sample_ct, uint32_t domdev_third_p1, uintptr_t covar_ct, uint32_t local_covar_ct, uint32_t covar_max_nonnull_cat_ct, uintptr_t extra_cat_ct, uintptr_t max_covar_name_blen, double max_corr, double vif_thresh, uintptr_t xtx_state, GlmFlags glm_flags, uintptr_t** pheno_cc_collapsed_ptr, uintptr_t** gcount_case_interleaved_vec_ptr, float** pheno_f_ptr, double** pheno_d_ptr, RegressionNmPrecomp** nm_precomp_ptr, float** covars_cmaj_f_ptr, double** covars_cmaj_d_ptr, double** covar_beta_mults_ptr, CatCovarLayout* cat_layout, CcResidualizeCtx** cc_residualize_ptr, const char*** cur_covar_names_ptr, GlmErr* glm_err_ptr);
