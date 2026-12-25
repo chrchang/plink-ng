@@ -537,7 +537,7 @@ int32_t disp_help(uint32_t param_ct, char** argv) {
 "    modifier is present) report.  This can be combined with --within/--family\n"
 "    to produce a cluster-stratified allele frequency/count report instead, or\n"
 "    the 'case-control' modifier to report case and control allele frequencies\n"
-"    separately.\n"
+"    separately.  (--within/--family and 'case-control' cannot be combined.)\n"
 "    --freqx generates a more detailed genotype count report, designed for use\n"
 "    with --read-freq.\n\n"
 		);
@@ -1332,7 +1332,11 @@ int32_t disp_help(uint32_t param_ct, char** argv) {
 "    * This command can be used with dosage data.  By default, the 'CNT' column\n"
 "      is omitted from the output file in this case; use 'include-cnt' to keep\n"
 "      it.  Also, note that scores are multiplied by 0..1 dosages, not 0..2\n"
-"      diploid allele counts, unless the 'double-dosage' modifier is present.\n\n"
+"      diploid allele counts, unless the 'double-dosage' modifier is present.\n"
+"      To hide rounding error when positive and negative terms cancel out, a sum\n"
+"      is replaced with 0 (before any averaging) if its absolute value is less\n"
+"      than 2^{-44} times the smaller of 1 and the sum of the terms' absolute\n"
+"      values.  This can also erase a tiny exact remainder.\n\n"
 	       );
 #if defined __cplusplus && !defined _WIN32
     help_print("R\tR-debug", &help_ctrl, 1,

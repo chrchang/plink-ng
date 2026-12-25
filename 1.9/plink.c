@@ -1654,7 +1654,7 @@ int32_t plink(char* outname, char* outname_end, char* bedname, char* bimname, ch
       }
 
       if (calculation_type & CALC_SEXCHECK) {
-	retval = sexcheck(bedfile, bed_offset, outname, outname_end, unfiltered_marker_ct, marker_exclude, unfiltered_sample_ct, sample_exclude, sample_ct, sample_ids, plink_maxfid, plink_maxiid, max_sample_id_len, sex_nm, sex_male, misc_flags, check_sex_fthresh, check_sex_mthresh, check_sex_f_yobs, check_sex_m_yobs, chrom_info_ptr, set_allele_freqs, &gender_unk_ct);
+	retval = sexcheck(bedfile, bed_offset, outname, outname_end, unfiltered_marker_ct, marker_exclude, unfiltered_sample_ct, sample_exclude, sample_ct, sample_ids, plink_maxfid, plink_maxiid, max_sample_id_len, sex_nm, sex_male, misc_flags, check_sex_fthresh, check_sex_mthresh, check_sex_f_yobs, check_sex_m_yobs, chrom_info_ptr, set_allele_freqs, &gender_unk_ct, ((misc_flags & MISC_SET_HH_MISSING) || (calculation_type & CALC_RECODE))? &hh_exists : nullptr);
 	if (retval) {
 	  goto plink_ret_1;
 	}
@@ -5903,12 +5903,12 @@ int32_t main(int32_t argc, char** argv) {
 	      misc_flags |= MISC_SEXCHECK_YCOUNT;
 	    } else {
 	      if (!ujj) {
-		if (scan_doublex(argv[cur_arg + uii], &check_sex_fthresh) || (check_sex_fthresh <= 0.0)) {
+		if (scan_finite_doublex(argv[cur_arg + uii], &check_sex_fthresh) || (check_sex_fthresh <= 0.0)) {
 		  snprintf(g_logbuf, LOGBUFLEN, "Error: Invalid --check-sex female F-statistic estimate ceiling '%s'.\n", argv[cur_arg + uii]);
 		  goto main_ret_INVALID_CMDLINE_WWA;
 		}
 	      } else if (ujj == 1) {
-		if (scan_doublex(argv[cur_arg + uii], &check_sex_mthresh) || (check_sex_mthresh >= 1.0)) {
+		if (scan_finite_doublex(argv[cur_arg + uii], &check_sex_mthresh) || (check_sex_mthresh >= 1.0)) {
 		  snprintf(g_logbuf, LOGBUFLEN, "Error: Invalid --check-sex male F-statistic estimate floor '%s'.\n", argv[cur_arg + uii]);
 		  goto main_ret_INVALID_CMDLINE_WWA;
 		}
@@ -7886,12 +7886,12 @@ int32_t main(int32_t argc, char** argv) {
 	      misc_flags |= MISC_SEXCHECK_YCOUNT;
 	    } else {
 	      if (!ujj) {
-		if (scan_doublex(argv[cur_arg + uii], &check_sex_fthresh) || (check_sex_fthresh <= 0.0)) {
+		if (scan_finite_doublex(argv[cur_arg + uii], &check_sex_fthresh) || (check_sex_fthresh <= 0.0)) {
 		  snprintf(g_logbuf, LOGBUFLEN, "Error: Invalid --impute-sex female F-statistic estimate ceiling '%s'.\n", argv[cur_arg + uii]);
 		  goto main_ret_INVALID_CMDLINE_WWA;
 		}
 	      } else if (ujj == 1) {
-		if (scan_doublex(argv[cur_arg + uii], &check_sex_mthresh) || (check_sex_mthresh >= 1.0)) {
+		if (scan_finite_doublex(argv[cur_arg + uii], &check_sex_mthresh) || (check_sex_mthresh >= 1.0)) {
 		  snprintf(g_logbuf, LOGBUFLEN, "Error: Invalid --impute-sex male F-statistic estimate floor '%s'.\n", argv[cur_arg + uii]);
 		  goto main_ret_INVALID_CMDLINE_WWA;
 		}
@@ -11756,6 +11756,11 @@ int32_t main(int32_t argc, char** argv) {
             ujj++;
 	  }
 	}
+	if (score_info.effect_col == score_info.varid_col) {
+	  // possible when effect column number was defaulted
+	  logerrprint("Error: --score variant ID and effect column numbers cannot match.  (When only two\ncolumn numbers are given, the effect column defaults to the one after the\nallele column.)\n");
+	  goto main_ret_INVALID_CMDLINE_A;
+	}
         calculation_type |= CALC_SCORE;
       } else if (!memcmp(argptr2, "core-no-mean-imputation", 24)) {
 	if (!(calculation_type & CALC_SCORE)) {
@@ -13127,6 +13132,10 @@ int32_t main(int32_t argc, char** argv) {
         goto main_ret_INVALID_CMDLINE;
       }
     }
+  }
+  if ((misc_flags & MISC_FREQ_CC) && (cluster.fname || (misc_flags & MISC_FAMILY_CLUSTERS))) {
+    logerrprint("Error: --freq 'case-control' cannot be used with --within/--family.\n");
+    goto main_ret_INVALID_CMDLINE_A;
   }
   if (misc_flags & MISC_IMPUTE_SEX) {
     if (!(calculation_type & (CALC_WRITE_COVAR | CALC_MAKE_BED | CALC_RECODE))) {
