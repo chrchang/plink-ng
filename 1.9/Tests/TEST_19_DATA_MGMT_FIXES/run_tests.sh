@@ -63,15 +63,17 @@ dir_state() {
     ls -lA | awk '$NF !~ /\.log$/ && NR > 1 { print $1, $NF, $(NF-1), $(NF-2) }'
     find . -type f ! -name '*.log' | sort | xargs cksum
 }
-# rejected {description} {plink args...}: the command must fail and leave the
-# directory unchanged.
+# rejected {description} {expected message} {plink args...}: the command must
+# fail with the given error message, and leave the directory unchanged.
 rejected() {
-    local desc=$1
-    shift
-    local before
+    local desc=$1 msg=$2 before output status
+    shift 2
     before=$(dir_state)
-    plink "$@" > /dev/null 2>&1
-    test $? -ne 0 && test "$(dir_state)" = "$before"
+    output=$(plink "$@" 2>&1)
+    status=$?
+    # (messages are word-wrapped)
+    test $status -ne 0 && test "$(dir_state)" = "$before" &&
+        tr '\n' ' ' <<< "$output" | grep -qF "$msg"
     check "$desc" $?
 }
 # replaces {description} {--out prefix} {input file} {plink args...}: the
@@ -105,6 +107,7 @@ merge_setup() {
 # reading a listed input with the same name.
 merge_setup
 rejected "--merge-list rejects an output that is also an input" \
+         "would overwrite input file" \
          --merge-list inputs --out x
 
 # The final --make-bed fileset is written after the inputs have been read, so
@@ -119,6 +122,7 @@ replaces "--bmerge --make-bed warns when it replaces the second input" \
 # ...and for --bmerge without --make-bed.
 merge_setup
 rejected "--bmerge rejects an output that is also an input" \
+         "would overwrite input file" \
          --bfile x --bmerge y --out x
 
 # --merge-mode 6/7 write no fileset themselves, but --make-bed still does.
@@ -183,6 +187,7 @@ for ext in bed bim fam; do
     make_x
     ln x.$ext z.$ext
     rejected "--make-bed rejects an output .$ext hard-linked to an input" \
+             "are links to the same file" \
              --bfile x --snp a --make-bed --out z
 done
 
@@ -191,6 +196,7 @@ fresh
 make_x
 ln -s x.bim z.bim
 rejected "--make-bed rejects an input .bim symlinked to the output" \
+         "are links to the same file" \
          --bed x.bed --bim z.bim --fam x.fam --snp a --make-bed --out x
 # The reverse is fine, as is an input symlink with the output's own name.
 fresh
@@ -216,6 +222,7 @@ mv x.bim real.bim
 ln -s real.bim x.bim
 if ln -P x.bim z.bim 2> /dev/null && [[ -L z.bim ]]; then
     rejected "--make-bed rejects an output .bim hard-linked to an input symlink" \
+             "are links to the same file" \
              --bfile x --snp a --make-bed --out z
 fi
 
@@ -234,6 +241,7 @@ for how in "" "--bmerge y"; do
             esac
             # shellcheck disable=SC2086
             rejected "--make-bed${how:+ $how} rejects linked x.$ext and x.$ext~ ($layout)" \
+                     "are links to the same file" \
                      --bfile x $how --snp a --make-bed --out x
         done
     done
@@ -243,6 +251,7 @@ make_x
 ln -s x.bim x.bim~
 ln -s x.bim~ z.bim
 rejected "--make-bed rejects an output .bim linked to the input through x.bim~" \
+         "are links to the same file" \
          --bfile x --snp a --make-bed --out z
 
 # Nothing is renamed if an input is missing.
@@ -252,6 +261,7 @@ mv x.bed other.bed
 mv x.fam saved.fam
 echo old > x.bim~
 rejected "--make-bed with a missing .fam renames nothing" \
+         "Error: Failed to open" \
          --bed other.bed --bim x.bim --fam x.fam --make-bed --out x
 
 # The reference and second fileset may share a .fam: the backup must wait until
@@ -276,6 +286,7 @@ cp x.bim y.bim
 printf '\x6c\x1b\x01\x00\x00' > y.bed
 plink --bfile x --recode --out t > /dev/null 2>&1
 rejected "--keep-autoconv --bmerge rejects a kept fileset over a merge input" \
+         "would overwrite input file" \
          --file t --keep-autoconv --bmerge y --merge-mode 6 --out y
 plink --bfile x --recode --out u > /dev/null 2>&1
 cp y.bed z.bed
@@ -283,10 +294,13 @@ plink --file t --keep-autoconv --merge u --merge-mode 6 --out z > /dev/null 2>&1
     grep -q 'for a concordance rate of 1' z.log
 check "--keep-autoconv --merge --merge-mode 6 may replace unrelated files" $?
 rejected "--keep-autoconv --bmerge rejects a missing fileset" \
+         "Error: Failed to open" \
          --file t --keep-autoconv --bmerge missing --merge-mode 6 --out missing
 rejected "--keep-autoconv --bmerge rejects a missing .bed" \
+         "Error: Failed to open" \
          --file t --keep-autoconv --bmerge new.bed x.bim x.fam --merge-mode 6 --out new
 rejected "--keep-autoconv --merge-list is rejected" \
+         "Error: --keep-autoconv cannot be used with --merge-list." \
          --file t --keep-autoconv --merge-list inputs --recode lgen --out y
 plink --file t --keep-autoconv --bmerge y --merge-mode 6 --out z > /dev/null 2>&1 &&
     grep -q 'for a concordance rate of 0.28' z.log
