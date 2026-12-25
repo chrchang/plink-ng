@@ -69,6 +69,23 @@ for ext in bed bim fam; do
 done
 test $(wc -l < x.bim) -eq 2
 
+# The input names may be symlinks to the backups, e.g. if someone restored a
+# fileset that way.
+for make in make-bed make-bpgen; do
+    fresh
+    rm x.pgen
+    for ext in bed bim fam; do
+        mv x.$ext x.$ext~
+        ln -s x.$ext~ x.$ext
+    done
+    plink2 --bfile x --thin-count 2 --seed 1 --$make --out x > /dev/null
+    for ext in bed bim fam; do
+        cmp x.$ext~ orig/x.$ext
+    done
+    test ! -L x.bim
+    test $(wc -l < x.bim) -eq 2
+done
+
 # Each file is checked separately: .bed and "bpgen" filesets share .bim/.fam.
 fresh
 rm x.pgen

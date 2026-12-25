@@ -1128,11 +1128,20 @@ static PglErr AppendTildes(uint32_t fname_ct, char** fnames) {
     uint32_t orig_slen = strlen(fname);
     memcpy(g_textbuf, fname, orig_slen + 1);
     strcpy_k(&(fname[orig_slen]), "~");
+    uint32_t is_done = 0;
+    uint32_t is_err = 0;
+#ifndef _WIN32
     if (SameExistingFile(g_textbuf, fname)) {
-      // rename() does nothing if both names are hard links to the same file
-      unlink(fname);
+      // If the original name is a symlink, the backup name already leads to
+      // the data; just remove the symlink.  Otherwise, remove the redundant
+      // backup name first, since rename() does nothing if both names are hard
+      // links to the same file.
+      struct stat orig_stat;
+      is_done = (!lstat(g_textbuf, &orig_stat)) && S_ISLNK(orig_stat.st_mode);
+      is_err = (unlink(is_done? g_textbuf : fname) != 0);
     }
-    if (likely(!rename(g_textbuf, fname))) {
+#endif
+    if (likely((!is_err) && (is_done || (!rename(g_textbuf, fname))))) {
       continue;
     }
     logerrprintfww("Error: Failed to append '~' to input filename %s: %s.\n", g_textbuf, strerror(errno));
