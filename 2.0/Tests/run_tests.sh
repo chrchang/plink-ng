@@ -768,6 +768,11 @@ cd TEST_DIFFLIST_ID_WIDTH
 cd ..
 echo "TEST_DIFFLIST_ID_WIDTH passed."
 
+cd TEST_INPUT_PRESERVATION
+./run_tests.sh $d $2 $3 > TEST_INPUT_PRESERVATION.log
+cd ..
+echo "TEST_INPUT_PRESERVATION passed."
+
 cd TEST_SMAJ_MAKE_PGEN
 ./run_tests.sh $d $2 $3 > TEST_SMAJ_MAKE_PGEN.log
 cd ..

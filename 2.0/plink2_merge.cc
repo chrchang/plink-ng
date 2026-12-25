@@ -8992,12 +8992,12 @@ PglErr Pmerge(const PmergeInfo* pmip, const char* sample_sort_fname, const char*
         }
       }
       // Sanity check: output .pgen filename must not overlap an input .pgen
-      // filename.  This doesn't catch all possible input clobbering, but it
+      // file, even if it's named differently.  This doesn't catch all possible input clobbering, but it
       // should catch ~all accidents.
       strcpy_k(outname_end, ".pgen");
       PmergeInputFilesetLl* filesets_iter = input_filesets;
       do {
-        if (unlikely(!strcmp(filesets_iter->pgen_fname, outname))) {
+        if (unlikely(SameExistingFile(filesets_iter->pgen_fname, outname))) {
           logerrprintfww("Error: --pmerge[-list] output filename '%s' appears in the input.\n", outname);
           goto Pmerge_ret_INCONSISTENT_INPUT;
         }

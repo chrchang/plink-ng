@@ -18,6 +18,7 @@
 
 #include <math.h>
 #include <stdlib.h>
+#include <sys/stat.h>  // stat()
 #include <unistd.h>
 
 #include "include/plink2_float.h"
@@ -4396,6 +4397,20 @@ uint32_t RealpathIdentical(const char* outname, const char* read_realpath, char*
   return (fname_slen && (fname_slen <= kPglFnamesize) && memequal(read_realpath, write_realpath_buf, fname_slen + 1));
 #else
   return (realpath(outname, write_realpath_buf) && strequal_overread(read_realpath, write_realpath_buf));
+#endif
+}
+
+uint32_t SameExistingFile(const char* fname1, const char* fname2) {
+#ifdef _WIN32
+  char fullpath1[kPglFnamesize];
+  char fullpath2[kPglFnamesize];
+  const uint32_t slen1 = GetFullPathName(fname1, kPglFnamesize, fullpath1, nullptr);
+  const uint32_t slen2 = GetFullPathName(fname2, kPglFnamesize, fullpath2, nullptr);
+  return slen1 && (slen1 <= kPglFnamesize) && slen2 && (slen2 <= kPglFnamesize) && (!_stricmp(fullpath1, fullpath2)) && (GetFileAttributes(fullpath1) != INVALID_FILE_ATTRIBUTES);
+#else
+  struct stat stat1;
+  struct stat stat2;
+  return (!stat(fname1, &stat1)) && (!stat(fname2, &stat2)) && (stat1.st_dev == stat2.st_dev) && (stat1.st_ino == stat2.st_ino);
 #endif
 }
 
