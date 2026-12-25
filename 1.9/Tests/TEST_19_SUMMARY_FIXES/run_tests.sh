@@ -85,16 +85,7 @@ for mode in genotype dosage; do
         avg="no-sum"
     fi
 
-    # The report could replace the score file it was computed from.
     score_fixture
-    cp w w.profile
-    rejected "$mode --score rejects its own input as output" \
-        "would overwrite the --score input file" \
-        $src --score w.profile $avg --out w
-    cmp -s w w.profile
-    check "$mode --score preserves its input" $?
-    plink $src --score w.profile $avg --out other > /dev/null 2>&1
-    check "$mode --score accepts a .profile input with another --out" $?
 
     # Later ranges with the same name overwrote earlier reports.
     printf 'same 1 1\nother 0 5\nsame 2 2\n' > r

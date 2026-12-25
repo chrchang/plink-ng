@@ -90,10 +90,6 @@ int32_t dosage_load_score_files(Score_info* sc_ip, char* outname, char* outname_
   uint32_t rangename_len_limit;
   uint32_t slen;
   int32_t ii;
-  retval = check_score_output(sc_ip, outname, outname_end);
-  if (retval) {
-    goto dosage_load_score_files_ret_1;
-  }
   loadbuf_size = bigstack_left();
   if (loadbuf_size > MAXLINEBUFLEN) {
     loadbuf_size = MAXLINEBUFLEN;

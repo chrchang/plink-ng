@@ -4388,20 +4388,6 @@ int32_t fst_report(FILE* bedfile, uintptr_t bed_offset, char* outname, char* out
   return retval;
 }
 
-int32_t check_score_output(const Score_info* sc_ip, char* outname, char* outname_end) {
-  // Only covers the case where the --score file is named {--out prefix}.profile.
-  if (sc_ip->data_fname) {
-    return 0;
-  }
-  memcpy(outname_end, ".profile", 9);
-  const uint32_t is_same = same_existing_file(outname, sc_ip->fname);
-  if (is_same) {
-    LOGERRPRINTFWW("Error: Output file %s would overwrite the --score input file. Use a different --out prefix.\n", outname);
-  }
-  *outname_end = '\0';
-  return is_same? RET_INVALID_CMDLINE : 0;
-}
-
 typedef struct qrange_entry_struct {
   struct qrange_entry_struct* next;
   double lbound;
@@ -4502,10 +4488,6 @@ int32_t score_report(Score_info* sc_ip, FILE* bedfile, uintptr_t bed_offset, uin
   int32_t delta1;
   int32_t delta2;
   int32_t deltam;
-  retval = check_score_output(sc_ip, outname, outname_end);
-  if (retval) {
-    goto score_report_ret_1;
-  }
   if (bigstack_end_alloc_ui(marker_id_htable_size, &marker_id_htable)) {
     goto score_report_ret_NOMEM;
   }
