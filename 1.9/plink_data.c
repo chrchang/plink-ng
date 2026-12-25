@@ -16249,7 +16249,7 @@ int32_t merge_main(char* bedname, char* bimname, char* famname, char* bim_loadbu
   return retval;
 }
 
-int32_t merge_datasets(char* bedname, char* bimname, char* famname, uint32_t ref_is_temporary, char* outname, char* outname_end, char* final_outname_end, uint32_t final_out_mask, uint32_t ref_backup_mask, char* mergename1, char* mergename2, char* mergename3, char* sample_sort_fname, uint64_t calculation_type, uint32_t merge_type, uint32_t sample_sort, uint64_t misc_flags, Chrom_info* chrom_info_ptr) {
+int32_t merge_datasets(char* bedname, char* bimname, char* famname, char* outname, char* outname_end, uint32_t merge_infix_slen, uint32_t final_out_mask, char* mergename1, char* mergename2, char* mergename3, char* sample_sort_fname, uint64_t calculation_type, uint32_t merge_type, uint32_t sample_sort, uint64_t misc_flags, Chrom_info* chrom_info_ptr) {
   FILE* mergelistfile = nullptr;
   FILE* outfile = nullptr;
   unsigned char* bigstack_mark = g_bigstack_base;
@@ -16476,84 +16476,22 @@ int32_t merge_datasets(char* bedname, char* bimname, char* famname, uint32_t ref
     mergelist_bim[0] = bimname;
     mergelist_fam[0] = famname;
   }
-  // Verify that every input exists before writing anything that could stand in
-  // for it (e.g. through a dangling symlink).  A temporary reference fileset
-  // was already written, with names that weren't in use, so an input that is
-  // the same file didn't exist either.
-  for (mlpos = 0; mlpos <= merge_ct; mlpos++) {
-    for (uii = 0; uii < 3; uii++) {
-      const char* in_fname;
-      if (mlpos < merge_ct) {
-	in_fname = (uii == 0)? mergelist_bed[mlpos] : ((uii == 1)? mergelist_bim[mlpos] : mergelist_fam[mlpos]);
-      } else {
-	in_fname = uii? nullptr : sample_sort_fname;
+  // The merged fileset must not replace an input.  Files written afterward
+  // under the final prefix (without '-merge') may, since the inputs have been
+  // fully read by then; just warn about that.  The caller handles the
+  // reference fileset in the latter case.
+  for (mlpos = 0; mlpos < merge_ct; mlpos++) {
+    const char* in_fnames[3] = {mergelist_bed[mlpos], mergelist_bim[mlpos], mergelist_fam[mlpos]};
+    if (mlpos || (!famname[0])) {
+      check_outputs_not_inputs(outname, &(outname_end[-((int32_t)merge_infix_slen)]), final_out_mask, in_fnames, 3, 1);
+      if (merge_infix_slen) {
+	memcpy(&(outname_end[-((int32_t)merge_infix_slen)]), "-merge", 6);
       }
-      if (!in_fname) {
-	continue;
-      }
-      struct stat in_stat;
-      if (stat(in_fname, &in_stat) || (ref_is_temporary && mlpos && (same_existing_file(in_fname, bedname) || same_existing_file(in_fname, bimname) || same_existing_file(in_fname, famname)))) {
-	LOGERRPRINTFWW(g_errstr_fopen, in_fname);
-	retval = RET_OPEN_FAIL;
+    }
+    if (merge_mode < 6) {
+      retval = check_outputs_not_inputs(outname, outname_end, OUT_SUFFIX_FILESET, in_fnames, 3, 0);
+      if (retval) {
 	goto merge_datasets_ret_1;
-      }
-    }
-  }
-  // Before anything is written, compare the outputs with the inputs:
-  // - the merge's own outputs (a .missnp report on failure, plus the merged
-  //   fileset, or the .diff report with --merge-mode 6/7);
-  //   These must not replace an input.
-  // - the files written afterwards under the prefix without '-merge'
-  //   (final_out_mask; see check_outputs_not_inputs()).  These may, with a
-  //   warning, since the merge inputs have been fully read by then.  The
-  //   reference fileset was already checked by the caller.
-  // - the destinations of the reference fileset backup (ref_backup_mask),
-  //   which must not be inputs.
-  {
-    const char* misc_in_fnames[3] = {merge_list? mergename1 : nullptr, sample_sort_fname, nullptr};
-    for (uii = 0; uii < 2; uii++) {
-      char* cur_outname_end = uii? final_outname_end : outname_end;
-      const uint32_t cur_mask = uii? final_out_mask : (OUT_SUFFIX_MISSNP | ((merge_mode < 6)? OUT_SUFFIX_FILESET : OUT_SUFFIX_DIFF));
-      if (!cur_mask) {
-	continue;
-      }
-      for (mlpos = 0; mlpos <= merge_ct; mlpos++) {
-	const char* in_fnames[3];
-	if (mlpos < merge_ct) {
-	  in_fnames[0] = mergelist_bed[mlpos];
-	  in_fnames[1] = mergelist_bim[mlpos];
-	  in_fnames[2] = mergelist_fam[mlpos];
-	} else {
-	  memcpy(in_fnames, misc_in_fnames, 3 * sizeof(intptr_t));
-	}
-	if (uii && (!mlpos) && famname[0]) {
-	  continue;
-	}
-	retval = check_outputs_not_inputs(outname, cur_outname_end, cur_mask, in_fnames, 3, uii? 7 : 0);
-	if (cur_outname_end != outname_end) {
-	  memcpy(cur_outname_end, "-merge", 6);
-	  *outname_end = '\0';
-	}
-	if (retval) {
-	  goto merge_datasets_ret_1;
-	}
-      }
-    }
-    for (ujj = 0; ujj < 3; ujj++) {
-      if (!((ref_backup_mask >> ujj) & 1)) {
-	continue;
-      }
-      const char* ref_fname = (ujj == 0)? bedname : ((ujj == 1)? bimname : famname);
-      memcpy(memcpya(g_textbuf, ref_fname, strlen(ref_fname)), "~", 2);
-      for (mlpos = 0; mlpos <= merge_ct; mlpos++) {
-	for (ukk = 0; ukk < 3; ukk++) {
-	  const char* in_fname = (mlpos < merge_ct)? ((ukk == 0)? mergelist_bed[mlpos] : ((ukk == 1)? mergelist_bim[mlpos] : mergelist_fam[mlpos])) : misc_in_fnames[ukk];
-	  if (in_fname && same_existing_file(g_textbuf, in_fname)) {
-	    LOGERRPRINTFWW("Error: --make-bed backup destination %s is a merge input.\n", g_textbuf);
-	    retval = RET_INVALID_CMDLINE;
-	    goto merge_datasets_ret_1;
-	  }
-	}
       }
     }
   }
