@@ -543,7 +543,8 @@ int32_t plink1_dosage(Dosage_info* doip, char* famname, char* mapname, char* out
   double* score_qrange_bounds = nullptr;
   double* cur_scores = nullptr;
   double* score_bases = nullptr;
-  double* score_abs_sums = nullptr;
+  double* score_base_abs_sums = nullptr;
+  double* cur_abs_sums = nullptr;
 #ifndef NOLAPACK
   double* pheno_d2 = nullptr;
   double* covars_cov_major_buf = nullptr;
@@ -666,6 +667,7 @@ int32_t plink1_dosage(Dosage_info* doip, char* famname, char* mapname, char* out
   uintptr_t* cur_samples;
   double* cur_dosages;
   double* dptr;
+  double* dptr2;
   float* fptr;
   Ll_ctstr_entry** ll_pptr;
   Ll_ctstr_entry* ll_ptr;
@@ -1160,7 +1162,8 @@ int32_t plink1_dosage(Dosage_info* doip, char* famname, char* mapname, char* out
       // be zero-initialized
       if (bigstack_calloc_d(sample_ct * qrange_ct, &cur_scores) ||
           bigstack_calloc_d(qrange_ct, &score_bases) ||
-          bigstack_calloc_d(qrange_ct, &score_abs_sums) ||
+          bigstack_calloc_d(qrange_ct, &score_base_abs_sums) ||
+          bigstack_calloc_d(sample_ct * qrange_ct, &cur_abs_sums) ||
           bigstack_calloc_ui(qrange_ct, &score_range_obs_cts) ||
           bigstack_calloc_ui(sample_ct * qrange_ct, &score_miss_cts)) {
 	goto plink1_dosage_ret_NOMEM;
@@ -1169,7 +1172,8 @@ int32_t plink1_dosage(Dosage_info* doip, char* famname, char* mapname, char* out
     } else {
       if (bigstack_calloc_d(sample_ct, &cur_scores) ||
           bigstack_calloc_d(1, &score_bases) ||
-          bigstack_calloc_d(1, &score_abs_sums) ||
+          bigstack_calloc_d(1, &score_base_abs_sums) ||
+          bigstack_calloc_d(sample_ct, &cur_abs_sums) ||
           bigstack_calloc_ui(1, &score_range_obs_cts) ||
           bigstack_calloc_ui(sample_ct, &score_miss_cts)) {
 	goto plink1_dosage_ret_NOMEM;
@@ -2092,20 +2096,24 @@ int32_t plink1_dosage(Dosage_info* doip, char* famname, char* mapname, char* out
 	      }
 	    }
 	    score_range_obs_cts[qrange_idx] += 1;
-	    score_abs_sums[qrange_idx] += fabs(score_cur_effect_size);
 	    dptr = &(cur_scores[sample_ct * qrange_idx]);
 	    if (score_center) {
 	      score_bases[qrange_idx] -= score_missing_effect;
+	      score_base_abs_sums[qrange_idx] += fabs(score_missing_effect);
 	    }
+	    dptr2 = &(cur_abs_sums[sample_ct * qrange_idx]);
 	    uiptr = &(score_miss_cts[sample_ct * qrange_idx]);
 	    for (sample_uidx = 0; sample_uidx < sample_ct; sample_uidx++) {
 	      if (!is_set(cur_samples, sample_uidx)) {
 		uiptr[sample_uidx] += 1;
 		if (score_mean_impute) {
 		  dptr[sample_uidx] += score_missing_effect;
+		  dptr2[sample_uidx] += fabs(score_missing_effect);
 		}
 	      } else {
-		dptr[sample_uidx] += cur_dosages[sample_uidx] * score_cur_effect_size;
+		dxx = cur_dosages[sample_uidx] * score_cur_effect_size;
+		dptr[sample_uidx] += dxx;
+		dptr2[sample_uidx] += fabs(dxx);
 	      }
 	    }
 	  } while (++qrange_idx < qrange_ct);
@@ -2236,6 +2244,7 @@ int32_t plink1_dosage(Dosage_info* doip, char* famname, char* mapname, char* out
       uiptr = &(score_miss_cts[sample_ct * qrange_idx]);
       dxx = score_bases[qrange_idx];
       dptr = &(cur_scores[sample_ct * qrange_idx]);
+      dptr2 = &(cur_abs_sums[sample_ct * qrange_idx]);
       for (sample_uidx = 0, sample_idx = 0; sample_idx < sample_ct; sample_uidx++, sample_idx++) {
 	next_unset_unsafe_ck(sample_exclude, &sample_uidx);
 	bufptr = &(sample_ids[sample_uidx * max_sample_id_len]);
@@ -2266,10 +2275,8 @@ int32_t plink1_dosage(Dosage_info* doip, char* famname, char* mapname, char* out
 	if (score_report_average && (!ujj)) {
 	  // no observations to average
 	  dyy = NAN;
-	} else if ((fabs(dyy) < SMALL_EPSILON) && (fabs(dyy) < score_abs_sums[qrange_idx] * RECIP_2_53)) {
-	  // Second condition keeps valid scores when all weights are tiny.  First
-	  // condition is needed since large weights may not have contributed to
-	  // this sample's score.
+	} else if (fabs(dyy) < SMALL_EPSILON * (score_base_abs_sums[qrange_idx] + dptr2[sample_idx])) {
+	  // This sample's terms cancel out, up to rounding error.
 	  dyy = 0;
 	} else if (score_report_average) {
 	  dyy /= ((double)((int32_t)ujj));

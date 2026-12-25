@@ -95,9 +95,13 @@ for mode in genotype dosage; do
     test -z "$(ls | grep '^dup.*profile$')"
     check "$mode --q-score-range writes nothing on duplicate names" $?
 
-    # On macOS, these are the same file by default.
+    # On macOS and Windows, these are the same file by default.
     printf 'lo 1 1\nLO 2 2\n' > r
-    if [[ "$(uname)" == Darwin ]]; then
+    case "$(uname)" in
+        Darwin|MINGW*|MSYS*|CYGWIN*) ignore_case=1 ;;
+        *) ignore_case=0 ;;
+    esac
+    if [[ $ignore_case -eq 1 ]]; then
         rejected "$mode --q-score-range rejects names differing only in case" \
             "Duplicate range name 'lo'" \
             $src --score w $avg --q-score-range r q --out dup
@@ -178,6 +182,21 @@ plink --fam x.fam --dosage dos format=1 --score w_b sum --out good > /dev/null 2
 test "$(awk 'NR == 4 { print ($NF > 0), $NF }' out.profile)" = \
      "$(awk 'NR == 4 { print 1, $NF }' good.profile)"
 check "dosage --score keeps scores much smaller than an unused weight" $?
+
+# Similarly, a weight of 1 shouldn't affect a sample with zero dosage there.
+printf 'a A 1\nb A 1e-17\n' > w_tiny
+plink --fam x.fam --dosage dos format=1 --score w_tiny sum --out out > /dev/null 2>&1
+printf 'b A 1e-17\n' > w_b
+plink --fam x.fam --dosage dos format=1 --score w_b sum --out good > /dev/null 2>&1
+test "$(awk 'NR == 4 { print ($NF > 0), $NF }' out.profile)" = \
+     "$(awk 'NR == 4 { print 1, $NF }' good.profile)"
+check "dosage --score keeps tiny scores when a larger weight is unused" $?
+# Rounding error from actual cancellation is still cleaned up.
+printf 'SNP A1 A2 F 1 F 2 F 3 F 4\na A G 0.1 1 0 0\nb A G 0.2 0 0 0\nc A G 0.3 0 0 0\n' > dos_cancel
+printf 'a A 1\nb A 1\nc A -1\n' > w_cancel
+plink --fam x.fam --dosage dos_cancel format=1 --score w_cancel sum --out out > /dev/null 2>&1
+test "$(last_col out.profile | awk '{ print $1, ($2 > 0) }')" = "0 1"
+check "dosage --score still rounds cancelled scores to zero" $?
 
 # --q-score-range can be read from a pipe.
 printf 'r1 1 1\n' | plink --bfile x --score w --q-score-range /dev/stdin q --out out > /dev/null 2>&1 &&

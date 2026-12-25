@@ -2109,7 +2109,7 @@ HEADER_INLINE int32_t filename_exists(const char* __restrict fname_append, char*
 uint32_t same_existing_file(const char* fname1, const char* fname2);
 
 // For checking whether filenames collide: macOS and Windows filesystems are
-// case-insensitive by default.
+// case-insensitive by default.  Only ASCII letters are handled.
 HEADER_INLINE void normalize_fname_case(uintptr_t len, char* fnames) {
 #if defined(__APPLE__) || defined(_WIN32)
   for (uintptr_t ulii = 0; ulii < len; ulii++) {
