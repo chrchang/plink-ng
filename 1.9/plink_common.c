@@ -4375,8 +4375,13 @@ int32_t create_placeholder(const char* fname, Placeholder* php) {
       return 0;
     }
     if ((open_errno == ENOENT) || (open_errno == ENOTDIR)) {
-      // missing directory, so no name can reach a file here
-      return 0;
+      if (!link_ct) {
+        // missing directory, so no name can reach a file here
+        return 0;
+      }
+      // fname's own directory entry exists, and other links may lead to it
+      LOGERRPRINTFWW("Error: %s is a symbolic link to a nonexistent directory. Remove it, or use a different --out prefix.\n", fname);
+      return RET_OPEN_FAIL;
     }
     if (open_errno != EEXIST) {
       break;

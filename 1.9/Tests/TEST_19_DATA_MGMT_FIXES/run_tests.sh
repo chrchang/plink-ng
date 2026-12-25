@@ -600,6 +600,85 @@ ln -s y.bim x.map
 rejected "--make-bed --recode lgen checks .map before backing anything up" \
          --bed x.bed --bim y.bim --fam x.fam --make-bed --recode lgen --out x
 
+# A sample-major .bed is transposed to {out}.bed.vmaj after the backup.
+smaj() {
+    fresh
+    fixture x "$FOUR" '1 a 0 100 A G\n1 b 0 200 C T\n' '\xe4\x1b'
+    cp x.bed vmaj.bed
+    printf '\x6c\x1b\x00\x00\x03\x0c\x0f' > x.bed
+}
+smaj
+ln -s x.bim~ x.bed.vmaj
+rejected "--make-bed with x.bed.vmaj linked to x.bim~" --bfile x --make-bed --snp a --out x
+smaj
+ln x.bim x.bed.vmaj
+rejected "--make-bed with x.bed.vmaj hard-linked to x.bim" --bfile x --make-bed --out x
+rejected "--freq with x.bed.vmaj hard-linked to x.bim" --bfile x --freq --out x
+smaj
+mv x.bed x.bed.vmaj
+rejected "sample-major --bed x.bed.vmaj --out x" --bed x.bed.vmaj --bim x.bim --fam x.fam --freq --out x
+smaj
+printf 'a G\nb T\n' > x.bed.vmaj
+rejected "sample-major .bed with --a2-allele x.bed.vmaj" --bfile x --a2-allele x.bed.vmaj --make-bed --out x
+smaj
+cp x.bed orig.bed
+echo leftover > x.bed.vmaj
+plink --bfile x --make-bed --keep-allele-order --out x > /dev/null 2>&1 &&
+    cmp -s x.bed~ orig.bed && test "$(wc -l < x.bim)" -eq 2 && test "$(wc -c < x.bed)" -eq 5
+check "sample-major --bfile x --make-bed --out x works" $?
+# An already variant-major x.bed.vmaj isn't rewritten.
+smaj
+mv vmaj.bed x.bed.vmaj
+cp x.bed.vmaj orig.vmaj
+plink --bed x.bed.vmaj --bim x.bim --fam x.fam --freq --out x > /dev/null 2>&1 &&
+    cmp -s x.bed.vmaj orig.vmaj
+check "variant-major --bed x.bed.vmaj --out x works" $?
+
+# A phenotype name can put 'bed' in the middle of an output filename.
+pheno_setup() {
+    fresh
+    plink --dummy 100 10 --seed 1 --make-bed --out x > /dev/null 2>&1
+    awk 'BEGIN {print "FID IID bed"} {print $1,$2,NR+0.5}' x.fam > phen
+}
+pheno_setup
+ln -s x.bed~ x.bed.qassoc
+rejected "--make-bed with x.bed.qassoc linked to x.bed~" \
+         --bfile x --pheno phen --all-pheno --make-bed --assoc --out x
+rm x.bed.qassoc
+cp x.bed orig.bed
+backup_ok=0
+for ext in bak old orig backup; do ln x.bed x.bed.$ext; done
+ln x.bed x.old.bed
+plink --bfile x --pheno phen --all-pheno --make-bed --assoc --out x > /dev/null 2>&1 || backup_ok=1
+for f in x.bed~ x.bed.bak x.bed.old x.bed.orig x.bed.backup x.old.bed; do
+    cmp -s $f orig.bed || backup_ok=1
+done
+check "--make-bed ignores the user's own hard-linked backups" $backup_ok
+
+# --tucc write-bed writes {out}.tucc.{bed,bim,fam}.
+tucc_setup() {
+    fresh
+    fixture x 'F dad 0 0 1 1\nF mom 0 0 2 1\nF kid dad mom 1 2\n' \
+            '1 a 0 100 A G\n1 b 0 200 C T\n' '\x2a\x2e'
+}
+tucc_setup
+ln -s x.bed~ x.tucc.fam
+rejected "--make-bed --tucc with x.tucc.fam linked to x.bed~" --bfile x --make-bed --tucc write-bed --out x
+tucc_setup
+for ext in bed bim fam; do mv x.$ext x.tucc.$ext; done
+rejected "--bfile x.tucc --tucc write-bed --out x" --bfile x.tucc --tucc write-bed --out x
+plink --bfile x.tucc --tucc write-bed --out y > /dev/null 2>&1 &&
+    test "$(wc -l < y.tucc.fam)" -eq 2
+check "--bfile x.tucc --tucc write-bed --out y works" $?
+
+# A dangling backup link into a missing directory hid links to that backup.
+fresh
+fixture x "$PAIR" '1 a 0 100 A G\n1 b 0 200 C T\n' '\x0a\x05'
+ln -s missing/path x.bed~
+ln -s x.bed~ x.vcf
+rejected "x.vcf linked to an x.bed~ that points into a missing directory" \
+         --bfile x --make-bed --recode vcf --out x
+
 # --make-bed --indiv-sort applied X/Y edits through an unsorted male mask.
 # IID 2 is male, IID 1 female; both are heterozygous on X and missing on Y.
 fresh

@@ -64,9 +64,8 @@
 #    define WIN32_LEAN_AND_MEAN
 #  endif
 #  include <windows.h>  // IWYU pragma: export
-#else // Unix
-  #include <sys/stat.h>
 #endif
+#include <sys/stat.h>
 
 #ifndef HAVE_NULLPTR
   #ifndef __cplusplus
@@ -2131,7 +2130,8 @@ typedef struct {
 int32_t create_placeholder(const char* fname, Placeholder* php);
 
 // Deletes the file made by create_placeholder(), if any, unless another
-// program has since replaced or written to it; that's an error.
+// program is seen to have replaced or written to it; that's an error.  (The
+// check and the deletion are separate steps, so this isn't airtight.)
 int32_t remove_placeholder(Placeholder* php);
 
 // Output filename suffixes, for check_outputs_not_inputs().

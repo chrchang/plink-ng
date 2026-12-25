@@ -464,15 +464,71 @@ static int32_t check_outputs_not_on_cmdline(char* outname, char* outname_end, ui
   return retval;
 }
 
+#ifndef _WIN32
+static uint32_t str_ends_with_nocase(const char* str, uint32_t slen, const char* ext) {
+  const uint32_t ext_slen = strlen(ext);
+  return (slen >= ext_slen) && (!strcasecmp(&(str[slen - ext_slen]), ext));
+}
+#endif
+
+// Error out if {outname}{suffix} is one of the main input files.
+static int32_t check_output_not_main_input(char* outname, char* outname_end, const char* suffix, char** in_fnames) {
+  int32_t retval = 0;
+  strcpy(outname_end, suffix);
+  for (uint32_t in_idx = 0; in_idx < 3; ++in_idx) {
+    if (same_existing_file(outname, in_fnames[in_idx])) {
+      LOGERRPRINTFWW("Error: Output file %s would overwrite input file %s. Use a different --out prefix.\n", outname, in_fnames[in_idx]);
+      retval = RET_INVALID_CMDLINE;
+      break;
+    }
+  }
+  *outname_end = '\0';
+  return retval;
+}
+
+// If the .bed is sample-major, it will be transposed to {outname}.bed.vmaj.
+// Check that name before --make-bed renames anything.
+static int32_t check_vmaj_output(char* outname, char* outname_end, char** in_fnames) {
+  FILE* bedfile = fopen(in_fnames[0], FOPEN_RB);
+  if (!bedfile) {
+    // reported later, if the .bed is needed
+    return 0;
+  }
+  unsigned char header[3];
+  const uint32_t header_blen = fread(header, 1, 3, bedfile);
+  fclose(bedfile);
+  if ((!header_blen) || (header[0] == 1) || ((header_blen == 3) && (!memcmp(header, "l\x1b\x01", 3)))) {
+    return 0;
+  }
+  int32_t retval = check_output_not_main_input(outname, outname_end, ".bed.vmaj", in_fnames);
+  if (retval) {
+    return retval;
+  }
+  // A file named on the command line may still be unread at that point.
+  uint32_t found;
+  strcpy(outname_end, ".bed.vmaj");
+  retval = name_on_cmdline(outname, 0, &found);
+  if ((!retval) && found) {
+    LOGERRPRINTFWW("Error: %s would be overwritten by this run, but it is also named on the command line. Use a different --out prefix.\n", outname);
+    retval = RET_INVALID_CMDLINE;
+  }
+  *outname_end = '\0';
+  return retval;
+}
+
 // --make-bed is about to rename in_fname to dest_fname (= in_fname + '~').
 // Returns an error if a file that this run may write afterwards would reach
 // the backup through an existing link.  PLINK has too many output names to
 // list, so this looks at everything in the output directory that starts with
-// "{outname}." (or "{outname}-merge." if with_merge is set).  Names like
-// x.old.bed, x.bed.bak and x.bed~ are skipped, since they're never outputs.
+// "{outname}." (or "{outname}-merge." if with_merge is set).  Other names that
+// end in a fileset extension (x.old.bed), or look like a user's own backup
+// (x.bed.bak, x.bed~), are skipped, since they're never outputs; --tucc's are
+// the exception.  A fileset extension in the middle doesn't count: consider
+// x.bed.vmaj, or a phenotype named 'bed'.
 // The caller should have created a placeholder if dest_fname doesn't exist.
 static int32_t check_links_to_backup(const char* outname, const char* in_fname, const char* dest_fname, uint32_t backup_mask, uint32_t with_merge) {
 #ifndef _WIN32
+  static const char user_backup_exts[4][8] = {".bak", ".old", ".orig", ".backup"};
   // (links are not resolved on Windows; see same_existing_file())
   const char* last_slash = strrchr(outname, '/');
   const char* basename = last_slash? (&(last_slash[1])) : outname;
@@ -520,7 +576,12 @@ static int32_t check_links_to_backup(const char* outname, const char* in_fname, 
         skip = (!is_merge) && ((backup_mask >> idx) & 1);
         break;
       }
-      if (strstr(ext, g_out_suffixes[idx]) && ((ext_slen < 4) || strcmp(&(ext[ext_slen - 4]), ".tmp"))) {
+      if (str_ends_with_nocase(ext, ext_slen, g_out_suffixes[idx]) && strncasecmp(ext, ".tucc.", 6)) {
+        skip = 1;
+      }
+    }
+    for (uint32_t idx = 0; idx < 4; ++idx) {
+      if (str_ends_with_nocase(ext, ext_slen, user_backup_exts[idx])) {
         skip = 1;
       }
     }
@@ -871,6 +932,22 @@ int32_t plink(char* outname, char* outname_end, char* bedname, char* bimname, ch
     retval = check_outputs_not_inputs_vacated(outname, outname_end, recode_out_mask, in_fnames, 3, 4, make_bed_backup_mask);
     if (retval) {
       goto plink_ret_1;
+    }
+  }
+  if (bedname[0] && (!(calculation_type & CALC_MERGE))) {
+    // (merge output is always variant-major)
+    retval = check_vmaj_output(outname, outname_end, make_bed_in_fnames);
+    if (retval) {
+      goto plink_ret_1;
+    }
+    if ((calculation_type & CALC_TUCC) && fam_ip->tucc_bed) {
+      static const char tucc_suffixes[3][10] = {".tucc.bed", ".tucc.bim", ".tucc.fam"};
+      for (uii = 0; uii < 3; ++uii) {
+        retval = check_output_not_main_input(outname, outname_end, tucc_suffixes[uii], make_bed_in_fnames);
+        if (retval) {
+          goto plink_ret_1;
+        }
+      }
     }
   }
   // With a merge, the backup waits until the merge has succeeded; see below.
