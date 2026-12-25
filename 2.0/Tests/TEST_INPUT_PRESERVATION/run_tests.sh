@@ -478,5 +478,77 @@ for prefix in z.tucc z.A.tucc; do
     replaces z $prefix.psam --ped $prefix.psam --map q.map $extra --tucc
 done
 
+# 20. Auxiliary inputs that are read after --tucc, --make-..., or --export has
+# written something.  {file} is replaced by the name of the auxiliary file.
+# late {output that collides} {contents} {args...}: must work when the file has
+# an unrelated name, and be rejected (before anything is written) when it's
+# named like the output.
+late() {
+    local name=$1 contents=$2
+    shift 2
+    tucc_setup
+    printf '%b' "$contents" > aux.txt
+    printf 'F dad g1\nF mom g1\nF kid g2\n' > clusters
+    plink2 "${@/\{file\}/aux.txt}" --out ref > /dev/null
+    rm ref.*
+    mv aux.txt "$name"
+    rejected "Output file $name would overwrite input file $name" "${@/\{file\}/$name}" --out z
+}
+ALLELES='a A\nb C\n'
+late z.tucc.psam "$ALLELES" --bfile x --tucc --export A --export-allele {file}
+late z.fam "$ALLELES" --bfile x --make-bed --export A --export-allele {file}
+late z.psam "$ALLELES" --bfile x --make-pgen --export A --export-allele {file}
+late z.bim "$ALLELES" --bfile x --make-just-bim --export A --export-allele {file}
+late z.tucc.psam 'F kid\nF dad\nF mom\n' --bfile x --tucc --indiv-sort f {file} --make-pgen
+# (These are read after the new .psam/.pvar is written.)
+late z.psam 'a g1\n' --bfile x --within clusters --zero-cluster {file} --make-pgen
+late z.pvar 'a g1\n' --bfile x --within clusters --zero-cluster {file} --sort-vars --make-pgen
+late z.bim 'a A 1\nb C 1\n' --bfile x --make-bed --bad-freqs --score {file}
+late z.raw 'a A 1\nb C 1\n' --bfile x --export A --bad-freqs --score {file}
+late z.pvar 'a\n' --bfile x --make-pgen --glm allow-no-covars --condition-list {file}
+late z.pvar '1 1 200 S\n' --bfile x --make-pgen --make-set {file} --write-set
+late z.map 'ID P\na 0.00001\n' --bfile x --export ped --clump {file}
+# The silent case: these used to produce different output.
+tucc_setup; printf "$ALLELES" > al
+plink2 --bfile x --tucc --make-bed --export A --export-allele al --out z > /dev/null
+head -1 z.raw | grep -q "a_A.*b_C"
+# --flip-subset requires A/T or C/G SNPs.
+tucc_setup; sed -i.orig 's/A G/A T/' x.bim; echo a > flip; echo 'F dad' > z.fam
+plink2 --bfile x --flip flip --flip-subset z.fam --make-bed --out ref > /dev/null
+rejected "Output file z.fam would overwrite input file z.fam" --bfile x --flip flip --flip-subset z.fam --make-bed --out z
+mv flip z.bim; mv z.fam sub
+rejected "Output file z.bim would overwrite input file z.bim" --bfile x --flip z.bim --flip-subset sub --make-bed --out z
+# Links and per-chromosome files.
+tucc_setup; printf "$ALLELES" > al; ln al z.tucc.psam
+rejected "Output file z.tucc.psam would overwrite input file al (they are linked)" --bfile x --tucc --export A --export-allele al --out z
+tucc_setup; printf 'a A 1\nb C 1\n' > z.chr-1.ped
+rejected "z.chr-1.ped is a link to input file z.chr-1.ped" --bfile x --export hv --bad-freqs --score z.chr-1.ped --out z
+# Files that are read first may still be replaced: directly, or because the
+# colliding operation comes later.
+tucc_setup; echo a > z.pvar
+plink2 --bfile x --extract z.pvar --make-pgen --out z > /dev/null
+test "$(grep -vc '^#' z.pvar)" -eq 1
+tucc_setup; printf 'F kid\nF dad\nF mom\n' > z.psam
+plink2 --bfile x --indiv-sort f z.psam --make-pgen --out z > /dev/null
+test "$(awk 'NR == 2 {print $2}' z.psam)" = kid
+tucc_setup; printf "$ALLELES" > z.raw
+plink2 --bfile x --export A --export-allele z.raw --out z > /dev/null
+head -1 z.raw | grep -q "a_A.*b_C"
+# (The new genotype file is opened after --zero-cluster's file is read.)
+tucc_setup; printf 'F dad g1\nF mom g1\nF kid g2\n' > clusters; printf 'a g1\n' > z.pgen
+plink2 --bfile x --within clusters --zero-cluster z.pgen --make-pgen --out z > /dev/null
+plink2 --pfile z --export A --out z > /dev/null
+test "$(awk '$2 == "dad" {print $7}' z.raw)" = NA
+# With --loop-cats, these files are reread for each category.
+loop_setup; rm x.B.*; printf "$ALLELES" > z.A.psam; cp z.A.psam z.B.psam; cp z.A.psam al
+rejected "Output file z.A.psam would overwrite input file z.A.psam" --bfile x $CATS --ref-allele force z.A.psam 2 1 --make-pgen --out z
+plink2 --bfile x $CATS --ref-allele force al 2 1 --make-pgen --out ref > /dev/null
+plink2 --bfile x $CATS --ref-allele force z.B.psam 2 1 --make-pgen --out z > /dev/null
+for f in ref.*.p*; do cmp "$f" "z.${f#ref.}"; done
+loop_setup; rm x.B.*; printf "$ALLELES" > z.B.psam
+rejected "Output file z.B.psam would overwrite input file z.B.psam" --bfile x $CATS --make-pgen --export A --export-allele z.B.psam --out z
+loop_setup; rm x.B.*; plink2 --bfile x --freq --out f > /dev/null; mv f.afreq z.A.raw
+rejected "Output file z.A.raw would overwrite input file z.A.raw" --bfile x $CATS --read-freq z.A.raw --export A --out z
+
 cd "$top"
 rm -rf work

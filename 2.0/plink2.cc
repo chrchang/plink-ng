@@ -1478,13 +1478,128 @@ typedef struct OrigInputsStruct {
   LlStr* read_fnames;
 } OrigInputs;
 
+// Main outputs under a single prefix, by the operation which writes them.
+// These run in the order tucc, make, export.
+typedef struct MainOutMasksStruct {
+  uint64_t tucc;
+  uint64_t make;
+  uint64_t exportf;
+  uint32_t export_per_chr;  // {outname}.chr-... files
+} MainOutMasks;
+
+static PglErr CheckOutputsNotUnread(const char* fname, uint64_t suffix_mask, uint32_t per_chr, char* outname, char* outname_end) {
+  if ((!fname) || (!fname[0])) {
+    return kPglRetSuccess;
+  }
+  PglErr reterr = CheckOutputsNotInputs(&fname, suffix_mask, 1, 0, 0, 0, outname, outname_end);
+  if ((!reterr) && per_chr) {
+    reterr = CheckOutputLinks(outname, fname, nullptr, nullptr);
+  }
+  return reterr;
+}
+
+// Checks --tucc/--make-.../--export outputs against auxiliary inputs which are
+// read after they're written.  Auxiliary inputs which are never read inside
+// Plink2Core()'s --loop-cats loop (--extract, --keep, --pheno, etc.) can be
+// replaced, and are not checked.
+// will_repeat should be set iff another --loop-cats iteration follows: all of
+// these files are then read again.
+// This must be kept in sync with the order of operations in Plink2Core().
+static PglErr CheckOutputsNotUnreadAux(const Plink2Cmdline* pcp, const char* king_cutoff_fprefix, const MainOutMasks* masksp, uint32_t will_repeat, char* outname, char* outname_end) {
+  const uint32_t is_sort_vars = (pcp->sort_vars_mode > kSortNone);
+  const uint32_t is_flip_subset = (pcp->flip_info.subset_fname != nullptr);
+  // Before --tucc.  (--gene and --gene-all also read the set file here, but
+  // it's always read again later.)
+  const char* const pre_tucc_fnames[] = {
+    pcp->read_eigvec_fname,
+    pcp->read_freq_fname,
+    pcp->king_table_subset_fname,
+    (pcp->king_flags & kfKingCutoffTable)? king_cutoff_fprefix : nullptr,
+    ((pcp->command_flags1 & kfCommand1Sdiff) && (!pcp->sdiff_info.other_id_ct))? pcp->sdiff_info.first_id_or_fname : nullptr};
+  // Between --tucc and --make-....
+  const char* const pre_make_fnames[] = {
+    pcp->ref_allele_flag? pcp->ref_allele_flag->fname : nullptr,
+    pcp->alt_allele_flag? pcp->alt_allele_flag->fname : nullptr,
+    pcp->fa_fname,
+    pcp->sample_sort_fname,
+    pcp->info_from_cols_params.fname,
+    (is_sort_vars && pcp->update_chr_flag)? pcp->update_chr_flag->fname : nullptr,
+    is_sort_vars? pcp->rename_chrs_fname : nullptr};
+  // After the variant and sample files have been written by --make-..., but
+  // before the genotype file is opened.
+  const char* const mid_make_fnames[] = {
+    is_flip_subset? pcp->flip_info.fname : nullptr,
+    pcp->flip_info.subset_fname,
+    pcp->zero_cluster_fname};
+  // After --export.
+  const char* const post_export_fnames[] = {
+    pcp->set_info.fname,
+    pcp->set_info.subset_fname,
+    pcp->pgen_diff_info.pgen_fname,
+    pcp->pgen_diff_info.pvar_fname,
+    pcp->pgen_diff_info.psam_fname,
+    pcp->tag_info.tag_fname,
+    pcp->indep_preferred_fname,
+    pcp->ld_info.flipscan_ref_freq_fname,
+    pcp->ld_info.flipscan_ref_pgen_fname,
+    pcp->ld_info.flipscan_ref_pvar_fname,
+    pcp->ld_info.flipscan_ref_psam_fname,
+    pcp->vcor_info.ld_snp_list_fname,
+    pcp->ld_score_info.annot_fname,
+    (pcp->fst_info.flags & kfFstPopPairFile)? pcp->fst_info.first_id_or_fname : nullptr,
+    pcp->score_info.input_fname,
+    pcp->score_info.qsr_range_fname,
+    pcp->score_info.qsr_data_fname,
+    pcp->vscore_fname,
+    pcp->glm_info.condition_list_fname,
+    pcp->glm_local_covar_fname,
+    pcp->glm_local_pvar_fname,
+    pcp->glm_local_psam_fname,
+    pcp->clump_info.range_fname};
+  const uint64_t make_geno_mask = masksp->make & ((1LLU << kOutSuffixPgen) | (1LLU << kOutSuffixBed));
+  const uint64_t all_mask = masksp->tucc | masksp->make | masksp->exportf;
+  const uint64_t pre_make_mask = will_repeat? all_mask : masksp->tucc;
+  const uint64_t mid_make_mask = will_repeat? all_mask : (masksp->tucc | (masksp->make & (~make_geno_mask)));
+  const uint64_t pre_export_mask = will_repeat? all_mask : (masksp->tucc | masksp->make);
+  const uint32_t repeat_per_chr = will_repeat && masksp->export_per_chr;
+  PglErr reterr = kPglRetSuccess;
+  if (will_repeat) {
+    for (uint32_t uii = 0; (!reterr) && (uii != sizeof(pre_tucc_fnames) / sizeof(intptr_t)); ++uii) {
+      reterr = CheckOutputsNotUnread(pre_tucc_fnames[uii], all_mask, repeat_per_chr, outname, outname_end);
+    }
+    for (const char* fnames_iter = pcp->king_table_require_fnames; (!reterr) && fnames_iter && fnames_iter[0]; fnames_iter = &(fnames_iter[strlen(fnames_iter) + 1])) {
+      reterr = CheckOutputsNotUnread(fnames_iter, all_mask, repeat_per_chr, outname, outname_end);
+    }
+  }
+  for (uint32_t uii = 0; (!reterr) && (uii != sizeof(pre_make_fnames) / sizeof(intptr_t)); ++uii) {
+    reterr = CheckOutputsNotUnread(pre_make_fnames[uii], pre_make_mask, repeat_per_chr, outname, outname_end);
+  }
+  for (uint32_t uii = 0; (!reterr) && (uii != sizeof(mid_make_fnames) / sizeof(intptr_t)); ++uii) {
+    reterr = CheckOutputsNotUnread(mid_make_fnames[uii], mid_make_mask, repeat_per_chr, outname, outname_end);
+  }
+  if (!reterr) {
+    reterr = CheckOutputsNotUnread(pcp->exportf_info.export_allele_fname, pre_export_mask, repeat_per_chr, outname, outname_end);
+  }
+  for (uint32_t uii = 0; (!reterr) && (uii != sizeof(post_export_fnames) / sizeof(intptr_t)); ++uii) {
+    reterr = CheckOutputsNotUnread(post_export_fnames[uii], all_mask, masksp->export_per_chr, outname, outname_end);
+  }
+  for (const char* fnames_iter = pcp->clump_info.fnames_flattened; (!reterr) && fnames_iter && fnames_iter[0]; fnames_iter = &(fnames_iter[strlen(fnames_iter) + 1])) {
+    reterr = CheckOutputsNotUnread(fnames_iter, all_mask, masksp->export_per_chr, outname, outname_end);
+  }
+  return reterr;
+}
+
 // --loop-cats writes {outname}.{category name}.bed, etc.  There is no '~'
 // backup for these, so a collision with an input is an error, except that a
 // .psam/.fam (or a .pvar/.bim, if it won't be reread) may be rewritten, and
 // there's just a warning for files that were converted or merged.
 // active_pgenname is the genotype file being read: it differs from the
 // original when a sample-major .bed was transposed.
-static PglErr CheckLoopCatsOutputs(const OrigInputs* orig_inputsp, const char* active_pgenname, const char* const* category_names, const uintptr_t* cat_include, uint64_t make_suffix_mask, uint64_t export_suffix_mask, uint64_t tucc_suffix_mask, uint32_t export_per_chr, uint32_t cat_ct, uint32_t info_reload_slen, char* outname, char* outname_end) {
+static PglErr CheckLoopCatsOutputs(const Plink2Cmdline* pcp, const OrigInputs* orig_inputsp, const char* active_pgenname, const char* king_cutoff_fprefix, const char* const* category_names, const uintptr_t* cat_include, const MainOutMasks* masksp, uint32_t cat_ct, uint32_t info_reload_slen, char* outname, char* outname_end) {
+  const uint64_t tucc_suffix_mask = masksp->tucc;
+  const uint64_t make_suffix_mask = masksp->make;
+  const uint64_t export_suffix_mask = masksp->exportf;
+  const uint32_t export_per_chr = masksp->export_per_chr;
   // The masks below don't exempt in_fnames[3].
   const char* in_fnames[4] = {orig_inputsp->fnames[0], orig_inputsp->fnames[1], orig_inputsp->fnames[2], active_pgenname};
   const uint32_t in_ct = strcmp(active_pgenname, in_fnames[0])? 4 : 3;
@@ -1522,6 +1637,9 @@ static PglErr CheckLoopCatsOutputs(const OrigInputs* orig_inputsp, const char* a
     }
     if ((!reterr) && export_per_chr && orig_inputsp->read_fnames) {
       reterr = CheckOutputLinks(outname, nullptr, nullptr, orig_inputsp->read_fnames);
+    }
+    if (!reterr) {
+      reterr = CheckOutputsNotUnreadAux(pcp, king_cutoff_fprefix, masksp, cat_idx + 1 != cat_ct, outname, cat_outname_end);
     }
   }
   *outname_end = '\0';
@@ -1669,9 +1787,10 @@ PglErr Plink2Core(const Plink2Cmdline* pcp, MakePlink2Flags make_plink2_flags, c
     const uint64_t loop_make_suffix_mask = (pcp->command_flags1 & kfCommand1MakePlink2)? MakeOutSuffixMask(make_plink2_flags, pcp->pvar_psam_flags) : 0;
     const uint64_t loop_export_suffix_mask = (pcp->command_flags1 & kfCommand1Exportf)? ExportOutSuffixMask(pcp->exportf_info.flags) : 0;
     const uint32_t loop_export_per_chr = (pcp->command_flags1 & kfCommand1Exportf) && (pcp->exportf_info.flags & kExportfPerChrMask);
+    const uint64_t loop_tucc_suffix_mask = (pcp->command_flags1 & kfCommand1Tucc)? TuccOutSuffixMask((pcp->misc_flags / kfMiscTuccVzs) & 1) : 0;
+    const MainOutMasks main_out_masks = {loop_tucc_suffix_mask, loop_make_suffix_mask, loop_export_suffix_mask, loop_export_per_chr};
     const uint64_t make_suffix_mask = is_loop_cats? 0 : loop_make_suffix_mask;
     const uint64_t export_suffix_mask = is_loop_cats? 0 : loop_export_suffix_mask;
-    const uint64_t loop_tucc_suffix_mask = (pcp->command_flags1 & kfCommand1Tucc)? TuccOutSuffixMask((pcp->misc_flags / kfMiscTuccVzs) & 1) : 0;
     const uint64_t tucc_suffix_mask = is_loop_cats? 0 : loop_tucc_suffix_mask;
     // If --make-pgen only needs to transpose a sample-major .bed, that's
     // written directly to {outname}.pgen.
@@ -1698,6 +1817,10 @@ PglErr Plink2Core(const Plink2Cmdline* pcp, MakePlink2Flags make_plink2_flags, c
       }
       if (!is_loop_cats) {
         reterr = CheckOutputsNotInputs(TO_CONSTCPCONSTP(in_fnames), tucc_suffix_mask, 3, 0, 0, 0, outname, outname_end);
+        if (unlikely(reterr)) {
+          goto Plink2Core_ret_1;
+        }
+        reterr = CheckOutputsNotUnreadAux(pcp, king_cutoff_fprefix, &main_out_masks, 0, outname, outname_end);
         if (unlikely(reterr)) {
           goto Plink2Core_ret_1;
         }
@@ -2902,7 +3025,7 @@ PglErr Plink2Core(const Plink2Cmdline* pcp, MakePlink2Flags make_plink2_flags, c
       BitvecAndCopy(sample_include, founder_info, raw_sample_ctl, loop_cats_founder_info_backup);
       BitvecAndCopy(sample_include, sex_nm, raw_sample_ctl, loop_cats_sex_nm_backup);
       BitvecAndCopy(sample_include, sex_male, raw_sample_ctl, loop_cats_sex_male_backup);
-      reterr = CheckLoopCatsOutputs(orig_inputsp, pgenname, loop_cats_pheno_col->category_names, loop_cats_cat_include, loop_make_suffix_mask, loop_export_suffix_mask, loop_tucc_suffix_mask, loop_export_per_chr, loop_cats_ct, info_reload_slen, outname, outname_end);
+      reterr = CheckLoopCatsOutputs(pcp, orig_inputsp, pgenname, king_cutoff_fprefix, loop_cats_pheno_col->category_names, loop_cats_cat_include, &main_out_masks, loop_cats_ct, info_reload_slen, outname, outname_end);
       if (unlikely(reterr)) {
         goto Plink2Core_ret_1;
       }
