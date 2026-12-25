@@ -7903,7 +7903,7 @@ PglErr GlmFirthPerm(const char* cur_pheno_name, const uintptr_t* orig_pheno_cc, 
                 }
                 if (observed_valid) {
                   const double orig_permstat = orig_logistic_permstats[valid_allele_idx];
-                  valid_allele_emp1_ctx2s[valid_allele_idx] += PermstatEmp1Incr2(orig_permstat, permstat, 0);
+                  valid_allele_emp1_ctx2s[valid_allele_idx] += PermstatEmp1Incr2(orig_permstat, permstat, 0, is_single_prec);
                 }
                 if (perm_adapt) {
                   if (perm_idx == adapt_check_pidx) {
@@ -8018,7 +8018,7 @@ PglErr GlmFirthPerm(const char* cur_pheno_name, const uintptr_t* orig_pheno_cc, 
         goto GlmFirthPerm_ret_WRITE_FAIL;
       }
     }
-    if (unlikely(WritePermReportBody(orig_variant_include, cip, variant_bps, variant_ids, valid_alleles, allele_idx_offsets, allele_storage, omitted_alleles, nonref_flags, orig_logistic_permstats, valid_allele_emp1_ctx2s, valid_allele_emp1_denoms, orig_variant_ct, all_nonref, provref_col, ln_pfilter, perm_flags, perms_total, 0, mperm_best_stats, &css, &cswritep, chr_buf))) {
+    if (unlikely(WritePermReportBody(orig_variant_include, cip, variant_bps, variant_ids, valid_alleles, allele_idx_offsets, allele_storage, omitted_alleles, nonref_flags, orig_logistic_permstats, valid_allele_emp1_ctx2s, valid_allele_emp1_denoms, orig_variant_ct, all_nonref, provref_col, ln_pfilter, perm_flags, perms_total, 0, is_single_prec, mperm_best_stats, &css, &cswritep, chr_buf))) {
       goto GlmFirthPerm_ret_WRITE_FAIL;
     }
     *outname_end2 = '\0';

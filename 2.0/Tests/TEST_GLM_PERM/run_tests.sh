@@ -78,6 +78,13 @@ python3 check_perm.py identity tmp_fident.CC.glm.firth.mperm 40
 covars=""
 glm two TWO allow-no-covars mperm=1000 --mperm-save-all
 python3 check_perm.py ties tmp_two.TWO.glm.linear.mperm.dump.all tmp_two.TWO.glm.linear.mperm
+# Similarly for Firth regression.  Single precision must recognize the same ties
+# as double precision, although statistics for the same table can differ by much
+# more there when the samples are in a different order.
+glm fties CC firth allow-no-covars mperm=1000
+glm fties_sp CC firth single-prec-cc allow-no-covars mperm=1000
+# (Slightly different small statistics may be treated as tied in single precision.)
+awk 'function abs(x) { return (x < 0)? -x : x } NR == FNR { id[FNR] = $2 $5; e1[FNR] = $(NF - 1); e2[FNR] = $NF; n = FNR; next } (id[FNR] != $2 $5) || ((e1[FNR] == "NA") != ($(NF - 1) == "NA")) { bad = 1 } (FNR > 1) && ((abs(e1[FNR] - $(NF - 1)) > 2) || (abs(e2[FNR] - $NF) > 2)) { bad = 1 } END { exit (bad || (n < 2) || (FNR != n)) }' tmp_fties.CC.glm.firth.mperm tmp_fties_sp.CC.glm.firth.mperm
 
 # 4. Label swaps between the sexes aren't exchangeable on chrX/chrY when the
 # phenotype is associated with sex, so with chrX/chrY variants present,

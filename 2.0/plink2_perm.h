@@ -67,14 +67,25 @@ void InitPermConfig(PermConfig* perm_config_ptr);
 // values can still differ in their last few bits.  Values within a relative
 // kEpsilon (2^{-30}) of each other are treated as tied; true differences
 // between statistics are many orders of magnitude larger.
-HEADER_INLINE double PermstatTieTol(double orig_permstat) {
-  return kEpsilon * fabs(orig_permstat);
+//
+// Single-precision regressions need a much larger tolerance: merely
+// reordering the samples (e.g. another permutation with the same genotype x
+// phenotype table) has been observed to change the statistic by ~1e-5, or a
+// relative ~1e-4 when it's small.  True differences can be smaller than this
+// tolerance, but they're just counted as half-wins, so the effect on the
+// p-value is negligible.
+HEADER_INLINE double PermstatTieTol(double orig_permstat, uint32_t is_single_prec) {
+  const double abs_permstat = fabs(orig_permstat);
+  if (is_single_prec) {
+    return 1e-4 * MAXV(abs_permstat, 1.0);
+  }
+  return kEpsilon * abs_permstat;
 }
 
 // Returns 2 if permstat is more extreme than orig_permstat, 1 if they're tied,
 // and 0 otherwise.
-HEADER_INLINE uint32_t PermstatEmp1Incr2(double orig_permstat, double permstat, uint32_t lower_stat_is_more_extreme) {
-  const double tol = PermstatTieTol(orig_permstat);
+HEADER_INLINE uint32_t PermstatEmp1Incr2(double orig_permstat, double permstat, uint32_t lower_stat_is_more_extreme, uint32_t is_single_prec) {
+  const double tol = PermstatTieTol(orig_permstat, is_single_prec);
   if (fabs(permstat - orig_permstat) <= tol) {
     return 1;
   }
@@ -121,7 +132,7 @@ PglErr InitPermReportWriter(PermFlags perm_flags, uint32_t perm_adapt, uint32_t 
 
 uint32_t UpdateAdaptiveRemainingVariants(const uintptr_t* valid_alleles, const uintptr_t* valid_alleles_cumulative_popcounts_w, const uintptr_t* allele_idx_offsets, const AlleleCode* omitted_alleles, uint32_t raw_variant_ctl, uintptr_t valid_allele_ct, uint32_t perm_idx_start, uint32_t subbatch_size, double adaptive_intercept, double adaptive_slope, uint32_t* valid_allele_emp1_denoms, uintptr_t* remaining_variants, uint32_t* first_adapt_check_pidx_ptr, uint32_t* perms_actual_ptr);
 
-BoolErr WritePermReportBody(const uintptr_t* orig_variant_include, const ChrInfo* cip, const uint32_t* variant_bps, const char* const* variant_ids, const uintptr_t* valid_alleles, const uintptr_t* allele_idx_offsets, const char* const* allele_storage, const AlleleCode* omitted_alleles, const uintptr_t* nonref_flags, const double* orig_permstats, const uint32_t* valid_allele_emp1_ctx2s, const uint32_t* valid_allele_emp1_denoms, uint32_t orig_variant_ct, uint32_t all_nonref, uint32_t provref_col, double ln_pfilter, PermFlags perm_flags, uint32_t perms_total, uint32_t lower_stat_is_more_extreme, double* mperm_best_stats, CompressStreamState* css_ptr, char** cswritep_ptr, char* chr_buf);
+BoolErr WritePermReportBody(const uintptr_t* orig_variant_include, const ChrInfo* cip, const uint32_t* variant_bps, const char* const* variant_ids, const uintptr_t* valid_alleles, const uintptr_t* allele_idx_offsets, const char* const* allele_storage, const AlleleCode* omitted_alleles, const uintptr_t* nonref_flags, const double* orig_permstats, const uint32_t* valid_allele_emp1_ctx2s, const uint32_t* valid_allele_emp1_denoms, uint32_t orig_variant_ct, uint32_t all_nonref, uint32_t provref_col, double ln_pfilter, PermFlags perm_flags, uint32_t perms_total, uint32_t lower_stat_is_more_extreme, uint32_t is_single_prec, double* mperm_best_stats, CompressStreamState* css_ptr, char** cswritep_ptr, char* chr_buf);
 
 #ifdef __cplusplus
 }  // namespace plink2
