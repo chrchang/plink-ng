@@ -2099,6 +2099,26 @@ HEADER_INLINE int32_t filename_exists(const char* __restrict fname_append, char*
 #endif
 }
 
+// Returns 1 iff both names refer to the same existing file (same device and
+// inode, so symlinks and hard links count; same full path on Windows).
+uint32_t same_existing_file(const char* fname1, const char* fname2);
+
+// Main output file suffixes, for check_outputs_not_inputs().
+#define OUT_SUFFIX_BED 1
+#define OUT_SUFFIX_BIM 2
+#define OUT_SUFFIX_FAM 4
+#define OUT_SUFFIX_FILESET 7
+#define OUT_SUFFIX_MAP 8
+#define OUT_SUFFIX_PED 16
+#define OUT_SUFFIX_LGEN 32
+#define OUT_SUFFIX_VCF 64
+#define OUT_SUFFIX_VCF_GZ 128
+
+// Checks whether any outname + suffix file is one of the in_fnames (nullptr
+// entries are skipped).  If already_read is set, this just prints a warning;
+// otherwise, it's an error.
+int32_t check_outputs_not_inputs(char* outname, char* outname_end, uint32_t suffix_mask, const char* const* in_fnames, uint32_t in_ct, uint32_t already_read);
+
 void sample_delim_convert(uintptr_t unfiltered_sample_ct, const uintptr_t* sample_exclude, uint32_t sample_ct, uintptr_t max_sample_id_len, char oldc, char newc, char* sample_ids);
 
 void get_set_wrange_align(const uintptr_t* __restrict bitarr, uintptr_t word_ct, uintptr_t* __restrict firstw_ptr, uintptr_t* __restrict wlen_ptr);
