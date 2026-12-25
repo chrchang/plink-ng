@@ -912,6 +912,31 @@ uint32_t FounderRawGenoCtsAreNeeded(Command1Flags command_flags1, MiscFlags misc
   return (!(misc_flags & kfMiscNonfounders)) && ((command_flags1 & kfCommand1Hardy) || (hwe_ln_thresh != -DBL_MAX));
 }
 
+// Returns 1 if --make-pgen/--make-bpgen's final .pgen is guaranteed to have the
+// same genotype matrix as a plink 1 .bed input: no variant or sample is
+// removed, reordered, or recoded.  A sample-major .bed can then be transposed
+// straight to the final .pgen.
+// Conditions which are only checked here must be kept in sync with everything
+// between .bed-open and MakePlink2{No}Vsort() that edits variant_include or
+// sample_include without setting filter_flags, fills allele_permute or
+// new_sample_idx_to_old, or modifies genotypes.
+uint32_t MakePgenPreservesBedMatrix(const Plink2Cmdline* pcp, MakePlink2Flags make_plink2_flags, uint32_t raw_variant_ct, uint32_t variant_ct) {
+  if ((!(pcp->command_flags1 & kfCommand1MakePlink2)) || ((make_plink2_flags & (kfMakePgen | kfMakePlink2MJoin | (kfMakePgenFormatBase * 3) | kfMakePgenWriterVer | kfMakePlink2SetInvalidHaploidMissing | kfMakePlink2SetInvalidHaploidMissingKeepDosage | kfMakePlink2SetMixedMtMissing | kfMakePlink2SetMixedMtMissingKeepDosage | kfMakePlink2SetMeMissing | kfMakePlink2FillMissingWithRef)) != kfMakePgen)) {
+    return 0;
+  }
+  // Variant/sample filters.  --chr, --snps-only, etc. are applied by
+  // LoadPvar(), and --update-map drops variants with negative positions.
+  if (pcp->filter_flags || (variant_ct != raw_variant_ct) || (pcp->rmdup_mode != kRmDup0) || pcp->update_map_flag || pcp->set_info.genekeep_flattened || (pcp->set_info.flags & kfSetGeneAll) || (pcp->command_flags1 & kfCommand1KingCutoff)) {
+    return 0;
+  }
+  // Reordering.
+  if ((pcp->sample_sort_mode > kSortNone) || (pcp->sort_vars_mode > kSortNone)) {
+    return 0;
+  }
+  // Recoding.
+  return (!pcp->ref_allele_flag) && (!pcp->alt_allele_flag) && (!(pcp->misc_flags & kfMiscMajRef)) && (!(pcp->fa_flags & kfFaRefFrom)) && (!pcp->flip_info.subset_fname) && (!pcp->zero_cluster_fname);
+}
+
 uint32_t InfoReloadIsNeeded(Command1Flags command_flags1, PvarPsamFlags pvar_psam_flags, ExportfFlags exportf_flags, RmDupMode rmdup_mode) {
   return ((command_flags1 & kfCommand1MakePlink2) && (pvar_psam_flags & kfPvarColXinfo)) ||
     ((command_flags1 & kfCommand1Exportf) && (exportf_flags & (kfExportfVcf | kfExportfBcf))) ||
@@ -1425,7 +1450,9 @@ PglErr Plink2Core(const Plink2Cmdline* pcp, MakePlink2Flags make_plink2_flags, c
         }
         char* pgenname_end = memcpya(pgenname, outname, outname_end - outname);
         pgenname_end = strcpya_k(pgenname_end, ".pgen");
-        const uint32_t no_vmaj_ext = (pcp->command_flags1 & kfCommand1MakePlink2) && (!pcp->filter_flags) && ((make_plink2_flags & (kfMakePgen | kfMakePlink2MJoin | (kfMakePgenFormatBase * 3) | kfMakePgenWriterVer)) == kfMakePgen);
+        // bugfix (25 Dec 2026): this ignored several operations which change the
+        // genotype matrix.
+        const uint32_t no_vmaj_ext = MakePgenPreservesBedMatrix(pcp, make_plink2_flags, raw_variant_ct, variant_ct);
         if (no_vmaj_ext) {
           *pgenname_end = '\0';
           make_plink2_flags &= ~kfMakePgen;
