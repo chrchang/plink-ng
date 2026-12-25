@@ -365,7 +365,7 @@ static uint32_t rename_protects_input(const char* in_fname, const char* outname)
   if (lstat(in_fname, &in_stat) || lstat(outname, &out_stat)) {
     return 0;
   }
-  return (!S_ISLNK(in_stat.st_mode)) || ((in_stat.st_dev == out_stat.st_dev) && (in_stat.st_ino == out_stat.st_ino));
+  return (!S_ISLNK(in_stat.st_mode)) || ((in_stat.st_nlink == 1) && (in_stat.st_dev == out_stat.st_dev) && (in_stat.st_ino == out_stat.st_ino));
 #endif
 }
 
@@ -382,24 +382,6 @@ static int32_t append_tildes(uint32_t fname_mask, char** fnames) {
     const uint32_t slen = strlen(fname);
     memcpy(g_textbuf, fname, slen + 1);
     memcpy(&(fname[slen]), "~", 2);
-#ifndef _WIN32
-    if (same_existing_file(g_textbuf, fname)) {
-      // If the original name is a symlink, the backup name already leads to
-      // the data; just remove the symlink.  Otherwise, remove the redundant
-      // backup name first, since rename() does nothing if both names are hard
-      // links to the same file.
-      struct stat orig_stat;
-      const uint32_t is_symlink = (!lstat(g_textbuf, &orig_stat)) && S_ISLNK(orig_stat.st_mode);
-      const char* unlink_fname = is_symlink? g_textbuf : fname;
-      if (unlink(unlink_fname)) {
-	LOGERRPRINTFWW("Error: Failed to remove %s.\n", unlink_fname);
-	return 1;
-      }
-      if (is_symlink) {
-	continue;
-      }
-    }
-#endif
     if (rename(g_textbuf, fname)) {
       LOGERRPRINTFWW("Error: Failed to append '~' to input filename %s.\n", g_textbuf);
       return 1;
@@ -622,6 +604,12 @@ int32_t plink(char* outname, char* outname_end, char* bedname, char* bimname, ch
       if (realpath(in_fname, g_textbuf) && realpath_identical(outname, g_textbuf, &(g_textbuf[FNAMESIZE + 64])) && rename_protects_input(in_fname, outname))
 #endif
       {
+	memcpy(memcpya(g_textbuf, in_fname, strlen(in_fname)), "~", 2);
+	if (same_existing_file(g_textbuf, in_fname)) {
+	  // rename() wouldn't create a separate backup
+	  LOGERRPRINTFWW("Error: --make-bed input file %s and backup destination %s are links to the same file.\n", in_fname, g_textbuf);
+	  goto plink_ret_INVALID_CMDLINE;
+	}
 	backup_mask |= 1U << uii;
       } else if (same_existing_file(outname, in_fname)) {
 	// renaming the input wouldn't protect it

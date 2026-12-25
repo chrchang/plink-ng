@@ -209,32 +209,41 @@ plink --bfile x --snp a --make-bed --out x > /dev/null 2>&1 &&
     cmp -s x.bim~ orig.bim && test "$(wc -l < x.bim)" -eq 1
 check "--bfile x --make-bed --out x works when x.bim is a symlink" $?
 
-# rename() does nothing when the backup is already a hard link to the input.
+# Two names for the same symlink.
 fresh
 make_x
-cp x.bim orig.bim
-ln x.bim x.bim~
-plink --bfile x --snp a --make-bed --out x > /dev/null 2>&1 &&
-    cmp -s x.bim~ orig.bim && test "$(wc -l < x.bim)" -eq 1
-check "--make-bed separates a backup that was hard-linked to the input" $?
+mv x.bim real.bim
+ln -s real.bim x.bim
+if ln -P x.bim z.bim 2> /dev/null && [[ -L z.bim ]]; then
+    rejected "--make-bed rejects an output .bim hard-linked to an input symlink" \
+             --bfile x --snp a --make-bed --out z
+fi
 
-# The input names may be symlinks to the backups, e.g. if someone restored a
-# fileset that way.
+# If an input and its backup name are already links to the same file, renaming
+# wouldn't create a separate backup.
 for how in "" "--bmerge y"; do
-    merge_setup
     for ext in bed bim fam; do
-        cp x.$ext orig.$ext
-        mv x.$ext x.$ext~
-        ln -s x.$ext~ x.$ext
+        for layout in hard backup-to-input input-to-backup backup-via-input; do
+            merge_setup
+            case $layout in
+                hard) ln x.$ext x.$ext~ ;;
+                backup-to-input) ln -s x.$ext x.$ext~ ;;
+                input-to-backup) mv x.$ext x.$ext~; ln -s x.$ext~ x.$ext ;;
+                backup-via-input)
+                    mv x.$ext real; ln -s real x.$ext; ln -s x.$ext x.$ext~ ;;
+            esac
+            # shellcheck disable=SC2086
+            rejected "--make-bed${how:+ $how} rejects linked x.$ext and x.$ext~ ($layout)" \
+                     --bfile x $how --snp a --make-bed --out x
+        done
     done
-    ok=0
-    # shellcheck disable=SC2086
-    plink --bfile x $how --make-bed --out x > /dev/null 2>&1 || ok=1
-    for ext in bed bim fam; do
-        cmp -s x.$ext~ orig.$ext && test ! -L x.$ext && test -s x.$ext || ok=1
-    done
-    check "--bfile x${how:+ $how} --make-bed --out x keeps backups that x.* are symlinks to" $ok
 done
+fresh
+make_x
+ln -s x.bim x.bim~
+ln -s x.bim~ z.bim
+rejected "--make-bed rejects an output .bim linked to the input through x.bim~" \
+         --bfile x --snp a --make-bed --out z
 
 # Nothing is renamed if an input is missing.
 fresh
@@ -269,6 +278,7 @@ plink --bfile x --recode --out t > /dev/null 2>&1
 rejected "--keep-autoconv --bmerge rejects a kept fileset over a merge input" \
          --file t --keep-autoconv --bmerge y --merge-mode 6 --out y
 plink --bfile x --recode --out u > /dev/null 2>&1
+cp y.bed z.bed
 plink --file t --keep-autoconv --merge u --merge-mode 6 --out z > /dev/null 2>&1 &&
     grep -q 'for a concordance rate of 1' z.log
 check "--keep-autoconv --merge --merge-mode 6 may replace unrelated files" $?
