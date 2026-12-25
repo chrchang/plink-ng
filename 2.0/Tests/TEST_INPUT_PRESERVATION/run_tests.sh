@@ -58,33 +58,35 @@ fresh
 plink2 --pfile x --make-just-pvar --out x > /dev/null
 cmp x.pvar~ orig/x.pvar
 
-# rename() does nothing when the backup is already a hard link to the input.
-fresh
+# If an input and its backup name are already links to the same file, renaming
+# wouldn't create a separate backup.
 for ext in bed bim fam; do
-    ln x.$ext x.$ext~
-done
-plink2 --bfile x --thin-count 2 --seed 1 --make-bed --out x > /dev/null
-for ext in bed bim fam; do
-    cmp x.$ext~ orig/x.$ext
-done
-test $(wc -l < x.bim) -eq 2
-
-# The input names may be symlinks to the backups, e.g. if someone restored a
-# fileset that way.
-for make in make-bed make-bpgen; do
-    fresh
-    rm x.pgen
-    for ext in bed bim fam; do
-        mv x.$ext x.$ext~
-        ln -s x.$ext~ x.$ext
-    done
-    plink2 --bfile x --thin-count 2 --seed 1 --$make --out x > /dev/null
-    for ext in bed bim fam; do
+    for layout in hard backup-to-input input-to-backup backup-via-input; do
+        fresh
+        case $layout in
+            hard) ln x.$ext x.$ext~ ;;
+            backup-to-input) ln -s x.$ext x.$ext~ ;;
+            input-to-backup) mv x.$ext x.$ext~; ln -s x.$ext~ x.$ext ;;
+            backup-via-input) mv x.$ext real; ln -s real x.$ext; ln -s x.$ext x.$ext~ ;;
+        esac
+        rejected "Input file x.$ext and backup destination x.$ext~ are links to the same file" --bfile x --thin-count 2 --seed 1 --make-bed --out x
         cmp x.$ext~ orig/x.$ext
     done
-    test ! -L x.bim
-    test $(wc -l < x.bim) -eq 2
 done
+fresh
+ln -s x.bed x.bed~
+ln -s x.bed~ z.bed
+rejected "Input file x.bed and backup destination x.bed~ are links to the same file" --bfile x --thin-count 2 --seed 1 --make-bed --out z
+fresh
+ln x.pvar x.pvar~
+rejected "Input file x.pvar and backup destination x.pvar~ are links to the same file" --pfile x --thin-count 2 --seed 1 --make-just-pvar --out x
+# Two names for the same symlink.
+fresh
+mv x.bed real.bed
+ln -s real.bed x.bed
+if ln -P x.bed z.bed 2> /dev/null && [ -L z.bed ]; then
+    rejected "Output file z.bed and the corresponding input file are links to the same file" --bfile x --thin-count 2 --seed 1 --make-bed --out z
+fi
 
 # Each file is checked separately: .bed and "bpgen" filesets share .bim/.fam.
 fresh

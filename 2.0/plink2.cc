@@ -1096,16 +1096,24 @@ static void GetFilesetOutExts(MakePlink2Flags make_plink2_flags, ExportfFlags ex
 
 // Errors out if outname would still lead to the input file after in_fname is
 // renamed: they're hard links to the same file, or in_fname is a symlink that
-// outname isn't.  (Hard links aren't detected on Windows.)
+// outname isn't.  Also errors out if in_fname and its '~' name are already
+// links to the same file, since renaming wouldn't create a separate backup.
+// (Hard links aren't detected on Windows.)
 static PglErr CheckBackupSuffices(const char* outname, const char* in_fname) {
 #ifndef _WIN32
   if (!SameExistingFile(outname, in_fname)) {
     return kPglRetSuccess;
   }
+  char* backup_fname_end = strcpya(g_textbuf, in_fname);
+  strcpy_k(backup_fname_end, "~");
+  if (SameExistingFile(g_textbuf, in_fname)) {
+    logerrprintfww("Error: Input file %s and backup destination %s are links to the same file.\n", in_fname, g_textbuf);
+    return kPglRetInconsistentInput;
+  }
   if (realpath(in_fname, g_textbuf) && RealpathIdentical(outname, g_textbuf, &(g_textbuf[kPglFnamesize + 64]))) {
     struct stat in_stat;
     struct stat out_stat;
-    if ((!lstat(in_fname, &in_stat)) && (!lstat(outname, &out_stat)) && ((!S_ISLNK(in_stat.st_mode)) || ((in_stat.st_dev == out_stat.st_dev) && (in_stat.st_ino == out_stat.st_ino)))) {
+    if ((!lstat(in_fname, &in_stat)) && (!lstat(outname, &out_stat)) && ((!S_ISLNK(in_stat.st_mode)) || ((in_stat.st_nlink == 1) && (in_stat.st_dev == out_stat.st_dev) && (in_stat.st_ino == out_stat.st_ino)))) {
       return kPglRetSuccess;
     }
   }
@@ -1131,20 +1139,7 @@ static PglErr AppendTildes(uint32_t fname_ct, char** fnames) {
     uint32_t orig_slen = strlen(fname);
     memcpy(g_textbuf, fname, orig_slen + 1);
     strcpy_k(&(fname[orig_slen]), "~");
-    uint32_t is_done = 0;
-    uint32_t is_err = 0;
-#ifndef _WIN32
-    if (SameExistingFile(g_textbuf, fname)) {
-      // If the original name is a symlink, the backup name already leads to
-      // the data; just remove the symlink.  Otherwise, remove the redundant
-      // backup name first, since rename() does nothing if both names are hard
-      // links to the same file.
-      struct stat orig_stat;
-      is_done = (!lstat(g_textbuf, &orig_stat)) && S_ISLNK(orig_stat.st_mode);
-      is_err = (unlink(is_done? g_textbuf : fname) != 0);
-    }
-#endif
-    if (likely((!is_err) && (is_done || (!rename(g_textbuf, fname))))) {
+    if (likely(!rename(g_textbuf, fname))) {
       continue;
     }
     logerrprintfww("Error: Failed to append '~' to input filename %s: %s.\n", g_textbuf, strerror(errno));
