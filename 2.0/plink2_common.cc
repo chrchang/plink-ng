@@ -4782,7 +4782,7 @@ PglErr RemovePlaceholder(Placeholder* php) {
   return kPglRetSuccess;
 }
 
-const char kOutSuffixStrs[kOutSuffixCt][16] = {".pgen", ".bed", ".pvar", ".pvar.zst", ".bim", ".bim.zst", ".psam", ".fam", ".map", ".ped", ".tped", ".tfam", ".lgen", ".ref", ".rlist", ".list", ".vcf", ".vcf.gz", ".bcf", ".bgen", ".sample", ".gen", ".gen.gz", ".haps", ".haps.gz", ".legend", ".txt", ".raw", ".traw", ".snp", ".ind", ".geno", ".mgf", ".mgf.gz", ".pheno.txt", ".pos.txt", ".dat", ".dat.phased", ".info", ".phase.inp", ".phy", ".used_sites.tsv", ".strct_in", ".pgen.pgi", ".pgen.tmp", ".bed.smaj", ".fam.tmp", ".lgen.tmp", ".pgen.vmaj"};
+const char kOutSuffixStrs[kOutSuffixCt][16] = {".pgen", ".bed", ".pvar", ".pvar.zst", ".bim", ".bim.zst", ".psam", ".fam", ".map", ".ped", ".tped", ".tfam", ".lgen", ".ref", ".rlist", ".list", ".vcf", ".vcf.gz", ".bcf", ".bgen", ".sample", ".gen", ".gen.gz", ".haps", ".haps.gz", ".legend", ".txt", ".raw", ".traw", ".snp", ".ind", ".geno", ".mgf", ".mgf.gz", ".pheno.txt", ".pos.txt", ".dat", ".dat.phased", ".info", ".phase.inp", ".phy", ".used_sites.tsv", ".strct_in", ".tucc.pgen", ".tucc.pvar", ".tucc.pvar.zst", ".tucc.psam", ".pgen.pgi", ".pgen.tmp", ".bed.smaj", ".fam.tmp", ".lgen.tmp", ".pgen.vmaj"};
 
 PglErr CheckOutputsNotInputs(const char* const* in_fnames, uint64_t suffix_mask, uint32_t in_ct, uint32_t vacated_mask, uint32_t in_place_mask, uint32_t already_read_mask, char* outname, char* outname_end) {
   for (uint32_t suffix_idx = 0; suffix_idx != kOutSuffixCt; ++suffix_idx) {

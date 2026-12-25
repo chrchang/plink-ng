@@ -436,5 +436,47 @@ test -s y.tucc.pgen
 tucc_setup; ln -s x.bed~ x.tucc.psam
 rejected "x.tucc.psam is a link to x.bed~" --bfile x --make-bed --tucc --out x
 
+# 18. If --make-pgen has nothing else to do, a sample-major .bed is transposed
+# directly to {out}.pgen, before phenotypes are loaded.
+smaj; printf 'F 4 1\nF 3 2\nF 2 1\nF 1 2\n' > z.pgen
+rejected "z.pgen would be overwritten by this run" --bfile x --pheno z.pgen --make-pgen --out z
+mv z.pgen z.pgen.vmaj; cp z.pgen.vmaj orig.txt
+plink2 --bfile x --pheno z.pgen.vmaj --make-pgen --out z > /dev/null
+cmp z.pgen.vmaj orig.txt
+smaj; plink2 --bfile x --make-pgen --out ref > /dev/null; mv x.bed x.pgen; cp x.pgen orig.bed
+plink2 --bed x.pgen --bim x.bim --fam x.fam --make-pgen --out x > /dev/null
+cmp x.pgen~ orig.bed
+cmp x.pgen ref.pgen
+# Later outputs may not reach the transposed file through a link.
+smaj; ln -s z.pgen z.vcf
+rejected "Output file z.vcf would overwrite input file z.pgen (they are linked)" --bfile x --make-pgen --export vcf --out z
+smaj; ln -s z.pgen.vmaj z.bed
+rejected "Output file z.bed would overwrite input file z.pgen.vmaj (they are linked)" --bfile x --make-bed --out z
+smaj; ln -s z.pgen.vmaj z.chr-1.ped
+rejected "z.chr-1.ped is a link to input file z.pgen.vmaj" --bfile x --export hv --out z
+# (With --loop-cats, this is only known after the transpose.  Small inputs are
+# fully buffered, and wouldn't be affected.)
+fresh
+plink2 --dummy 128 5000 --seed 1 --export ind-major-bed --out x > /dev/null
+awk '{print $1,$2,(NR%2?"A":"B")}' x.fam > cats
+ln -s z.pgen.vmaj z.A.pgen
+if plink2 --bfile x $CATS --make-pgen --out z > out.txt 2>&1; then exit 1; fi
+tr "\n" " " < out.txt | grep -qF "Output file z.A.pgen would overwrite input file z.pgen.vmaj (they are linked)"
+test ! -e z.A.psam
+test "$(wc -c < z.pgen.vmaj)" -gt 100000
+
+# 19. --tucc may replace a conversion or merge input, with a warning.
+tucc_y() { sed 's/^1 /2 /;s/ a / d /;s/ b / e /' x.bim > y.bim; plink2 --bed x.bed --bim y.bim --fam x.fam --make-pgen --out y > /dev/null; }
+tucc_setup; tucc_y; plink2 --bfile x --make-pgen --out z.tucc > /dev/null
+replaces z z.tucc.pgen --pfile z.tucc --pmerge y --tucc
+tucc_setup; tucc_y; plink2 --bfile x --make-pgen --out z.A.tucc > /dev/null; printf 'F dad A\nF mom A\nF kid A\n' > cats
+replaces z z.A.tucc.pgen --pfile z.A.tucc --pmerge y $CATS --tucc
+for prefix in z.tucc z.A.tucc; do
+    tucc_setup; printf 'F dad A\nF mom A\nF kid A\n' > cats
+    plink2 --bfile x --export ped --out q > /dev/null; mv q.ped $prefix.psam
+    extra=; if [ $prefix = z.A.tucc ]; then extra=$CATS; fi
+    replaces z $prefix.psam --ped $prefix.psam --map q.map $extra --tucc
+done
+
 cd "$top"
 rm -rf work

@@ -1590,6 +1590,11 @@ ENUM_U31_DEF_START()
   kOutSuffixPhy,
   kOutSuffixUsedSitesTsv,
   kOutSuffixStrctIn,
+  // --tucc
+  kOutSuffixTuccPgen,
+  kOutSuffixTuccPvar,
+  kOutSuffixTuccPvarZst,
+  kOutSuffixTuccPsam,
   // The rest are only written by conversions to .pgen; all but .pgen.pgi are
   // scratch files.
   kOutSuffixPgenPgi,
