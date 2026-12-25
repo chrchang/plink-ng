@@ -4354,40 +4354,84 @@ uint32_t name_in_use(const char* fname) {
 #endif
 }
 
-uint32_t create_placeholder(const char* fname, char* undo_fname) {
-  *undo_fname = '\0';
+int32_t create_placeholder(const char* fname, Placeholder* php) {
+  php->fd = -1;
+#ifndef _WIN32
   if (strlen(fname) >= FNAMESIZE) {
+    goto create_placeholder_ret_FAIL;
+  }
+  strcpy(php->fname, fname);
+  // Follow dangling symlinks by hand, so that the file can be created with
+  // O_EXCL: it's then certain that nobody else made it.
+  for (uint32_t link_ct = 0; link_ct < 40; ++link_ct) {
+    php->fd = open(php->fname, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (php->fd != -1) {
+      return 0;
+    }
+    const int32_t open_errno = errno;
+    struct stat cur_stat;
+    if (!stat(php->fname, &cur_stat)) {
+      // no placeholder needed
+      return 0;
+    }
+    if ((open_errno == ENOENT) || (open_errno == ENOTDIR)) {
+      // missing directory, so no name can reach a file here
+      return 0;
+    }
+    if (open_errno != EEXIST) {
+      break;
+    }
+    char target[FNAMESIZE];
+    const ssize_t target_slen = readlink(php->fname, target, FNAMESIZE);
+    if ((target_slen <= 0) || (target_slen >= FNAMESIZE)) {
+      break;
+    }
+    char* write_start = php->fname;
+    if (target[0] != '/') {
+      char* last_slash = strrchr(php->fname, '/');
+      if (last_slash) {
+        write_start = &(last_slash[1]);
+      }
+    }
+    if ((uintptr_t)(write_start - php->fname) + target_slen >= FNAMESIZE) {
+      break;
+    }
+    memcpyx(write_start, target, target_slen, '\0');
+  }
+ create_placeholder_ret_FAIL:
+  LOGERRPRINTFWW("Error: Failed to check whether %s conflicts with another file.\n", fname);
+  return RET_OPEN_FAIL;
+#else
+  // same_existing_file() doesn't need the file to exist.
+  return 0;
+#endif
+}
+
+int32_t remove_placeholder(Placeholder* php) {
+#ifndef _WIN32
+  if (php->fd == -1) {
     return 0;
   }
-  int32_t fd = open(fname, O_WRONLY | O_CREAT | O_EXCL, 0600);
-  if (fd != -1) {
-    strcpy(undo_fname, fname);
-    close(fd);
-    return 1;
-  }
-#ifndef _WIN32
-  struct stat cur_stat;
-  if ((errno == EEXIST) && stat(fname, &cur_stat) && (errno == ENOENT)) {
-    // dangling symlink
-    fd = open(fname, O_WRONLY | O_CREAT, 0600);
-    if (fd != -1) {
-      close(fd);
-      char* resolved = realpath(fname, nullptr);
-      if (resolved && (strlen(resolved) < FNAMESIZE)) {
-	strcpy(undo_fname, resolved);
-      }
-      free(resolved);
-      return (*undo_fname != '\0');
+  // The descriptor is still open, so the inode number can't have been reused.
+  struct stat fd_stat;
+  struct stat name_stat;
+  uint32_t is_ok = 0;
+  if (!fstat(php->fd, &fd_stat)) {
+    if (lstat(php->fname, &name_stat)) {
+      is_ok = (errno == ENOENT);
+    } else if ((fd_stat.st_dev == name_stat.st_dev) && (fd_stat.st_ino == name_stat.st_ino) && (!fd_stat.st_size)) {
+      is_ok = !unlink(php->fname);
     }
+    // otherwise, another program has replaced or written to the file
+  }
+  close(php->fd);
+  php->fd = -1;
+  if (!is_ok) {
+    LOGERRPRINTFWW("Error: Failed to remove temporary file %s, or another program is using it.\n", php->fname);
+    return RET_WRITE_FAIL;
   }
 #endif
   return 0;
-}
-
-void remove_placeholder(const char* undo_fname) {
-  if (*undo_fname) {
-    unlink(undo_fname);
-  }
 }
 
 const char g_out_suffixes[OUT_SUFFIX_CT][8] = {".bed", ".bim", ".fam", ".map", ".diff", ".missnp", ".lgen", ".ref", ".rlist", ".ped"};

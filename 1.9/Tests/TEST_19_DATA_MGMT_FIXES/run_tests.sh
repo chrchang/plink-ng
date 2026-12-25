@@ -128,6 +128,30 @@ for mode in 6 7; do
              y y.bed --bfile x --bmerge y --merge-mode $mode --make-bed
 done
 
+# --recode outputs are written after the merge too.
+for fmt in "" compound-genotypes; do
+    merge_setup
+    plink --bfile y --recode --out t > /dev/null 2>&1
+    # shellcheck disable=SC2086
+    replaces "--merge --recode${fmt:+ $fmt} warns when it replaces a merge input" \
+             t t.ped --bfile x --merge t.ped t.map --recode $fmt
+    merge_setup
+    plink --bfile y --recode --out t > /dev/null 2>&1
+    echo t.ped t.map > list
+    # shellcheck disable=SC2086
+    replaces "--merge-list --recode${fmt:+ $fmt} warns when it replaces a merge input" \
+             t t.map --bfile x --merge-list list --recode $fmt
+    merge_setup
+    plink --bfile x --recode --out t > /dev/null 2>&1
+    # shellcheck disable=SC2086
+    replaces "--file t --bmerge --recode${fmt:+ $fmt} warns when it replaces t.ped" \
+             t t.ped --file t --bmerge y --recode $fmt
+done
+merge_setup
+ln -s y.bed z.map
+replaces "--bmerge --recode warns when z.map is linked to a merge input" \
+         z y.bed --bfile x --bmerge y --recode
+
 # The existing same-prefix --make-bed backup still works with a merge.
 merge_setup
 for ext in bed bim fam; do cp x.$ext orig.$ext; done
@@ -401,6 +425,90 @@ merge_setup
 ln -s 'x.bed~' x-merge.bed
 rejected "--bmerge --make-bed rejects x-merge.bed linked to x.bed~" \
          --bfile x --bmerge y --make-bed --out x
+# ...whatever writes it: the fileset itself, any --recode format, or another
+# command.
+for ext in bim fam; do
+    fresh
+    make_x
+    mv x.$ext orig.$ext
+    ln -s 'x.bed~' x.$ext
+    if [[ $ext == bim ]]; then
+        inputs=(--bed x.bed --bim orig.bim --fam x.fam)
+    else
+        inputs=(--bed x.bed --bim x.bim --fam orig.fam)
+    fi
+    rejected "--make-bed rejects x.$ext linked to x.bed~" \
+             "${inputs[@]}" --make-bed --out x
+done
+fresh
+make_x
+mv x.fam orig.fam
+ln -s 'x.bim~' x.fam
+rejected "--make-bed rejects x.fam linked to x.bim~" \
+         --bed x.bed --bim x.bim --fam orig.fam --make-bed --out x
+for how in "vcf --recode vcf" "vcf.gz --recode vcf bgz" "traw --recode A-transpose" \
+           "chr-1.recode.phase.inp --recode fastphase" "frq --freq" \
+           "bim.tmp --freq" "genome.gz --genome gz"; do
+    fresh
+    make_x
+    ln -s 'x.bed~' "x.${how%% *}"
+    # shellcheck disable=SC2086
+    rejected "--make-bed ${how#* } rejects x.${how%% *} linked to x.bed~" \
+             --bfile x --make-bed ${how#* } --out x
+done
+fresh
+make_x
+ln x.bed x.frq
+rejected "--make-bed --freq rejects x.frq hard-linked to x.bed" \
+         --bfile x --make-bed --freq --out x
+fresh
+make_x
+mkdir sub
+mv x.* sub
+ln -s 'x.bed~' sub/x.frq
+before=$(cd sub && dir_state)
+plink --bfile sub/x --make-bed --freq --out sub/x > /dev/null 2>&1
+test $? -ne 0 && test "$(cd sub && dir_state)" = "$before"
+check "--make-bed --freq rejects sub/x.frq linked to sub/x.bed~" $?
+# Links that can't be outputs are left alone.
+fresh
+make_x
+cp x.bed orig.bed
+echo old > 'x.bed~'
+ln x.bed x.orig.bed
+ln -s 'x.bed~' x.prev.bed
+ln -s 'x.bed~' y.frq
+ln 'x.bed~' x.hardlink
+plink --bfile x --make-bed --freq --out x > /dev/null 2>&1 &&
+    cmp -s 'x.bed~' orig.bed && cmp -s x.orig.bed orig.bed &&
+    cmp -s x.prev.bed orig.bed && test "$(cat x.hardlink)" = old
+check "--make-bed still works next to other links to the input and backup" $?
+
+# Dangling symlinks are followed to the final target, across directories,
+# without leaving anything behind.
+fresh
+make_x
+mkdir sub
+ln -s sub/ref2 ref
+ln -s '../x.bim~' sub/ref2
+rejected "--make-bed rejects a missing --a2-allele file linked twice to a backup" \
+         --bfile x --a2-allele ref 6 2 --make-bed --out x
+fresh
+make_x
+mkdir sub
+ln -s sub/link 'x.bim~'
+ln -s target sub/link
+ln -s sub/target ref
+rejected "--make-bed rejects a missing --a2-allele file behind a linked backup" \
+         --bfile x --a2-allele ref 6 2 --make-bed --out x
+test -z "$(find . -name target)"
+check "...and removes its placeholder" $?
+fresh
+make_x
+ln -s 'x.bed~' 'x.bed~'
+rejected "--make-bed rejects a backup destination that can't be resolved" \
+         --bfile x --make-bed --out x
+
 fresh
 make_x
 rm x.bim

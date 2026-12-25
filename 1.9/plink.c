@@ -20,9 +20,14 @@
 #include "plink_common.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <float.h>
 #include <locale.h>
 #include <string.h>
+#ifndef _WIN32
+#  include <dirent.h>
+#  include <strings.h>
+#endif
 #ifdef __APPLE__
 #  include <sys/sysctl.h>
 #  include <sys/types.h>
@@ -406,14 +411,17 @@ static uint32_t lgen_fam_is_output(const char* famname, char* outname, char* out
   return retval;
 }
 
-// Returns 1 iff a command-line argument names fname, whether or not it
-// exists: as a filename, or if check_prefixes is set, also as a fileset
+// Sets *found_ptr to 1 iff a command-line argument names fname, whether or not
+// it exists: as a filename, or if check_prefixes is set, also as a fileset
 // prefix.
-static uint32_t name_on_cmdline(const char* fname, uint32_t check_prefixes) {
-  char undo_fname[FNAMESIZE];
+static int32_t name_on_cmdline(const char* fname, uint32_t check_prefixes, uint32_t* found_ptr) {
+  Placeholder placeholder;
   char buf[FNAMESIZE];
   uint32_t found = 0;
-  create_placeholder(fname, undo_fname);
+  int32_t retval = create_placeholder(fname, &placeholder);
+  if (retval) {
+    return retval;
+  }
   for (int32_t arg_idx = 1; arg_idx < g_cmdline_argc; ++arg_idx) {
     const char* token = g_cmdline_argv[arg_idx];
     found = same_existing_file(token, fname) || same_dir_entry(token, fname);
@@ -429,8 +437,8 @@ static uint32_t name_on_cmdline(const char* fname, uint32_t check_prefixes) {
       break;
     }
   }
-  remove_placeholder(undo_fname);
-  return found;
+  *found_ptr = found;
+  return remove_placeholder(&placeholder);
 }
 
 // Checks intermediate outputs, written while files named on the command line
@@ -440,7 +448,12 @@ static int32_t check_outputs_not_on_cmdline(char* outname, char* outname_end, ui
   for (uint32_t suffix_idx = 0; suffix_idx < OUT_SUFFIX_CT; ++suffix_idx) {
     if ((suffix_mask >> suffix_idx) & 1) {
       strcpy(outname_end, g_out_suffixes[suffix_idx]);
-      if (name_on_cmdline(outname, 0)) {
+      uint32_t found;
+      retval = name_on_cmdline(outname, 0, &found);
+      if (retval) {
+	break;
+      }
+      if (found) {
 	LOGERRPRINTFWW("Error: %s would be overwritten by this run, but it is also named on the command line. Use a different --out prefix.\n", outname);
 	retval = RET_INVALID_CMDLINE;
 	break;
@@ -451,6 +464,86 @@ static int32_t check_outputs_not_on_cmdline(char* outname, char* outname_end, ui
   return retval;
 }
 
+// --make-bed is about to rename in_fname to dest_fname (= in_fname + '~').
+// Returns an error if a file that this run may write afterwards would reach
+// the backup through an existing link.  PLINK has too many output names to
+// list, so this looks at everything in the output directory that starts with
+// "{outname}." (or "{outname}-merge." if with_merge is set).  Names like
+// x.old.bed, x.bed.bak and x.bed~ are skipped, since they're never outputs.
+// The caller should have created a placeholder if dest_fname doesn't exist.
+static int32_t check_links_to_backup(const char* outname, const char* in_fname, const char* dest_fname, uint32_t backup_mask, uint32_t with_merge) {
+#ifndef _WIN32
+  // (links are not resolved on Windows; see same_existing_file())
+  const char* last_slash = strrchr(outname, '/');
+  const char* basename = last_slash? (&(last_slash[1])) : outname;
+  const uint32_t dir_slen = (uint32_t)(basename - outname);
+  const uint32_t base_slen = strlen(basename);
+  char path[2 * FNAMESIZE];
+  memcpyx(path, outname, dir_slen, '\0');
+  DIR* dirp = opendir(dir_slen? path : ".");
+  if (!dirp) {
+    LOGERRPRINTFWW("Error: Failed to list the directory containing %s.\n", outname);
+    return RET_OPEN_FAIL;
+  }
+  memcpy(path, outname, dir_slen + base_slen);
+  int32_t retval = 0;
+  while (1) {
+    errno = 0;
+    const struct dirent* entry = readdir(dirp);
+    if (!entry) {
+      if (errno) {
+        LOGERRPRINTFWW("Error: Failed to list the directory containing %s.\n", outname);
+        retval = RET_READ_FAIL;
+      }
+      break;
+    }
+    // Ignore case here, and put the original prefix in path: a case variant
+    // is then found iff the filesystem ignores case.
+    if (strncasecmp(entry->d_name, basename, base_slen)) {
+      continue;
+    }
+    const char* suffix = &(entry->d_name[base_slen]);
+    const uint32_t suffix_slen = strlen(suffix);
+    if ((!suffix_slen) || (dir_slen + base_slen + suffix_slen >= 2 * FNAMESIZE)) {
+      continue;
+    }
+    const uint32_t is_merge = with_merge && (!strncasecmp(suffix, "-merge.", 7));
+    const char* ext = is_merge? (&(suffix[6])) : suffix;
+    const uint32_t ext_slen = strlen(ext);
+    if ((ext[0] != '.') || (ext[ext_slen - 1] == '~')) {
+      continue;
+    }
+    uint32_t skip = 0;
+    for (uint32_t idx = 0; idx < 3; ++idx) {
+      if (!strcasecmp(ext, g_out_suffixes[idx])) {
+        // This is moved out of the way if it's also backed up.
+        skip = (!is_merge) && ((backup_mask >> idx) & 1);
+        break;
+      }
+      if (strstr(ext, g_out_suffixes[idx]) && ((ext_slen < 4) || strcmp(&(ext[ext_slen - 4]), ".tmp"))) {
+        skip = 1;
+      }
+    }
+    if (skip) {
+      continue;
+    }
+    memcpy(&(path[dir_slen + base_slen]), suffix, suffix_slen + 1);
+    // A hard link to an existing dest_fname is fine: it's to the previous
+    // backup, not the new one.
+    struct stat link_stat;
+    if (same_existing_file(path, in_fname) || (same_existing_file(path, dest_fname) && (!lstat(path, &link_stat)) && S_ISLNK(link_stat.st_mode))) {
+      LOGERRPRINTFWW("Error: %s is a link to %s or its --make-bed backup (%s), so writing to it could destroy the backup. Remove the link, or use a different --out prefix.\n", path, in_fname, dest_fname);
+      retval = RET_INVALID_CMDLINE;
+      break;
+    }
+  }
+  closedir(dirp);
+  return retval;
+#else
+  return 0;
+#endif
+}
+
 // Works out which --make-bed inputs (in_fnames: .bed, .bim, .fam) must be
 // renamed with '~' appended before outname.{bed,bim,fam} are written; bit i of
 // *backup_mask_ptr is set for in_fnames[i].  This happens only when an output
@@ -458,10 +551,10 @@ static int32_t check_outputs_not_on_cmdline(char* outname, char* outname_end, ui
 // is an input (a hard link, a symlink, or another file type) is an error, as
 // is a backup destination that is a directory, another input, or any file
 // named on the command line (e.g. an --a1-allele or --indiv-sort file, which
-// may not have been read yet).  Files written after the backup
-// (later_out_mask, plus the '-merge' fileset if with_merge is set) also must
-// not reach a backup destination through a link.  Nothing is renamed here.
-static int32_t plan_make_bed_backup(char* outname, char* outname_end, uint32_t later_out_mask, uint32_t with_merge, char** in_fnames, uint32_t* backup_mask_ptr) {
+// may not have been read yet).  Files written after the backup also must not
+// reach it through a link; see check_links_to_backup().  Nothing is renamed
+// here.
+static int32_t plan_make_bed_backup(char* outname, char* outname_end, uint32_t with_merge, char** in_fnames, uint32_t* backup_mask_ptr) {
   static const char suffixes[3][5] = {".bed", ".bim", ".fam"};
   uint32_t backup_mask = 0;
   // A missing input must not be discovered after others have been renamed.
@@ -505,21 +598,28 @@ static int32_t plan_make_bed_backup(char* outname, char* outname_end, uint32_t l
         return RET_INVALID_CMDLINE;
       }
     }
-    if (name_on_cmdline(g_textbuf, 0)) {
-      LOGERRPRINTFWW("Error: --make-bed backup destination %s is named on the command line.\n", g_textbuf);
+    char dest_fname[FNAMESIZE + 2];
+    strcpy(dest_fname, g_textbuf);
+    uint32_t found;
+    int32_t retval = name_on_cmdline(dest_fname, 0, &found);
+    if (retval) {
+      return retval;
+    }
+    if (found) {
+      LOGERRPRINTFWW("Error: --make-bed backup destination %s is named on the command line.\n", dest_fname);
       return RET_INVALID_CMDLINE;
     }
-    char undo_fname[FNAMESIZE];
-    create_placeholder(g_textbuf, undo_fname);
-    const char* dest_fname = g_textbuf;
-    int32_t retval = check_outputs_not_inputs(outname, outname_end, later_out_mask, &dest_fname, 1, 0);
-    if ((!retval) && with_merge) {
-      memcpy(outname_end, "-merge", 7);
-      retval = check_outputs_not_inputs(outname, &(outname_end[6]), OUT_SUFFIX_FILESET, &dest_fname, 1, 0);
-      *outname_end = '\0';
-    }
-    remove_placeholder(undo_fname);
+    Placeholder placeholder;
+    retval = create_placeholder(dest_fname, &placeholder);
     if (retval) {
+      return retval;
+    }
+    retval = check_links_to_backup(outname, in_fnames[backup_idx], dest_fname, backup_mask, with_merge);
+    const int32_t retval2 = remove_placeholder(&placeholder);
+    if (retval || retval2) {
+      if (!retval) {
+	retval = retval2;
+      }
       return retval;
     }
   }
@@ -724,7 +824,7 @@ int32_t plink(char* outname, char* outname_end, char* bedname, char* bimname, ch
   uintptr_t marker_uidx;
   char* make_bed_in_fnames[3] = {bedname, bimname, famname};
   uint32_t make_bed_backup_mask = 0;
-  // --recode outputs to compare with the binary inputs and their backups
+  // --recode outputs to compare with the binary inputs
   const uint32_t recode_out_mask = recode_out_suffixes(calculation_type, recode_modifier);
 
   if ((cm_map_fname || update_cm) && (!marker_cms_needed)) {
@@ -758,7 +858,7 @@ int32_t plink(char* outname, char* outname_end, char* bedname, char* bimname, ch
       }
       goto plink_ret_OPEN_FAIL;
     }
-    retval = plan_make_bed_backup(outname, outname_end, recode_out_mask, (calculation_type & CALC_MERGE) && ((merge_type & MERGE_MODE_MASK) < 6), make_bed_in_fnames, &make_bed_backup_mask);
+    retval = plan_make_bed_backup(outname, outname_end, (calculation_type & CALC_MERGE) && ((merge_type & MERGE_MODE_MASK) < 6), make_bed_in_fnames, &make_bed_backup_mask);
     if (retval) {
       goto plink_ret_1;
     }
@@ -791,7 +891,7 @@ int32_t plink(char* outname, char* outname_end, char* bedname, char* bimname, ch
     // bugfix: also no need if --merge-mode 6 or 7.
     ulii = ((merge_type & MERGE_MODE_MASK) < 6) && bed_suffix_conflict(calculation_type, recode_modifier);
     // files written after the merge, under the prefix without '-merge'
-    const uint32_t final_out_mask = ((calculation_type & CALC_MAKE_BED)? OUT_SUFFIX_FILESET : 0) | recode_out_suffixes(calculation_type, recode_modifier);
+    const uint32_t final_out_mask = ((calculation_type & CALC_MAKE_BED)? OUT_SUFFIX_FILESET : 0) | recode_out_mask;
     if (ulii) {
       memcpy(outname_end, "-merge", 6);
     }
@@ -13949,8 +14049,14 @@ int32_t main(int32_t argc, char** argv) {
 	  uint32_t in_use = 0;
 	  for (ukk = 0; ukk < 3; ukk++) {
 	    memcpy(sptr, (ukk == 0)? ".bed" : ((ukk == 1)? ".bim" : ".fam"), 5);
-	    if (name_in_use(outname) || name_on_cmdline(outname, 1)) {
-	      in_use = 1;
+	    in_use = name_in_use(outname);
+	    if (!in_use) {
+	      retval = name_on_cmdline(outname, 1, &in_use);
+	      if (retval) {
+		goto main_ret_1;
+	      }
+	    }
+	    if (in_use) {
 	      break;
 	    }
 	  }

@@ -2115,16 +2115,24 @@ uint32_t same_dir_entry(const char* fname1, const char* fname2);
 // errors other than absence count as "in use".
 uint32_t name_in_use(const char* fname);
 
-// If nothing would be found by opening fname, creates an empty file there
-// (following a dangling symlink, like fopen(fname, "w") does), writes the name
-// to pass to unlink() to undo_fname (size FNAMESIZE), and returns 1.
-// Otherwise, returns 0 and sets undo_fname to the empty string.
-// While the placeholder exists, same_existing_file() detects every name that
-// would reach a file later written to fname: symlinks, and case variants on
-// case-insensitive filesystems.
-uint32_t create_placeholder(const char* fname, char* undo_fname);
+typedef struct {
+  char fname[FNAMESIZE];
+  int32_t fd;  // -1 if no file was created
+} Placeholder;
 
-void remove_placeholder(const char* undo_fname);
+// If nothing would be found by opening fname, creates an empty file there (at
+// the final target, if fname is a dangling symlink).  A file created by
+// another program in the meantime is left alone.
+// Until remove_placeholder() is called, same_existing_file() detects every
+// name that would reach a file later written to fname: symlinks, and case
+// variants on case-insensitive filesystems.
+// On failure, prints an error and returns a nonzero code; no placeholder
+// exists then.
+int32_t create_placeholder(const char* fname, Placeholder* php);
+
+// Deletes the file made by create_placeholder(), if any, unless another
+// program has since replaced or written to it; that's an error.
+int32_t remove_placeholder(Placeholder* php);
 
 // Output filename suffixes, for check_outputs_not_inputs().
 #define OUT_SUFFIX_BED 1
