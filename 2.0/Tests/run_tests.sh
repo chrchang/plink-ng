@@ -768,4 +768,9 @@ cd TEST_DIFFLIST_ID_WIDTH
 cd ..
 echo "TEST_DIFFLIST_ID_WIDTH passed."
 
+cd TEST_SMAJ_MAKE_PGEN
+./run_tests.sh $d $2 $3 > TEST_SMAJ_MAKE_PGEN.log
+cd ..
+echo "TEST_SMAJ_MAKE_PGEN passed."
+
 echo "All tests passed."
