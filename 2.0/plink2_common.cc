@@ -4678,6 +4678,16 @@ uint32_t NameInUse(const char* fname) {
 #endif
 }
 
+uint32_t IsSymlink(const char* fname) {
+#ifdef _WIN32
+  const DWORD attributes = GetFileAttributes(fname);
+  return (attributes != INVALID_FILE_ATTRIBUTES) && (attributes & FILE_ATTRIBUTE_REPARSE_POINT);
+#else
+  struct stat cur_stat;
+  return (!lstat(fname, &cur_stat)) && S_ISLNK(cur_stat.st_mode);
+#endif
+}
+
 PglErr CreatePlaceholder(const char* fname, Placeholder* php) {
   php->fd = -1;
   if (likely(strlen(fname) < kPglFnamesize)) {

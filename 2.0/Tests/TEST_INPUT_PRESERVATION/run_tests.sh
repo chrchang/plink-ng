@@ -314,5 +314,66 @@ test ! -e sub/target
 fresh; make_x; ln -s x.bed~ x.bed~
 rejected "Failed to check whether x.bed~ conflicts" --bfile x --make-bed --out x
 
+# 11. HAPS conversions: a kept .pgen is written via .pgen.tmp, without a
+# .pgen.pgi.
+make_haps() {
+    fresh
+    printf '1 a 100 A G 0 0 1 1\n1 b 200 T C 0 1 0 1\n' > t.haps
+    printf 'ID_1 ID_2 missing\n0 0 0\nF 1 0\nF 2 0\n' > t.sample
+}
+make_haps; mv t.haps z.pgen.tmp
+rejected "Output file z.pgen.tmp would overwrite input file z.pgen.tmp" --haps z.pgen.tmp --sample t.sample --out z
+make_haps; echo a > z.pgen.tmp
+rejected "z.pgen.tmp would be overwritten by this run" --haps t.haps --sample t.sample --keep-autoconv --extract z.pgen.tmp --freq --out z
+make_haps; echo a > z.pgen.pgi
+plink2 --haps t.haps --sample t.sample --keep-autoconv --extract z.pgen.pgi --freq --out z > /dev/null
+test "$(cat z.pgen.pgi)" = a
+test "$(grep -vc '^#' z.afreq)" -eq 1
+
+# 12. A phenotype or --pheno-name entry can put 'bed' in the middle of an
+# output filename.
+fresh
+plink2 --dummy 100 10 --seed 1 --make-bed --out x > /dev/null
+awk 'BEGIN {print "#FID IID bed"} {print $1,$2,NR+0.5}' x.fam > phen
+ln -s x.bed~ x.bed.glm.linear
+rejected "x.bed.glm.linear is a link to x.bed~" --bfile x --pheno phen --make-bed --glm allow-no-covars --out x
+rm x.bed.glm.linear
+cp x.bed orig.bed
+for e in bak old orig backup; do ln x.bed x.bed.$e; done
+plink2 --bfile x --pheno phen --make-bed --glm allow-no-covars --out x > /dev/null
+cmp x.bed~ orig.bed
+for e in bak old orig backup; do cmp x.bed.$e orig.bed; done
+
+# 13. A dangling or unreadable input is found before anything is renamed.
+for e in bim fam; do
+    fresh; make_x; mv x.$e saved.$e; ln -s missing x.$e; echo old > x.bed~
+    rejected "Failed to open x.$e" --bfile x --make-bed --out x
+done
+fresh; make_x; rm x.bim; mkdir x.bim; echo old > x.bed~
+rejected "Failed to open x.bim" --bfile x --make-bed --out x
+
+# 14. --loop-cats writes {out}.{category}.bed, etc.
+loop_setup() {
+    fresh; make_x
+    printf 'F 4 A\nF 3 A\nF 2 B\nF 1 B\n' > cats
+    for e in bed bim fam; do cp x.$e x.B.$e; done
+}
+loop_setup
+rejected "Output file x.B.bed would overwrite input file x.B.bed" --bfile x.B --pheno cats --pheno-col-nums 3 --loop-cats PHENO1 --make-bed --out x
+rejected "Output file x.B.bed would overwrite input file x.B.bed" --bfile x.B --pheno cats --pheno-col-nums 3 --loop-cats PHENO1 --export ind-major-bed --out x
+ln x.bed x.A.raw
+rejected "Output file x.A.raw would overwrite input file x.bed (they are linked)" --bfile x --pheno cats --pheno-col-nums 3 --loop-cats PHENO1 --export A --out x
+rm x.A.raw
+ln x.bed x.A.chr-1.ped
+rejected "x.A.chr-1.ped is a link to input file x.bed" --bfile x --pheno cats --pheno-col-nums 3 --loop-cats PHENO1 --export hv --out x
+rm x.A.chr-1.ped x.B.*
+# x.bed isn't an output here, so there's nothing to back up.
+cp x.bed orig.bed
+plink2 --bfile x --pheno cats --pheno-col-nums 3 --loop-cats PHENO1 --make-bed --out x > /dev/null
+cmp x.bed orig.bed
+test ! -e x.bed~
+test "$(wc -l < x.A.fam)" -eq 2
+test "$(wc -l < x.B.fam)" -eq 2
+
 cd "$top"
 rm -rf work

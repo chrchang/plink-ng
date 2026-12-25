@@ -1519,6 +1519,10 @@ uint32_t SameDirEntry(const char* fname1, const char* fname2);
 // Returns 1 unless nothing (not even a dangling symlink) is at fname.
 uint32_t NameInUse(const char* fname);
 
+// Returns 1 iff fname's directory entry is a symlink (on Windows, any reparse
+// point).
+uint32_t IsSymlink(const char* fname);
+
 typedef struct PlaceholderStruct {
   char fname[kPglFnamesize];
   int32_t fd;  // -1 if no file was created
