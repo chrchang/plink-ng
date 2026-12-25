@@ -77,6 +77,30 @@ fresh
 ln x.pvar z.pvar
 rejected "Output file z.pvar and the corresponding input file are links to the same file" --pfile x --make-just-pvar --out z
 
+# This applies to every file in the fileset, and earlier backups are kept.
+for ext in bed bim fam; do
+    fresh
+    ln x.$ext z.$ext
+    for e in bed bim fam; do
+        echo old $e > x.$e~
+        echo old $e > z.$e~
+    done
+    args="--bed x.bed --bim x.bim --fam x.fam"
+    rejected "Output file x.$ext and the corresponding input file are links to the same file" ${args/x.$ext/z.$ext} --maf 0.01 --make-bed --out x
+    for e in bed bim fam; do
+        test "$(cat x.$e~)" = "old $e"
+        test "$(cat z.$e~)" = "old $e"
+    done
+done
+fresh
+mv x.fam x2.fam
+echo old > x.bed~
+if plink2 --bfile x --make-bed --out x > /dev/null 2>&1; then
+    exit 1
+fi
+cmp x.bed orig/x.bed
+test "$(cat x.bed~)" = old
+
 fresh
 for ext in bed bim fam; do
     ln -s x.$ext z.$ext
