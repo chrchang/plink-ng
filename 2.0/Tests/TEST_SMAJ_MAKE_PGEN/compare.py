@@ -155,5 +155,18 @@ for ds, shortcut_expected, args in cases:
         problems.append("contents differ")
     print("%s: %s" % ("FAILED (%s)" % ", ".join(problems) if problems else "ok", desc), flush=True)
     fail_ct += bool(problems)
+
+# --loop-cats writes one fileset per category.
+write("tmp_cats.txt", ["#FID IID C"] + ["%s %s c%d" % (x[0], x[1], i % 2) for i, x in enumerate(ids)])
+for orient in "sv":
+    for cat in ("c0", "c1"):
+        fname = "tmp_loop_%s.%s.pgen" % (orient, cat)
+        if os.path.exists(fname):
+            os.remove(fname)
+    run_ok("--bfile", "tmp_srt_" + orient, "--pheno", "tmp_cats.txt", "--loop-cats", "C", "--make-pgen", "--out", "tmp_loop_" + orient)
+loop_ok = all(os.path.exists("tmp_loop_s.%s.pgen" % cat) and contents("tmp_loop_s." + cat) == contents("tmp_loop_v." + cat) for cat in ("c0", "c1"))
+print("%s: srt --make-pgen --loop-cats" % ("ok" if loop_ok else "FAILED"), flush=True)
+fail_ct += not loop_ok
+
 if fail_ct:
-    sys.exit("%d/%d cases failed." % (fail_ct, len(cases)))
+    sys.exit("%d/%d cases failed." % (fail_ct, len(cases) + 1))
