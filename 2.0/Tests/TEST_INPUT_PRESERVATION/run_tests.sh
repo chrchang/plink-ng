@@ -88,6 +88,54 @@ if ln -P x.bed z.bed 2> /dev/null && [ -L z.bed ]; then
     rejected "Output file z.bed and the corresponding input file are links to the same file" --bfile x --thin-count 2 --seed 1 --make-bed --out z
 fi
 
+# Nothing is renamed if a .pgen's index is missing.
+fresh
+"$BUILD/pgen_compress" -i x.pgen indexed.pgen > /dev/null
+rm x.pgen
+mv indexed.pgen.pgi moved.pgi
+for ext in pvar psam; do
+    echo previous > x.$ext~
+done
+if plink2 --pgen indexed.pgen --pvar x.pvar --psam x.psam --make-pgen --out x > /dev/null 2>&1; then
+    exit 1
+fi
+unchanged x.pvar x.psam
+for ext in pvar psam; do
+    test "$(cat x.$ext~)" = previous
+done
+plink2 --pgen indexed.pgen --pgi moved.pgi --pvar x.pvar --psam x.psam --make-pgen --out x > /dev/null
+for ext in pvar psam; do
+    cmp x.$ext~ orig/x.$ext
+done
+
+# When the .pgen is renamed, its index is renamed to match, so that the backup
+# remains usable.
+fresh
+"$BUILD/pgen_compress" -i x.pgen indexed.pgen > /dev/null
+mv indexed.pgen x.pgen
+mv indexed.pgen.pgi x.pgen.pgi
+cp x.pgen indexed.pgen
+cp x.pgen.pgi indexed.pgi
+plink2 --pfile x --freq --out before > /dev/null
+plink2 --pfile x --make-pgen --out x > /dev/null
+cmp x.pgen~ indexed.pgen
+cmp x.pgen~.pgi indexed.pgi
+test ! -e x.pgen.pgi
+plink2 --pgen x.pgen~ --pvar x.pvar~ --psam x.psam~ --freq --out backup > /dev/null
+plink2 --pfile x --freq --out after > /dev/null
+cmp before.afreq backup.afreq
+cmp before.afreq after.afreq
+
+# An explicitly named index isn't renamed.
+fresh
+"$BUILD/pgen_compress" -i x.pgen indexed.pgen > /dev/null
+cp indexed.pgen x.pgen
+cp indexed.pgen.pgi x.pgen.pgi
+plink2 --pfile x --pgi x.pgen.pgi --make-pgen --out x > /dev/null
+cmp x.pgen~ indexed.pgen
+cmp x.pgen.pgi indexed.pgen.pgi
+test ! -e x.pgen~.pgi
+
 # Each file is checked separately: .bed and "bpgen" filesets share .bim/.fam.
 fresh
 rm x.pgen

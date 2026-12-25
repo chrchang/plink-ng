@@ -1124,6 +1124,47 @@ static PglErr CheckBackupSuffices(const char* outname, const char* in_fname) {
 #endif
 }
 
+// Verifies that the .pgen and any index file it requires can be opened, and
+// have valid headers.  Either may be remote.  *has_pgi_ptr is set iff there's
+// a separate index file.
+static PglErr CheckPgenOpens(const char* pgenname, const char* pginame, uint32_t* has_pgi_ptr) {
+  PgenFileInfo pgfi;
+  PreinitPgfi(&pgfi);
+  PgenHeaderCtrl header_ctrl;
+  uintptr_t cur_alloc_cacheline_ct;
+  PglErr reterr = PgfiInitPhase1(pgenname, pginame, UINT32_MAX, UINT32_MAX, &header_ctrl, &pgfi, &cur_alloc_cacheline_ct, g_logbuf);
+  if ((reterr == kPglRetSampleMajorBed) || (reterr == kPglRetImproperFunctionCall)) {
+    // .bed file; dimensions aren't known yet
+    reterr = kPglRetSuccess;
+  } else if (unlikely(reterr)) {
+    WordWrapB(0);
+    logerrputsb();
+  }
+  *has_pgi_ptr = (pgfi.pgi_ff != nullptr);
+  CleanupPgfi(&pgfi, &reterr);
+  return reterr;
+}
+
+// Renames {pgenname}.pgi to {pgenname}~.pgi, which is the index filename
+// inferred for {pgenname}~, or does the reverse if undo is set.
+static PglErr RenameDefaultPgi(const char* pgenname, uint32_t undo) {
+  char orig_fname[kPglFnamesize + 8];
+  char backup_fname[kPglFnamesize + 8];
+  strcpy_k(strcpya(orig_fname, pgenname), ".pgi");
+  strcpy_k(strcpya(backup_fname, pgenname), "~.pgi");
+  if ((!undo) && unlikely(SameExistingFile(orig_fname, backup_fname))) {
+    logerrprintfww("Error: Input file %s and backup destination %s are links to the same file.\n", orig_fname, backup_fname);
+    return kPglRetInconsistentInput;
+  }
+  const char* src_fname = undo? backup_fname : orig_fname;
+  const char* dst_fname = undo? orig_fname : backup_fname;
+  if (unlikely(rename(src_fname, dst_fname))) {
+    logerrprintfww("Error: Failed to rename %s to %s: %s.\n", src_fname, dst_fname, strerror(errno));
+    return kPglRetOpenFail;
+  }
+  return kPglRetSuccess;
+}
+
 // Appends '~' to each filename, both on disk and in fnames[].  Nothing is
 // renamed if a file is missing.  If a rename fails, the earlier ones are
 // undone.
@@ -1276,12 +1317,20 @@ PglErr Plink2Core(const Plink2Cmdline* pcp, MakePlink2Flags make_plink2_flags, c
         // a Plink2Core() parameter, and conditionally rename the file here
         char* rename_fnames[3];
         uint32_t rename_ct = 0;
+        uint32_t has_pgi;
+        reterr = CheckPgenOpens(pgenname, pcp->pginame, &has_pgi);
+        if (unlikely(reterr)) {
+          goto Plink2Core_ret_1;
+        }
         for (uint32_t type_idx = 0; type_idx != 3; ++type_idx) {
           if ((rename_mask >> type_idx) & 1) {
             rename_fnames[rename_ct++] = fnames[type_idx];
             continue;
           }
           // don't rename anything if another input is missing
+          if (type_idx == 0) {
+            continue;
+          }
           if (IsS3Uri(fnames[type_idx])) {
             FILE* remote_file = OpenMaybeS3(fnames[type_idx]);
             if (unlikely(!remote_file)) {
@@ -1294,8 +1343,19 @@ PglErr Plink2Core(const Plink2Cmdline* pcp, MakePlink2Flags make_plink2_flags, c
             goto Plink2Core_ret_OPEN_FAIL;
           }
         }
+        // An explicitly specified index filename remains valid.
+        const uint32_t rename_pgi = has_pgi && (rename_mask & 1) && (!pcp->pginame);
+        if (rename_pgi) {
+          reterr = RenameDefaultPgi(pgenname, 0);
+          if (unlikely(reterr)) {
+            goto Plink2Core_ret_1;
+          }
+        }
         reterr = AppendTildes(rename_ct, rename_fnames);
         if (unlikely(reterr)) {
+          if (rename_pgi) {
+            RenameDefaultPgi(pgenname, 1);
+          }
           goto Plink2Core_ret_1;
         }
         pvar_renamed = (rename_mask / 2) & 1;
