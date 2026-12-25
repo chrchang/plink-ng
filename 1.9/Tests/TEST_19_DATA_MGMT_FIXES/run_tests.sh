@@ -218,6 +218,24 @@ plink --bfile x --snp a --make-bed --out x > /dev/null 2>&1 &&
     cmp -s x.bim~ orig.bim && test "$(wc -l < x.bim)" -eq 1
 check "--make-bed separates a backup that was hard-linked to the input" $?
 
+# The input names may be symlinks to the backups, e.g. if someone restored a
+# fileset that way.
+for how in "" "--bmerge y"; do
+    merge_setup
+    for ext in bed bim fam; do
+        cp x.$ext orig.$ext
+        mv x.$ext x.$ext~
+        ln -s x.$ext~ x.$ext
+    done
+    ok=0
+    # shellcheck disable=SC2086
+    plink --bfile x $how --make-bed --out x > /dev/null 2>&1 || ok=1
+    for ext in bed bim fam; do
+        cmp -s x.$ext~ orig.$ext && test ! -L x.$ext && test -s x.$ext || ok=1
+    done
+    check "--bfile x${how:+ $how} --make-bed --out x keeps backups that x.* are symlinks to" $ok
+done
+
 # Nothing is renamed if an input is missing.
 fresh
 make_x
@@ -250,6 +268,10 @@ printf '\x6c\x1b\x01\x00\x00' > y.bed
 plink --bfile x --recode --out t > /dev/null 2>&1
 rejected "--keep-autoconv --bmerge rejects a kept fileset over a merge input" \
          --file t --keep-autoconv --bmerge y --merge-mode 6 --out y
+plink --bfile x --recode --out u > /dev/null 2>&1
+plink --file t --keep-autoconv --merge u --merge-mode 6 --out z > /dev/null 2>&1 &&
+    grep -q 'for a concordance rate of 1' z.log
+check "--keep-autoconv --merge --merge-mode 6 may replace unrelated files" $?
 rejected "--keep-autoconv --bmerge rejects a missing fileset" \
          --file t --keep-autoconv --bmerge missing --merge-mode 6 --out missing
 rejected "--keep-autoconv --bmerge rejects a missing .bed" \

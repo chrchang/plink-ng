@@ -382,10 +382,24 @@ static int32_t append_tildes(uint32_t fname_mask, char** fnames) {
     const uint32_t slen = strlen(fname);
     memcpy(g_textbuf, fname, slen + 1);
     memcpy(&(fname[slen]), "~", 2);
+#ifndef _WIN32
     if (same_existing_file(g_textbuf, fname)) {
-      // rename() does nothing if both names are hard links to the same file
-      unlink(fname);
+      // If the original name is a symlink, the backup name already leads to
+      // the data; just remove the symlink.  Otherwise, remove the redundant
+      // backup name first, since rename() does nothing if both names are hard
+      // links to the same file.
+      struct stat orig_stat;
+      const uint32_t is_symlink = (!lstat(g_textbuf, &orig_stat)) && S_ISLNK(orig_stat.st_mode);
+      const char* unlink_fname = is_symlink? g_textbuf : fname;
+      if (unlink(unlink_fname)) {
+	LOGERRPRINTFWW("Error: Failed to remove %s.\n", unlink_fname);
+	return 1;
+      }
+      if (is_symlink) {
+	continue;
+      }
     }
+#endif
     if (rename(g_textbuf, fname)) {
       LOGERRPRINTFWW("Error: Failed to append '~' to input filename %s.\n", g_textbuf);
       return 1;
@@ -13727,14 +13741,15 @@ int32_t main(int32_t argc, char** argv) {
 	  goto main_ret_INVALID_CMDLINE;
 	}
 	const char* merge_fnames[3] = {mergename1, mergename2, mergename3};
-	for (uint32_t fname_idx = 0; fname_idx < ((merge_type & MERGE_BINARY)? 3 : 2); fname_idx++) {
+	const uint32_t merge_fname_ct = (merge_type & MERGE_BINARY)? 3 : 2;
+	for (uint32_t fname_idx = 0; fname_idx < merge_fname_ct; fname_idx++) {
 	  if (!same_existing_file(merge_fnames[fname_idx], merge_fnames[fname_idx])) {
 	    LOGERRPRINTFWW(g_errstr_fopen, merge_fnames[fname_idx]);
 	    retval = RET_OPEN_FAIL;
 	    goto main_ret_1;
 	  }
 	}
-	retval = check_outputs_not_inputs(outname, outname_end, OUT_SUFFIX_FILESET, merge_fnames, 3, 0);
+	retval = check_outputs_not_inputs(outname, outname_end, OUT_SUFFIX_FILESET, merge_fnames, merge_fname_ct, 0);
 	if (retval) {
 	  goto main_ret_1;
 	}
