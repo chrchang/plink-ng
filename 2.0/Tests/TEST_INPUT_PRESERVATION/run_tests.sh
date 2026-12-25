@@ -182,13 +182,137 @@ for f in a b c; do
     pos=$((pos + 100))
 done
 fixture tmp "$FOUR" '1 q 0 700 A G\n' '\xac'
-plink2 --bfile tmp --make-pgen --out z-merge-tmp1-1 > /dev/null
+plink2 --bfile tmp --make-pgen --out q > /dev/null
 rm tmp.*
-printf 'a\nb\nc\nz-merge-tmp1-1\n' > list
-rejected "input z-merge-tmp1-1.pgen could be overwritten by an intermediate merge fileset" --pmerge-list list pfile --debug pmerge-pass-size=2 --out z
+merge() { plink2 --pmerge-list list pfile --debug pmerge-pass-size=2 "$@" > /dev/null; }
+printf 'a\nb\nc\nq\n' > list
+merge --out ref4
 printf 'a\nb\nc\n' > list
-plink2 --pmerge-list list pfile --debug pmerge-pass-size=2 --out z > /dev/null
-test "$(grep -vc '^#' z.pvar)" -eq 6
+merge --out ref3
+test "$(grep -vc '^#' ref3.pvar)" -eq 6
+# Intermediate filesets skip names that are in use, by an input, a link to
+# one, or an unrelated file.
+for e in pgen pvar psam; do cp q.$e z-merge-tmp1-1.$e; done
+printf 'a\nb\nc\nz-merge-tmp1-1\n' > list
+merge --out z
+for e in pgen pvar psam; do cmp z.$e ref4.$e; cmp z-merge-tmp1-1.$e q.$e; rm z-merge-tmp1-1.$e; done
+printf 'a\nb\nc\n' > list
+cp c.pgen orig.pgen
+for how in "ln" "ln -s"; do
+    $how c.pgen z-merge-tmp1-1.pgen
+    echo unrelated > z-merge-tmp1-2.locked
+    merge --out z
+    cmp c.pgen orig.pgen
+    test "$(cat z-merge-tmp1-2.locked)" = unrelated
+    for e in pgen pvar psam; do cmp z.$e ref3.$e; done
+    rm z-merge-tmp1-1.pgen z-merge-tmp1-2.locked
+    test -z "$(ls ./*-merge-tmp* 2> /dev/null)"
+done
+for e in pgen pvar psam; do mv c.$e z-merge-tmp-cohort.$e; done
+printf 'a\nb\nz-merge-tmp-cohort\n' > list
+merge --out z
+for e in pgen pvar psam; do cmp z.$e ref3.$e; done
+
+# 6. A --pmerge-list entry can't name part of the temporary conversion: that
+# file didn't exist when the run started.
+fresh; make_x; make_py
+printf '#FID\tIID\tSEX\nF\t14\t1\nF\t13\t2\nF\t12\t1\nF\t11\t2\n' > y.psam
+plink2 --bfile x --export ped --out t > /dev/null
+echo sentinel > z-temporary.pgen.pgi
+for entry in "y.pgen y.pvar z-temporary2.psam" "y.pgen z-temporary2.pvar y.psam" "z-temporary2.pgen y.pvar y.psam"; do
+    echo "$entry" > list
+    missing=$(echo "$entry" | tr ' ' '\n' | grep temporary)
+    rejected "input $missing does not exist" --pedmap t --pmerge-list list --make-pgen --out z
+done
+# (Existing metadata can be shared.)
+echo 'y.pgen y.pvar y.psam' > list
+plink2 --pedmap t --pmerge-list list --make-pgen --out z > /dev/null
+test "$(grep -vc '^#' z.psam)" -eq 8
+plink2 --bfile x --export vcf id-paste=iid --out v > /dev/null
+rm -f z.*
+plink2 --bfile x --make-just-psam --out s > /dev/null
+echo 'y.pgen y.pvar s.psam' > list
+plink2 --vcf v.vcf --psam s.psam --pmerge-list list --make-pgen --out z > /dev/null
+test "$(grep -vc '^#' z.psam)" -eq 4
+
+# 7. Conversion scratch files.
+fresh; make_x; plink2 --bfile x --export ped --out t > /dev/null
+echo sentinel > z-temporary.pgen.pgi
+echo a > z-temporary2.fam.tmp
+echo old > z-temporary3.bed.smaj
+plink2 --pedmap t --extract z-temporary2.fam.tmp --make-pgen --out z > /dev/null
+test "$(grep -vc '^#' z.pvar)" -eq 1
+test "$(cat z-temporary2.fam.tmp)" = a
+test "$(cat z-temporary3.bed.smaj)" = old
+test "$(cat z-temporary.pgen.pgi)" = sentinel
+rm z.*
+echo a > z.fam.tmp
+rejected "z.fam.tmp would be overwritten by this run" --pedmap t --keep-autoconv --extract z.fam.tmp --export vcf --out z
+rm z.fam.tmp
+ln t.ped z.bed.smaj
+rejected "Output file z.bed.smaj would overwrite input file t.ped" --pedmap t --out z
+
+# 8. Outputs of any type that reach a live input or a backup.
+fresh; make_x; ln -s x.bed~ x.raw
+rejected "x.raw would overwrite" --bfile x --make-bed --export A --out x
+fresh; make_x; ln x.bed z.raw
+rejected "Output file z.raw would overwrite input file x.bed (they are linked)" --bfile x --export A --out z
+for how in "traw Av" "geno eig" "snp eig" "mgf mgf" "pheno.txt mgf" "dat beagle-unphased" "phy phylip" "strct_in structure" "info hv-1chr" "phase.inp fastphase-1chr"; do
+    fresh; make_x; ln x.bim "z.${how% *}"
+    rejected "would overwrite input file x.bim" --bfile x --export "${how#* }" --out z
+done
+for how in "chr-1.ped hv" "chr-1.phase.inp fastphase"; do
+    fresh; make_x; ln x.bed "z.${how% *}"
+    rejected "is a link to input file x.bed" --bfile x --export "${how#* }" --out z
+done
+fresh; make_x; ln -s x.bed~ x.afreq
+rejected "x.afreq is a link to x.bed~" --bfile x --make-bed --freq --out x
+fresh; make_x; ln x.bed x.afreq
+rejected "x.afreq is a link to input file x.bed" --bfile x --make-bed --freq --out x
+# Links that can't be outputs are left alone.
+fresh; make_x; cp x.bed orig.bed; echo old > x.bed~
+ln x.bed x.orig.bed; ln -s x.bed~ x.prev.bed; ln -s x.bed~ y.afreq; ln x.bed~ x.hardlink
+plink2 --bfile x --make-bed --freq --out x > /dev/null
+cmp x.bed~ orig.bed; cmp x.orig.bed orig.bed; test "$(cat x.hardlink)" = old
+# --make-just-... doesn't read the .bed, but still must not replace it.
+for e in fam bim psam pvar; do
+    fresh; make_x; ln x.bed z.$e
+    rejected "Output file z.$e would overwrite input file x.bed (they are linked)" --bfile x --make-just-$e --out z
+done
+fresh; make_x; cp x.fam orig.fam
+plink2 --bfile x --keep-females --make-just-fam --out x > /dev/null
+test "$(wc -l < x.fam)" -eq 2
+# With INFO, --make-just-pvar rereads the input .pvar, so it's backed up.
+info_pvar() { printf '##INFO=<ID=AA,Number=1,Type=String,Description="x">\n#CHROM\tPOS\tID\tREF\tALT\tINFO\n1\t100\ta\tG\tA\tAA=q\n1\t101\tb\tT\tC\tAA=r\n' > x.pvar; }
+fresh; make_px; info_pvar; cp x.pvar orig.pvar; echo old > x.pvar~
+plink2 --pfile x --snp a --make-just-pvar --out x > out.txt
+cmp x.pvar~ orig.pvar
+grep -q "AA=q" x.pvar
+test "$(grep -vc '^#' x.pvar)" -eq 1
+fresh; make_px; info_pvar; printf '1 100 a G A\n1 101 b T C\n' > x.pvar~
+rejected "Backup destination x.pvar~ is named on the command line" --pfile x --ref-allele x.pvar~ 4 3 --make-just-pvar --out x
+fresh; make_px; info_pvar; ln -s x.pvar~ x.afreq
+rejected "x.afreq is a link to x.pvar~" --pfile x --make-just-pvar --freq --out x
+
+# 9. A conversion can't replace its genotype source, or other metadata that
+# isn't a .psam/.fam.
+fresh; make_x; plink2 --bfile x --export vcf --out a > /dev/null; mv a.vcf z.pgen
+rejected "Output file z.pgen would overwrite input file z.pgen" --vcf z.pgen --out z
+fresh; make_x; plink2 --bfile x --export ped --out t > /dev/null; cp t.ped z.pgen; cp t.map z.pvar
+rejected "Output file z.pgen would overwrite input file z.pgen" --ped z.pgen --map t.map --out z
+rejected "Output file z.pvar would overwrite input file z.pvar" --ped t.ped --map z.pvar --out z
+fresh; make_x; plink2 --bfile x --export vcf id-paste=iid --out v > /dev/null; plink2 --bfile x --make-just-psam --out z > /dev/null; cp z.psam orig.psam
+plink2 --vcf v.vcf --psam z.psam --out z > /dev/null
+cmp z.psam orig.psam
+
+# 10. Dangling symlinks are followed to the final target, across directories,
+# without leaving anything behind.
+fresh; make_x; mkdir sub; ln -s sub/link x.bim~; ln -s target sub/link
+plink2 --bfile x --make-bed --out x > /dev/null
+test ! -L x.bim~
+test ! -e sub/target
+fresh; make_x; ln -s x.bed~ x.bed~
+rejected "Failed to check whether x.bed~ conflicts" --bfile x --make-bed --out x
 
 cd "$top"
 rm -rf work

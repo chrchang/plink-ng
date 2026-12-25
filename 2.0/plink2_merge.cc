@@ -10592,6 +10592,7 @@ PglErr PmergePass(const PmergeInfo* pmip, const SampleIdInfo* siip, const ChrInf
     const uint32_t sample_ctl = BitCtToWordCt(sample_ct);
     uintptr_t next_fileset_ct = 0;
     uintptr_t fileset_idx_start = 0;
+    uintptr_t tmp_name_idx = 0;
     do {
       const uintptr_t cur_fileset_ct = MINV(max_group_size, input_filesets_remaining);
       cur_filesets = *input_filesets_ptr;
@@ -10614,7 +10615,27 @@ PglErr PmergePass(const PmergeInfo* pmip, const SampleIdInfo* siip, const ChrInf
       ++next_fileset_ct;
       char* outname_ext = strcpya_k(outname_end, "-merge-tmp");
       outname_ext = u32toa_x(pass_idx, '-', outname_ext);
-      outname_ext = u32toa(next_fileset_ct, outname_ext);
+      char* tmp_name_idx_start = outname_ext;
+      // These files are deleted later, so they must not replace anything that
+      // already exists, whether or not it's an input.
+      for (uint32_t attempt_idx = 0; ; ++attempt_idx) {
+        if (unlikely(attempt_idx == 1000)) {
+          *outname_end = '\0';
+          logerrputs("Error: Failed to find an unused name for an intermediate merge fileset.\n");
+          goto PmergePass_ret_WRITE_FAIL;
+        }
+        ++tmp_name_idx;
+        outname_ext = u32toa(tmp_name_idx, tmp_name_idx_start);
+        strcpy_k(outname_ext, ".pgen");
+        uint32_t in_use = NameInUse(outname);
+        strcpy_k(outname_ext, ".pvar");
+        in_use |= NameInUse(outname);
+        strcpy_k(outname_ext, ".locked");
+        in_use |= NameInUse(outname);
+        if (!in_use) {
+          break;
+        }
+      }
       const uint32_t fname_prefix_slen = outname_ext - outname;
       if (unlikely(pgl_malloc(fname_prefix_slen + strlen(".pgen") + 1, &tmp_entry->pgen_fname) ||
                    pgl_malloc(fname_prefix_slen + strlen(".pvar") + 1, &tmp_entry->pvar_fname) ||
@@ -10654,6 +10675,9 @@ PglErr PmergePass(const PmergeInfo* pmip, const SampleIdInfo* siip, const ChrInf
   PmergePass_ret_NOMEM:
     reterr = kPglRetNomem;
     break;
+  PmergePass_ret_WRITE_FAIL:
+    reterr = kPglRetWriteFail;
+    break;
   }
  PmergePass_ret_1:
   CleanupFilesetLl(cur_filesets, &reterr);
@@ -10661,7 +10685,7 @@ PglErr PmergePass(const PmergeInfo* pmip, const SampleIdInfo* siip, const ChrInf
   return reterr;
 }
 
-PglErr Pmerge(const PmergeInfo* pmip, const char* sample_sort_fname, const char* missing_catname, const char* varid_template_str, const char* varid_multi_template_str, const char* varid_multi_nonsnp_template_str, const char* missing_varid_match, MiscFlags misc_flags, LoadFilterLogFlags load_filter_log_merge_flags, SortMode sample_sort_mode, FamCol fam_cols, int32_t missing_pheno, uint32_t new_variant_id_max_allele_slen, char input_missing_geno_char, uint32_t max_thread_ct, SortMode sort_vars_mode, uint64_t final_suffix_mask, const char* temp_pgen_fname, char* pgenname, char* psamname, char* pvarname, char* outname, char* outname_end, char* final_outname_end, ChrInfo* cip) {
+PglErr Pmerge(const PmergeInfo* pmip, const char* sample_sort_fname, const char* missing_catname, const char* varid_template_str, const char* varid_multi_template_str, const char* varid_multi_nonsnp_template_str, const char* missing_varid_match, MiscFlags misc_flags, LoadFilterLogFlags load_filter_log_merge_flags, SortMode sample_sort_mode, FamCol fam_cols, int32_t missing_pheno, uint32_t new_variant_id_max_allele_slen, char input_missing_geno_char, uint32_t max_thread_ct, SortMode sort_vars_mode, uint64_t final_suffix_mask, uint32_t conv_generated_mask, char* pgenname, char* psamname, char* pvarname, char* outname, char* outname_end, char* final_outname_end, ChrInfo* cip) {
   unsigned char* bigstack_mark = g_bigstack_base;
   unsigned char* bigstack_end_mark = g_bigstack_end;
 
@@ -10725,14 +10749,16 @@ PglErr Pmerge(const PmergeInfo* pmip, const char* sample_sort_fname, const char*
           goto Pmerge_ret_1;
         }
       }
-      // Neither this merge's .pgen/.pvar/.psam nor a multi-pass merge's
-      // intermediate filesets may replace an input.  What --make-[b]pgen etc.
-      // later write under final_outname_end may, since the inputs have been
-      // fully read by then; we just print a warning, since they aren't backed
-      // up.  Only outputs that already
-      // exist can be inputs, so this is usually just a few lstat() calls.
-      // Also, a --pmerge[-list] input can't be the main input's temporary
-      // conversion: that means it named a file that didn't exist yet.
+      // This merge's .pgen/.pvar/.psam may not replace an input.  (A
+      // multi-pass merge's intermediate filesets always get unused names; see
+      // PmergePass().)  What --make-[b]pgen etc. later write under
+      // final_outname_end may, since the inputs have been fully read by then;
+      // we just print a warning, since they aren't backed up.  Only outputs
+      // that already exist can be inputs, so this is usually just a few
+      // lstat() calls.
+      // Also, a --pmerge[-list] input can't be part of the main input's
+      // temporary conversion: that means it named a file that didn't exist
+      // yet.
       {
         // final_outname_end may precede outname_end ("-merge" in between).
         char merge_infix[16];
@@ -10768,36 +10794,18 @@ PglErr Pmerge(const PmergeInfo* pmip, const char* sample_sort_fname, const char*
         }
         memcpy(final_outname_end, merge_infix, merge_infix_slen);
         *outname_end = '\0';
-        const uintptr_t max_group_size = pmip->max_pass_fileset_ct? pmip->max_pass_fileset_ct : kPmergeMaxPassFilesetCt;
-        if (fileset_ct > max_group_size) {
-          char* entry_bufs;
-          if (unlikely(bigstack_alloc_c(4 * kPglFnamesize, &entry_bufs))) {
-            goto Pmerge_ret_NOMEM;
-          }
-          char* tmp_prefix = entry_bufs;
-          char* cur_entry = &(entry_bufs[2 * kPglFnamesize]);
-          strcpy_k(outname_end, "-merge-tmp");
-          const BoolErr resolve_fail = ResolveDirEntry(outname, tmp_prefix);
-          *outname_end = '\0';
-          if (!resolve_fail) {
-            const uint32_t tmp_prefix_slen = strlen(tmp_prefix);
-            for (const PmergeInputFilesetLl* filesets_iter = input_filesets; filesets_iter; filesets_iter = filesets_iter->next) {
-              const char* in_fnames[3] = {filesets_iter->pgen_fname, filesets_iter->pvar_fname, filesets_iter->psam_fname};
-              for (uint32_t in_idx = 0; in_idx != 3; ++in_idx) {
-                if (unlikely((!ResolveDirEntry(in_fnames[in_idx], cur_entry)) && (!strncmp(cur_entry, tmp_prefix, tmp_prefix_slen)))) {
-                  logerrprintfww("Error: --pmerge[-list] input %s could be overwritten by an intermediate merge fileset.  Use a different --out prefix.\n", in_fnames[in_idx]);
-                  goto Pmerge_ret_INCONSISTENT_INPUT;
+        if (conv_generated_mask) {
+          const char* const conv_fnames[3] = {pgenname, pvarname, psamname};
+          for (const PmergeInputFilesetLl* filesets_iter = input_filesets->next; filesets_iter; filesets_iter = filesets_iter->next) {
+            const char* in_fnames[3] = {filesets_iter->pgen_fname, filesets_iter->pvar_fname, filesets_iter->psam_fname};
+            for (uint32_t in_idx = 0; in_idx != 3; ++in_idx) {
+              for (uint32_t conv_idx = 0; conv_idx != 3; ++conv_idx) {
+                if (unlikely(((conv_generated_mask >> conv_idx) & 1) && SameExistingFile(in_fnames[in_idx], conv_fnames[conv_idx]))) {
+                  logerrprintfww("Error: --pmerge[-list] input %s does not exist.\n", in_fnames[in_idx]);
+                  reterr = kPglRetOpenFail;
+                  goto Pmerge_ret_1;
                 }
               }
-            }
-          }
-          BigstackReset(entry_bufs);
-        }
-        if (temp_pgen_fname) {
-          for (const PmergeInputFilesetLl* filesets_iter = input_filesets->next; filesets_iter; filesets_iter = filesets_iter->next) {
-            if (unlikely(SameExistingFile(filesets_iter->pgen_fname, temp_pgen_fname))) {
-              logerrprintfww("Error: --pmerge[-list] input %s does not exist.\n", filesets_iter->pgen_fname);
-              goto Pmerge_ret_INCONSISTENT_INPUT;
             }
           }
         }

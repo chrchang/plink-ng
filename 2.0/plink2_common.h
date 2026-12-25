@@ -1509,13 +1509,8 @@ HEADER_INLINE PglErr WriteSampleIds(const uintptr_t* sample_include, const Sampl
 uint32_t RealpathIdentical(const char* outname, const char* read_realpath, char* write_realpath_buf);
 
 // Returns 1 iff both names refer to the same existing file (same device and
-// inode; same full path on Windows), so hard links and symlinks count.
+// inode, or volume and file ID on Windows), so hard links and symlinks count.
 uint32_t SameExistingFile(const char* fname1, const char* fname2);
-
-// Writes the full name of fname's directory entry (symlinks are only resolved
-// in the directory part) to buf, which must have room for 2 * kPglFnamesize
-// bytes.  Returns 1 on failure.
-BoolErr ResolveDirEntry(const char* fname, char* buf);
 
 // Returns 1 iff both names refer to the same directory entry, whether or not
 // it exists: symlinks are only resolved in the directory part.
@@ -1524,20 +1519,27 @@ uint32_t SameDirEntry(const char* fname1, const char* fname2);
 // Returns 1 unless nothing (not even a dangling symlink) is at fname.
 uint32_t NameInUse(const char* fname);
 
-// If nothing would be found by opening fname, creates an empty file there
-// (following a dangling symlink, like fopen(fname, "w") does), and writes the
-// name to pass to RemovePlaceholder() to undo_fname (size kPglFnamesize).
-// Otherwise, undo_fname is set to the empty string.
-// While the placeholder exists, SameExistingFile() detects every name that
-// would reach a file later written to fname: symlinks, and case variants on
-// case-insensitive filesystems.
-void CreatePlaceholder(const char* fname, char* undo_fname);
+typedef struct PlaceholderStruct {
+  char fname[kPglFnamesize];
+  int32_t fd;  // -1 if no file was created
+} Placeholder;
 
-void RemovePlaceholder(const char* undo_fname);
+// If nothing would be found by opening fname, creates an empty file there (at
+// the final target, if fname is a dangling symlink).  A file created by
+// another program in the meantime is left alone.
+// Until RemovePlaceholder() is called, SameExistingFile() detects every name
+// that would reach a file later written to fname: symlinks, and case variants
+// on case-insensitive filesystems.
+// On failure, prints an error; no placeholder exists then.
+PglErr CreatePlaceholder(const char* fname, Placeholder* php);
 
-// Fixed-name files written under an output prefix that could also be one of
-// the run's input files.  The first seven are fileset files: see
-// OutSuffixSlot().
+// Deletes the file made by CreatePlaceholder(), if any, unless another program
+// has since replaced or written to it; that's an error.
+PglErr RemovePlaceholder(Placeholder* php);
+
+// Files written under an output prefix by --make-[b]pgen/--make-bed/etc.,
+// --export (except for its {outname}.chr-... files), --pmerge[-list], and
+// conversions.  The first eight are fileset files: see OutSuffixSlot().
 ENUM_U31_DEF_START()
   kOutSuffixPgen,
   kOutSuffixBed,
@@ -1566,10 +1568,33 @@ ENUM_U31_DEF_START()
   kOutSuffixHapsGz,
   kOutSuffixLegend,
   kOutSuffixTxt,
+  kOutSuffixRaw,
+  kOutSuffixTraw,
+  kOutSuffixSnp,
+  kOutSuffixInd,
+  kOutSuffixGeno,
+  kOutSuffixMgf,
+  kOutSuffixMgfGz,
+  kOutSuffixPhenoTxt,
+  kOutSuffixPosTxt,
+  kOutSuffixDat,
+  kOutSuffixDatPhased,
+  kOutSuffixInfo,
+  kOutSuffixPhaseInp,
+  kOutSuffixPhy,
+  kOutSuffixUsedSitesTsv,
+  kOutSuffixStrctIn,
+  // The rest are only written by conversions to .pgen; all but .pgen.pgi are
+  // scratch files.
+  kOutSuffixPgenPgi,
+  kOutSuffixPgenTmp,
+  kOutSuffixBedSmaj,
+  kOutSuffixFamTmp,
+  kOutSuffixLgenTmp,
   kOutSuffixCt
 ENUM_U31_DEF_END(OutSuffix);
 
-extern const char kOutSuffixStrs[kOutSuffixCt][10];
+extern const char kOutSuffixStrs[kOutSuffixCt][16];
 
 // 0 = .pgen/.bed, 1 = .pvar/.bim, 2 = .psam/.fam, 3 = anything else.
 HEADER_INLINE uint32_t OutSuffixSlot(uint32_t suffix_idx) {
@@ -1582,15 +1607,16 @@ HEADER_INLINE uint32_t OutSuffixSlot(uint32_t suffix_idx) {
 // * bit j of vacated_mask is set and the output is the same directory entry
 //   as in_fnames[j] (which is renamed out of the way before anything is
 //   written), or
-// * in_place_ok is set, j < 3, the output's OutSuffixSlot() is j, and the
-//   output is the same directory entry as in_fnames[j] (already in memory
-//   when it's rewritten).
+// * bit j of in_place_mask is set (j < 3), the output's OutSuffixSlot() is j,
+//   and the output is the same directory entry as in_fnames[j].  This is for
+//   variant and sample files that are already in memory when they're
+//   rewritten; it must not be used for a genotype file.
 // If the output is in_fnames[j] and bit j of already_read_mask is set, this
 // only prints a warning: the caller guarantees that in_fnames[j] is no longer
 // needed when the output is written.
 // Outputs that don't exist yet are skipped quickly.  Restores *outname_end
 // to '\0'.
-PglErr CheckOutputsNotInputs(const char* const* in_fnames, uint64_t suffix_mask, uint32_t in_ct, uint32_t vacated_mask, uint32_t in_place_ok, uint32_t already_read_mask, char* outname, char* outname_end);
+PglErr CheckOutputsNotInputs(const char* const* in_fnames, uint64_t suffix_mask, uint32_t in_ct, uint32_t vacated_mask, uint32_t in_place_mask, uint32_t already_read_mask, char* outname, char* outname_end);
 
 // rawval is usually in [1, 32767].  0 and 32768 are unusual, since a dosage
 // equal to its hardcall usually isn't stored, but the .pgen spec permits them.

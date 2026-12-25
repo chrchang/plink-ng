@@ -16,6 +16,7 @@
 
 #include "plink2_common.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <math.h>
 #include <stdlib.h>
@@ -4579,16 +4580,26 @@ uint32_t RealpathIdentical(const char* outname, const char* read_realpath, char*
 #endif
 }
 
+#ifdef _WIN32
+static BoolErr GetFileId(const char* fname, BY_HANDLE_FILE_INFORMATION* infop) {
+  HANDLE file_handle = CreateFileA(fname, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  if (file_handle == INVALID_HANDLE_VALUE) {
+    return 1;
+  }
+  const BoolErr reterr = !GetFileInformationByHandle(file_handle, infop);
+  CloseHandle(file_handle);
+  return reterr;
+}
+#endif
+
 uint32_t SameExistingFile(const char* fname1, const char* fname2) {
 #ifdef _WIN32
-  char fullpath1[kPglFnamesize];
-  char fullpath2[kPglFnamesize];
-  const uint32_t slen1 = GetFullPathName(fname1, kPglFnamesize, fullpath1, nullptr);
-  if ((!slen1) || (slen1 > kPglFnamesize)) {
+  BY_HANDLE_FILE_INFORMATION info1;
+  BY_HANDLE_FILE_INFORMATION info2;
+  if (GetFileId(fname1, &info1) || GetFileId(fname2, &info2)) {
     return 0;
   }
-  const uint32_t slen2 = GetFullPathName(fname2, kPglFnamesize, fullpath2, nullptr);
-  return slen2 && (slen2 <= kPglFnamesize) && (!strcmp(fullpath1, fullpath2)) && (GetFileAttributes(fullpath1) != INVALID_FILE_ATTRIBUTES);
+  return (info1.dwVolumeSerialNumber == info2.dwVolumeSerialNumber) && (info1.nFileIndexHigh == info2.nFileIndexHigh) && (info1.nFileIndexLow == info2.nFileIndexLow);
 #else
   struct stat stat1;
   struct stat stat2;
@@ -4599,11 +4610,11 @@ uint32_t SameExistingFile(const char* fname1, const char* fname2) {
 #endif
 }
 
-BoolErr ResolveDirEntry(const char* fname, char* buf) {
-#ifdef _WIN32
-  const uint32_t slen = GetFullPathName(fname, 2 * kPglFnamesize, buf, nullptr);
-  return (!slen) || (slen >= 2 * kPglFnamesize);
-#else
+#ifndef _WIN32
+// Writes the full name of fname's directory entry (symlinks are only resolved
+// in the directory part) to buf, which must have room for 2 * kPglFnamesize
+// bytes.  Returns 1 on failure.
+static BoolErr ResolveDirEntry(const char* fname, char* buf) {
   const char* last_slash = strrchr(fname, '/');
   const char* basename = last_slash? (&(last_slash[1])) : fname;
   char dirname[kPglFnamesize];
@@ -4629,8 +4640,8 @@ BoolErr ResolveDirEntry(const char* fname, char* buf) {
   buf[buf_slen] = '/';
   memcpy(&(buf[buf_slen + 1]), basename, base_slen + 1);
   return 0;
-#endif
 }
+#endif
 
 uint32_t SameDirEntry(const char* fname1, const char* fname2) {
 #ifdef _WIN32
@@ -4641,7 +4652,7 @@ uint32_t SameDirEntry(const char* fname1, const char* fname2) {
     return 0;
   }
   const uint32_t slen2 = GetFullPathName(fname2, kPglFnamesize, fullpath2, nullptr);
-  return slen2 && (slen2 <= kPglFnamesize) && (!strcmp(fullpath1, fullpath2));
+  return slen2 && (slen2 <= kPglFnamesize) && (!_stricmp(fullpath1, fullpath2));
 #else
   char* entry1;
   if (pgl_malloc(4 * kPglFnamesize, &entry1)) {
@@ -4667,44 +4678,98 @@ uint32_t NameInUse(const char* fname) {
 #endif
 }
 
-void CreatePlaceholder(const char* fname, char* undo_fname) {
-  undo_fname[0] = '\0';
-  const uint32_t fname_blen = strlen(fname) + 1;
-  if (fname_blen > kPglFnamesize) {
-    return;
-  }
-  int32_t fd = open(fname, O_WRONLY | O_CREAT | O_EXCL, 0600);
-  if (fd != -1) {
-    close(fd);
-    memcpy(undo_fname, fname, fname_blen);
-    return;
-  }
-#ifndef _WIN32
-  struct stat cur_stat;
-  if ((errno == EEXIST) && stat(fname, &cur_stat) && (errno == ENOENT)) {
-    // dangling symlink
-    fd = open(fname, O_WRONLY | O_CREAT, 0600);
-    if (fd != -1) {
-      close(fd);
-      char* resolved = realpath(fname, nullptr);
-      if (resolved && (strlen(resolved) < kPglFnamesize)) {
-        strcpy(undo_fname, resolved);
+PglErr CreatePlaceholder(const char* fname, Placeholder* php) {
+  php->fd = -1;
+  if (likely(strlen(fname) < kPglFnamesize)) {
+    strcpy(php->fname, fname);
+    // Follow dangling symlinks by hand, so that the file can be created with
+    // O_EXCL: it's then certain that nobody else made it.
+    for (uint32_t link_ct = 0; link_ct != 40; ++link_ct) {
+      php->fd = open(php->fname, O_WRONLY | O_CREAT | O_EXCL, 0600);
+      if (php->fd != -1) {
+        return kPglRetSuccess;
       }
-      free(resolved);
+      const int32_t open_errno = errno;
+#ifdef _WIN32
+      if (GetFileAttributes(php->fname) != INVALID_FILE_ATTRIBUTES) {
+        // no placeholder needed (links are not followed here)
+        return kPglRetSuccess;
+      }
+#else
+      struct stat cur_stat;
+      if (!stat(php->fname, &cur_stat)) {
+        // no placeholder needed
+        return kPglRetSuccess;
+      }
+#endif
+      if ((open_errno == ENOENT) || (open_errno == ENOTDIR)) {
+        // missing directory, so no name can reach a file here
+        return kPglRetSuccess;
+      }
+#ifdef _WIN32
+      break;
+#else
+      if (open_errno != EEXIST) {
+        break;
+      }
+      char target[kPglFnamesize];
+      const ssize_t target_slen = readlink(php->fname, target, kPglFnamesize);
+      if ((target_slen <= 0) || (target_slen >= S_CAST(ssize_t, kPglFnamesize))) {
+        break;
+      }
+      char* write_start = php->fname;
+      if (target[0] != '/') {
+        char* last_slash = strrchr(php->fname, '/');
+        if (last_slash) {
+          write_start = &(last_slash[1]);
+        }
+      }
+      if (S_CAST(uintptr_t, write_start - php->fname) + target_slen >= kPglFnamesize) {
+        break;
+      }
+      memcpyx(write_start, target, target_slen, '\0');
+#endif
     }
   }
-#endif
+  logerrprintfww("Error: Failed to check whether %s conflicts with another file.\n", fname);
+  return kPglRetOpenFail;
 }
 
-void RemovePlaceholder(const char* undo_fname) {
-  if (undo_fname[0]) {
-    unlink(undo_fname);
+PglErr RemovePlaceholder(Placeholder* php) {
+  if (php->fd == -1) {
+    return kPglRetSuccess;
   }
+  uint32_t is_ok = 0;
+#ifdef _WIN32
+  // Nobody can delete or replace the file while it's open.
+  const uint32_t still_empty = !_lseeki64(php->fd, 0, SEEK_END);
+  close(php->fd);
+  is_ok = still_empty && (!unlink(php->fname));
+#else
+  // The descriptor is still open, so the inode number can't have been reused.
+  struct stat fd_stat;
+  struct stat name_stat;
+  if (!fstat(php->fd, &fd_stat)) {
+    if (lstat(php->fname, &name_stat)) {
+      is_ok = (errno == ENOENT);
+    } else if ((fd_stat.st_dev == name_stat.st_dev) && (fd_stat.st_ino == name_stat.st_ino) && (!fd_stat.st_size)) {
+      is_ok = !unlink(php->fname);
+    }
+    // otherwise, another program has replaced or written to the file
+  }
+  close(php->fd);
+#endif
+  php->fd = -1;
+  if (unlikely(!is_ok)) {
+    logerrprintfww("Error: Failed to remove temporary file %s, or another program is using it.\n", php->fname);
+    return kPglRetWriteFail;
+  }
+  return kPglRetSuccess;
 }
 
-const char kOutSuffixStrs[kOutSuffixCt][10] = {".pgen", ".bed", ".pvar", ".pvar.zst", ".bim", ".bim.zst", ".psam", ".fam", ".map", ".ped", ".tped", ".tfam", ".lgen", ".ref", ".rlist", ".list", ".vcf", ".vcf.gz", ".bcf", ".bgen", ".sample", ".gen", ".gen.gz", ".haps", ".haps.gz", ".legend", ".txt"};
+const char kOutSuffixStrs[kOutSuffixCt][16] = {".pgen", ".bed", ".pvar", ".pvar.zst", ".bim", ".bim.zst", ".psam", ".fam", ".map", ".ped", ".tped", ".tfam", ".lgen", ".ref", ".rlist", ".list", ".vcf", ".vcf.gz", ".bcf", ".bgen", ".sample", ".gen", ".gen.gz", ".haps", ".haps.gz", ".legend", ".txt", ".raw", ".traw", ".snp", ".ind", ".geno", ".mgf", ".mgf.gz", ".pheno.txt", ".pos.txt", ".dat", ".dat.phased", ".info", ".phase.inp", ".phy", ".used_sites.tsv", ".strct_in", ".pgen.pgi", ".pgen.tmp", ".bed.smaj", ".fam.tmp", ".lgen.tmp"};
 
-PglErr CheckOutputsNotInputs(const char* const* in_fnames, uint64_t suffix_mask, uint32_t in_ct, uint32_t vacated_mask, uint32_t in_place_ok, uint32_t already_read_mask, char* outname, char* outname_end) {
+PglErr CheckOutputsNotInputs(const char* const* in_fnames, uint64_t suffix_mask, uint32_t in_ct, uint32_t vacated_mask, uint32_t in_place_mask, uint32_t already_read_mask, char* outname, char* outname_end) {
   for (uint32_t suffix_idx = 0; suffix_idx != kOutSuffixCt; ++suffix_idx) {
     if (!((suffix_mask >> suffix_idx) & 1)) {
       continue;
@@ -4719,7 +4784,7 @@ PglErr CheckOutputsNotInputs(const char* const* in_fnames, uint64_t suffix_mask,
         continue;
       }
       const uint32_t same_entry = SameDirEntry(outname, in_fname);
-      if (same_entry && (((vacated_mask >> in_idx) & 1) || (in_place_ok && (OutSuffixSlot(suffix_idx) == in_idx)))) {
+      if (same_entry && (((vacated_mask >> in_idx) & 1) || (((in_place_mask >> in_idx) & 1) && (OutSuffixSlot(suffix_idx) == in_idx)))) {
         continue;
       }
       if ((already_read_mask >> in_idx) & 1) {
