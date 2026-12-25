@@ -122,8 +122,8 @@ cases = [
 ]
 
 
-def contents(prefix):
-    run_ok("--pfile", prefix, "--export", "vcf", "--out", prefix + "_e")
+def contents(prefix, input_flag="--pfile"):
+    run_ok(input_flag, prefix, "--export", "vcf", "--out", prefix + "_e")
     with open(prefix + "_e.vcf") as f:
         return [line for line in f if not line.startswith("##")]
 
@@ -168,5 +168,19 @@ loop_ok = all(os.path.exists("tmp_loop_s.%s.pgen" % cat) and contents("tmp_loop_
 print("%s: srt --make-pgen --loop-cats" % ("ok" if loop_ok else "FAILED"), flush=True)
 fail_ct += not loop_ok
 
+# Variants with negative positions are skipped even without a filter flag.
+with open("tmp_srt_s.bim") as f:
+    bim = f.read().splitlines()
+bim[4] = bim[4].replace(" 1004 ", " -1 ")
+write("tmp_neg.bim", bim)
+for make_flag, input_flag in (("--make-pgen", "--pfile"), ("--make-bpgen", "--bpfile")):
+    for orient in "sv":
+        run_ok("--bed", "tmp_srt_%s.bed" % orient, "--bim", "tmp_neg.bim", "--fam", "tmp_srt_s.fam", make_flag, "--out", "tmp_neg_" + orient)
+    expected = contents("tmp_neg_v", input_flag)
+    validate_ok = not run(input_flag, "tmp_neg_s", "--validate", "--out", "tmp_val").returncode
+    neg_ok = (len(expected) == variant_ct) and validate_ok and (contents("tmp_neg_s", input_flag) == expected)
+    print("%s: negative position, %s" % ("ok" if neg_ok else "FAILED", make_flag), flush=True)
+    fail_ct += not neg_ok
+
 if fail_ct:
-    sys.exit("%d/%d cases failed." % (fail_ct, len(cases) + 1))
+    sys.exit("%d/%d cases failed." % (fail_ct, len(cases) + 3))
