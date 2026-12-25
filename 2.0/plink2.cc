@@ -1279,8 +1279,17 @@ PglErr Plink2Core(const Plink2Cmdline* pcp, MakePlink2Flags make_plink2_flags, c
         for (uint32_t type_idx = 0; type_idx != 3; ++type_idx) {
           if ((rename_mask >> type_idx) & 1) {
             rename_fnames[rename_ct++] = fnames[type_idx];
-          } else if (unlikely((!IsS3Uri(fnames[type_idx])) && (!SameExistingFile(fnames[type_idx], fnames[type_idx])))) {
-            // don't rename anything if another input is missing
+            continue;
+          }
+          // don't rename anything if another input is missing
+          if (IsS3Uri(fnames[type_idx])) {
+            FILE* remote_file = OpenMaybeS3(fnames[type_idx]);
+            if (unlikely(!remote_file)) {
+              logerrprintfww(kErrprintfFopen, fnames[type_idx], InputErrorMessage(1));
+              goto Plink2Core_ret_OPEN_FAIL;
+            }
+            fclose(remote_file);
+          } else if (unlikely(!SameExistingFile(fnames[type_idx], fnames[type_idx]))) {
             logerrprintfww(kErrprintfFopen, fnames[type_idx], strerror(ENOENT));
             goto Plink2Core_ret_OPEN_FAIL;
           }

@@ -470,6 +470,23 @@ for ext in pvar psam; do
 done
 pass "local .pvar/.psam are backed up when the .pgen is remote"
 
+# ...but nothing is renamed if the remote .pgen can't be opened.
+for ext in pvar psam; do
+    cp ref.$ext mixed_missing.$ext
+    echo previous > mixed_missing.$ext~
+done
+if plink2_s3 "AWS_ACCESS_KEY_ID=$RO_USER" "AWS_SECRET_ACCESS_KEY=$RO_SECRET" \
+    "$PLINK2" --pgen "s3://$PRIVATE_BUCKET/data/no_such_object.pgen" \
+    --pvar mixed_missing.pvar --psam mixed_missing.psam \
+    --make-pgen --out mixed_missing --silent > /dev/null 2>&1; then
+    fail "in-place conversion with missing remote .pgen: plink2 succeeded"
+fi
+for ext in pvar psam; do
+    cmp ref.$ext mixed_missing.$ext || fail "missing remote .pgen: input .$ext changed"
+    [[ $(cat mixed_missing.$ext~) == previous ]] || fail "missing remote .pgen: earlier .$ext backup changed"
+done
+pass "local .pvar/.psam and earlier backups are left alone when the remote .pgen is missing"
+
 printf 's3://%s/data/ref\n' "$PRIVATE_BUCKET" > "$WORK/pmerge-nosign-list.txt"
 if plink2_s3 "AWS_ACCESS_KEY_ID=$RO_USER" "AWS_SECRET_ACCESS_KEY=$RO_SECRET" \
     "$PLINK2" --pmerge-list "$WORK/pmerge-nosign-list.txt" \
