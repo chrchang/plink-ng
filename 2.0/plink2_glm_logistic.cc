@@ -1287,6 +1287,62 @@ uintptr_t GetLogisticWorkspaceSizeF(uint32_t sample_ct, uint32_t biallelic_predi
 
 static const double kLogisticStartMaxStep = 1.0;
 
+// Permutation tests, variants with missing genotypes: *start can't be used
+// directly, since it depends on the phenotypes of the samples with missing
+// genotypes.  Two permutations which only differ there yield the same
+// regression, so they must have the same starting point or the tie won't be
+// recognized.  Instead, we recompute the linear regression from the nonmissing
+// samples, except that (X'X)^{-1} (which doesn't depend on the phenotype) is
+// approximated by rescaling the all-sample matrix.
+//
+// xtg[] and xty[] are the dot products of {intercept, genotype, covariates...}
+// with the genotype column and the mean-centered phenotype, respectively.
+// ab_buf must have space for 2 * start->pred_ct doubles.
+static uint32_t LogisticStartLinearNm(const LogisticStart* start, const double* xtg, const double* xty, uint32_t nm_sample_ct, double pbar, double* ab_buf, double* coef) {
+  const uint32_t null_pred_ct = start->pred_ct;
+  const double vbar = pbar * (1.0 - pbar);
+  if (!(vbar > 0.0)) {
+    return 0;
+  }
+  // bb := (X'X)^{-1} X'g, cc := (X'X)^{-1} X'y
+  double* bb = ab_buf;
+  double* cc = &(ab_buf[null_pred_ct]);
+  const double inv_mult = u31tod(start->sample_ct) / u31tod(nm_sample_ct);
+  const double* inv_row = start->inv_info;
+  const double gg = xtg[1];
+  double schur = gg;
+  double score = xty[1];
+  for (uint32_t row_idx = 0; row_idx != null_pred_ct; ++row_idx) {
+    double cur_bb = inv_row[0] * xtg[0];
+    double cur_cc = inv_row[0] * xty[0];
+    for (uint32_t col_idx = 1; col_idx != null_pred_ct; ++col_idx) {
+      cur_bb += inv_row[col_idx] * xtg[col_idx + 1];
+      cur_cc += inv_row[col_idx] * xty[col_idx + 1];
+    }
+    bb[row_idx] = cur_bb * inv_mult;
+    cc[row_idx] = cur_cc * inv_mult;
+    const double cur_xtg = xtg[row_idx + (row_idx != 0)];
+    schur -= bb[row_idx] * cur_xtg;
+    score -= cc[row_idx] * cur_xtg;
+    inv_row = &(inv_row[null_pred_ct]);
+  }
+  // Same criteria as LogisticStartStep{F,D}().
+  if (!((schur > 1e-4 * gg) && (schur * vbar > 1.0))) {
+    return 0;
+  }
+  const double linear_beta = score / schur;
+  const double vbar_recip = 1.0 / vbar;
+  if (!(fabs(linear_beta * vbar_recip) < kLogisticStartMaxStep)) {
+    return 0;
+  }
+  coef[0] = log(pbar / (1.0 - pbar)) + (cc[0] - linear_beta * bb[0]) * vbar_recip;
+  coef[1] = linear_beta * vbar_recip;
+  for (uint32_t pred_idx = 1; pred_idx != null_pred_ct; ++pred_idx) {
+    coef[pred_idx + 1] = (cc[pred_idx] - linear_beta * bb[pred_idx]) * vbar_recip;
+  }
+  return 1;
+}
+
 // Fills coef[] with a starting point for the regression on
 // nm_predictors_pmaj, and returns 1; or returns 0 with coef[] zeroed out if
 // the usual cold start should be used.
@@ -1302,8 +1358,8 @@ static const double kLogisticStartMaxStep = 1.0;
 // or very uncertain steps to the cold start.
 //
 // vg_buf must have space for sample_ct elements, and ab_buf must have space
-// for 2 * start->pred_ct doubles.
-static uint32_t LogisticStartStepF(const LogisticStart* start, const float* nm_predictors_pmaj, const uintptr_t* sample_nm, uint32_t nm_sample_ct, uint32_t missing_ct, uint32_t predictor_ct, float* vg_buf, float* dot_buf, double* ab_buf, float* coef) {
+// for 5 * predictor_ct doubles.
+static uint32_t LogisticStartStepF(const LogisticStart* start, const float* nm_predictors_pmaj, const float* nm_pheno, const uintptr_t* sample_nm, uint32_t nm_sample_ct, uint32_t missing_ct, uint32_t predictor_ct, float* vg_buf, float* dot_buf, double* ab_buf, float* coef) {
   ZeroFArr(RoundUpPow2(predictor_ct, kFloatPerFVec), coef);
   const uint32_t null_pred_ct = start->pred_ct;
   if ((!start->is_ok) || (predictor_ct != null_pred_ct + 1)) {
@@ -1313,6 +1369,36 @@ static uint32_t LogisticStartStepF(const LogisticStart* start, const float* nm_p
   const float* geno_col = &(nm_predictors_pmaj[nm_sample_ctav]);
   const float* resid = start->resid_f;
   const float* vv = start->vv_f;
+  if (missing_ct && start->is_linear) {
+    double case_ct = 0.0;
+    for (uint32_t sample_idx = 0; sample_idx != nm_sample_ct; ++sample_idx) {
+      case_ct += S_CAST(double, nm_pheno[sample_idx]);
+    }
+    const double pbar = case_ct / u31tod(nm_sample_ct);
+    const float pbar_f = S_CAST(float, pbar);
+    for (uint32_t sample_idx = 0; sample_idx != nm_sample_ct; ++sample_idx) {
+      vg_buf[sample_idx] = nm_pheno[sample_idx] - pbar_f;
+    }
+    ZeroFArr(nm_sample_ctav - nm_sample_ct, &(vg_buf[nm_sample_ct]));
+    double* xtg = ab_buf;
+    double* xty = &(ab_buf[predictor_ct]);
+    double* coef_d = &(ab_buf[2 * predictor_ct]);
+    ColMajorFvectorMatrixMultiplyStrided(geno_col, nm_predictors_pmaj, nm_sample_ct, nm_sample_ctav, predictor_ct, dot_buf);
+    for (uint32_t pred_idx = 0; pred_idx != predictor_ct; ++pred_idx) {
+      xtg[pred_idx] = S_CAST(double, dot_buf[pred_idx]);
+    }
+    ColMajorFvectorMatrixMultiplyStrided(vg_buf, nm_predictors_pmaj, nm_sample_ct, nm_sample_ctav, predictor_ct, dot_buf);
+    for (uint32_t pred_idx = 0; pred_idx != predictor_ct; ++pred_idx) {
+      xty[pred_idx] = S_CAST(double, dot_buf[pred_idx]);
+    }
+    if (!LogisticStartLinearNm(start, xtg, xty, nm_sample_ct, pbar, &(ab_buf[3 * predictor_ct]), coef_d)) {
+      return 0;
+    }
+    for (uint32_t pred_idx = 0; pred_idx != predictor_ct; ++pred_idx) {
+      coef[pred_idx] = S_CAST(float, coef_d[pred_idx]);
+    }
+    return 1;
+  }
   double score = 0.0;
   double gvg = 0.0;
   double vg_sum = 0.0;
@@ -2503,7 +2589,7 @@ THREAD_FUNC_DECL GlmLogisticThreadF(void* raw_arg) {
                 goto GlmLogisticThreadF_skip_regression;
               }
             }
-            warm_start = LogisticStartStepF(start_info, nm_predictors_pmaj_buf, sample_nm, nm_sample_ct, missing_ct, cur_predictor_ct, sample_variance_buf, gradient_buf, dbl_2d_buf, coef_return);
+            warm_start = LogisticStartStepF(start_info, nm_predictors_pmaj_buf, nm_pheno_buf, sample_nm, nm_sample_ct, missing_ct, cur_predictor_ct, sample_variance_buf, gradient_buf, dbl_2d_buf, coef_return);
             if (!cur_is_always_firth) {
               // Does any genotype column have zero case or zero control
               // dosage?  If yes, faster to skip logistic regression than
@@ -4883,8 +4969,8 @@ uintptr_t GetLogisticWorkspaceSizeD(uint32_t sample_ct, uint32_t biallelic_predi
 // or very uncertain steps to the cold start.
 //
 // vg_buf must have space for sample_ct elements, and ab_buf must have space
-// for 2 * start->pred_ct doubles.
-static uint32_t LogisticStartStepD(const LogisticStart* start, const double* nm_predictors_pmaj, const uintptr_t* sample_nm, uint32_t nm_sample_ct, uint32_t missing_ct, uint32_t predictor_ct, double* vg_buf, double* dot_buf, double* ab_buf, double* coef) {
+// for 5 * predictor_ct doubles.
+static uint32_t LogisticStartStepD(const LogisticStart* start, const double* nm_predictors_pmaj, const double* nm_pheno, const uintptr_t* sample_nm, uint32_t nm_sample_ct, uint32_t missing_ct, uint32_t predictor_ct, double* vg_buf, double* dot_buf, double* ab_buf, double* coef) {
   ZeroDArr(RoundUpPow2(predictor_ct, kDoublePerDVec), coef);
   const uint32_t null_pred_ct = start->pred_ct;
   if ((!start->is_ok) || (predictor_ct != null_pred_ct + 1)) {
@@ -4894,6 +4980,22 @@ static uint32_t LogisticStartStepD(const LogisticStart* start, const double* nm_
   const double* geno_col = &(nm_predictors_pmaj[nm_sample_ctav]);
   const double* resid = start->resid_d;
   const double* vv = start->vv_d;
+  if (missing_ct && start->is_linear) {
+    double case_ct = 0.0;
+    for (uint32_t sample_idx = 0; sample_idx != nm_sample_ct; ++sample_idx) {
+      case_ct += nm_pheno[sample_idx];
+    }
+    const double pbar = case_ct / u31tod(nm_sample_ct);
+    for (uint32_t sample_idx = 0; sample_idx != nm_sample_ct; ++sample_idx) {
+      vg_buf[sample_idx] = nm_pheno[sample_idx] - pbar;
+    }
+    ZeroDArr(nm_sample_ctav - nm_sample_ct, &(vg_buf[nm_sample_ct]));
+    double* xtg = ab_buf;
+    double* xty = &(ab_buf[predictor_ct]);
+    ColMajorVectorMatrixMultiplyStrided(geno_col, nm_predictors_pmaj, nm_sample_ct, nm_sample_ctav, predictor_ct, xtg);
+    ColMajorVectorMatrixMultiplyStrided(vg_buf, nm_predictors_pmaj, nm_sample_ct, nm_sample_ctav, predictor_ct, xty);
+    return LogisticStartLinearNm(start, xtg, xty, nm_sample_ct, pbar, &(ab_buf[2 * predictor_ct]), coef);
+  }
   double score = 0.0;
   double gvg = 0.0;
   double vg_sum = 0.0;
@@ -6112,7 +6214,7 @@ THREAD_FUNC_DECL GlmLogisticThreadD(void* raw_arg) {
                 goto GlmLogisticThreadD_skip_regression;
               }
             }
-            warm_start = LogisticStartStepD(start_info, nm_predictors_pmaj_buf, sample_nm, nm_sample_ct, missing_ct, cur_predictor_ct, sample_variance_buf, gradient_buf, dbl_2d_buf, coef_return);
+            warm_start = LogisticStartStepD(start_info, nm_predictors_pmaj_buf, nm_pheno_buf, sample_nm, nm_sample_ct, missing_ct, cur_predictor_ct, sample_variance_buf, gradient_buf, dbl_2d_buf, coef_return);
             if (!cur_is_always_firth) {
               // Does any genotype column have zero case or zero control
               // dosage?  If yes, faster to skip logistic regression than
@@ -6435,6 +6537,8 @@ static void LogisticStartFillX(const float* covars_cmaj_f, const double* covars_
 // are also computed.
 static BoolErr LogisticStartAlloc(const float* covars_cmaj_f, const double* covars_cmaj_d, const uintptr_t* parameter_subset, uint32_t sample_ct, uint32_t covar_ct, uint32_t domdev_third, uint32_t is_single_prec, uint32_t is_linear, LogisticStart* start) {
   start->is_ok = 0;
+  start->is_linear = is_linear;
+  start->sample_ct = sample_ct;
   const uint32_t kept_covar_ct = parameter_subset? PopcountBitRange(parameter_subset, 2 + domdev_third, 2 + domdev_third + covar_ct) : covar_ct;
   const uintptr_t pred_ct = kept_covar_ct + 1;
   start->pred_ct = pred_ct;
@@ -6553,6 +6657,8 @@ static BoolErr LogisticStartFitNull(const float* pheno_f, const double* pheno_d,
 // The original phenotype must be processed in the same way: a permutation
 // which is equivalent to it should yield the same statistic up to rounding
 // error, not just up to the convergence tolerance, or ties won't be recognized.
+// (Variants with missing genotypes only use inv_info; see
+// LogisticStartLinearNm().)
 static void LogisticStartFillLinear(const float* pheno_f, const double* pheno_d, const float* covars_cmaj_f, const double* covars_cmaj_d, const uintptr_t* parameter_subset, uint32_t sample_ct, uint32_t covar_ct, uint32_t domdev_third, LogisticStart* start) {
   if (!start->is_ok) {
     return;

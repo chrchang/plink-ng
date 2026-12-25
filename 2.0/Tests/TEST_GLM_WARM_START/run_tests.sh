@@ -54,3 +54,36 @@ for mode in firth firth-fallback; do
         python3 compare.py tmp_${mode}_dp.$pheno.glm.* tmp_${mode}_sp.$pheno.glm.*
     done
 done
+
+# Permutation tests, missing genotypes: when phenotypes are only exchanged
+# between samples with missing genotypes, every permutation yields the original
+# regression, so every statistic must tie the original one.  This requires the
+# starting point to not depend on the samples with missing genotypes.
+python3 - <<'PY'
+import random
+random.seed(1)
+n = 300
+m = 60
+miss = 40
+with open("tmp_miss.psam", "w") as f:
+    f.write("#IID\tSEX\tCC\tCL\tCOV1\tCOV2\n")
+    for i in range(n):
+        z = random.gauss(0, 1)
+        f.write("s%d\t2\t%d\t%s\t%.5f\t%.5f\n" % (i, 1 + (random.gauss(z, 1) > 0), "miss" if i < miss else "c%d" % i, z, random.gauss(0, 1)))
+with open("tmp_miss.vcf", "w") as f:
+    f.write("##fileformat=VCFv4.2\n##contig=<ID=1,length=1000000>\n")
+    f.write('##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n')
+    f.write("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t" + "\t".join("s%d" % i for i in range(n)) + "\n")
+    for v in range(m):
+        maf = random.uniform(0.1, 0.5)
+        gts = ["./."] * miss + ["%d/%d" % (random.random() < maf, random.random() < maf) for _ in range(n - miss)]
+        f.write("1\t%d\tv%d\tA\tG\t.\t.\t.\tGT\t%s\n" % (v + 1, v, "\t".join(gts)))
+PY
+$plink2 --vcf tmp_miss.vcf --psam tmp_miss.psam --make-pgen --out tmp_miss > /dev/null
+for prec in "" single-prec-cc; do
+    $plink2 --pfile tmp_miss --pheno-name CC,CL --permute-within CL --covar tmp_miss.psam --covar-name COV1,COV2 --glm firth $prec hide-covar mperm=20 perm-count --seed 1 --out tmp_miss > /dev/null
+    python3 ../TEST_GLM_PERM/check_perm.py identity tmp_miss.CC.glm.firth.mperm 20
+    # adaptive: EMP1_CT must be half the permutation count
+    $plink2 --pfile tmp_miss --pheno-name CC,CL --permute-within CL --covar tmp_miss.psam --covar-name COV1,COV2 --glm firth $prec hide-covar aperm perm-count --aperm 6 50 --seed 1 --out tmp_miss > /dev/null
+    awk 'NR == 1 { for (i = 1; i <= NF; ++i) { if ($i == "EMP1_CT") c = i; if ($i == "PERM_CT") p = i } next } $c != "NA" { ++n; if (2 * $c != $p) bad = 1 } END { exit ((!n) || bad) }' tmp_miss.CC.glm.firth.aperm
+done

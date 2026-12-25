@@ -73,6 +73,8 @@ typedef struct CcResidualizeCtxStruct {
 // after a genotype column is added.  See LogisticStartFill().
 typedef struct LogisticStartStruct {
   uint32_t is_ok;  // 0 = start from scratch
+  uint32_t is_linear;  // permutation test; see LogisticStartFillLinear()
+  uint32_t sample_ct;
   uint32_t pred_ct;  // intercept + covariates which survive --parameters
   double inv_mult;
   double* coefs;  // length pred_ct
