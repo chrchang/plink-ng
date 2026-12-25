@@ -469,7 +469,7 @@ PglErr LoadMap(const char* mapname, MiscFlags misc_flags, LoadFilterLogFlags loa
     uint32_t max_variant_id_slen = *max_variant_id_slen_ptr;
     unsigned char* tmp_alloc_base = g_bigstack_base;
     unsigned char* tmp_alloc_end = bigstack_end_mark;
-    uint16_t* cur_chr_codes = nullptr;
+    ChrIdx* cur_chr_codes = nullptr;
     uint32_t* cur_bps = nullptr;
     char** cur_ids = nullptr;
     double* cur_cms = nullptr;
@@ -538,10 +538,10 @@ PglErr LoadMap(const char* mapname, MiscFlags misc_flags, LoadFilterLogFlags loa
 
         const uint32_t variant_idx_lowbits = variant_ct % kLoadMapBlockSize;
         if (!variant_idx_lowbits) {
-          if (unlikely(S_CAST(uintptr_t, tmp_alloc_end - tmp_alloc_base) <= kLoadMapBlockSize * (sizeof(int16_t) + sizeof(int32_t) + sizeof(intptr_t) + sizeof(double)))) {
+          if (unlikely(S_CAST(uintptr_t, tmp_alloc_end - tmp_alloc_base) <= kLoadMapBlockSize * (sizeof(ChrIdx) + sizeof(int32_t) + sizeof(intptr_t) + sizeof(double)))) {
             goto LoadMap_ret_NOMEM;
           }
-          cur_chr_codes = R_CAST(uint16_t*, tmp_alloc_base);
+          cur_chr_codes = R_CAST(ChrIdx*, tmp_alloc_base);
           tmp_alloc_base = R_CAST(unsigned char*, &(cur_chr_codes[kLoadMapBlockSize]));
           cur_bps = R_CAST(uint32_t*, tmp_alloc_base);
           tmp_alloc_base = R_CAST(unsigned char*, &(cur_bps[kLoadMapBlockSize]));
@@ -637,7 +637,7 @@ PglErr LoadMap(const char* mapname, MiscFlags misc_flags, LoadFilterLogFlags loa
     }
     const uint32_t variant_ct_lowbits = variant_ct % kLoadMapBlockSize;
     memcpy(&(variant_chr_codes[full_block_ct * kLoadMapBlockSize]), read_iter, variant_ct_lowbits * sizeof(ChrIdx));
-    read_iter = &(read_iter[kLoadMapBlockSize * sizeof(int16_t)]);
+    read_iter = &(read_iter[kLoadMapBlockSize * sizeof(ChrIdx)]);
     memcpy(&(variant_bps[full_block_ct * kLoadMapBlockSize]), read_iter, variant_ct_lowbits * sizeof(int32_t));
     read_iter = &(read_iter[kLoadMapBlockSize * sizeof(int32_t)]);
     memcpy(&(variant_ids[full_block_ct * kLoadMapBlockSize]), read_iter, variant_ct_lowbits * sizeof(intptr_t));
