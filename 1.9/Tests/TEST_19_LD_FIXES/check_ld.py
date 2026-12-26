@@ -190,15 +190,22 @@ for flag, thresh in [("--indep-pairwise", ".5"), ("--indep-pairphase", ".5"), ("
         check("%s %s: no overflow" % (flag, window), prune_in("%s %s 1 %s" % (flag, window, thresh)) == ["s0"])
 
 # --- --indep... constant sites and duplicate IDs
-fixture(["0000", "0202", "0000", "0000"], ["1", "1", "1", "2"], pos=[1, 3000, 6000, 1])
 for flag, thresh in [("--indep-pairwise", ".5"), ("--indep-pairphase", ".5"), ("--indep", "2")]:
-    check(flag + " removes constant sites regardless of position", prune_in("%s 2kb 1 %s" % (flag, thresh)) == ["s1"])
+    # constant sites are treated as MAF=0 sites in LD with everything else in
+    # the window
+    # chr1: isolated; chr2: with non-constant; chr3: alone; chr4: all constant;
+    # chr5: s8-s9 and s9-s10 (non-constant) share windows, s8-s10 do not
+    fixture(
+        ["0000", "0202", "2222", "0202", "0000", "0000", "0000", "2222", "0000", "0000", "0202"],
+        ["1", "1", "1", "2", "2", "3", "4", "4", "5", "5", "5"],
+        pos=[1, 3000, 6000, 1, 100, 1, 1, 100, 1, 1900, 3800],
+    )
+    check(flag + " constant sites", prune_in("%s 2 kb 1 %s" % (flag, thresh)) == ["s0", "s1", "s2", "s3", "s5", "s6", "s8", "s10"])
     # duplicates among ignored chromosome 0 variants are harmless
     fixture([g] * 4, ["0", "0", "1", "1"], ids=["a", "a", "b", "c"])
     check(flag + " ignores chr0 duplicate IDs", prune_in("%s 2 1 %s" % (flag, thresh)) == ["b"])
     fixture([g] * 4, ["0", "0", "1", "1"], ids=["a", "b", "c", "c"])
     rejected(flag + " rejects duplicate IDs", "%s 2 1 %s" % (flag, thresh), "requires unique variant IDs")
-    fixture(["0000", "0202", "0000", "0000"], ["1", "1", "1", "2"], pos=[1, 3000, 6000, 1])
 
 os.chdir("..")
 shutil.rmtree("tmp_case")

@@ -636,7 +636,9 @@ int32_t disp_help(uint32_t param_ct, char** argv) {
 "    and \"--indep-pairwise 500kb 5 0.5\" have the same effect.)\n"
 "    Note that you need to rerun " PROG_NAME_CAPS " using --extract or --exclude on the\n"
 "    .prune.in/.prune.out file to apply the list to another computation.  (As a\n"
-"    consequence, variant IDs must be unique.)\n\n"
+"    consequence, variant IDs must be unique.)\n"
+"    Constant variants are treated as MAF=0 variants in LD with every other\n"
+"    variant in the window.\n\n"
 		);
     help_print("r\tr2\tmatrix\tinter-chr\tD\tdprime\twith-freqs\tld", &help_ctrl, 1,
 "  --r [{square | square0 | triangle | inter-chr}] [{gz | bin | bin4}]\n"

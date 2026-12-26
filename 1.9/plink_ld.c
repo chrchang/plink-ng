@@ -683,6 +683,29 @@ int32_t ld_prune_check_ids(const uintptr_t* marker_exclude, uintptr_t unfiltered
   return retval;
 }
 
+uint32_t ld_prune_constants(const uint32_t* live_indices, const uintptr_t* constant_arr, uint32_t cur_window_size, uintptr_t* pruned_arr, uintptr_t* cur_exclude_ct_ptr) {
+  // Constant sites are treated as MAF=0 sites in LD with everything else in
+  // the window: they're all removed if there's a non-constant site in the
+  // window, and only the first is kept otherwise.
+  // Assumes nothing else in the window has been pruned yet.  Returns 1 if a
+  // constant site remains.
+  uint32_t keep_first = 1;
+  uint32_t uii;
+  for (uii = 0; uii < cur_window_size; uii++) {
+    if (!IS_SET(constant_arr, live_indices[uii])) {
+      keep_first = 0;
+      break;
+    }
+  }
+  for (uii = keep_first; uii < cur_window_size; uii++) {
+    if (IS_SET(constant_arr, live_indices[uii])) {
+      SET_BIT(live_indices[uii], pruned_arr);
+      *cur_exclude_ct_ptr += 1;
+    }
+  }
+  return keep_first;
+}
+
 void ld_prune_start_chrom(uint32_t ld_window_kb, uint32_t* cur_chrom_ptr, uint32_t* chrom_end_ptr, uint32_t window_unfiltered_start, uint32_t* live_indices, uint32_t* start_arr, uint32_t* window_unfiltered_end_ptr, uint32_t ld_window_size, uint32_t* cur_window_size_ptr, uintptr_t unfiltered_marker_ct, uintptr_t* marker_exclude, Chrom_info* chrom_info_ptr, uint32_t* marker_pos, uint32_t* is_haploid_ptr, uint32_t* is_x_ptr, uint32_t* is_y_ptr) {
   uint32_t cur_chrom = get_variant_chrom(chrom_info_ptr, window_unfiltered_start);
   uint32_t window_unfiltered_end = window_unfiltered_start + 1;
@@ -837,6 +860,7 @@ int32_t ld_prune(Ld_info* ldip, FILE* bedfile, uintptr_t bed_offset, uintptr_t m
   uintptr_t* geno_masks;
   uintptr_t* geno_mmasks;
   uintptr_t* pruned_arr;
+  uintptr_t* constant_arr;
   uint32_t* live_indices;
   uint32_t* start_arr;
   uint32_t pct;
@@ -873,6 +897,7 @@ int32_t ld_prune(Ld_info* ldip, FILE* bedfile, uintptr_t bed_offset, uintptr_t m
   uintptr_t* mask_fixed_vec_ptr;
   uintptr_t* mask_var_vec_ptr;
   uintptr_t cur_exclude_ct;
+  uint32_t constant_present = 0;
   uint32_t prev_end;
   __CLPK_integer window_rem_li;
   uint32_t old_window_rem;
@@ -945,7 +970,8 @@ int32_t ld_prune(Ld_info* ldip, FILE* bedfile, uintptr_t bed_offset, uintptr_t m
 
   window_unfiltered_start = ld_prune_next_valid_chrom_start(marker_exclude, 0, chrom_info_ptr, chrom_code_end, unfiltered_marker_ct);
 
-  if (bigstack_alloc_ul(unfiltered_marker_ctl, &pruned_arr)) {
+  if (bigstack_alloc_ul(unfiltered_marker_ctl, &pruned_arr) ||
+      bigstack_calloc_ul(unfiltered_marker_ctl, &constant_arr)) {
     goto ld_prune_ret_NOMEM;
   }
 
@@ -1012,22 +1038,22 @@ int32_t ld_prune(Ld_info* ldip, FILE* bedfile, uintptr_t bed_offset, uintptr_t m
     }
     old_window_size = 0;
     cur_exclude_ct = 0;
-    // Even a lone variant must be loaded, so that constant sites are removed
-    // regardless of position.
-    for (ulii = 0; ulii < (uintptr_t)cur_window_size; ulii++) {
-      uii = live_indices[ulii];
-      if (fseeko(bedfile, bed_offset + (uii * ((uint64_t)unfiltered_sample_ct4)), SEEK_SET)) {
-	goto ld_prune_ret_READ_FAIL;
-      }
-      if (load_and_collapse_incl(unfiltered_sample_ct, founder_ct, founder_info, final_mask, IS_SET(marker_reverse, uii), bedfile, loadbuf, &(geno[ulii * founder_ct_192_long]))) {
-	goto ld_prune_ret_READ_FAIL;
-      }
-      if (is_haploid && hh_exists) {
-	haploid_fix(hh_exists, founder_include2, founder_male_include2, founder_ct, is_x, is_y, (unsigned char*)(&(geno[ulii * founder_ct_192_long])));
-      }
-      if (!ld_process_load(&(geno[ulii * founder_ct_192_long]), &(geno_masks[ulii * founder_ct_192_long]), &(geno_mmasks[ulii * founder_ctaw]), &(missing_cts[ulii]), &(sums[ulii]), &(variance_recips[ulii]), founder_ct, is_x && (!ignore_x), weighted_x, nonmale_founder_ct, founder_male_include2, nonmale_geno, nonmale_masks, ulii * founder_ct_192_long)) {
-	SET_BIT(uii, pruned_arr);
-	cur_exclude_ct++;
+    if (cur_window_size > 1) {
+      for (ulii = 0; ulii < (uintptr_t)cur_window_size; ulii++) {
+	uii = live_indices[ulii];
+	if (fseeko(bedfile, bed_offset + (uii * ((uint64_t)unfiltered_sample_ct4)), SEEK_SET)) {
+	  goto ld_prune_ret_READ_FAIL;
+	}
+	if (load_and_collapse_incl(unfiltered_sample_ct, founder_ct, founder_info, final_mask, IS_SET(marker_reverse, uii), bedfile, loadbuf, &(geno[ulii * founder_ct_192_long]))) {
+	  goto ld_prune_ret_READ_FAIL;
+	}
+	if (is_haploid && hh_exists) {
+	  haploid_fix(hh_exists, founder_include2, founder_male_include2, founder_ct, is_x, is_y, (unsigned char*)(&(geno[ulii * founder_ct_192_long])));
+	}
+        if (!ld_process_load(&(geno[ulii * founder_ct_192_long]), &(geno_masks[ulii * founder_ct_192_long]), &(geno_mmasks[ulii * founder_ctaw]), &(missing_cts[ulii]), &(sums[ulii]), &(variance_recips[ulii]), founder_ct, is_x && (!ignore_x), weighted_x, nonmale_founder_ct, founder_male_include2, nonmale_geno, nonmale_masks, ulii * founder_ct_192_long)) {
+	  SET_BIT(uii, constant_arr);
+	  constant_present = 1;
+	}
       }
     }
     pct = 1;
@@ -1035,6 +1061,9 @@ int32_t ld_prune(Ld_info* ldip, FILE* bedfile, uintptr_t bed_offset, uintptr_t m
     pct_thresh = window_unfiltered_start + ((uint64_t)pct * (chrom_end - chrom_start)) / 100;
     while ((window_unfiltered_start < chrom_end) || (cur_window_size > 1)) {
       if (cur_window_size > 1) {
+	if (constant_present) {
+	  constant_present = ld_prune_constants(live_indices, constant_arr, cur_window_size, pruned_arr, &cur_exclude_ct);
+	}
 	do {
 	  at_least_one_prune = 0;
 	  for (uii = 0; uii < cur_window_size - 1; uii++) {
@@ -1340,8 +1369,8 @@ int32_t ld_prune(Ld_info* ldip, FILE* bedfile, uintptr_t bed_offset, uintptr_t m
 	  haploid_fix(hh_exists, founder_include2, founder_male_include2, founder_ct, is_x, is_y, (unsigned char*)(&(geno[cur_window_size * founder_ct_192_long])));
 	}
 	if (!ld_process_load(&(geno[cur_window_size * founder_ct_192_long]), &(geno_masks[cur_window_size * founder_ct_192_long]), &(geno_mmasks[cur_window_size * founder_ctaw]), &(missing_cts[cur_window_size]), &(sums[cur_window_size]), &(variance_recips[cur_window_size]), founder_ct, is_x && (!ignore_x), weighted_x, nonmale_founder_ct, founder_male_include2, nonmale_geno, nonmale_masks, cur_window_size * founder_ct_192_long)) {
-	  SET_BIT(window_unfiltered_end, pruned_arr);
-	  cur_exclude_ct++;
+	  SET_BIT(window_unfiltered_end, constant_arr);
+	  constant_present = 1;
 	}
 	cur_window_size++;
 	window_unfiltered_end++;
@@ -10590,6 +10619,7 @@ int32_t indep_pairphase(Ld_info* ldip, FILE* bedfile, uintptr_t bed_offset, uint
   uintptr_t* loadbuf;
   uintptr_t* dummy_nm;
   uintptr_t* pruned_arr;
+  uintptr_t* constant_arr;
   uintptr_t* geno;
   uintptr_t* zmiss;
   uintptr_t* cur_geno1;
@@ -10600,6 +10630,7 @@ int32_t indep_pairphase(Ld_info* ldip, FILE* bedfile, uintptr_t bed_offset, uint
   uint32_t* cur_tot2;
   uintptr_t window_maxl;
   uintptr_t cur_exclude_ct;
+  uint32_t constant_present = 0;
   uintptr_t ulii;
   uintptr_t uljj;
   uintptr_t ulkk;
@@ -10665,7 +10696,8 @@ int32_t indep_pairphase(Ld_info* ldip, FILE* bedfile, uintptr_t bed_offset, uint
 
   window_unfiltered_start = ld_prune_next_valid_chrom_start(marker_exclude, 0, chrom_info_ptr, chrom_code_end, unfiltered_marker_ct);
 
-  if (bigstack_alloc_ul(unfiltered_marker_ctl, &pruned_arr)) {
+  if (bigstack_alloc_ul(unfiltered_marker_ctl, &pruned_arr) ||
+      bigstack_calloc_ul(unfiltered_marker_ctl, &constant_arr)) {
     goto indep_pairphase_ret_NOMEM;
   }
 
@@ -10706,29 +10738,29 @@ int32_t indep_pairphase(Ld_info* ldip, FILE* bedfile, uintptr_t bed_offset, uint
     ld_prune_start_chrom(window_is_kb, &cur_chrom, &chrom_end, window_unfiltered_start, live_indices, start_arr, &window_unfiltered_end, ld_window_size, &cur_window_size, unfiltered_marker_ct, pruned_arr, chrom_info_ptr, marker_pos, &is_haploid, &is_x, &is_y);
     cur_exclude_ct = 0;
     fill_ulong_zero(window_maxl, zmiss);
-    // Even a lone variant must be loaded, so that constant sites are removed
-    // regardless of position.
-    for (ulii = 0; ulii < (uintptr_t)cur_window_size; ulii++) {
-      uljj = live_indices[ulii];
-      if (fseeko(bedfile, bed_offset + (uljj * ((uint64_t)unfiltered_sample_ct4)), SEEK_SET)) {
-	goto indep_pairphase_ret_READ_FAIL;
-      }
-      if (load_and_collapse_incl(unfiltered_sample_ct, founder_ct, founder_info, final_mask, IS_SET(marker_reverse, uljj), bedfile, loadbuf_raw, loadbuf)) {
-	goto indep_pairphase_ret_READ_FAIL;
-      }
-      if (is_haploid && hh_exists) {
-	haploid_fix(hh_exists, founder_include2, founder_male_include2, founder_ct, is_x, is_y, (unsigned char*)loadbuf);
-      }
-      cur_geno1 = &(geno[ulii * founder_ctsplit]);
-      load_and_split3(nullptr, loadbuf, founder_ct, cur_geno1, dummy_nm, dummy_nm, founder_ctaw3, 0, 0, 1, &ulkk);
-      cur_tots[ulii * 3] = popcount_longs(cur_geno1, founder_ctaw3);
-      cur_tots[ulii * 3 + 1] = popcount_longs(&(cur_geno1[founder_ctaw3]), founder_ctaw3);
-      cur_tots[ulii * 3 + 2] = popcount_longs(&(cur_geno1[2 * founder_ctaw3]), founder_ctaw3);
-      if ((!cur_tots[ulii * 3 + 1]) && ((!cur_tots[ulii * 3]) || (!cur_tots[ulii * 3 + 2]))) {
-	SET_BIT(uljj, pruned_arr);
-	cur_exclude_ct++;
-      } else if (ulkk == 3) {
-	SET_BIT(ulii, zmiss);
+    if (cur_window_size > 1) {
+      for (ulii = 0; ulii < (uintptr_t)cur_window_size; ulii++) {
+	uljj = live_indices[ulii];
+	if (fseeko(bedfile, bed_offset + (uljj * ((uint64_t)unfiltered_sample_ct4)), SEEK_SET)) {
+	  goto indep_pairphase_ret_READ_FAIL;
+	}
+	if (load_and_collapse_incl(unfiltered_sample_ct, founder_ct, founder_info, final_mask, IS_SET(marker_reverse, uljj), bedfile, loadbuf_raw, loadbuf)) {
+	  goto indep_pairphase_ret_READ_FAIL;
+	}
+	if (is_haploid && hh_exists) {
+	  haploid_fix(hh_exists, founder_include2, founder_male_include2, founder_ct, is_x, is_y, (unsigned char*)loadbuf);
+	}
+	cur_geno1 = &(geno[ulii * founder_ctsplit]);
+	load_and_split3(nullptr, loadbuf, founder_ct, cur_geno1, dummy_nm, dummy_nm, founder_ctaw3, 0, 0, 1, &ulkk);
+	cur_tots[ulii * 3] = popcount_longs(cur_geno1, founder_ctaw3);
+	cur_tots[ulii * 3 + 1] = popcount_longs(&(cur_geno1[founder_ctaw3]), founder_ctaw3);
+	cur_tots[ulii * 3 + 2] = popcount_longs(&(cur_geno1[2 * founder_ctaw3]), founder_ctaw3);
+	if ((!cur_tots[ulii * 3 + 1]) && ((!cur_tots[ulii * 3]) || (!cur_tots[ulii * 3 + 2]))) {
+	  SET_BIT(uljj, constant_arr);
+	  constant_present = 1;
+	} else if (ulkk == 3) {
+	  SET_BIT(ulii, zmiss);
+	}
       }
     }
     pct = 1;
@@ -10736,6 +10768,9 @@ int32_t indep_pairphase(Ld_info* ldip, FILE* bedfile, uintptr_t bed_offset, uint
     pct_thresh = window_unfiltered_start + ((uint64_t)pct * (chrom_end - chrom_start)) / 100;
     while ((window_unfiltered_start < chrom_end) || (cur_window_size > 1)) {
       if (cur_window_size > 1) {
+	if (constant_present) {
+	  constant_present = ld_prune_constants(live_indices, constant_arr, cur_window_size, pruned_arr, &cur_exclude_ct);
+	}
 	do {
 	  at_least_one_prune = 0;
 	  for (ulii = 0; ulii < cur_window_size - 1; ulii++) {
@@ -10910,8 +10945,8 @@ int32_t indep_pairphase(Ld_info* ldip, FILE* bedfile, uintptr_t bed_offset, uint
 	cur_tots[((uintptr_t)cur_window_size) * 3 + 1] = popcount_longs(&(cur_geno1[founder_ctaw3]), founder_ctaw3);
 	cur_tots[((uintptr_t)cur_window_size) * 3 + 2] = popcount_longs(&(cur_geno1[2 * founder_ctaw3]), founder_ctaw3);
 	if ((!cur_tots[((uintptr_t)cur_window_size) * 3 + 1]) && ((!cur_tots[((uintptr_t)cur_window_size) * 3]) || (!cur_tots[((uintptr_t)cur_window_size) * 3 + 2]))) {
-	  SET_BIT(window_unfiltered_end, pruned_arr);
-	  cur_exclude_ct++;
+	  SET_BIT(window_unfiltered_end, constant_arr);
+	  constant_present = 1;
 	} else if (ulkk == 3) {
 	  SET_BIT(cur_window_size, zmiss);
 	}
