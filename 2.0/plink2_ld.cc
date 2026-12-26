@@ -756,46 +756,6 @@ void LdPruneNextSubcontig(const uintptr_t* variant_include, const uint32_t* vari
   *variant_uidx_winstart_ptr = variant_uidx_winstart;
 }
 
-// The LD-pruning commands treat a constant variant as a MAF=0 variant in LD
-// with everything else in its window: it's removed whenever a non-constant
-// variant is in the window, and at most one is kept otherwise.
-//
-// --indep-preferred only affects which constant variant is kept; it doesn't
-// cause a constant variant to displace non-constant ones.
-//
-// Major allele frequencies are at most 1, and --indep-preferred subtracts 1.
-CONSTI32(kLdPruneConstantMajFreq, 3);
-
-HEADER_INLINE uint32_t IsLdPruneConstant(double maj_freq) {
-  return (maj_freq > 1.5);
-}
-
-// Must be called before anything else in the window is removed.
-// Returns 1 if a constant variant remains.
-uint32_t LdPruneConstants(const uint32_t* winpos_to_slot_idx, const uint32_t* tvidxs, const double* cur_maj_freqs, uint32_t cur_window_size, uintptr_t* cur_window_removed, uintptr_t* removed_variants_write) {
-  uint32_t keep_winpos = UINT32_MAX;
-  double keep_maj_freq = DBL_MAX;
-  for (uint32_t winpos = 0; winpos != cur_window_size; ++winpos) {
-    const double maj_freq = cur_maj_freqs[winpos_to_slot_idx[winpos]];
-    if (!IsLdPruneConstant(maj_freq)) {
-      keep_winpos = UINT32_MAX;
-      break;
-    }
-    if (maj_freq < keep_maj_freq) {
-      keep_winpos = winpos;
-      keep_maj_freq = maj_freq;
-    }
-  }
-  for (uint32_t winpos = 0; winpos != cur_window_size; ++winpos) {
-    const uint32_t slot_idx = winpos_to_slot_idx[winpos];
-    if ((winpos != keep_winpos) && IsLdPruneConstant(cur_maj_freqs[slot_idx])) {
-      SetBit(winpos, cur_window_removed);
-      SetBit(tvidxs[slot_idx], removed_variants_write);
-    }
-  }
-  return (keep_winpos != UINT32_MAX);
-}
-
 void LdPruneNextWindow(const uintptr_t* __restrict variant_include, const uint32_t* __restrict variant_bps, const uint32_t* __restrict tvidxs, const uintptr_t* __restrict cur_window_removed, uint32_t prune_window_size, uint32_t window_incr, uint32_t window_maxl, uint32_t subcontig_end_tvidx, uint32_t* cur_window_size_ptr, uint32_t* __restrict window_start_tvidx_ptr, uint32_t* __restrict variant_uidx_winstart_ptr, uint32_t* __restrict next_window_end_tvidx_ptr, uint32_t* __restrict variant_uidx_winend_ptr, uintptr_t* __restrict occupied_window_slots, uint32_t* winpos_to_slot_idx) {
   uint32_t next_window_end_tvidx = *next_window_end_tvidx_ptr;
   if (next_window_end_tvidx == subcontig_end_tvidx) {
@@ -1018,7 +978,6 @@ THREAD_FUNC_DECL IndepPairwiseThread(void* raw_arg) {
   uint32_t is_y = 0;
   uint32_t cur_window_size = 0;
   uint32_t winpos_split = 0;
-  uint32_t constant_present = 0;
   uint32_t tvidx_start = 0;
   uint32_t cur_founder_ct = founder_ct;
   uint32_t cur_founder_ctaw = BitCtToAlignedWordCt(founder_ct);
@@ -1070,11 +1029,11 @@ THREAD_FUNC_DECL IndepPairwiseThread(void* raw_arg) {
         plusone_ct += 2 * x_nonmale_plusone_ct;
         minusone_ct += 2 * x_nonmale_minusone_ct;
       }
-      tvidxs[write_slot_idx] = cur_tvidx;
       if (((!plusone_ct) && (!minusone_ct)) || (plusone_ct == nm_ct) || (minusone_ct == nm_ct)) {
-        cur_maj_freqs[write_slot_idx] = kLdPruneConstantMajFreq;
-        constant_present = 1;
+        SetBit(cur_window_size, cur_window_removed);
+        SetBit(cur_tvidx, removed_variants_write);
       } else {
+        tvidxs[write_slot_idx] = cur_tvidx;
         uintptr_t allele_idx_base;
         if (!allele_idx_offsets) {
           allele_idx_base = variant_uidx;
@@ -1084,12 +1043,12 @@ THREAD_FUNC_DECL IndepPairwiseThread(void* raw_arg) {
           allele_idx_base -= variant_uidx;
         }
         cur_maj_freqs[write_slot_idx] = GetAlleleFreq(&(all_allele_freqs[allele_idx_base]), maj_alleles[variant_uidx], cur_allele_ct);
-      }
-      if (preferred_variants && IsSet(preferred_variants, variant_uidx)) {
-        cur_maj_freqs[write_slot_idx] -= 1.0;
-      }
-      if (first_unchecked_tvidx) {
-        first_unchecked_tvidx[write_slot_idx] = cur_tvidx + 1;
+        if (preferred_variants && IsSet(preferred_variants, variant_uidx)) {
+          cur_maj_freqs[write_slot_idx] -= 1.0;
+        }
+        if (first_unchecked_tvidx) {
+          first_unchecked_tvidx[write_slot_idx] = cur_tvidx + 1;
+        }
       }
       SetBit(write_slot_idx, occupied_window_slots);
       winpos_to_slot_idx[cur_window_size++] = write_slot_idx;
@@ -1098,9 +1057,6 @@ THREAD_FUNC_DECL IndepPairwiseThread(void* raw_arg) {
       // proceeding.
       if (cur_tvidx != next_window_end_tvidx) {
         continue;
-      }
-      if (constant_present) {
-        constant_present = LdPruneConstants(winpos_to_slot_idx, tvidxs, cur_maj_freqs, cur_window_size, cur_window_removed, removed_variants_write);
       }
       if (first_unchecked_tvidx) {
         // PLINK 1.x pruning order
@@ -1276,6 +1232,8 @@ THREAD_FUNC_DECL IndepPairwiseThread(void* raw_arg) {
       const uint32_t prev_window_size = cur_window_size;
       LdPruneNextWindow(variant_include, variant_bps, tvidxs, cur_window_removed, prune_window_size, window_incr, window_maxl, subcontig_end_tvidx, &cur_window_size, &window_start_tvidx, &variant_uidx_winstart, &next_window_end_tvidx, &variant_uidx_winend, occupied_window_slots, winpos_to_slot_idx);
       winpos_split = cur_window_size;
+      // clear bits here since we set cur_window_removed bits during loading
+      // process in monomorphic case
       ZeroWArr(BitCtToWordCt(prev_window_size), cur_window_removed);
       write_slot_idx = 0;
     }
@@ -1766,7 +1724,6 @@ THREAD_FUNC_DECL IndepPairphaseThread(void* raw_arg) {
   uint32_t is_haploid = IsSet(cip->haploid_mask, 0);
   uint32_t cur_window_size = 0;
   uint32_t winpos_split = 0;
-  uint32_t constant_present = 0;
   uint32_t tvidx_start = 0;
   uint32_t cur_hap_ct = founder_ct * (2 - is_haploid);
   uint32_t cur_hap_ctl = BitCtToWordCt(cur_hap_ct);
@@ -1799,11 +1756,11 @@ THREAD_FUNC_DECL IndepPairphaseThread(void* raw_arg) {
         uintptr_t* cur_hap_vec = &(hap_then_nm_vecs[write_slot_idx * max_hap_ctaw_x2]);
         memcpy(cur_hap_vec, cur_loader_hap_then_nm_vecs, max_hap_ctaw_x2 * sizeof(intptr_t));
         uintptr_t* cur_nm_vec = &(cur_hap_vec[max_hap_ctaw]);
-        tvidxs[write_slot_idx] = cur_tvidx;
         if (FillVhaggs(cur_hap_vec, cur_nm_vec, cur_hap_ctl, &(vhaggs[write_slot_idx]))) {
-          cur_maj_freqs[write_slot_idx] = kLdPruneConstantMajFreq;
-          constant_present = 1;
+          SetBit(cur_window_size, cur_window_removed);
+          SetBit(cur_tvidx, removed_variants_write);
         } else {
+          tvidxs[write_slot_idx] = cur_tvidx;
           uintptr_t allele_idx_base;
           if (!allele_idx_offsets) {
             allele_idx_base = variant_uidx;
@@ -1813,12 +1770,12 @@ THREAD_FUNC_DECL IndepPairphaseThread(void* raw_arg) {
             allele_idx_base -= variant_uidx;
           }
           cur_maj_freqs[write_slot_idx] = GetAlleleFreq(&(all_allele_freqs[allele_idx_base]), maj_alleles[variant_uidx], cur_allele_ct);
-        }
-        if (preferred_variants && IsSet(preferred_variants, variant_uidx)) {
-          cur_maj_freqs[write_slot_idx] -= 1.0;
-        }
-        if (first_unchecked_tvidx) {
-          first_unchecked_tvidx[write_slot_idx] = cur_tvidx + 1;
+          if (preferred_variants && IsSet(preferred_variants, variant_uidx)) {
+            cur_maj_freqs[write_slot_idx] -= 1.0;
+          }
+          if (first_unchecked_tvidx) {
+            first_unchecked_tvidx[write_slot_idx] = cur_tvidx + 1;
+          }
         }
       }
       SetBit(write_slot_idx, occupied_window_slots);
@@ -1828,9 +1785,6 @@ THREAD_FUNC_DECL IndepPairphaseThread(void* raw_arg) {
       // proceeding.
       if (cur_tvidx != next_window_end_tvidx) {
         continue;
-      }
-      if (constant_present) {
-        constant_present = LdPruneConstants(winpos_to_slot_idx, tvidxs, cur_maj_freqs, cur_window_size, cur_window_removed, removed_variants_write);
       }
       if (first_unchecked_tvidx) {
         // PLINK 1.x pruning order
@@ -1964,6 +1918,8 @@ THREAD_FUNC_DECL IndepPairphaseThread(void* raw_arg) {
       const uint32_t prev_window_size = cur_window_size;
       LdPruneNextWindow(variant_include, variant_bps, tvidxs, cur_window_removed, prune_window_size, window_incr, window_maxl, subcontig_end_tvidx, &cur_window_size, &window_start_tvidx, &variant_uidx_winstart, &next_window_end_tvidx, &variant_uidx_winend, occupied_window_slots, winpos_to_slot_idx);
       winpos_split = cur_window_size;
+      // clear bits here since we set cur_window_removed bits during loading
+      // process in monomorphic case
       ZeroWArr(BitCtToWordCt(prev_window_size), cur_window_removed);
       write_slot_idx = 0;
     }
@@ -3052,11 +3008,10 @@ THREAD_FUNC_DECL IndepVifThread(void* raw_arg) {
         }
         dropped[widx] = 0;
         collapsed_idxs[widx] = variant_idx_of_uidx[variant_uidx];
-        // Constant (or all-missing) variants are handled separately; see
-        // LdPruneConstants().
+        // Monomorphic (or all-missing) variants can't participate.
         if ((nm_ct < 2) || (S_CAST(int64_t, ssq) * nm_ct == S_CAST(int64_t, sum) * sum)) {
           dropped[widx] = 1;
-          mafs[widx] = -1.0;
+          SetBit(collapsed_idxs[widx], removed_local);
           continue;
         }
         // Correlations against the window positions already loaded.
@@ -3081,32 +3036,13 @@ THREAD_FUNC_DECL IndepVifThread(void* raw_arg) {
 
       // Window members, in position order, as slot indices.
       uint32_t cur_window_size = 0;
-      uint32_t constant_ct = 0;
       for (uint32_t pos = window_start; pos != window_end; ++pos) {
         const uint32_t widx = pos % window_max;
         if (IsSet(removed_local, collapsed_idxs[widx])) {
           continue;
         }
-        constant_ct += (mafs[widx] < -0.5);
         dropped[widx] = 0;
         slots[cur_window_size++] = widx;
-      }
-      if (constant_ct && (cur_window_size > 1)) {
-        // Keep one constant variant if there's nothing else in the window,
-        // otherwise remove all of them.
-        const uint32_t orig_window_size = cur_window_size;
-        uint32_t keep_next_constant = (constant_ct == cur_window_size);
-        cur_window_size = 0;
-        for (uint32_t mi = 0; mi != orig_window_size; ++mi) {
-          const uint32_t widx = slots[mi];
-          if ((mafs[widx] < -0.5) && (!keep_next_constant)) {
-            dropped[widx] = 1;
-            SetBit(collapsed_idxs[widx], removed_local);
-            continue;
-          }
-          keep_next_constant = 0;
-          slots[cur_window_size++] = widx;
-        }
       }
       if (cur_window_size > 1) {
         // Pass 1: drop near-perfect-LD pairs, keeping the higher-MAF member.
