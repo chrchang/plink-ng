@@ -67,7 +67,7 @@ QUAL_FILTERS=("" "--vcf-min-gq 20" "--vcf-min-dp 10" "--vcf-max-dp 40" "--vcf-mi
 for n in $SAMPLE_CTS; do
     # (fixtures are generated in parallel; "wait $pid" propagates failures)
     pids=""
-    for fam in geno ds dsbad gp; do
+    for fam in geno wide widef ds dsbad gp; do
         (python3 make_vcf.py $fam $n tmp_${fam}_$n.vcf
          python3 ../utils/vcf_to_bcf.py tmp_${fam}_$n.vcf tmp_${fam}_$n.bcf) &
         pids="$pids $!"
@@ -83,6 +83,11 @@ for n in $SAMPLE_CTS; do
     done
     for extra in "--vcf-require-gt" "--vcf-require-gt --vcf-min-gq 20" "--vcf-ref-n-missing" "--var-min-qual 20" "--import-max-alleles 3" "--import-max-alleles 3 --vcf-min-dp 10"; do
         check geno $n "" "--vcf-half-call r --polyploid-mode m $extra" ok
+    done
+    for fam in wide widef; do
+        for q in "" "--vcf-min-gq 300" "--vcf-min-dp 1000" "--vcf-min-dp 1000 --vcf-max-dp 3000" "--vcf-min-dp 1000 --vcf-max-dp 60000"; do
+            check $fam $n "" "--polyploid-mode m $q" ok
+        done
     done
     # Default --vcf-half-call / --polyploid-mode modes are 'error'.
     check geno $n "" "--polyploid-mode m" fail
