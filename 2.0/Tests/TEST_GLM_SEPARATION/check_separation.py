@@ -45,7 +45,19 @@ def write_fileset(geno, pheno, cov):
     with open("tmp_s.bed", "wb") as f:
         f.write(buf)
     with open("tmp_cov.txt", "w") as f:
-        f.write("#FID IID C0\n" + "".join("F i%d %g\n" % (i, cov[i]) for i in range(n)))
+        f.write("#FID IID C0\n" + "".join("F i%d %.10g\n" % (i, cov[i]) for i in range(n)))
+
+
+def write_outlier_fileset(outlier, ct, offset):
+    geno = []
+    pheno = []
+    cov = []
+    for g in (0, 1):
+        for c, ctrl_ct, case_ct in ((0, ct, ct), (1, 4, 6), (outlier, 0, 1)):
+            geno += [g] * (ctrl_ct + case_ct)
+            pheno += [1] * ctrl_ct + [2] * case_ct
+            cov += [c + offset] * (ctrl_ct + case_ct)
+    write_fileset(geno, pheno, cov)
 
 
 def glm(flags):
@@ -108,15 +120,7 @@ for model, cells in (("genotypic", {0: (40, 20), 1: (30, 30), 2: (12, 1)}), ("",
 # regular estimate exists.  Adding a constant to the covariate makes rounding
 # error larger, but shouldn't change the result.
 for outlier, ct, offset in ((500, 1000, 0), (5000, 50000, 0), (5000, 50000, 10), (5000, 50000, 50), (5000, 50000, 100)):
-    geno = []
-    pheno = []
-    cov = []
-    for g in (0, 1):
-        for c, ctrl_ct, case_ct in ((0, ct, ct), (1, 4, 6), (outlier, 0, 1)):
-            geno += [g] * (ctrl_ct + case_ct)
-            pheno += [1] * ctrl_ct + [2] * case_ct
-            cov += [c + offset] * (ctrl_ct + case_ct)
-    write_fileset(geno, pheno, cov)
+    write_outlier_fileset(outlier, ct, offset)
     # sqrt(1/8 + 1/12 + (negligible contribution from the other samples))
     expected_se = (5.0 / 24 + 1.0 / ct) ** 0.5
     # With an offset, the single-precision regression itself can fail here.
@@ -130,5 +134,39 @@ for outlier, ct, offset in ((500, 1000, 0), (5000, 50000, 0), (5000, 50000, 10),
                 row.get("FIRTH?", "N") == "N" and row["ERRCODE"] == "." and abs(float(row["OR"]) - 1.5) < or_tol and abs(float(row["LOG(OR)_SE"]) - expected_se) < 0.001,
                 row,
             )
+
+# Same outlier, but with 'intercept', the covariate isn't centered.
+for offset in (0, 10000, -10000):
+    write_outlier_fileset(5000, 50000, offset)
+    for mode in ("firth-fallback cols=+firth", "no-firth"):
+        row = [r for r in glm("%s intercept --covar tmp_cov.txt" % mode) if r["TEST"] == "C0"][0]
+        check(
+            "uncentered covariate outlier (offset %d) isn't mistaken for separation: %s" % (offset, mode),
+            row.get("FIRTH?", "N") == "N" and row["ERRCODE"] == "." and abs(float(row["OR"]) - 1.5) < 0.001 and abs(float(row["LOG(OR)_SE"]) - (5.0 / 24 + 1.0 / 50000) ** 0.5) < 0.001,
+            row,
+        )
+
+# One control has a tiny positive covariate value, and one case has a covariate
+# value of 1; the covariate is 0 for everyone else.  The control prevents
+# separation, but just barely: the estimate is ln(1e8) + O(1).
+# When the control's value is 0 or negative instead, there is separation.
+# (The genotype is added to the covariate, so that this isn't visible from the
+# covariate alone.)
+for tiny in (1e-8, 0, -1e-8):
+    geno = []
+    pheno = []
+    cov = []
+    for g in (0, 1):
+        for c, ctrl_ct, case_ct in ((0, 100, 100), (tiny, 1, 0), (1, 0, 1)):
+            geno += [g] * (ctrl_ct + case_ct)
+            pheno += [1] * ctrl_ct + [2] * case_ct
+            cov += [g + c] * (ctrl_ct + case_ct)
+    write_fileset(geno, pheno, cov)
+    for flags in ("", "intercept "):
+        row = [r for r in glm(flags + "no-firth cols=+beta,-orbeta --covar tmp_cov.txt --vif 1000") if r["TEST"] == "C0"][0]
+        if tiny > 0:
+            check("near-separation: %s" % flags, row["ERRCODE"] == "." and abs(float(row["BETA"]) - 19.1288) < 0.001, row)
+        else:
+            check("separation, control at %g: %s" % (tiny, flags), row["ERRCODE"] == "LOGISTIC_CONVERGE_FAIL", row)
 
 sys.exit(failed)
