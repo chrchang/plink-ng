@@ -873,4 +873,9 @@ cd TEST_SMAJ_MAKE_PGEN
 cd ..
 echo "TEST_SMAJ_MAKE_PGEN passed."
 
+cd TEST_GLM_SEPARATION
+./run_tests.sh $d $2 $3 > TEST_GLM_SEPARATION.log
+cd ..
+echo "TEST_GLM_SEPARATION passed."
+
 echo "All tests passed."
