@@ -202,6 +202,22 @@ for flag, thresh in [("--indep-pairwise", ".5"), ("--indep-pairphase", ".5"), ("
     )
     check(flag + " constant sites", prune_in("%s 2 kb 1 %s" % (flag, thresh)) == ["s0", "s1", "s2", "s3", "s5", "s6", "s8", "s10"])
 
+# --- --indep singular correlation matrix
+# a+b is the only variant which depends on the others
+genos = [[], [], [], [], [], []]
+for a in range(2):
+    for b in range(2):
+        for c in range(3):
+            for d in range(2):
+                for e in range(2):
+                    for row, val in zip(genos, [c, d, a, b, a + b, e]):
+                        row.append(str(val) * 2)
+fixture(["".join(row) for row in genos])
+expected = ["s0", "s1", "s2", "s3", "s5"]
+check("--indep singular matrix", prune_in("--indep 50 5 2") == expected)
+# a and b are in the first window, a+b is not
+check("--indep singular matrix, later window", prune_in("--indep 4 2 2") == expected)
+
 os.chdir("..")
 shutil.rmtree("tmp_case")
 sys.exit(failed)

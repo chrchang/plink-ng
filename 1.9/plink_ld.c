@@ -1158,24 +1158,26 @@ int32_t ld_prune(Ld_info* ldip, FILE* bedfile, uintptr_t bed_offset, uintptr_t m
 	    }
 	    window_rem_li = window_rem;
 	    ii = invert_matrix_checked(window_rem_li, new_cov_matrix, irow, work);
+	    // Leading submatrices smaller than this are nonsingular.
+	    bsearch_min = old_window_rem? (old_window_rem + 1) : 2;
 	    while (ii) {
 #ifdef NOLAPACK
 	      if (ii == -1) {
 		goto ld_prune_ret_NOMEM;
 	      }
 #endif
-	      // 1. binary search for minimum number of bottom right rows/
-	      //    columns that must be trimmed to get a nonsingular matrix
-	      bsearch_max = window_rem - 1;
-	      if (old_window_rem > bsearch_max) {
+	      // 1. binary search for the size of the smallest singular leading
+	      //    submatrix
+	      if (bsearch_min > window_rem) {
 		// Normally we can assume that only loci not in the previous
 		// window need to be considered here.  But, thanks to numeric
 		// instability, we might still need to properly handle an
 		// apparently-singular old submatrix?
 		old_window_size = 0;
 		old_window_rem = 0;
+		bsearch_min = 2;
 	      }
-	      bsearch_min = old_window_rem;
+	      bsearch_max = window_rem;
 	      while (bsearch_min < bsearch_max) {
 	        bsearch_cur = (bsearch_min + bsearch_max) / 2;
                 new_cov_matrix[0] = 1.0;
@@ -1188,22 +1190,18 @@ int32_t ld_prune(Ld_info* ldip, FILE* bedfile, uintptr_t bed_offset, uintptr_t m
 		  }
 		  new_cov_matrix[uii * (bsearch_cur + 1)] = 1.0;
 		}
-		if (bsearch_cur) {
-		  window_rem_li = bsearch_cur;
-		  ii = invert_matrix_checked(window_rem_li, new_cov_matrix, irow, work);
-		  if (!ii) {
-		    bsearch_min = bsearch_cur + 1;
-		  } else {
-		    bsearch_max = bsearch_cur;
-		  }
+		window_rem_li = bsearch_cur;
+		ii = invert_matrix_checked(window_rem_li, new_cov_matrix, irow, work);
+		if (!ii) {
+		  bsearch_min = bsearch_cur + 1;
 		} else {
-		  bsearch_min = 1;
+		  bsearch_max = bsearch_cur;
 		}
 	      }
 
-	      // 2. the last trimmed row/column must be part of some linear
+	      // 2. the last row/column of that submatrix must be part of some linear
 	      //    combination.  prune *just* that, and retry.
-	      ujj = bsearch_min;
+	      ujj = bsearch_min - 1;
 	      // bug reported by Kaustubh was a violation of this:
 	      // assert(!IS_SET(pruned_arr, live_indices[idx_remap[ujj]]));
               SET_BIT(live_indices[idx_remap[ujj]], pruned_arr);
