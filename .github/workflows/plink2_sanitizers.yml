@@ -9,8 +9,7 @@ name: PLINK2 sanitizers
 # This is build_san's default configuration, which performs unaligned vector
 # accesses on purpose and so leaves the alignment check off.  The Makefile's
 # NO_UNALIGNED=1 configuration, which turns that check on for the aligned
-# code paths, is not run here yet: it currently reports misaligned
-# SamePosPvarRecord accesses in --pmerge.
+# code paths, is not run here; 2.0/Tests passes under it as of Dec 2026.
 #
 # Linux only.  The sanitizer build is several times slower than the
 # production one, and the functional-tests workflow already covers macOS.

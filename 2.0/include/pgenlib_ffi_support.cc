@@ -78,8 +78,11 @@ const uint64_t kGenoToIntcodeDPairs[32] ALIGNV16 = PAIR_TABLE16(0, 0x100000000LL
 void GenoarrPhasedToAlleleCodes(const uint64_t* genoarr_to_intcode_dpair_table, const uintptr_t* genoarr, const uintptr_t* phasepresent, const uintptr_t* phaseinfo, uint32_t sample_ct, uint32_t phasepresent_ct, unsigned char* phasebytes, int32_t* allele_codes) {
   // phasebytes can be nullptr, phasepresent cannot
   GenoarrToAlleleCodes(genoarr_to_intcode_dpair_table, genoarr, sample_ct, allele_codes);
-  // should be safe to assume allele_codes are 8-byte aligned?
-  uint64_t* allele_codes_alias64 = R_CAST(uint64_t*, allele_codes);
+  // allele_codes and phasebytes can point into the middle of a Python/R array,
+  // so we can't assume more than 4-byte and 1-byte alignment respectively.
+  unsigned char* allele_codes_uc = R_CAST(unsigned char*, allele_codes);
+  // little-endian {1, 0}
+  const uint64_t alt_ref_pair = 1;
   uintptr_t sample_uidx_base = 0;
   uintptr_t cur_bits = phasepresent[0];
   if (!phasebytes) {
@@ -87,7 +90,7 @@ void GenoarrPhasedToAlleleCodes(const uint64_t* genoarr_to_intcode_dpair_table, 
       const uintptr_t sample_uidx = BitIter1(phasepresent, &sample_uidx_base, &cur_bits);
       if (IsSet(phaseinfo, sample_uidx)) {
         // 1|0
-        allele_codes_alias64[sample_uidx] = 1;
+        CopyToUnalignedOffsetU64(allele_codes_uc, &alt_ref_pair, sample_uidx);
       }
     }
     return;
@@ -97,21 +100,20 @@ void GenoarrPhasedToAlleleCodes(const uint64_t* genoarr_to_intcode_dpair_table, 
   // so, start off by extracting low bit from each pair and flipping it
   const uint32_t word_ct_m1 = (sample_ct - 1) / kBytesPerWord;
   const Quarterword* read_alias = R_CAST(const Quarterword*, genoarr);
-  uintptr_t* write_walias = R_CAST(uintptr_t*, phasebytes);
   for (uint32_t widx = 0; ; ++widx) {
     uintptr_t qw = Unpack0303(read_alias[widx]);
     qw = (~qw) & kMask0101;
     if (widx == word_ct_m1) {
-      SubwordStore(qw, ModNz(sample_ct, kBytesPerWord), &(write_walias[widx]));
+      SubwordStore(qw, ModNz(sample_ct, kBytesPerWord), &(phasebytes[widx * kBytesPerWord]));
       break;
     }
-    write_walias[widx] = qw;
+    CopyToUnalignedOffsetW(phasebytes, &qw, widx);
   }
   for (uint32_t phased_idx = 0; phased_idx != phasepresent_ct; ++phased_idx) {
     const uintptr_t sample_uidx = BitIter1(phasepresent, &sample_uidx_base, &cur_bits);
     phasebytes[sample_uidx] = 1;
     if (IsSet(phaseinfo, sample_uidx)) {
-      allele_codes_alias64[sample_uidx] = 1;
+      CopyToUnalignedOffsetU64(allele_codes_uc, &alt_ref_pair, sample_uidx);
     }
   }
 }
@@ -277,7 +279,7 @@ void Dosage16ToDoubles(const double* geno_double_pair_table, const uintptr_t* ge
 
 BoolErr Dosage16ToDoublesMeanimpute(const uintptr_t* genoarr, const uintptr_t* dosage_present, const uint16_t* dosage_main, uint32_t sample_ct, uint32_t dosage_ct, double* geno_double) {
   STD_ARRAY_DECL(uint32_t, 4, genocounts);
-  double geno_double_pair_buf[32];
+  double geno_double_pair_buf[32] ALIGNV16;
   if (!dosage_ct) {
     GenoarrCountFreqsUnsafe(genoarr, sample_ct, genocounts);
     const double* geno_double_pair_table = kGenoDoublePairs;

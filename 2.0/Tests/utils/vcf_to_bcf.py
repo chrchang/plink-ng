@@ -17,7 +17,9 @@ Type=String (GT only), Type=Integer or Type=Float, with htslib's encoding:
   * Integer: smallest of int8/int16/int32 that holds the record's values,
     '.' -> MISSING, short vectors padded with END_OF_VECTOR.
   * Float: '.' -> 0x7F800001, padding 0x7F800002.
-INFO must be '.'.  FILTER must be '.' or 'PASS'.  ID and QUAL may be '.'.
+  * FILTER: same integer-width rule, applied to the header-dictionary indexes
+    (so a key past the first 128 dictionary entries yields int16).
+INFO must be '.'.  ID, QUAL and FILTER may be '.'.
 """
 
 import re
@@ -208,8 +210,13 @@ def main():
         if f[6] == ".":
             shared += bytes([0])
         else:
-            assert f[6] == "PASS"
-            shared += typed_header(1, 1) + bytes([0])
+            idxs = [dict_idx[key] for key in f[6].split(";")]
+            for typ, fmt_char, _, _, _, hi in INT_TYPES:
+                if max(idxs) <= hi:
+                    break
+            shared += typed_header(len(idxs), typ)
+            for idx in idxs:
+                shared += struct.pack(fmt_char, idx)
         indiv = b""
         for k, key in enumerate(fmt_keys):
             indiv += typed_int(dict_idx[key])

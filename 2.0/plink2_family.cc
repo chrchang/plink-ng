@@ -582,7 +582,7 @@ typedef struct MendelErrorScanCtxStruct {
   uint64_t err_info;
 } MendelErrorScanCtx;
 
-const uint16_t kHetMissingToAlleleCodes[1024] = QUAD_TABLE256(0, 0xffff, 0x101, 0xffff);
+const uint16_t kHetMissingToAlleleCodes[1024] ALIGNV16 = QUAD_TABLE256(0, 0xffff, 0x101, 0xffff);
 
 // index bits:
 //   0-1: dad_geno

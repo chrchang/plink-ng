@@ -14,6 +14,10 @@ Families:
   geno: GT:GQ:DP, for the quality filters, --vcf-half-call, --polyploid-mode,
         mixed ploidy, multiallelic and int16 GT; also some record-level cases
         (no GT, REF N, QUAL, FILTER, >3 alleles).
+  wide: GT:GQ:DP with int16 GQ, int16 or int32 DP, and multi-key FILTERs with
+        int8 or int16 indexes.  ID lengths vary, so that the BCF vectors start
+        at every offset mod 4.
+  widef: same, with GQ declared as Type=Float.
   ds:   GT:DS:HDS, for dosage=DS / dosage=HDS.
   dsbad: GT:DS:HDS with a partially-missing HDS, an error under dosage=HDS.
   gp:   GT:GP, for dosage=GP and --import-dosage-certainty.
@@ -74,6 +78,19 @@ GENO_KINDS = [
     (ALLELES_70, "69:50:30"),
 ]
 
+WIDE_KINDS = [
+    (ALLELES_2, "0|1:350:1500"),
+    (ALLELES_2, "0|1:299:1500"),    # fails --vcf-min-gq
+    (ALLELES_2, "1|0:300:999"),     # fails --vcf-min-dp
+    (ALLELES_2, "0|1:350:3001"),    # fails lower --vcf-max-dp
+    (ALLELES_2, "0|1:350:60000"),   # int32 DP
+    (ALLELES_2, "0|1:350:60001"),   # fails higher --vcf-max-dp
+    (ALLELES_2, "0|1:.:."),
+    (ALLELES_2, "0|1:.:60000"),
+    (ALLELES_70, "0|69:350:1500"),  # int16 GT
+    (ALLELES_70, "69|1:350:60001"),
+]
+
 DS_KINDS = [
     (ALLELES_2, "0|1:0.9:0.1,0.8"),
     (ALLELES_2, "1|0:1.1:0.9,0.2"),
@@ -115,6 +132,8 @@ def background(family, i):
     gt = BG_GT[i % len(BG_GT)]
     if family == "geno":
         return "%s:%d:%d" % (gt, 30 + (i * 7) % 40, 15 + (i * 3) % 20)
+    if family in ("wide", "widef"):
+        return "%s:%d:%d" % (gt, 300 + (i * 7) % 40, 1000 + (i * 3) % 2000)
     if family in ("ds", "dsbad"):
         return "%s:%s:." % (gt, BG_DS[gt])
     return "%s:%s" % (gt, BG_GP[gt])
@@ -140,6 +159,10 @@ HEADERS = {
 }
 FORMATS = {"geno": "GT:GQ:DP", "ds": "GT:DS:HDS", "gp": "GT:GP"}
 KINDS = {"geno": GENO_KINDS, "ds": DS_KINDS, "dsbad": DSBAD_KINDS, "gp": GP_KINDS}
+HEADERS["wide"] = ['##FILTER=<ID=f%d,Description="Filter %d">' % (i, i) for i in range(1, 201)] + HEADERS["geno"]
+HEADERS["widef"] = [h.replace("ID=GQ,Number=1,Type=Integer", "ID=GQ,Number=1,Type=Float") for h in HEADERS["wide"]]
+FORMATS["wide"] = FORMATS["widef"] = FORMATS["geno"]
+KINDS["wide"] = KINDS["widef"] = WIDE_KINDS
 HEADERS["dsbad"] = HEADERS["ds"]
 FORMATS["dsbad"] = FORMATS["ds"]
 
@@ -152,7 +175,11 @@ def main():
 
     def add(alleles, samples, fmt=fmt, qual=".", filt=".", ref=None):
         pos = 100 * (len(rows) + 1)
-        rows.append("\t".join(["1", str(pos), "v%d" % (len(rows) + 1),
+        var_id = "v%d" % (len(rows) + 1)
+        if family in ("wide", "widef"):
+            var_id = var_id.ljust(6 + len(rows) % 4, "x")
+            filt = ("f1;f100", "f2;f200", "f199;f3;f150")[len(rows) % 3]
+        rows.append("\t".join(["1", str(pos), var_id,
                                ref or alleles[0], alleles[1], qual, filt, ".",
                                fmt] + samples))
 
