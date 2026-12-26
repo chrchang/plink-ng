@@ -47,9 +47,11 @@ void InitEpi(EpiInfo* epi_ip) {
 // approximation, which is closed-form; only the pairs clearing the --epi1
 // threshold are then fit properly, by iterative proportional fitting of the
 // homogeneous association model (all three two-way interactions, no three-way
-// term).  The reported statistic is the fitted one, so --epi1 is a screening
-// threshold here rather than a report filter, and a looser --epi1 changes
-// which pairs are fit rather than only which are printed.
+// term).  The approximation is an upper bound on the fitted statistic, so this
+// screen never loses a pair whose fitted statistic clears the threshold.  As
+// in the paper, significance is judged on the fitted statistic: a pair which
+// passes the screen but whose fitted statistic doesn't clear --epi1 is not
+// reported.  (PLINK 1.9 does report it.)
 //
 // counts is the 2x3x3 table, laid out as [group * 9 + geno1 * 3 + geno2] with
 // group 0 the cases.  An empty genotype row or column costs two degrees of
@@ -91,12 +93,11 @@ static uint32_t FepiBoostPCa(const uint32_t* counts, const double* recip_cache, 
 
 // Returns 1 when the table is too degenerate to test.
 // *screen_ptr receives the value used for BEST_CHISQ and for --epi2 counting:
-// the screening statistic when the pair does not clear --epi1, and otherwise
-// the fitted one, floored at the screening threshold (or at zero, when
-// --epi1 is 1 and nothing is screened out).  (PLINK 1.x mixes the
-// two this way, and the summary is only comparable if this does too.)
-// *stat_ptr receives the fitted statistic, and *do_report_ptr whether the pair
-// cleared the screening threshold and so is reported at all.  (The fitted
+// the screening statistic when the pair does not pass the screen, and otherwise
+// the fitted one, floored at zero.  (PLINK 1.9 floors it at the --epi1
+// threshold instead.)
+// *stat_ptr receives the fitted statistic, and *do_report_ptr whether it
+// clears the --epi1 threshold and so is reported at all.  (The fitted
 // statistic of a perfect fit comes back as rounding noise which can be
 // negative, so its sign cannot double as that flag.)
 // *df_adj_ptr receives the degrees-of-freedom reduction: df is 4 >> df_adj.
@@ -162,7 +163,7 @@ static uint32_t FepiBoost(const uint32_t* counts, const double* recip_cache, con
     }
   }
   screen_stat = 2 * (screen_stat + u31tod(obs_ct) * log(tau * obs_ct_recip));
-  if (screen_stat <= alpha1sq[df_adj]) {
+  if (screen_stat < alpha1sq[df_adj]) {
     // may be slightly negative due to rounding error
     *screen_ptr = MAXV(screen_stat, 0.0);
     *do_report_ptr = 0;
@@ -245,8 +246,8 @@ static uint32_t FepiBoost(const uint32_t* counts, const double* recip_cache, con
   }
   fit_stat = (fit_stat + log(tau)) * u31tod(2 * obs_ct);
   *stat_ptr = fit_stat;
-  *screen_ptr = MAXV(fit_stat, MAXV(alpha1sq[df_adj], 0.0));
-  *do_report_ptr = 1;
+  *screen_ptr = MAXV(fit_stat, 0.0);
+  *do_report_ptr = (fit_stat >= alpha1sq[df_adj]);
   return 0;
 }
 
@@ -1118,9 +1119,8 @@ static PglErr CalcEpiBoostOne(const uintptr_t* orig_sample_include, const PhenoC
       summary[variant_idx].best_vidx = UINT32_MAX;
     }
 
-    // --epi1 is a screening threshold here, deciding which pairs are fit at
-    // all, so PLINK 1.x's default for it is much stricter than a report
-    // filter's.
+    // --epi1 also decides which pairs are fit at all, so PLINK 1.x's default
+    // for it is much stricter than --epistasis's.
     double ln_alpha1 = epi_ip->ln_epi1;
     if (ln_alpha1 > 0.0) {
       ln_alpha1 = -5 * kLn10 - kLn2;  // log(5e-6)
@@ -1145,12 +1145,6 @@ static PglErr CalcEpiBoostOne(const uintptr_t* orig_sample_include, const PhenoC
       alpha2sq[0] = -DBL_MAX;
       alpha2sq[1] = -DBL_MAX;
       alpha2sq[2] = -DBL_MAX;
-    } else if (alpha1sq[0] == alpha2sq[0]) {
-      // --epi1 and --epi2 agree: count the pairs that clear the fit rather
-      // than the ones that cleared the screen.
-      alpha2sq[0] *= 1 + kSmallEpsilon;
-      alpha2sq[1] = alpha1sq[1] * (1 + kSmallEpsilon);
-      alpha2sq[2] = alpha1sq[2] * (1 + kSmallEpsilon);
     } else {
       alpha2sq[1] = LnPToChisq(epi_ip->ln_epi2, 2);
       alpha2sq[2] = LnPToChisq(epi_ip->ln_epi2, 1);
@@ -1314,9 +1308,9 @@ static PglErr CalcEpiBoostOne(const uintptr_t* orig_sample_include, const PhenoC
                 col_iter = &(col_iter[3 * cur_ctl]);
               }
             }
-            // chisq is the screening statistic, which drives BEST_CHISQ and
-            // the --epi2 count; report_stat is the fitted one the report
-            // prints.
+            // chisq drives BEST_CHISQ and the --epi2 count: it's the fitted
+            // statistic if the pair passed the screen, and the screening
+            // statistic otherwise.  report_stat is what the report prints.
             double chisq;
             double report_stat = 0.0;
             double ln_pval = 0.0;
@@ -1329,6 +1323,8 @@ static PglErr CalcEpiBoostOne(const uintptr_t* orig_sample_include, const PhenoC
             uint32_t report_df = 4 >> df_adj;
             if (do_report && covar_refit) {
               // The covariate-adjusted statistic replaces the log-linear one.
+              // As in the paper, this just postprocesses the pairs that were
+              // already found, so --epi1 is not applied to it.
               // The screen is what the summary is built from, so it is left
               // alone, and a pair the refit cannot fit still counts towards
               // N_TOT: it was tested, it just has no adjusted statistic to
