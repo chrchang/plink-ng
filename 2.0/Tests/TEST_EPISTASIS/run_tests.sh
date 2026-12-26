@@ -9,7 +9,7 @@ fails() {
     "$@" && exit 1 || true
 }
 
-plink --simulate simulate.txt --simulate-ncases 150 --simulate-ncontrols 150 --out tmp_data > /dev/null
+plink --simulate simulate.txt --simulate-ncases 150 --simulate-ncontrols 150 --seed 1 --out tmp_data > /dev/null
 
 # Spread the variants over three chromosomes at 400 kb spacing, so that the
 # report has both same-chromosome and cross-chromosome pairs.
@@ -24,14 +24,19 @@ summary_compare() {
     awk -f summary.awk "$1" "$2"
 }
 
-# Applies a p-value threshold to a PLINK 1.9 .epi.cc report.  The P column only
-# has 4 significant digits, so p-values are recomputed from STAT when there's a
-# simple formula (4 or 2 degrees of freedom).
-filter19() {
-    awk -v e="$1" 'NR == 1 { print; next }
-        { p = $7
-          if ($6 == 4) { p = exp(-$5 / 2) * (1 + $5 / 2) } else if ($6 == 2) { p = exp(-$5 / 2) } }
-        p <= e + 0' "$2"
+# Prints a report's rows, except for pairs whose p-values are too close to $1 to
+# tell which side they're on from printed values.  PLINK 1.9 prints p-values with
+# 4 significant digits, so its rounding error is at most 0.05%; pairs within 0.1%
+# are excluded, based on plink2's 6-digit p-values in the unfiltered report from
+# section 1.
+drop_borderline() {
+    awk -v e="$1" 'FNR == NR { if (!/^#/ && $NF >= e * 0.999 && $NF <= e * 1.001) { skip[$2 "|" $4]; skip[$4 "|" $2] } next }
+        !(($2 "|" $4) in skip)' plink2.PHENO1.epi.cc "$2"
+}
+
+# Applies a p-value threshold to a report.
+filter_p() {
+    awk -v e="$1" 'FNR == 1 || $NF <= e + 0' "$2"
 }
 
 # 1. The two-stage test of Wan et al.
@@ -53,19 +58,19 @@ for e in 0.01 0.001 0.0001
 do
     plink --bfile tmp_data --fast-epistasis boost --epi1 $e --epi2 0.005 --out plink19_bp
     $1/plink2 $2 $3 --bfile tmp_data --epistasis-boost --epi1 $e --epi2 0.005 --out plink2_bp
-    filter19 $e plink19_bp.epi.cc > tmp_bp_filtered.epi.cc
-    compare tmp_bp_filtered.epi.cc plink2_bp.PHENO1.epi.cc
+    drop_borderline $e plink2_bp.PHENO1.epi.cc > tmp_bp_plink2.epi.cc
+    compare <(drop_borderline $e plink19_bp.epi.cc | filter_p $e -) tmp_bp_plink2.epi.cc
     awk -v epi1=$e -f summary.awk plink19_bp.epi.cc.summary plink2_bp.PHENO1.epi.cc.summary
     # Same pairs and statistics as filtering an unscreened report on P.
-    awk -v e=$e '/^#/ || $NF <= e' plink2.PHENO1.epi.cc > tmp_bp_expected.epi.cc
-    diff -q tmp_bp_expected.epi.cc plink2_bp.PHENO1.epi.cc
+    diff -q <(drop_borderline $e plink2.PHENO1.epi.cc | filter_p $e -) tmp_bp_plink2.epi.cc
 done
 # Make sure at least one pair passes the screen but not the final test.
 $1/plink2 $2 $3 --bfile tmp_data --epistasis-boost --epi1 0.05 --epi2 0.05 --out plink2_bf
 plink --bfile tmp_data --fast-epistasis boost --epi1 0.05 --epi2 0.05 --out plink19_bf
-filter19 0.05 plink19_bf.epi.cc > tmp_bf_filtered.epi.cc
-test "$(wc -l < tmp_bf_filtered.epi.cc)" -lt "$(wc -l < plink19_bf.epi.cc)"
-compare tmp_bf_filtered.epi.cc plink2_bf.PHENO1.epi.cc
+drop_borderline 0.05 plink19_bf.epi.cc > tmp_bf_plink19.epi.cc
+filter_p 0.05 tmp_bf_plink19.epi.cc > tmp_bf_filtered.epi.cc
+test "$(wc -l < tmp_bf_filtered.epi.cc)" -lt "$(wc -l < tmp_bf_plink19.epi.cc)"
+compare tmp_bf_filtered.epi.cc <(drop_borderline 0.05 plink2_bf.PHENO1.epi.cc)
 # With --epi1 = --epi2, N_SIG is the number of reported pairs.
 awk 'FNR == NR { if (FNR > 1) { ++ct[$2]; ++ct[$4] } next }
      FNR > 1 && $3 != ct[$2] + 0 { print "N_SIG mismatch on " $2; exit 1 }' plink2_bf.PHENO1.epi.cc plink2_bf.PHENO1.epi.cc.summary
@@ -81,7 +86,7 @@ diff -q <(tail -n +2 plink19_bd.epi.cc) <(tail -n +2 plink19_be.epi.cc)
 #    pull the degrees of freedom down and throw some pairs out altogether.
 #    N_TOT counts the pairs that were tested, so the summary is what checks
 #    that both programs throw out the same ones.
-plink --simulate simulate_rare.txt --simulate-ncases 40 --simulate-ncontrols 40 --simulate-missing 0.1 --out tmp_rare > /dev/null
+plink --simulate simulate_rare.txt --simulate-ncases 40 --simulate-ncontrols 40 --simulate-missing 0.1 --seed 1 --out tmp_rare > /dev/null
 plink --bfile tmp_rare --fast-epistasis boost --epi1 1 --epi2 0.02 --out plink19_br
 $1/plink2 $2 $3 --bfile tmp_rare --epistasis-boost --epi1 1 --epi2 0.02 --out plink2_br
 compare plink19_br.epi.cc plink2_br.PHENO1.epi.cc
@@ -144,7 +149,7 @@ fails $1/plink2 $2 $3 --bfile tmp_data --epistasis-boost --gap 100 --out plink2_
 # 13. Covariates.  PLINK 1.9 has none here, so the adjusted statistic is
 #     checked against oracle_covar.py, which fits the same two models with a
 #     different coding.
-plink --simulate simulate_covar.txt --simulate-ncases 75 --simulate-ncontrols 75 --out tmp_oc > /dev/null
+plink --simulate simulate_covar.txt --simulate-ncases 75 --simulate-ncontrols 75 --seed 1 --out tmp_oc > /dev/null
 awk 'BEGIN{OFS=" "} {print $1, $2, ((NR*7)%11)*0.25, (NR%3)*1.0}' tmp_oc.fam > tmp_oc_cov_body.txt
 (echo "#FID IID Q1 B1"; cat tmp_oc_cov_body.txt) > tmp_oc_cov.txt
 $1/plink2 $2 $3 --bfile tmp_oc --epistasis-boost no-firth --epi1 1 --covar tmp_oc_cov.txt --out plink2_oc
@@ -285,7 +290,7 @@ fails $1/plink2 $2 $3 --bfile tmp_data --set tmp_three.txt --epistasis-boost set
 #     they are built and the scan.  Freed set memory is only overwritten once
 #     the scan's own sample-sized buffers are large enough, so this needs a
 #     sample count well above the other tests'.
-plink --dummy 40000 600 0.1 acgt --make-bed --out tmp_wide > /dev/null
+plink --dummy 40000 600 0.1 acgt --seed 1 --make-bed --out tmp_wide > /dev/null
 awk 'BEGIN{OFS="\t"} {print int((NR - 1) / 200) + 1, $2, 0, ((NR - 1) % 200) * 400000 + 1, $5, $6}' tmp_wide.bim > tmp_wide_relabeled.bim
 mv tmp_wide_relabeled.bim tmp_wide.bim
 {
