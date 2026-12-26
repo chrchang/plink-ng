@@ -215,6 +215,32 @@ for kid_phenos in (range(8), [4.1] * 8, [1.3 + 0.7 * k for k in kids]):
         out = run("--qfam mperm=99 emp-se")
         reports.append(table(out + ".qfam.within") + table(out + ".qfam.within.perm"))
     check("--qfam ignores phenotypes of samples with missing genotypes", reports[0] == reports[1] == reports[2], reports)
+# Rounding error in running sums increases with sample size; it shouldn't affect
+# whether a fit is recognized as exact.
+n = 50000
+big_geno = [1, 0, 0, 1, 0, 1] * (n // 2) + [1, 0, 3]
+
+
+def big_qfam(flags, kid_pheno, excluded):
+    y = []
+    for i in range(n):
+        y += [5, 6, kid_pheno(i, i % 2)]
+    fixture([big_geno], y + [5, 6, excluded], n + 1)
+    return table(run(flags) + ".qfam.within")[1]
+
+
+for slope, excluded in ((0.7, 1.65), (0.7, 10), (0.7, 100), (7, 13)):
+    row = big_qfam("--qfam mperm=5 emp-se", lambda i, g: "%.6g" % (slope * 13 / 7 + slope * g), excluded)
+    check("--qfam reports NA for an exact fit with many samples (slope %g, excluded phenotype %g)" % (slope, excluded), row[-3:] == ["NA"] * 3, row)
+# Not quite exact: residuals are +/- 1e-9.
+for scale in (1, 10):
+    for excluded in (1.65, 100):
+        row = big_qfam("--qfam mperm=5", lambda i, g: "%.12g" % (scale * (1.3 + 0.7 * g + (i // 2 % 2 * 2 - 1) * 1e-9)), excluded)
+        check(
+            "--qfam reports an almost exact fit accurately (scale %d, excluded phenotype %g)" % (scale, excluded),
+            row[-1] != "NA" and near(row[-3], 0.7 * scale) and near(row[-2], 0.35e9 * math.sqrt(n - 2)),
+            row,
+        )
 # More families/singletons than eligible samples: this used to write past the
 # end of a buffer.  Unrelated founders aren't in the within-family regression,
 # so the main report is unaffected.

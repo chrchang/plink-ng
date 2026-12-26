@@ -2896,6 +2896,7 @@ static uintptr_t* g_lm_within2_founder;
 static uintptr_t* g_qfam_flip;
 static uintptr_t* g_nm_fss;
 static uintptr_t* g_nm_lm;
+static uintptr_t* g_nm_lm_all;
 static uint32_t* g_qfam_permute;
 static uint32_t* g_permute_edit;
 static uint32_t* g_perm_2success_ct;
@@ -5586,9 +5587,8 @@ static uint32_t qfam_pheno_constant(const uintptr_t* nm_lm, const double* pheno_
 static double* qfam_recenter_pheno(const uintptr_t* nm_lm, const double* pheno_raw, double qt_ssq_all, uint32_t lm_ct, uint32_t nind, double* pheno_d2, double* pheno_buf, double* qt_sum_ptr, double* qt_ssq_ptr) {
   // pheno_d2[] is centered across all lm_ct samples.  If samples missing from
   // the current variant's regression account for most of the variance, that
-  // isn't good enough: cancellation error becomes significant, and
-  // qfam_regress()'s exact-fit tolerance becomes too large.  In that case, this
-  // centers the included samples' phenotypes, and updates the sums.
+  // isn't good enough: cancellation error becomes significant.  In that case,
+  // this centers the included samples' phenotypes, and updates the sums.
   // Returns the phenotype array to use.  nm_lm must not have been processed by
   // flip_precalc() yet.
   double qt_sum = *qt_sum_ptr;
@@ -5620,11 +5620,105 @@ static double* qfam_recenter_pheno(const uintptr_t* nm_lm, const double* pheno_r
   return pheno_buf;
 }
 
-// Sums of squares below this multiple of the corresponding uncentered sum of
-// squares are treated as rounding error.
-#define QFAM_SSQ_EPSILON 1e-13
+// When a centered sum of squares is smaller than this multiple of the
+// corresponding uncentered sum of squares, it may be dominated by accumulated
+// rounding error, so we switch to a slower but more accurate computation.
+#define QFAM_SUSPICIOUS_SSQ_RATIO 1e-6
 
-static inline uint32_t qfam_regress(uint32_t test_type, uint32_t nind, uint32_t lm_ct, uint32_t* sample_lm_to_fss_idx, uintptr_t* nm_lm, double* pheno_d2, double* qfam_b, double* qfam_w, uint32_t* qfam_permute, uintptr_t* qfam_flip, double nind_recip, double qt_sum, double qt_ssq, double geno_sum, double geno_ssq, double qt_g_prod, double* beta_ptr, double* tstat_ptr) {
+static inline double qfam_get_geno(uint32_t test_type, const uint32_t* sample_lm_to_fss_idx, const double* qfam_b, const double* qfam_w, const uint32_t* qfam_permute, const uintptr_t* qfam_flip, uint32_t sample_idx) {
+  uint32_t fss_idx;
+  if (test_type & (QFAM_WITHIN1 | QFAM_WITHIN2)) {
+    return is_set(qfam_flip, sample_idx)? (-qfam_w[sample_idx]) : qfam_w[sample_idx];
+  }
+  fss_idx = qfam_permute[sample_lm_to_fss_idx[sample_idx]];
+  if (test_type != QFAM_TOTAL) {
+    return qfam_b[fss_idx];
+  }
+  return is_set(qfam_flip, fss_idx)? (qfam_b[fss_idx] - qfam_w[sample_idx]) : (qfam_b[fss_idx] + qfam_w[sample_idx]);
+}
+
+static uint32_t qfam_regress_accurate(uint32_t test_type, uint32_t nind, const uint32_t* sample_lm_to_fss_idx, const uintptr_t* nm_lm_all, const double* pheno_raw, const double* qfam_b, const double* qfam_w, const uint32_t* qfam_permute, const uintptr_t* qfam_flip, double* beta_ptr, double* tstat_ptr) {
+  // Slow path of qfam_regress(), for constant genotypes and (almost) exact
+  // fits.  This computes residuals directly, so the only rounding error that
+  // matters is that of individual residuals; it doesn't increase with sample
+  // size.
+  double nind_recip = 1.0 / ((double)((int32_t)nind));
+  double qt_center = 0.0;
+  double geno_center = 0.0;
+  double geno_min = INFINITY;
+  double geno_max = -INFINITY;
+  double beta = 0.0;
+  double magnitude_ssq = 0.0;
+  double resid_ssq = 0.0;
+  double geno_ssq = 0.0;
+  double resid_mean = 0.0;
+  double geno_mean = 0.0;
+  double geno_sum;
+  double resid_sum;
+  double resid_g_prod;
+  double cur_geno;
+  double dxx;
+  double dyy;
+  uint32_t pass_idx;
+  uint32_t sample_idx;
+  uint32_t uii;
+  for (sample_idx = 0, uii = 0; uii < nind; sample_idx++, uii++) {
+    next_set_unsafe_ck(nm_lm_all, &sample_idx);
+    cur_geno = qfam_get_geno(test_type, sample_lm_to_fss_idx, qfam_b, qfam_w, qfam_permute, qfam_flip, sample_idx);
+    qt_center += pheno_raw[sample_idx];
+    geno_center += cur_geno;
+    if (cur_geno < geno_min) {
+      geno_min = cur_geno;
+    }
+    if (cur_geno > geno_max) {
+      geno_max = cur_geno;
+    }
+  }
+  if (geno_max - geno_min < SMALL_EPSILON) {
+    return 1;
+  }
+  // These two don't need to be exact.
+  qt_center *= nind_recip;
+  geno_center *= nind_recip;
+  // First pass gets an initial estimate of beta; the others correct it (and
+  // the means), based on the residuals.
+  for (pass_idx = 0; pass_idx < 3; pass_idx++) {
+    geno_sum = 0.0;
+    geno_ssq = 0.0;
+    resid_sum = 0.0;
+    resid_ssq = 0.0;
+    resid_g_prod = 0.0;
+    magnitude_ssq = 0.0;
+    for (sample_idx = 0, uii = 0; uii < nind; sample_idx++, uii++) {
+      next_set_unsafe_ck(nm_lm_all, &sample_idx);
+      cur_geno = qfam_get_geno(test_type, sample_lm_to_fss_idx, qfam_b, qfam_w, qfam_permute, qfam_flip, sample_idx);
+      dxx = cur_geno - geno_center - geno_mean;
+      dyy = pheno_raw[sample_idx] - qt_center - resid_mean - beta * dxx;
+      geno_sum += dxx;
+      geno_ssq += dxx * dxx;
+      resid_sum += dyy;
+      resid_ssq += dyy * dyy;
+      resid_g_prod += dxx * dyy;
+      magnitude_ssq += pheno_raw[sample_idx] * pheno_raw[sample_idx] + beta * beta * cur_geno * cur_geno;
+    }
+    if (pass_idx < 2) {
+      beta += (resid_g_prod - resid_sum * geno_sum * nind_recip) / (geno_ssq - geno_sum * geno_sum * nind_recip);
+      resid_mean += resid_sum * nind_recip;
+      geno_mean += geno_sum * nind_recip;
+    }
+  }
+  *beta_ptr = beta;
+  // Allow for an error of 16 * 2^{-52} times the magnitude of the operands in
+  // each residual.  (This includes inexact representation of the phenotypes.)
+  if (resid_ssq <= magnitude_ssq * (256 * 4.930380657631324e-32)) {
+    *tstat_ptr = (beta < 0.0)? (-INFINITY) : INFINITY;
+  } else {
+    *tstat_ptr = beta * sqrt(((double)((int32_t)(nind - 2))) * geno_ssq / resid_ssq);
+  }
+  return 0;
+}
+
+static inline uint32_t qfam_regress(uint32_t test_type, uint32_t nind, uint32_t lm_ct, uint32_t* sample_lm_to_fss_idx, uintptr_t* nm_lm, uintptr_t* nm_lm_all, double* pheno_d2, double* pheno_raw, double* qfam_b, double* qfam_w, uint32_t* qfam_permute, uintptr_t* qfam_flip, double nind_recip, double qt_sum, double qt_ssq, double geno_sum, double geno_ssq, double qt_g_prod, double* beta_ptr, double* tstat_ptr) {
   // Returns 0 on success.  Caller is responsible for excluding constant
   // phenotypes.  t-statistic is +/-infinity when the fit is exact; this is
   // reported as NA for the original data, but still counts as more extreme
@@ -5685,8 +5779,8 @@ static inline uint32_t qfam_regress(uint32_t test_type, uint32_t nind, uint32_t 
   dxx = 1.0 / ((double)((int32_t)(nind - 1)));
   qt_var = (qt_ssq - qt_sum * qt_mean) * dxx;
   geno_var = geno_ssq - geno_sum * geno_mean;
-  if (geno_var <= geno_ssq * QFAM_SSQ_EPSILON) {
-    return 1;
+  if (geno_var <= geno_ssq * QFAM_SUSPICIOUS_SSQ_RATIO) {
+    return qfam_regress_accurate(test_type, nind, sample_lm_to_fss_idx, nm_lm_all, pheno_raw, qfam_b, qfam_w, qfam_permute, qfam_flip, beta_ptr, tstat_ptr);
   }
   geno_var *= dxx;
 
@@ -5694,12 +5788,11 @@ static inline uint32_t qfam_regress(uint32_t test_type, uint32_t nind, uint32_t 
   dxx = 1.0 / geno_var;
   beta = qt_g_covar * dxx;
   dxx = qt_var * dxx - beta * beta;
-  *beta_ptr = beta;
-  if (dxx * geno_var * ((double)((int32_t)(nind - 1))) <= qt_ssq * QFAM_SSQ_EPSILON) {
-    *tstat_ptr = (beta < 0.0)? (-INFINITY) : INFINITY;
-  } else {
-    *tstat_ptr = beta * sqrt(((double)((int32_t)(nind - 2))) / dxx);
+  if (dxx * geno_var * ((double)((int32_t)(nind - 1))) <= qt_ssq * QFAM_SUSPICIOUS_SSQ_RATIO) {
+    return qfam_regress_accurate(test_type, nind, sample_lm_to_fss_idx, nm_lm_all, pheno_raw, qfam_b, qfam_w, qfam_permute, qfam_flip, beta_ptr, tstat_ptr);
   }
+  *beta_ptr = beta;
+  *tstat_ptr = beta * sqrt(((double)((int32_t)(nind - 2))) / dxx);
   return 0;
 }
 
@@ -5719,6 +5812,7 @@ THREAD_RET_TYPE qfam_thread(void* arg) {
   uintptr_t* qfam_flip = g_qfam_flip;
   uintptr_t* nm_fss = &(g_nm_fss[tidx * round_up_pow2(fss_ctl, CACHELINE_WORD)]);
   uintptr_t* nm_lm = &(g_nm_lm[tidx * round_up_pow2(lm_ctl, CACHELINE_WORD)]);
+  uintptr_t* nm_lm_all = &(g_nm_lm_all[tidx * round_up_pow2(lm_ctl, CACHELINE_WORD)]);
   double* qfam_b = &(g_qfam_b[tidx * round_up_pow2(fss_ct, CACHELINE_DBL)]);
   double* qfam_w = &(g_qfam_w[tidx * round_up_pow2(lm_ct, CACHELINE_DBL)]);
   double* pheno_d2 = g_pheno_d2;
@@ -5811,6 +5905,8 @@ THREAD_RET_TYPE qfam_thread(void* arg) {
       nind = popcount_longs(nm_lm, lm_ctl);
       nind_recip = 1.0 / ((double)((int32_t)nind));
       cur_pheno = qfam_recenter_pheno(nm_lm, pheno_raw, qt_ssq_all, lm_ct, nind, pheno_d2, pheno_buf, &qt_sum, &qt_ssq);
+      // flip_precalc() clears nm_lm bits
+      memcpy(nm_lm_all, nm_lm, lm_ctl * sizeof(intptr_t));
       if (only_within) {
 	flip_precalc(lm_ct, qfam_w, cur_pheno, nm_lm, &geno_sum, &geno_ssq, &qt_g_prod);
       }
@@ -5846,7 +5942,7 @@ THREAD_RET_TYPE qfam_thread(void* arg) {
 	    perm_ptr = permute_edit_buf;
 	  }
 	}
-	if (!qfam_regress(test_type, nind, lm_ct, sample_lm_to_fss_idx, nm_lm, cur_pheno, qfam_b, qfam_w, perm_ptr, &(qfam_flip[pidx * flip_ctl]), nind_recip, qt_sum, qt_ssq, geno_sum, geno_ssq, qt_g_prod, &beta, &tstat)) {
+	if (!qfam_regress(test_type, nind, lm_ct, sample_lm_to_fss_idx, nm_lm, nm_lm_all, cur_pheno, pheno_raw, qfam_b, qfam_w, perm_ptr, &(qfam_flip[pidx * flip_ctl]), nind_recip, qt_sum, qt_ssq, geno_sum, geno_ssq, qt_g_prod, &beta, &tstat)) {
 	  cur_beta_sum += beta;
 	  cur_beta_ssq += beta * beta;
 	  tstat = fabs(tstat);
@@ -5935,6 +6031,7 @@ int32_t qfam(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, char* outn
   uintptr_t* lm_within2_founder;
   uintptr_t* nm_fss;
   uintptr_t* nm_lm;
+  uintptr_t* nm_lm_all;
   uintptr_t* lm_eligible;
   uintptr_t* loadbuf_raw;
   uintptr_t* workbuf;
@@ -6134,6 +6231,7 @@ int32_t qfam(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, char* outn
       bigstack_alloc_ui(fss_ct - 1, &precomputed_mods) ||
       bigstack_alloc_ul(round_up_pow2(fss_ct, CACHELINE_BIT) * qfam_thread_ct, &nm_fss) ||
       bigstack_alloc_ul(round_up_pow2(lm_ct, CACHELINE_BIT) * qfam_thread_ct, &nm_lm) ||
+      bigstack_alloc_ul(round_up_pow2(lm_ctl, CACHELINE_WORD) * qfam_thread_ct, &nm_lm_all) ||
       bigstack_alloc_d(lm_ct, &pheno_d2) ||
       bigstack_alloc_d(lm_ct, &pheno_raw) ||
       bigstack_alloc_d(round_up_pow2(lm_ct, CACHELINE_DBL) * qfam_thread_ct, &pheno_buf) ||
@@ -6165,6 +6263,7 @@ int32_t qfam(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, char* outn
   }
   g_nm_fss = nm_fss;
   g_nm_lm = nm_lm;
+  g_nm_lm_all = nm_lm_all;
   g_qfam_b = qfam_b;
   g_qfam_w = qfam_w;
   g_pheno_d2 = pheno_d2;
@@ -6319,10 +6418,11 @@ int32_t qfam(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, char* outn
 	  nind_recip = 1.0 / ((double)((int32_t)nind));
 	  cur_pheno = qfam_recenter_pheno(nm_lm, pheno_raw, qt_ssq_all, lm_ct, nind, pheno_d2, pheno_buf, &qt_sum, &qt_ssq);
 	  uii = qfam_pheno_constant(nm_lm, cur_pheno, lm_ct);
+	  memcpy(nm_lm_all, nm_lm, lm_ctl * sizeof(intptr_t));
 	  if (only_within) {
 	    flip_precalc(lm_ct, qfam_w, cur_pheno, nm_lm, &geno_sum, &geno_ssq, &qt_g_prod);
           }
-	  if ((!uii) && (!qfam_regress(test_type, nind, lm_ct, sample_lm_to_fss_idx, nm_lm, cur_pheno, qfam_b, qfam_w, dummy_perm, dummy_flip, nind_recip, qt_sum, qt_ssq, geno_sum, geno_ssq, qt_g_prod, &beta, &tstat)) && realnum(tstat)) {
+	  if ((!uii) && (!qfam_regress(test_type, nind, lm_ct, sample_lm_to_fss_idx, nm_lm, nm_lm_all, cur_pheno, pheno_raw, qfam_b, qfam_w, dummy_perm, dummy_flip, nind_recip, qt_sum, qt_ssq, geno_sum, geno_ssq, qt_g_prod, &beta, &tstat)) && realnum(tstat)) {
 	    bufptr = dtoa_g_wxp4x(beta, 10, ' ', bufptr);
 	    bufptr = dtoa_g_wxp4x(tstat, 12, ' ', bufptr);
 	    // do not apply --output-min-p since only the empirical p-value is
