@@ -66,6 +66,8 @@ GENO_KINDS = [
     (ALLELES_3, "2|.:50:30"),
     (ALLELES_3, "2/2:50:3"),
     (ALLELES_70, "0|69:50:30"),  # int16 GT
+    (ALLELES_70, "0|69|1:50:30"),  # triploid, so width-3 int16 GT
+    (ALLELES_70, "0/69/1:50:30"),
     (ALLELES_70, "69|1:5:30"),
     (ALLELES_70, ".|69:50:30"),
     (ALLELES_70, "69/69:50:30"),

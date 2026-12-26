@@ -7972,6 +7972,7 @@ BcfParseErr BcfConvertPhasedMultiallelic(const BcfImportBaseContext* bibcp, cons
               }
             }
           }
+          geno_word |= result << (2 * sample_idx_lowbits);
         }
         genovec[widx] = geno_word | gq_dp_fail_word;
         patch_01_set_alias[widx] = patch_01_set_hw;
