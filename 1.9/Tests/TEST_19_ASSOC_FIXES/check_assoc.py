@@ -241,6 +241,12 @@ for scale in (1, 10):
             row[-1] != "NA" and near(row[-3], 0.7 * scale) and near(row[-2], 0.35e9 * math.sqrt(n - 2)),
             row,
         )
+# One genuine residual, with and without a large constant offset.
+for offset in (10, 2000000000000):
+    row = big_qfam("--qfam mperm=5", lambda i, g: offset + 10 * g + (i == 0), 13)
+    check("--qfam isn't affected by a constant phenotype offset (%d)" % offset, row[-1] != "NA" and near(row[-3], 10) and near(row[-2], 250000), row)
+    row = big_qfam("--qfam mperm=5", lambda i, g: offset + 10 * g, 13)
+    check("--qfam reports NA for an exact fit with a constant phenotype offset (%d)" % offset, row[-3:] == ["NA"] * 3, row)
 # More families/singletons than eligible samples: this used to write past the
 # end of a buffer.  Unrelated founders aren't in the within-family regression,
 # so the main report is unaffected.

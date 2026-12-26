@@ -5645,10 +5645,11 @@ static uint32_t qfam_regress_accurate(uint32_t test_type, uint32_t nind, const u
   double nind_recip = 1.0 / ((double)((int32_t)nind));
   double qt_center = 0.0;
   double geno_center = 0.0;
+  double qt_abs_mean = 0.0;
+  double geno_abs_mean = 0.0;
   double geno_min = INFINITY;
   double geno_max = -INFINITY;
   double beta = 0.0;
-  double magnitude_ssq = 0.0;
   double resid_ssq = 0.0;
   double geno_ssq = 0.0;
   double resid_mean = 0.0;
@@ -5659,6 +5660,7 @@ static uint32_t qfam_regress_accurate(uint32_t test_type, uint32_t nind, const u
   double cur_geno;
   double dxx;
   double dyy;
+  uint32_t is_exact = 1;
   uint32_t pass_idx;
   uint32_t sample_idx;
   uint32_t uii;
@@ -5667,6 +5669,8 @@ static uint32_t qfam_regress_accurate(uint32_t test_type, uint32_t nind, const u
     cur_geno = qfam_get_geno(test_type, sample_lm_to_fss_idx, qfam_b, qfam_w, qfam_permute, qfam_flip, sample_idx);
     qt_center += pheno_raw[sample_idx];
     geno_center += cur_geno;
+    qt_abs_mean += fabs(pheno_raw[sample_idx]);
+    geno_abs_mean += fabs(cur_geno);
     if (cur_geno < geno_min) {
       geno_min = cur_geno;
     }
@@ -5680,6 +5684,8 @@ static uint32_t qfam_regress_accurate(uint32_t test_type, uint32_t nind, const u
   // These two don't need to be exact.
   qt_center *= nind_recip;
   geno_center *= nind_recip;
+  qt_abs_mean *= nind_recip;
+  geno_abs_mean *= nind_recip;
   // First pass gets an initial estimate of beta; the others correct it (and
   // the means), based on the residuals.
   for (pass_idx = 0; pass_idx < 3; pass_idx++) {
@@ -5688,7 +5694,7 @@ static uint32_t qfam_regress_accurate(uint32_t test_type, uint32_t nind, const u
     resid_sum = 0.0;
     resid_ssq = 0.0;
     resid_g_prod = 0.0;
-    magnitude_ssq = 0.0;
+    is_exact = 1;
     for (sample_idx = 0, uii = 0; uii < nind; sample_idx++, uii++) {
       next_set_unsafe_ck(nm_lm_all, &sample_idx);
       cur_geno = qfam_get_geno(test_type, sample_lm_to_fss_idx, qfam_b, qfam_w, qfam_permute, qfam_flip, sample_idx);
@@ -5699,7 +5705,12 @@ static uint32_t qfam_regress_accurate(uint32_t test_type, uint32_t nind, const u
       resid_sum += dyy;
       resid_ssq += dyy * dyy;
       resid_g_prod += dxx * dyy;
-      magnitude_ssq += pheno_raw[sample_idx] * pheno_raw[sample_idx] + beta * beta * cur_geno * cur_geno;
+      // Allow for an error of 16 * 2^{-52} times the magnitude of the operands.
+      // (This includes inexact representation of the phenotypes.)  The means
+      // account for error in the intercept.
+      if (fabs(dyy) > (16 * 2.220446049250313e-16) * (fabs(pheno_raw[sample_idx]) + qt_abs_mean + fabs(beta) * (fabs(cur_geno) + geno_abs_mean))) {
+        is_exact = 0;
+      }
     }
     if (pass_idx < 2) {
       beta += (resid_g_prod - resid_sum * geno_sum * nind_recip) / (geno_ssq - geno_sum * geno_sum * nind_recip);
@@ -5708,9 +5719,10 @@ static uint32_t qfam_regress_accurate(uint32_t test_type, uint32_t nind, const u
     }
   }
   *beta_ptr = beta;
-  // Allow for an error of 16 * 2^{-52} times the magnitude of the operands in
-  // each residual.  (This includes inexact representation of the phenotypes.)
-  if (resid_ssq <= magnitude_ssq * (256 * 4.930380657631324e-32)) {
+  // The fit is exact iff every residual can be explained by rounding error.
+  // (Don't compare sums here: with enough samples, that would hide a small
+  // number of genuine residuals.)
+  if (is_exact) {
     *tstat_ptr = (beta < 0.0)? (-INFINITY) : INFINITY;
   } else {
     *tstat_ptr = beta * sqrt(((double)((int32_t)(nind - 2))) * geno_ssq / resid_ssq);
