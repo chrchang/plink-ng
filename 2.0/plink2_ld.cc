@@ -3086,12 +3086,17 @@ THREAD_FUNC_DECL IndepVifThread(void* raw_arg) {
           }
         }
         while (window_rem > 1) {
-          // Leading submatrices smaller than this are nonsingular.
+          // The leading submatrix of size (bsearch_min - 1) is always nonsingular.
           uint32_t bsearch_min = 2;
           while (IndepVifInvertSub(corr_matrix, idx_remap, window_max, window_rem, sub_matrix, invert_buf1, invert_buf2)) {
-            // Singular: binary-search for the size of the smallest singular
-            // leading submatrix, then drop its last row/column, since that
-            // must be a linear combination of the others.
+            // Singular: binary-search for a singular leading submatrix where the
+            // next-smaller leading submatrix is nonsingular, then drop its last
+            // row/column, since that must be a linear combination of the others.
+            // This is the smallest singular leading submatrix, unless the
+            // correlation matrix is indefinite (possible with missing
+            // genotypes).  In the latter case, later variants may make the full
+            // matrix's null space exclude the dropped variant; that's fine,
+            // since it's still redundant given the earlier variants.
             if (unlikely(bsearch_min > window_rem)) {
               // Only possible with numeric instability.
               bsearch_min = 2;
