@@ -2561,6 +2561,7 @@ int32_t calc_homozyg(Homozyg_info* hp, FILE* bedfile, uintptr_t bed_offset, uint
   uint32_t older_uidx;
   uint32_t marker_cidx;
   uint32_t marker_cidx_max;
+  uint32_t window_ct;
   uint32_t swbuf_full;
   uint32_t max_pool_size;
   uint32_t max_roh_len;
@@ -2738,6 +2739,7 @@ int32_t calc_homozyg(Homozyg_info* hp, FILE* bedfile, uintptr_t bed_offset, uint
       }
       // now handle the last (window_size - 1) markers
       marker_cidx_max = marker_cidx + window_size;
+      window_ct = marker_cidx + 1;
       do {
 	widx = widx_next;
         marker_cidx++;
@@ -2747,7 +2749,13 @@ int32_t calc_homozyg(Homozyg_info* hp, FILE* bedfile, uintptr_t bed_offset, uint
 	  readbuf_cur = &(readbuf[widx * sample_ctl2]);
 	  swbuf_cur = &(swbuf[widx * sample_ctl]);
 	  vertical_bitct_subtract(swbuf_cur, sample_ct, swhit_cts);
-	  swhit_min = (int32_t)(((double)((int32_t)(marker_cidx_max - marker_cidx))) * hit_threshold + 1.0 - EPSILON);
+	  // number of windows containing this variant; on a short chromosome,
+	  // this is limited by the total number of windows
+	  uii = marker_cidx_max - marker_cidx;
+	  if (uii > window_ct) {
+	    uii = window_ct;
+	  }
+	  swhit_min = (int32_t)(((double)((int32_t)uii)) * hit_threshold + 1.0 - EPSILON);
 	} else {
 	  readbuf_cur = nullptr;
 	}
