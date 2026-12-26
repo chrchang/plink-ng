@@ -351,6 +351,13 @@ HEADER_INLINE uintptr_t ExpsearchD(const double* sorted_dbl_arr, uintptr_t start
   return start_idx + Expsearch0D(&(sorted_dbl_arr[start_idx]), end_idx - start_idx, needle);
 }
 
+// These return the number of elements <= needle, instead of < needle.
+uintptr_t Expsearch0UpperD(const double* sorted_dbl_arr, uintptr_t end_idx, double needle);
+
+HEADER_INLINE uintptr_t ExpsearchUpperD(const double* sorted_dbl_arr, uintptr_t start_idx, uintptr_t end_idx, double needle) {
+  return start_idx + Expsearch0UpperD(&(sorted_dbl_arr[start_idx]), end_idx - start_idx, needle);
+}
+
 uintptr_t UpperBoundNonemptyU32(const uint32_t* sorted_u32_arr, uintptr_t arr_length, uint32_t needle);
 
 HEADER_INLINE uintptr_t UpperBoundConstrainedNonemptyU32(const uint32_t* sorted_u32_arr, uintptr_t start_idx, uintptr_t end_idx, uint32_t needle) {

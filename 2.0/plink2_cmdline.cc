@@ -402,6 +402,30 @@ uintptr_t Expsearch0D(const double* sorted_dbl_arr, uintptr_t end_idx, double ne
   return start_idx;
 }
 
+uintptr_t Expsearch0UpperD(const double* sorted_dbl_arr, uintptr_t end_idx, double needle) {
+  uintptr_t next_incr = 1;
+  uintptr_t start_idx = 0;
+  uintptr_t cur_idx = 0;
+  while (cur_idx < end_idx) {
+    if (sorted_dbl_arr[cur_idx] > needle) {
+      end_idx = cur_idx;
+      break;
+    }
+    start_idx = cur_idx + 1;
+    cur_idx += next_incr;
+    next_incr *= 2;
+  }
+  while (start_idx < end_idx) {
+    const uintptr_t mid_idx = (start_idx + end_idx) / 2;
+    if (sorted_dbl_arr[mid_idx] <= needle) {
+      start_idx = mid_idx + 1;
+    } else {
+      end_idx = mid_idx;
+    }
+  }
+  return start_idx;
+}
+
 uintptr_t UpperBoundNonemptyU32(const uint32_t* sorted_u32_arr, uintptr_t arr_length, uint32_t needle) {
   uintptr_t min_idx = 0;
   uintptr_t max_idx = arr_length - 1;

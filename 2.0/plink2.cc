@@ -9395,9 +9395,15 @@ int main(int argc, char** argv) {
           uint32_t next_param_idx = 2;
           if (MatchUpperK(first_param_end, "KB") && (!first_param_end[2])) {
             is_kb = 1;
-          } else if (MatchUpperK(argvk[arg_idx + 2], "KB") && (!argvk[arg_idx + 2][2])) {
-            is_kb = 1;
-            next_param_idx = 3;
+          } else {
+            if (unlikely(*first_param_end)) {
+              snprintf(g_logbuf, kLogbufSize, "Error: Invalid --%s window size '%s'.\n", flagname_p, cur_modif);
+              goto main_ret_INVALID_CMDLINE_WWA;
+            }
+            if (MatchUpperK(argvk[arg_idx + 2], "KB") && (!argvk[arg_idx + 2][2])) {
+              is_kb = 1;
+              next_param_idx = 3;
+            }
           }
           if (is_kb) {
             pc.ld_info.prune_flags |= kfLdPruneWindowBp;
@@ -9411,14 +9417,15 @@ int main(int argc, char** argv) {
               }
             }
           } else {
+            // must check for non-integers before clamping
+            if (unlikely((first_paramd < 1.0) || (first_paramd != floor(first_paramd)))) {
+              snprintf(g_logbuf, kLogbufSize, "Error: Invalid --%s window size '%s'.\n", flagname_p, cur_modif);
+              goto main_ret_INVALID_CMDLINE_WWA;
+            }
             if (first_paramd > 2147483647) {
               pc.ld_info.prune_window_size = 2147483647;
             } else {
               pc.ld_info.prune_window_size = S_CAST(int32_t, first_paramd);
-              if (unlikely(!pc.ld_info.prune_window_size)) {
-                snprintf(g_logbuf, kLogbufSize, "Error: Invalid --%s window size '%s'.\n", flagname_p, cur_modif);
-                goto main_ret_INVALID_CMDLINE_WWA;
-              }
             }
           }
           if (unlikely(next_param_idx + 2 == param_ct)) {
