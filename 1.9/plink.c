@@ -1623,7 +1623,7 @@ int32_t plink(char* outname, char* outname_end, char* bedname, char* bimname, ch
 	  }
 	  if (pca_sample_ct < 2) {
 	    logerrprint("Error: Too few samples specified by --pca-cluster-names/--pca-clusters.\n");
-	    goto plink_ret_1;
+	    goto plink_ret_INVALID_CMDLINE;
 	  }
 	  if (pca_sample_ct == sample_ct) {
 	    logerrprint("Warning: --pca-cluster-names/--pca-clusters has no effect since all samples are\nin the named clusters.\n");
@@ -1656,6 +1656,15 @@ int32_t plink(char* outname, char* outname_end, char* bedname, char* bimname, ch
 	    if (pheno_c) {
 	      bitvec_and(pheno_nm, unfiltered_sample_ctl, pheno_c);
 	      pheno_ctrl_ct = pheno_nm_ct - popcount_longs(pheno_c, unfiltered_sample_ctl);
+	    }
+	  }
+	  if (cluster_ct) {
+	    // cluster_map must not refer to pruned samples
+	    clusters_drop_excluded(sample_exclude, &cluster_ct, cluster_map, cluster_starts, cluster_ids, max_cluster_id_len);
+	    if (!cluster_ct) {
+	      cluster_map = nullptr;
+	      cluster_starts = nullptr;
+	      cluster_ids = nullptr;
 	    }
 	  }
 	}
@@ -1980,7 +1989,7 @@ int32_t plink(char* outname, char* outname_end, char* bedname, char* bimname, ch
       retval = RET_CALC_NOT_YET_SUPPORTED;
       goto plink_ret_1;
     }
-    retval = ibs_test_calc(threads, read_dists_fname, marker_ct, unfiltered_sample_ct, sample_exclude, sample_ct, ibs_test_perms, pheno_nm_ct, pheno_ctrl_ct, pheno_nm, pheno_c);
+    retval = ibs_test_calc(threads, read_dists_fname, marker_ct - count_non_autosomal_markers(chrom_info_ptr, marker_exclude, 1, 1), unfiltered_sample_ct, sample_exclude, sample_ct, ibs_test_perms, pheno_nm_ct, pheno_ctrl_ct, pheno_nm, pheno_c);
     if (retval) {
       goto plink_ret_1;
     }
