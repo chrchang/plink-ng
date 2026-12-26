@@ -220,6 +220,47 @@ test "$(tr '\n' ' ' < tmp_indef.prune.in)" = "b x y "
 echo c > tmp_indef_pref.txt
 $plink2 --pfile tmp_indef --indep 5 5 2 --indep-preferred tmp_indef_pref.txt --out tmp_indef_pref > /dev/null
 test "$(tr '\n' ' ' < tmp_indef_pref.prune.in)" = "c x y "
+# Here, each pair of variants is only observed together in its own block of 8
+# samples, and only v0 is preferred.  v0's VIF is 2, and those of v1-v4 are 0,
+# 1.5, 1.5, and -0.5.  Removing v2 or v3 is enough to get v0 under the
+# threshold, while removing v1 would make the matrix singular.  chr2 is the same
+# as chr1, except that v3 and v4 are swapped.
+awk 'BEGIN {
+    OFS = "\t"
+    print "##fileformat=VCFv4.2"
+    print "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">"
+    line = "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT"
+    for (i = 0; i < 80; ++i) { line = line "\tS" i }
+    print line
+    # 4 * correlation, for pairs 01 02 03 04 12 13 14 23 24 34
+    split("-2 2 0 2 -2 2 -4 -2 -2 2", r4, " ")
+    split("0 1 2 3 4 0 1 2 4 3", order, " ")
+    for (v = 1; v <= 10; ++v) {
+        chr = (v <= 5)? 1 : 2
+        line = chr "\t" v "\t" chr "v" order[v] "\tA\tC\t.\t.\t.\tGT"
+        pair = 0
+        for (j = 0; j < 4; ++j) {
+            for (k = j + 1; k < 5; ++k) {
+                ++pair
+                for (t = 0; t < 8; ++t) {
+                    a = t % 2
+                    if ((order[v] == k) && (t < 4 - r4[pair])) { a = 1 - a }
+                    if ((order[v] != j) && (order[v] != k)) { a = "." }
+                    line = line "\t" a "/" a
+                }
+            }
+        }
+        print line
+    }
+}' > tmp_zerodiag.vcf
+printf '1v0\n2v0\n' > tmp_zerodiag_pref.txt
+$plink2 --vcf tmp_zerodiag.vcf --make-pgen --out tmp_zerodiag > /dev/null
+$plink2 --pfile tmp_zerodiag --indep 5 5 1.6 --indep-preferred tmp_zerodiag_pref.txt --out tmp_zerodiag > /dev/null
+for chr in 1 2; do
+    # v2 and v3 are tied
+    grep "^$chr" tmp_zerodiag.prune.out | grep -qx "${chr}v[23]"
+    test "$(grep -c "^$chr" tmp_zerodiag.prune.out)" -eq 1
+done
 
 # --- --indep-pairphase ---
 # v5swap has the same genotypes as v5 (genotype r^2 = 1), but opposite phase

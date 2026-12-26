@@ -3012,10 +3012,21 @@ static uint32_t IndepVifPruneSlots(const double* corr_matrix, const double* mafs
       // unprotected variant responsible for the largest part of the highest
       // VIF: if P is the inverse, removing variant j reduces P_{ii} by
       // P_{ij}^2 / P_{jj}.
+      // P_{jj} is normally >= 1.  But when the correlation matrix is
+      // indefinite (possible with missing genotypes), it can be
+      // - zero, in which case removing variant j would make the matrix
+      //   singular.  Skip j when P_{jj} is zero or close to it.
+      // - negative, in which case removing variant j would increase P_{ii}.
+      // If that leaves no candidates, fall back on removing the unprotected
+      // variant with the highest VIF.
       const double* protected_row = &(sub_matrix[max_protected_idx * S_CAST(uintptr_t, window_rem)]);
       double max_reduction = 0.0;
       for (uint32_t uii = protected_ct; uii != window_rem; ++uii) {
-        const double cur_reduction = protected_row[uii] * protected_row[uii] / sub_matrix[uii * (window_rem + 1)];
+        const double cur_vif = sub_matrix[uii * (window_rem + 1)];
+        if (cur_vif < kEpsilon) {
+          continue;
+        }
+        const double cur_reduction = protected_row[uii] * protected_row[uii] / cur_vif;
         if (cur_reduction > max_reduction) {
           max_reduction = cur_reduction;
           max_idx = uii;
