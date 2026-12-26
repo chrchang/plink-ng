@@ -6087,7 +6087,7 @@ int32_t main(int32_t argc, char** argv) {
 	if (enforce_param_ct_range(param_ct, argv[cur_arg], 1, 1)) {
 	  goto main_ret_INVALID_CMDLINE_2A;
 	}
-	if (scan_doublex(argv[cur_arg + 1], &dxx) || (dxx < 0.001)) {
+	if (scan_doublex(argv[cur_arg + 1], &dxx) || (!(dxx >= 0.001))) {
 	  snprintf(g_logbuf, LOGBUFLEN, "Error: Invalid --clump-kb parameter '%s'.\n", argv[cur_arg + 1]);
 	  goto main_ret_INVALID_CMDLINE_WW;
 	}
@@ -6095,7 +6095,9 @@ int32_t main(int32_t argc, char** argv) {
         if (dxx > 2147483647.0) {
 	  clump_info.bp_radius = 0x7ffffffe;
 	} else {
-	  clump_info.bp_radius = ((int32_t)(dxx * (1 + SMALL_EPSILON) - 1));
+	  // Variants strictly less than <radius> bp away are included, so this is
+	  // the largest integer smaller than the radius.
+	  clump_info.bp_radius = ((int32_t)ceil(dxx * (1 - SMALL_EPSILON))) - 1;
 	}
       } else if (!memcmp(argptr2, "lump-p1", 8)) {
         if (!clump_info.fname_ct) {
@@ -6105,7 +6107,7 @@ int32_t main(int32_t argc, char** argv) {
 	if (enforce_param_ct_range(param_ct, argv[cur_arg], 1, 1)) {
 	  goto main_ret_INVALID_CMDLINE_2A;
 	}
-	if (scan_doublex(argv[cur_arg + 1], &dxx) || (dxx <= 0) || (dxx > 1)) {
+	if (scan_doublex(argv[cur_arg + 1], &dxx) || (!(dxx > 0)) || (dxx > 1)) {
 	  snprintf(g_logbuf, LOGBUFLEN, "Error: Invalid --clump-p1 parameter '%s'.\n", argv[cur_arg + 1]);
 	  goto main_ret_INVALID_CMDLINE_WW;
 	}
@@ -6118,7 +6120,7 @@ int32_t main(int32_t argc, char** argv) {
 	if (enforce_param_ct_range(param_ct, argv[cur_arg], 1, 1)) {
 	  goto main_ret_INVALID_CMDLINE_2A;
 	}
-	if (scan_doublex(argv[cur_arg + 1], &dxx) || (dxx < clump_info.p1) || (dxx > 1)) {
+	if (scan_doublex(argv[cur_arg + 1], &dxx) || (!(dxx >= clump_info.p1)) || (dxx > 1)) {
 	  snprintf(g_logbuf, LOGBUFLEN, "Error: Invalid --clump-p2 parameter '%s'.\n", argv[cur_arg + 1]);
 	  goto main_ret_INVALID_CMDLINE_WW;
 	}
@@ -6131,7 +6133,7 @@ int32_t main(int32_t argc, char** argv) {
 	if (enforce_param_ct_range(param_ct, argv[cur_arg], 1, 1)) {
 	  goto main_ret_INVALID_CMDLINE_2A;
 	}
-	if (scan_doublex(argv[cur_arg + 1], &dxx) || (dxx >= 1)) {
+	if (scan_doublex(argv[cur_arg + 1], &dxx) || (!(dxx < 1))) {
 	  snprintf(g_logbuf, LOGBUFLEN, "Error: Invalid --clump-r2 parameter '%s'.\n", argv[cur_arg + 1]);
 	  goto main_ret_INVALID_CMDLINE_WW;
 	}
@@ -6156,7 +6158,7 @@ int32_t main(int32_t argc, char** argv) {
 	if (enforce_param_ct_range(param_ct, argv[cur_arg], 1, 1)) {
 	  goto main_ret_INVALID_CMDLINE_2A;
 	}
-	if (scan_doublex(argv[cur_arg + 1], &dxx) || (dxx < 0)) {
+	if (scan_doublex(argv[cur_arg + 1], &dxx) || (!(dxx >= 0))) {
 	  snprintf(g_logbuf, LOGBUFLEN, "Error: Invalid --clump-range-border parameter '%s'.\n", argv[cur_arg + 1]);
 	  goto main_ret_INVALID_CMDLINE_WW;
 	}

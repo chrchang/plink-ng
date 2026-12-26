@@ -12800,8 +12800,8 @@ typedef struct clump_entry_struct {
 
 typedef struct cur_clump_info_struct {
   double r2;
+  Clump_entry* entry;
   uint32_t marker_idx;
-  uint32_t fidx;
 } Cur_clump_info;
 
 typedef struct clump_missing_id_struct {
@@ -12824,6 +12824,97 @@ void update_clump_histo(double pval, uintptr_t* histo) {
   } else {
     histo[0] += 1;
   }
+}
+
+// Reports significant variants which are absent from the main dataset, at the
+// end of outfile if it's non-null, and as warnings otherwise.  Frees the list.
+// Returns 1 on out-of-memory.
+uint32_t clump_report_missing_ids(uintptr_t missing_variant_ct, uint32_t max_missing_id_len, Clump_missing_id** not_found_list_ptr, FILE* outfile) {
+  char* sorted_missing_variant_ids;
+  char* bufptr;
+  char* bufptr2;
+  double* sorted_pvals;
+  Clump_missing_id* cm_ptr;
+  uintptr_t ulii;
+  uintptr_t uljj;
+  double pval;
+  uint32_t uii;
+  uint32_t ujj;
+  // 1. sort by ID (could switch this to hash table-based too)
+  // 2. pick smallest pval when duplicates present
+  // 3. sort by pval
+  // 4. write results
+  if (bigstack_alloc_c(missing_variant_ct * max_missing_id_len, &sorted_missing_variant_ids) ||
+      bigstack_alloc_d(missing_variant_ct, &sorted_pvals)) {
+    return 1;
+  }
+  for (ulii = 0; ulii < missing_variant_ct; ulii++) {
+    cm_ptr = *not_found_list_ptr;
+    strcpy(&(sorted_missing_variant_ids[ulii * max_missing_id_len]), cm_ptr->idstr);
+    sorted_pvals[ulii] = cm_ptr->pval;
+    *not_found_list_ptr = cm_ptr->next;
+    free(cm_ptr);
+  }
+  if (qsort_ext(sorted_missing_variant_ids, missing_variant_ct, max_missing_id_len, strcmp_deref, (char*)sorted_pvals, sizeof(double))) {
+    return 1;
+  }
+  bufptr = sorted_missing_variant_ids;
+  uii = strlen(sorted_missing_variant_ids);
+  for (ulii = 1; ulii < missing_variant_ct; ulii++) {
+    bufptr2 = &(bufptr[max_missing_id_len]);
+    ujj = strlen(bufptr2);
+    if ((uii == ujj) && (!memcmp(bufptr, bufptr2, uii))) {
+      uljj = ulii - 1; // write index
+      pval = sorted_pvals[uljj];
+      if (pval > sorted_pvals[ulii]) {
+	pval = sorted_pvals[ulii];
+      }
+      while (++ulii < missing_variant_ct) {
+	bufptr2 = &(bufptr2[max_missing_id_len]);
+	ujj = strlen(bufptr2);
+	if ((uii == ujj) && (!memcmp(bufptr, bufptr2, uii))) {
+	  if (pval > sorted_pvals[ulii]) {
+	    pval = sorted_pvals[ulii];
+	  }
+	} else {
+	  sorted_pvals[uljj++] = pval;
+	  bufptr = &(bufptr[max_missing_id_len]);
+	  memcpy(bufptr, bufptr2, ujj + 1);
+	  pval = sorted_pvals[ulii];
+	  uii = ujj;
+	}
+      }
+      sorted_pvals[uljj] = pval;
+      ulii = uljj + 1; // save final array length
+      break;
+    }
+    bufptr = bufptr2;
+    uii = ujj;
+  }
+  missing_variant_ct = ulii;
+  if (qsort_ext((char*)sorted_pvals, missing_variant_ct, sizeof(double), double_cmp_deref, sorted_missing_variant_ids, max_missing_id_len)) {
+    return 1;
+  }
+  if (outfile) {
+    for (ulii = 0; ulii < missing_variant_ct; ulii++) {
+      fputs(&(sorted_missing_variant_ids[ulii * max_missing_id_len]), outfile);
+      fputs(" not found in dataset\n", outfile);
+    }
+    LOGPRINTF("%" PRIuPTR " top variant ID%s missing; see the end of the .clumped file.\n", missing_variant_ct, (missing_variant_ct == 1)? "" : "s");
+  } else {
+    uljj = MINV(missing_variant_ct, 3);
+    for (ulii = 0; ulii < uljj; ulii++) {
+      LOGERRPRINTFWW("Warning: '%s' is missing from the main dataset, and is a top variant.\n", &(sorted_missing_variant_ids[ulii * max_missing_id_len]));
+    }
+    if (missing_variant_ct > 3) {
+      fprintf(stderr, "%" PRIuPTR " more top variant ID%s missing; see log file.\n", missing_variant_ct - 3, (missing_variant_ct == 4)? "" : "s");
+      for (ulii = 3; ulii < missing_variant_ct; ulii++) {
+	LOGPREPRINTFWW("Warning: '%s' is missing from the main dataset, and is a top variant.\n", &(sorted_missing_variant_ids[ulii * max_missing_id_len]));
+	logstr(g_logbuf);
+      }
+    }
+  }
+  return 0;
 }
 
 int32_t clump_reports(FILE* bedfile, uintptr_t bed_offset, char* outname, char* outname_end, uintptr_t unfiltered_marker_ct, uintptr_t* marker_exclude, uintptr_t marker_ct, char* marker_ids, uintptr_t max_marker_id_len, uint32_t plink_maxsnp, uint32_t* marker_pos, char** marker_allele_ptrs, uintptr_t* marker_reverse, Chrom_info* chrom_info_ptr, uintptr_t unfiltered_sample_ct, uintptr_t* founder_info, Clump_info* clump_ip, uintptr_t* sex_male, uint32_t hh_exists, uint32_t allow_extra_chroms) {
@@ -12890,6 +12981,7 @@ int32_t clump_reports(FILE* bedfile, uintptr_t bed_offset, char* outname, char* 
   Clump_entry** clump_entries;
   Clump_entry* clump_entry_ptr;
   Clump_entry* best_entry_ptr;
+  Clump_entry* index_entry_ptr;
   Cur_clump_info* cur_clump_base;
   Cur_clump_info* cc_ptr;
   uintptr_t* col_bitfield;
@@ -12898,7 +12990,6 @@ int32_t clump_reports(FILE* bedfile, uintptr_t bed_offset, char* outname, char* 
   uintptr_t* index_data;
   uintptr_t* window_data;
   uintptr_t* window_data_ptr;
-  char* sorted_missing_variant_ids;
   char* sorted_header_dict;
   char* loadbuft; // t is for text
   char* cur_a1;
@@ -13279,7 +13370,8 @@ int32_t clump_reports(FILE* bedfile, uintptr_t bed_offset, char* outname, char* 
 	}
 	bufptr = skip_initial_spaces(bufptr2);
       }
-      if (scan_double(&(loadbuft[cur_parse_info[2]]), &pval)) {
+      // skip missing (NA, nan) and malformed p-values
+      if (scan_doublex(&(loadbuft[cur_parse_info[2]]), &pval) || (pval != pval)) {
 	continue;
       }
       if (pval < 0.0) {
@@ -13291,16 +13383,19 @@ int32_t clump_reports(FILE* bedfile, uintptr_t bed_offset, char* outname, char* 
 	// variant ID not in current fileset
 	if ((pval <= p1_thresh) && index_eligible) {
 	  // actually a top variant, track it
-	  missing_variant_ct++;
 	  // screw it, just allocate these outside the workspace
 	  uii = cur_parse_info[1];
 	  if (uii >= max_missing_id_len) {
 	    max_missing_id_len = uii + 1;
 	  }
 	  cm_ptr = (Clump_missing_id*)malloc(offsetof(Clump_missing_id, idstr) + uii + 1);
+	  if (!cm_ptr) {
+	    goto clump_reports_ret_NOMEM;
+	  }
 	  cm_ptr->pval = pval;
 	  cm_ptr->next = not_found_list;
 	  not_found_list = cm_ptr;
+	  missing_variant_ct++;
 	  memcpyx(cm_ptr->idstr, &(loadbuft[cur_parse_info[0]]), uii, '\0');
 	}
 	continue;
@@ -13375,6 +13470,12 @@ int32_t clump_reports(FILE* bedfile, uintptr_t bed_offset, char* outname, char* 
   index_ct = popcount_longs(cur_bitfield, marker_ctl);
   if (!index_ct) {
     logerrprint("Warning: No significant --clump results.  Skipping.\n");
+    if (missing_variant_ct) {
+      bigstack_double_reset(bigstack_mark, bigstack_end_mark);
+      if (clump_report_missing_ids(missing_variant_ct, max_missing_id_len, &not_found_list, nullptr)) {
+	goto clump_reports_ret_NOMEM;
+      }
+    }
     goto clump_reports_ret_1;
   }
   if (bigstack_alloc_d(index_ct, &sorted_pvals) ||
@@ -13386,12 +13487,14 @@ int32_t clump_reports(FILE* bedfile, uintptr_t bed_offset, char* outname, char* 
     marker_idx = next_set_unsafe(cur_bitfield, marker_idx);
     clump_entry_ptr = clump_entries[marker_idx];
     pval = clump_entry_ptr->pval;
-    if (!clump_index_first) {
-      while (clump_entry_ptr->next) {
-	clump_entry_ptr = clump_entry_ptr->next;
-	if (clump_entry_ptr->pval < pval) {
-	  pval = clump_entry_ptr->pval;
-	}
+    while (clump_entry_ptr->next) {
+      clump_entry_ptr = clump_entry_ptr->next;
+      // first file's entries are at the front of the list
+      if (clump_index_first && (clump_entry_ptr->fidx != 1)) {
+	break;
+      }
+      if (clump_entry_ptr->pval < pval) {
+	pval = clump_entry_ptr->pval;
       }
     }
     sorted_pvals[uii] = pval;
@@ -13607,14 +13710,13 @@ int32_t clump_reports(FILE* bedfile, uintptr_t bed_offset, char* outname, char* 
 	    dxx = clump_entry_ptr->pval;
 	    update_clump_histo(dxx, histo);
 	    if (dxx < p2_thresh) {
-	      if (((unsigned char*)cc_ptr) >= g_bigstack_end) {
+	      if (((unsigned char*)(&(cc_ptr[1]))) > g_bigstack_end) {
 		goto clump_reports_ret_NOMEM;
 	      }
 	      cc_ptr->r2 = cur_r2;
 	      cc_ptr->marker_idx = marker_idx;
-	      uii = clump_entry_ptr->fidx;
-	      cc_ptr->fidx = uii;
-	      if ((uii == best_fidx_match) && ((!best_entry_ptr) || (fabs(cur_r2) > fabs(max_r2)))) {
+	      cc_ptr->entry = clump_entry_ptr;
+	      if ((clump_entry_ptr->fidx == best_fidx_match) && ((!best_entry_ptr) || (fabs(cur_r2) > fabs(max_r2)))) {
 		max_r2 = cur_r2;
 		max_r2_uidx = marker_uidx;
 		best_entry_ptr = clump_entry_ptr;
@@ -13631,51 +13733,38 @@ int32_t clump_reports(FILE* bedfile, uintptr_t bed_offset, char* outname, char* 
     }
     pval = sorted_pvals[sp_idx];
     clump_entry_ptr = clump_entries[ivar_idx];
+    while (clump_entry_ptr->pval != pval) {
+      clump_entry_ptr = clump_entry_ptr->next;
+    }
+    index_entry_ptr = clump_entry_ptr;
+    index_fidx = index_entry_ptr->fidx;
+    if (annot_flattened) {
+      annot_ptr = index_entry_ptr->annot;
+    }
+    // other entries for the index variant
     uii = 0;
-    if (clump_entry_ptr->pval != pval) {
-      uii = 1;
-      do {
+    if ((!clump_best) || allow_overlap || (!is_set(cur_bitfield, ivar_idx))) {
+      for (clump_entry_ptr = clump_entries[ivar_idx]; clump_entry_ptr; clump_entry_ptr = clump_entry_ptr->next) {
+	if (clump_entry_ptr == index_entry_ptr) {
+	  continue;
+	}
+	uii = 1;
 	dxx = clump_entry_ptr->pval;
 	update_clump_histo(dxx, histo);
 	if (dxx < p2_thresh) {
-	  if (((unsigned char*)cc_ptr) >= g_bigstack_end) {
+	  if (((unsigned char*)(&(cc_ptr[1]))) > g_bigstack_end) {
 	    goto clump_reports_ret_NOMEM;
 	  }
 	  cc_ptr->r2 = 1;
 	  cc_ptr->marker_idx = ivar_idx;
-	  cc_ptr->fidx = clump_entry_ptr->fidx;
-	  // clump_best match should be impossible here
+	  cc_ptr->entry = clump_entry_ptr;
+	  if (clump_entry_ptr->fidx == best_fidx_match) {
+	    max_r2 = 1;
+	    max_r2_uidx = ivar_uidx;
+	    best_entry_ptr = clump_entry_ptr;
+	  }
 	  cc_ptr++;
 	}
-	clump_entry_ptr = clump_entry_ptr->next;
-      } while (clump_entry_ptr->pval != pval);
-    }
-    index_fidx = clump_entry_ptr->fidx;
-    if (annot_flattened) {
-      annot_ptr = clump_entry_ptr->annot;
-    }
-    if ((!clump_best) || allow_overlap || (!is_set(cur_bitfield, ivar_idx))) {
-      if (clump_entry_ptr->next) {
-	uii = 1;
-	do {
-	  clump_entry_ptr = clump_entry_ptr->next;
-	  dxx = clump_entry_ptr->pval;
-	  update_clump_histo(dxx, histo);
-	  if (dxx < p2_thresh) {
-	    if (((unsigned char*)cc_ptr) >= g_bigstack_end) {
-	      goto clump_reports_ret_NOMEM;
-	    }
-	    cc_ptr->r2 = 1;
-	    cc_ptr->marker_idx = ivar_idx;
-	    cc_ptr->fidx = clump_entry_ptr->fidx;
-	    if (clump_best) {
-	      max_r2 = 1;
-	      max_r2_uidx = ivar_uidx;
-	      best_entry_ptr = clump_entry_ptr;
-	    }
-	    cc_ptr++;
-	  }
-	} while (clump_entry_ptr->next);
       }
     }
     // include co-located entries in the clump and mark the position as clumped
@@ -13734,14 +13823,13 @@ int32_t clump_reports(FILE* bedfile, uintptr_t bed_offset, char* outname, char* 
 	    dxx = clump_entry_ptr->pval;
             update_clump_histo(dxx, histo);
 	    if (dxx < p2_thresh) {
-	      if (((unsigned char*)cc_ptr) >= g_bigstack_end) {
+	      if (((unsigned char*)(&(cc_ptr[1]))) > g_bigstack_end) {
 		goto clump_reports_ret_NOMEM;
 	      }
 	      cc_ptr->r2 = cur_r2;
 	      cc_ptr->marker_idx = marker_idx;
-	      uii = clump_entry_ptr->fidx;
-	      cc_ptr->fidx = uii;
-	      if ((uii == best_fidx_match) && ((!best_entry_ptr) || (fabs(cur_r2) > fabs(max_r2)))) {
+	      cc_ptr->entry = clump_entry_ptr;
+	      if ((clump_entry_ptr->fidx == best_fidx_match) && ((!best_entry_ptr) || (fabs(cur_r2) > fabs(max_r2)))) {
 		max_r2 = cur_r2;
 		max_r2_uidx = marker_uidx;
 		best_entry_ptr = clump_entry_ptr;
@@ -13768,11 +13856,11 @@ int32_t clump_reports(FILE* bedfile, uintptr_t bed_offset, char* outname, char* 
 	uii = index_fidx;
 	ulii = 0;
       } else {
-	uii = cur_clump_base[0].fidx;
+	uii = cur_clump_base[0].entry->fidx;
 	ulii = 1;
       }
       for (; ulii < cur_window_size; ulii++) {
-        if (uii != cur_clump_base[ulii].fidx) {
+        if (uii != cur_clump_base[ulii].entry->fidx) {
 	  break;
 	}
       }
@@ -13911,7 +13999,7 @@ int32_t clump_reports(FILE* bedfile, uintptr_t bed_offset, char* outname, char* 
 	g_textbuf[0] = '(';
 	for (ulii = 0; ulii < cur_window_size;) {
           fputs(&(marker_ids[marker_idx_to_uidx[cur_clump_base[ulii].marker_idx] * max_marker_id_len]), outfile);
-	  bufptr = uint32toa_x(cur_clump_base[ulii].fidx, ')', &(g_textbuf[1]));
+	  bufptr = uint32toa_x(cur_clump_base[ulii].entry->fidx, ')', &(g_textbuf[1]));
 	  ulii++;
 	  if (ulii != cur_window_size) {
 	    *bufptr++ = ',';
@@ -14016,9 +14104,9 @@ int32_t clump_reports(FILE* bedfile, uintptr_t bed_offset, char* outname, char* 
 	for (ulii = 0; ulii < cur_window_size; ulii++) {
 	  bufptr = memseta(g_textbuf, 32, 10);
 	  marker_idx = cur_clump_base[ulii].marker_idx;
+	  clump_entry_ptr = cur_clump_base[ulii].entry;
 	  if (last_marker_idx != marker_idx) {
 	    marker_uidx = marker_idx_to_uidx[marker_idx];
-	    clump_entry_ptr = clump_entries[marker_idx];
 	    if (rg_setdefs) {
 	      uii = marker_pos[marker_uidx];
 	      uljj = 0; // range group idx
@@ -14032,10 +14120,6 @@ int32_t clump_reports(FILE* bedfile, uintptr_t bed_offset, char* outname, char* 
 	      }
 	      unmatched_group_ct -= ulkk;
 	    }
-	  }
-	  ukk = cur_clump_base[ulii].fidx;
-	  while (clump_entry_ptr->fidx != ukk) {
-	    clump_entry_ptr = clump_entry_ptr->next;
 	  }
 	  bufptr = fw_strcpy(plink_maxsnp, &(marker_ids[marker_uidx * max_marker_id_len]), bufptr);
 	  *bufptr++ = ' ';
@@ -14075,7 +14159,7 @@ int32_t clump_reports(FILE* bedfile, uintptr_t bed_offset, char* outname, char* 
 	  fwrite(cur_a2, 1, a2_len, outfile);
 	  fputs(bufptr3, outfile);
 	  g_textbuf[0] = ' ';
-	  bufptr = uint32toa_w4x(cur_clump_base[ulii].fidx, ' ', &(g_textbuf[1]));
+	  bufptr = uint32toa_w4x(clump_entry_ptr->fidx, ' ', &(g_textbuf[1]));
 	  bufptr = dtoa_g_wxp3x(clump_entry_ptr->pval, 12, ' ', bufptr);
 	  if (fwrite_checked(g_textbuf, bufptr - g_textbuf, outfile)) {
 	    goto clump_reports_ret_WRITE_FAIL;
@@ -14160,84 +14244,19 @@ int32_t clump_reports(FILE* bedfile, uintptr_t bed_offset, char* outname, char* 
   }
   putc_unlocked('\n', outfile);
   if (missing_variant_ct) {
-    // 1. sort by ID (could switch this to hash table-based too)
-    // 2. pick smallest pval when duplicates present
-    // 3. sort by pval
-    // 4. write results
     bigstack_double_reset(bigstack_mark, bigstack_end_mark);
-    if (bigstack_alloc_c(missing_variant_ct * max_missing_id_len, &sorted_missing_variant_ids) ||
-	bigstack_alloc_d(missing_variant_ct, &sorted_pvals)) {
+    if (clump_report_missing_ids(missing_variant_ct, max_missing_id_len, &not_found_list, clump_verbose? outfile : nullptr)) {
       goto clump_reports_ret_NOMEM;
-    }
-    for (ulii = 0; ulii < missing_variant_ct; ulii++) {
-      cm_ptr = not_found_list;
-      strcpy(&(sorted_missing_variant_ids[ulii * max_missing_id_len]), cm_ptr->idstr);
-      sorted_pvals[ulii] = cm_ptr->pval;
-      not_found_list = not_found_list->next;
-      free(cm_ptr);
-    }
-    if (qsort_ext(sorted_missing_variant_ids, missing_variant_ct, max_missing_id_len, strcmp_deref, (char*)sorted_pvals, sizeof(double))) {
-      goto clump_reports_ret_NOMEM;
-    }
-    bufptr = sorted_missing_variant_ids;
-    uii = strlen(sorted_missing_variant_ids);
-    for (ulii = 1; ulii < missing_variant_ct; ulii++) {
-      bufptr2 = &(bufptr[max_missing_id_len]);
-      ujj = strlen(bufptr2);
-      if ((uii == ujj) && (!memcmp(bufptr, bufptr2, uii))) {
-	uljj = ulii - 1; // write index
-	pval = sorted_pvals[uljj];
-	if (pval > sorted_pvals[ulii]) {
-	  pval = sorted_pvals[ulii];
-	}
-        while (++ulii < missing_variant_ct) {
-	  bufptr2 = &(bufptr2[max_missing_id_len]);
-	  ujj = strlen(bufptr2);
-	  if ((uii == ujj) && (!memcmp(bufptr, bufptr2, uii))) {
-	    if (pval > sorted_pvals[ulii]) {
-	      pval = sorted_pvals[ulii];
-	    }
-	  } else {
-	    sorted_pvals[uljj++] = pval;
-	    bufptr = &(bufptr[max_missing_id_len]);
-	    memcpy(bufptr, bufptr2, ujj + 1);
-	    pval = sorted_pvals[ulii];
-	    uii = ujj;
-	  }
-	}
-	sorted_pvals[uljj] = pval;
-	ulii = uljj + 1; // save final array length
-	break;
-      }
-      bufptr = bufptr2;
-      uii = ujj;
-    }
-    missing_variant_ct = ulii;
-    if (qsort_ext((char*)sorted_pvals, missing_variant_ct, sizeof(double), double_cmp_deref, sorted_missing_variant_ids, max_missing_id_len)) {
-      goto clump_reports_ret_NOMEM;
-    }
-    if (clump_verbose) {
-      for (ulii = 0; ulii < missing_variant_ct; ulii++) {
-	fputs(&(sorted_missing_variant_ids[ulii * max_missing_id_len]), outfile);
-	fputs(" not found in dataset\n", outfile);
-      }
-      LOGPRINTF("%" PRIuPTR " top variant ID%s missing; see the end of the .clumped file.\n", missing_variant_ct, (missing_variant_ct == 1)? "" : "s");
-    } else {
-      uljj = MINV(missing_variant_ct, 3);
-      for (ulii = 0; ulii < uljj; ulii++) {
-	LOGERRPRINTFWW("Warning: '%s' is missing from the main dataset, and is a top variant.\n", &(sorted_missing_variant_ids[ulii * max_missing_id_len]));
-      }
-      if (missing_variant_ct > 3) {
-        fprintf(stderr, "%" PRIuPTR " more top variant ID%s missing; see log file.\n", missing_variant_ct - 3, (missing_variant_ct == 4)? "" : "s");
-	for (ulii = 3; ulii < missing_variant_ct; ulii++) {
-	  LOGPREPRINTFWW("Warning: '%s' is missing from the main dataset, and is a top variant.\n", &(sorted_missing_variant_ids[ulii * max_missing_id_len]));
-	  logstr(g_logbuf);
-	}
-      }
     }
   }
   putc_unlocked('\n', outfile);
   if (fclose_null(&outfile)) {
+    goto clump_reports_ret_WRITE_FAIL;
+  }
+  if (outfile_ranges && fclose_null(&outfile_ranges)) {
+    goto clump_reports_ret_WRITE_FAIL;
+  }
+  if (outfile_best && fclose_null(&outfile_best)) {
     goto clump_reports_ret_WRITE_FAIL;
   }
   outname_end[8] = '\0';

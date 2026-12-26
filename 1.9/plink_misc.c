@@ -5473,6 +5473,51 @@ static inline uint32_t uint32_decode_5_hi_uchar(const char* start) {
   return uii;
 }
 
+// Requires the entire token to be a number.  Falls back on the slower general
+// parser when it isn't just a digit string.
+static uint32_t meta_scan_bp(const char* ss, uint32_t* bp_ptr) {
+  const char* ss_end = ss;
+  while (is_digit(*ss_end)) {
+    ss_end++;
+  }
+  if (is_space_or_eoln(*ss_end)) {
+    return scan_uint_defcap(ss, bp_ptr);
+  }
+  return (ss_end == ss) || scan_uint_defcapx(ss, bp_ptr);
+}
+
+// Both --meta-analysis load passes must accept the same rows, since the first
+// pass's per-variant file counts size the second pass's buffers.
+// Return value is a bitmask of problem_strings[] indexes.
+static uint32_t meta_scan_stats(char** token_ptrs, uint32_t input_beta, uint32_t weighted_z, double* effect_ptr, double* se_ptr, double* pval_ptr, double* ess_ptr) {
+  uint32_t problem_mask = 0;
+  if (scan_finite_doublex(token_ptrs[1], effect_ptr) || ((!input_beta) && (!((*effect_ptr) > 0.0)))) {
+    problem_mask |= 0x10;
+  }
+  // A zero standard error is as unusable as a negative one: the
+  // inverse-variance weight is 1 / (se * se), so it turns the whole
+  // variant's estimate into a NaN while still being counted in N.
+  if (scan_finite_doublex(token_ptrs[2], se_ptr) || (!((*se_ptr) > 0.0))) {
+    problem_mask |= 0x20;
+  }
+  if (weighted_z) {
+    if (scan_doublex(token_ptrs[3], pval_ptr) || (!((*pval_ptr) >= 0.0)) || ((*pval_ptr) > 1.0)) {
+      problem_mask |= 0x80;
+    }
+    if (scan_finite_doublex(token_ptrs[4], ess_ptr) || (!((*ess_ptr) > 0.0))) {
+      problem_mask |= 0x100;
+    }
+  }
+  return problem_mask;
+}
+
+// Two-sided normal p-value.  chiprob_p() fails on infinite input, which occurs
+// when the square of zz overflows.
+static double meta_z_to_p(double zz) {
+  const double chisq = zz * zz;
+  return (chisq == INFINITY)? 0.0 : chiprob_p(chisq, 1);
+}
+
 // Writes the two-sided p-value of weighted-Z statistic zz in an 11-character
 // field.  This previously used 1 - 2|normdist(|zz|) - 0.5|, where normdist()
 // is PLINK 1.07's Abramowitz-Stegun approximation: it was off by ~0.4% in the
@@ -5584,17 +5629,21 @@ int32_t meta_analysis(char* input_fnames, char* chrfield_search_order, char* snp
   uint32_t* uiptr;
   double cur_beta;
   double cur_se;
-  double cur_inv_var;
+  double cur_weight;
+  double min_se;
   double numer;
   double denom;
   double denom2;
+  double pair_sum;
   double numer_random;
   double denom_random;
+  double scale_random;
+  double cur_df;
   double tau2;
+  double tau;
   double meta_q;
-  double varsum;
+  double scaled_q;
   double summ;
-  double varsum_random;
   double summ_random;
   double summtest;
   double summtest_random;
@@ -5924,7 +5973,8 @@ int32_t meta_analysis(char* input_fnames, char* chrfield_search_order, char* snp
 	goto meta_analysis_ret_NOMEM;
       }
       loadbuf = (char*)(&(bigstack_end_mark[-((intptr_t)loadbuf_size)]));
-      duplicate_id_htable_write = (Ll_str*)loadbuf;
+      // entries must be word-aligned, while loadbuf may not be
+      duplicate_id_htable_write = (Ll_str*)(((uintptr_t)loadbuf) & (~(sizeof(intptr_t) - ONELU)));
       htable_write_limit = ((uintptr_t)loadbuf) - loadbuf_size - 16;
       token_ct = parse_max;
       retval = meta_analysis_open_and_read_header(fname_ptr, loadbuf, loadbuf_size, sorted_header_dict, header_id_map, header_dict_ct, max_header_len, weighted_z, &token_ct, &gz_infile, col_skips, col_sequence, &line_idx, &line_max);
@@ -6003,7 +6053,7 @@ int32_t meta_analysis(char* input_fnames, char* chrfield_search_order, char* snp
 	      continue;
 	    }
 	  }
-	  if (scan_uint_defcap(token_ptrs[6], &cur_bp)) {
+	  if (meta_scan_bp(token_ptrs[6], &cur_bp)) {
 	    problem_mask |= 2;
 	  }
 	  if (!no_allele) {
@@ -6026,29 +6076,12 @@ int32_t meta_analysis(char* input_fnames, char* chrfield_search_order, char* snp
 	    }
 	  }
 	}
-	if (scan_double(token_ptrs[1], &cur_beta) || (cur_beta == INFINITY) || ((!input_beta) && (!(cur_beta > 0))) || (input_beta && ((cur_beta != cur_beta) || (cur_beta == -INFINITY)))) {
-	  problem_mask |= 0x10;
-	}
-	// A zero standard error is as unusable as a negative one: the
-	// inverse-variance weight is 1 / (se * se), so it turns the whole
-	// variant's estimate into a NaN while still being counted in N.
-	if (scan_double(token_ptrs[2], &cur_se) || (!(cur_se > 0.0)) || (cur_se == INFINITY)) {
-	  problem_mask |= 0x20;
-	}
-	if (weighted_z) {
-	  if (scan_double(token_ptrs[3], &cur_p) || (!(cur_p >= 0.0)) || (cur_p > 1.0)) {
-	    problem_mask |= 0x80;
-	  }
-          // update (13 Sep 2026): SE=0 isn't really salvageable, but treating
-          // cur_p<DBL_MIN as cur_p=DBL_MIN should prevent the latter type of
-          // significant result from getting lost.
-          if ((!(problem_mask & 0x80)) && (cur_p < 2.2250738585072014e-308)) {
-            ++p_underflow_ct;
-            cur_p = 2.2250738585072014e-308;
-          }
-	  if (scan_double(token_ptrs[4], &cur_ess) || (!(cur_ess > 0.0)) || (cur_ess == INFINITY)) {
-	    problem_mask |= 0x100;
-	  }
+	problem_mask |= meta_scan_stats(token_ptrs, input_beta, weighted_z, &cur_beta, &cur_se, &cur_p, &cur_ess);
+	// update (13 Sep 2026): SE=0 isn't really salvageable, but treating
+	// cur_p<DBL_MIN as cur_p=DBL_MIN should prevent the latter type of
+	// significant result from getting lost.
+	if (weighted_z && (!(problem_mask & 0x80)) && (cur_p < 2.2250738585072014e-308)) {
+	  ++p_underflow_ct;
 	}
 	// check main hash table.  As in PLINK 1.07, a variant is identified by
 	// chromosome, position and ID (just ID with 'no-map').
@@ -6448,7 +6481,7 @@ int32_t meta_analysis(char* input_fnames, char* chrfield_search_order, char* snp
 	    if (!is_set(chrom_info_ptr->chrom_mask, cur_chrom)) {
 	      continue;
 	    }
-	    if (scan_uint_defcap(token_ptrs[6], &cur_bp)) {
+	    if (meta_scan_bp(token_ptrs[6], &cur_bp)) {
 	      continue;
 	    }
 	    if (!no_allele) {
@@ -6468,28 +6501,14 @@ int32_t meta_analysis(char* input_fnames, char* chrfield_search_order, char* snp
 	      }
 	    }
 	  }
-	  if (scan_double(token_ptrs[1], &cur_beta)) {
+	  if (meta_scan_stats(token_ptrs, input_beta, weighted_z, &cur_beta, &cur_se, &cur_p, &cur_ess)) {
 	    continue;
 	  }
 	  if (!input_beta) {
 	    cur_beta = log(cur_beta);
 	  }
-	  if (!realnum(cur_beta)) {
-	    continue;
-	  }
-	  if (scan_double(token_ptrs[2], &cur_se) || (!(cur_se > 0.0)) || (cur_se == INFINITY)) {
-	    continue;
-	  }
-	  if (weighted_z) {
-	    if (scan_double(token_ptrs[3], &cur_p) || (!(cur_p >= 0.0)) || (cur_p > 1.0)) {
-	      continue;
-	    }
-	    if (cur_p < 2.2250738585072014e-308) {
-	      cur_p = 2.2250738585072014e-308;
-	    }
-	    if (scan_double(token_ptrs[4], &cur_ess) || (!(cur_ess > 0.0)) || (cur_ess == INFINITY)) {
-	      continue;
-	    }
+	  if (weighted_z && (cur_p < 2.2250738585072014e-308)) {
+	    cur_p = 2.2250738585072014e-308;
 	  }
 	  bufptr = token_ptrs[0];
 	  if (use_map) {
@@ -6659,51 +6678,66 @@ int32_t meta_analysis(char* input_fnames, char* chrfield_search_order, char* snp
 	wptr = width_force(3, wptr, uint32toa(cur_file_ct, wptr));
 	if (cur_file_ct >= 2) {
 	  // and here's the actual computation.
+	  // Inverse-variance weights are scaled by the square of the smallest SE,
+	  // so they can't overflow.
+	  min_se = INFINITY;
+	  for (file_idx = 1; file_idx <= cur_file_ct; file_idx++) {
+	    cur_se = cur_data_ptr[((int32_t)(file_idx + weighted_z)) * (-2) + 1];
+	    if (cur_se < min_se) {
+	      min_se = cur_se;
+	    }
+	  }
 	  numer = 0.0;
 	  denom = 0.0;
-	  denom2 = 0.0;
+	  // sum of w_i * w_j over all i < j.  2 * pair_sum / denom is equal to the
+	  // usual denom - (sum of squared weights) / denom, without the
+	  // catastrophic cancellation when one weight dominates.
+	  pair_sum = 0.0;
 	  for (file_idx = 1; file_idx <= cur_file_ct; file_idx++) {
 	    ii = ((int32_t)(file_idx + weighted_z)) * (-2);
-	    cur_beta = cur_data_ptr[ii];
-	    cur_se = cur_data_ptr[ii + 1];
-	    cur_inv_var = 1.0 / (cur_se * cur_se);
-	    numer += cur_inv_var * cur_beta;
-	    denom += cur_inv_var;
-	    denom2 += cur_inv_var * cur_inv_var;
+	    dxx = min_se / cur_data_ptr[ii + 1];
+	    cur_weight = dxx * dxx;
+	    numer += cur_weight * cur_data_ptr[ii];
+	    pair_sum += cur_weight * denom;
+	    denom += cur_weight;
 	  }
-	  varsum = 1.0 / denom;
-	  summ = numer * varsum;
+	  summ = numer / denom;
+	  summtest = (summ / min_se) * sqrt(denom);
 	  meta_q = 0.0;
+	  scaled_q = 0.0;
 	  for (file_idx = 1; file_idx <= cur_file_ct; file_idx++) {
 	    ii = ((int32_t)(file_idx + weighted_z)) * (-2);
-	    cur_beta = cur_data_ptr[ii];
+	    cur_beta = cur_data_ptr[ii] - summ;
 	    cur_se = cur_data_ptr[ii + 1];
-	    dxx = (cur_beta - summ) / cur_se;
+	    dxx = cur_beta / cur_se;
 	    meta_q += dxx * dxx;
+	    dxx = cur_beta * (min_se / cur_se);
+	    scaled_q += dxx * dxx;
 	  }
-	  dxx = (double)((int32_t)(cur_file_ct - 1));
-	  tau2 = (meta_q - dxx) / (denom - denom2 / denom);
+	  cur_df = (double)((int32_t)(cur_file_ct - 1));
+	  tau2 = (scaled_q - cur_df * min_se * min_se) * denom / (2 * pair_sum);
 	  if (tau2 < 0.0) {
 	    tau2 = 0.0;
 	  }
+	  // same idea for the random-effects weights
+	  tau = sqrt(tau2);
+	  scale_random = MAXV(min_se, tau);
 	  numer_random = 0.0;
 	  denom_random = 0.0;
 	  for (file_idx = 1; file_idx <= cur_file_ct; file_idx++) {
 	    ii = ((int32_t)(file_idx + weighted_z)) * (-2);
-	    cur_beta = cur_data_ptr[ii];
-	    cur_se = cur_data_ptr[ii + 1];
-	    cur_inv_var = 1.0 / (cur_se * cur_se + tau2);
-	    numer_random += cur_inv_var * cur_beta;
-	    denom_random += cur_inv_var;
+	    cur_se = cur_data_ptr[ii + 1] / scale_random;
+	    dxx = tau / scale_random;
+	    cur_weight = 1.0 / (cur_se * cur_se + dxx * dxx);
+	    numer_random += cur_weight * cur_data_ptr[ii];
+	    denom_random += cur_weight;
 	  }
-	  varsum_random = 1.0 / denom_random;
-	  summ_random = numer_random * varsum_random;
-	  summtest = summ / sqrt(varsum);
-	  summtest_random = summ_random / sqrt(varsum_random);
-	  p1 = chiprob_p(summtest * summtest, 1);
-	  pr = chiprob_p(summtest_random * summtest_random, 1);
-	  pq = chiprob_p(meta_q, dxx);
-	  meta_i = 100 * ((meta_q - dxx) / meta_q);
+	  summ_random = numer_random / denom_random;
+	  summtest_random = (summ_random / scale_random) * sqrt(denom_random);
+	  p1 = meta_z_to_p(summtest);
+	  pr = meta_z_to_p(summtest_random);
+	  pq = (meta_q == INFINITY)? 0.0 : chiprob_p(meta_q, cur_df);
+	  meta_i = 100 * (1.0 - cur_df / meta_q);
 	  if (meta_i < 0.0) {
 	    meta_i = 0.0;
 	  } else if (meta_i > 100) {
@@ -6749,7 +6783,7 @@ int32_t meta_analysis(char* input_fnames, char* chrfield_search_order, char* snp
             cur_beta = cur_data_ptr[ii];
             cur_se = cur_data_ptr[ii + 1];
             summtest = cur_beta / cur_se;
-            p1 = chiprob_p(summtest * summtest, 1);
+            p1 = meta_z_to_p(summtest);
             *wptr++ = ' ';
             if (p1 >= 0.0) {
               p1 = MAXV(p1, output_min_p);
@@ -6811,6 +6845,9 @@ int32_t meta_analysis(char* input_fnames, char* chrfield_search_order, char* snp
     }
     if (pass_idx) {
       putc_unlocked('\r', stdout);
+    }
+    if (fclose_null(&outfile)) {
+      goto meta_analysis_ret_WRITE_FAIL;
     }
     LOGPRINTFWW("--meta-analysis: %" PRIuPTR " variant%s processed; results written to %s .\n", final_variant_ct, (final_variant_ct == 1)? "" : "s", outname);
     if (p_underflow_ct) {
