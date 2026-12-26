@@ -634,14 +634,19 @@ static double LinearRecomputeRss(const LinearRssSrc* srcp, const double* xtx_inv
 // below), on the unscaled (X^T X)^{-1}: it doesn't depend on the residual
 // variance, so it's still applied to exact fits.  buf must have space for
 // predictor_ct doubles.
+//
+// The intercept is exempt from this check: its correlation with a covariate's
+// coefficient estimate depends on the covariate's mean, and approaches 1 when
+// the mean is negative and large relative to the standard deviation.  That
+// doesn't affect the other coefficients.
 static uint32_t LinearCoefCorrTooHigh(const double* xtx_inv, uint32_t predictor_ct, double* buf) {
-  for (uint32_t pred_idx = 0; pred_idx != predictor_ct; ++pred_idx) {
+  for (uint32_t pred_idx = 1; pred_idx < predictor_ct; ++pred_idx) {
     buf[pred_idx] = sqrt(xtx_inv[pred_idx * (predictor_ct + 1)]);
   }
-  for (uint32_t pred_idx = 1; pred_idx != predictor_ct; ++pred_idx) {
+  for (uint32_t pred_idx = 2; pred_idx < predictor_ct; ++pred_idx) {
     const double cur_diag_sqrt = 0.99999 * buf[pred_idx];
     const double* xtx_inv_row = &(xtx_inv[pred_idx * predictor_ct]);
-    for (uint32_t pred_idx2 = 0; pred_idx2 != pred_idx; ++pred_idx2) {
+    for (uint32_t pred_idx2 = 1; pred_idx2 != pred_idx; ++pred_idx2) {
       if (xtx_inv_row[pred_idx2] > cur_diag_sqrt * buf[pred_idx2]) {
         return 1;
       }
@@ -1992,10 +1997,11 @@ THREAD_FUNC_DECL GlmLinearThread(void* raw_arg) {
               }
               if (!is_exact_fit) {
                 dbl_2d_buf[0] = sqrt(xtx_inv[0]);
-                for (uint32_t pred_uidx = 1; pred_uidx != cur_predictor_ct; ++pred_uidx) {
+                // intercept is exempt, see LinearCoefCorrTooHigh()
+                for (uint32_t pred_uidx = 2; pred_uidx < cur_predictor_ct; ++pred_uidx) {
                   const double cur_xtx_inv_diag_sqrt = 0.99999 * dbl_2d_buf[pred_uidx];
                   const double* xtx_inv_row = &(xtx_inv[pred_uidx * cur_predictor_ct]);
-                  for (uint32_t pred_uidx2 = 0; pred_uidx2 != pred_uidx; ++pred_uidx2) {
+                  for (uint32_t pred_uidx2 = 1; pred_uidx2 != pred_uidx; ++pred_uidx2) {
                     if (xtx_inv_row[pred_uidx2] > cur_xtx_inv_diag_sqrt * dbl_2d_buf[pred_uidx2]) {
                       glm_err = SetGlmErr0(kGlmErrcodeCoefCorrTooHigh);
                       goto GlmLinearThread_skip_regression;
@@ -4454,10 +4460,11 @@ THREAD_FUNC_DECL GlmLinearSubbatchThread(void* raw_arg) {
                 }
                 if (!is_exact_fit) {
                   dbl_2d_buf[0] = sqrt(xtx_inv2[0]);
-                  for (uint32_t pred_uidx = 1; pred_uidx != cur_predictor_ct; ++pred_uidx) {
+                  // intercept is exempt, see LinearCoefCorrTooHigh()
+                  for (uint32_t pred_uidx = 2; pred_uidx < cur_predictor_ct; ++pred_uidx) {
                     const double cur_xtx_inv2_diag_sqrt = 0.99999 * dbl_2d_buf[pred_uidx];
                     const double* xtx_inv2_row = &(xtx_inv2[pred_uidx * cur_predictor_ct]);
-                    for (uint32_t pred_uidx2 = 0; pred_uidx2 != pred_uidx; ++pred_uidx2) {
+                    for (uint32_t pred_uidx2 = 1; pred_uidx2 != pred_uidx; ++pred_uidx2) {
                       if (xtx_inv2_row[pred_uidx2] > cur_xtx_inv2_diag_sqrt * dbl_2d_buf[pred_uidx2]) {
                         glm_err = SetGlmErr0(kGlmErrcodeCoefCorrTooHigh);
                         goto GlmLinearSubbatchThread_skip_regression_for_one_pheno;

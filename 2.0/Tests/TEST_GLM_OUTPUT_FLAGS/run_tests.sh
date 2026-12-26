@@ -90,6 +90,27 @@ awk 'BEGIN { print "#FID IID C1 C2"; for (i = 0; i < 40; ++i) { c1 = (i * 17) % 
 $plink2 --pedmap tmp_cc --covar tmp_cc.cov --glm --vif 1e12 --max-corr 0.9999999999 --out tmp_cc > /dev/null
 awk 'NR > 1 { if ($NF != "COEF_CORR_TOO_HIGH") exit 1; ++n } END { exit (n != 3) }' tmp_cc.PHENO1.glm.linear
 
+# The intercept is exempt from that check.  With 'intercept', covariates aren't
+# centered, so a covariate with a large negative mean has a coefficient estimate
+# almost perfectly correlated with the intercept's.  Results must match those
+# with a large positive mean.  (Single-precision logistic regression isn't
+# accurate with this covariate, so we just check that there's a result.)
+awk 'BEGIN { print "#FID IID QT CC"; for (i = 0; i < 40; ++i) printf "F%d I %g %d\n", i, (i * 37) % 11 + 1, 1 + ((i * 29) % 7 < 3) }' > tmp_ic_y.txt
+for sign in - ""; do
+    awk -v sign="$sign" 'BEGIN { print "#FID IID C1"; for (i = 0; i < 40; ++i) printf "F%d I %d\n", i, sign 3000 + (i * 17) % 23 }' > tmp_ic$sign.cov
+    for mode in "no-firth" "firth" "no-firth single-prec-cc" "firth mperm=10"; do
+        $plink2 --pedmap tmp_cc --pheno tmp_ic_y.txt --covar tmp_ic$sign.cov --glm intercept $mode --seed 1 --out tmp_ic$sign > /dev/null
+        for f in tmp_ic$sign.QT.glm.linear tmp_ic$sign.CC.glm.*[ch]; do
+            # skip the intercept, which is supposed to change
+            awk -v mode="$mode" 'NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } $col["TEST"] != "INTERCEPT" { print mode, $col["TEST"], $col["P"], $NF }' $f
+        done
+        rm -f tmp_ic$sign.*.glm.*
+    done > tmp_ic$sign.txt
+done
+cat tmp_ic-.txt
+awk '($(NF - 1) == "NA") || (($NF != ".") && !/single-prec-cc/) { exit 1 } END { exit (NR != 16) }' tmp_ic-.txt
+paste -d ' ' tmp_ic-.txt tmp_ic.txt | awk '!/single-prec-cc/ { ++n; h = NF / 2; p1 = $(h - 1); p2 = $(NF - 1); d = p1 - p2; if (($(h - 2) != $(NF - 2)) || (d > 0.001) || (d < -0.001)) { print "mismatch: " $0; bad = 1 } } END { exit (bad || (n != 12)) }'
+
 # Exact fits.  GENO = 5 + G/2 + C fits exactly, and the genotype explains
 # part of it: BETA is reported with SE 0, an infinite T_STAT, and P 0.
 # COV = 3 + 2C is already fit exactly by the covariate, so the genotype's

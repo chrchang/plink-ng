@@ -2990,11 +2990,12 @@ THREAD_FUNC_DECL GlmLogisticThreadF(void* raw_arg) {
             if (!is_residualized) {
               sample_variance_buf[0] = sqrtf(hh_return[0]);
             }
-            for (uint32_t pred_uidx = 1 + is_residualized; pred_uidx != cur_regressed_predictor_stop; ++pred_uidx) {
+            // intercept is exempt, see LinearCoefCorrTooHigh()
+            for (uint32_t pred_uidx = 2; pred_uidx < cur_regressed_predictor_stop; ++pred_uidx) {
               const float cur_hh_inv_diag_sqrt = S_CAST(float, 0.99999) * sample_variance_buf[pred_uidx];
-              const float* hh_inv_row_iter = &(hh_return[pred_uidx * cur_regressed_predictor_ctav + is_residualized]);
-              const float* hh_inv_diag_sqrts_iter = &(sample_variance_buf[is_residualized]);
-              for (uint32_t pred_uidx2 = is_residualized; pred_uidx2 != pred_uidx; ++pred_uidx2) {
+              const float* hh_inv_row_iter = &(hh_return[pred_uidx * cur_regressed_predictor_ctav + 1]);
+              const float* hh_inv_diag_sqrts_iter = &(sample_variance_buf[1]);
+              for (uint32_t pred_uidx2 = 1; pred_uidx2 != pred_uidx; ++pred_uidx2) {
                 if ((*hh_inv_row_iter++) > cur_hh_inv_diag_sqrt * (*hh_inv_diag_sqrts_iter++)) {
                   glm_err = SetGlmErr0(kGlmErrcodeInvalidResult);
                   goto GlmLogisticThreadF_skip_regression;
@@ -6683,11 +6684,12 @@ THREAD_FUNC_DECL GlmLogisticThreadD(void* raw_arg) {
             if (!is_residualized) {
               sample_variance_buf[0] = sqrt(hh_return[0]);
             }
-            for (uint32_t pred_uidx = 1 + is_residualized; pred_uidx != cur_regressed_predictor_stop; ++pred_uidx) {
+            // intercept is exempt, see LinearCoefCorrTooHigh()
+            for (uint32_t pred_uidx = 2; pred_uidx < cur_regressed_predictor_stop; ++pred_uidx) {
               const double cur_hh_inv_diag_sqrt = 0.99999 * sample_variance_buf[pred_uidx];
-              const double* hh_inv_row_iter = &(hh_return[pred_uidx * cur_regressed_predictor_ctav + is_residualized]);
-              const double* hh_inv_diag_sqrts_iter = &(sample_variance_buf[is_residualized]);
-              for (uint32_t pred_uidx2 = is_residualized; pred_uidx2 != pred_uidx; ++pred_uidx2) {
+              const double* hh_inv_row_iter = &(hh_return[pred_uidx * cur_regressed_predictor_ctav + 1]);
+              const double* hh_inv_diag_sqrts_iter = &(sample_variance_buf[1]);
+              for (uint32_t pred_uidx2 = 1; pred_uidx2 != pred_uidx; ++pred_uidx2) {
                 if ((*hh_inv_row_iter++) > cur_hh_inv_diag_sqrt * (*hh_inv_diag_sqrts_iter++)) {
                   glm_err = SetGlmErr0(kGlmErrcodeInvalidResult);
                   goto GlmLogisticThreadD_skip_regression;
