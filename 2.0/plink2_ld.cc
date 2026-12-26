@@ -11932,6 +11932,13 @@ PglErr VcorMatrix(const uintptr_t* orig_variant_include, const ChrInfo* cip, con
       reterr = write_ctx.reterr;
       goto VcorMatrix_ret_1;
     }
+    if (write_ctx.outfile) {
+      if (unlikely(fclose_null(&write_ctx.outfile))) {
+        goto VcorMatrix_ret_WRITE_FAIL;
+      }
+    } else if (unlikely(CswriteCloseNull(&write_ctx.css, write_ctx.cswritep))) {
+      goto VcorMatrix_ret_WRITE_FAIL;
+    }
     fputs("\r", stdout);
     logprintfww("%s: Matrix%s written to %s .\n", flagname, (parallel_tot == 1)? "" : " piece", outname);
   }
@@ -13565,12 +13572,18 @@ PglErr VcorTable(const uintptr_t* orig_variant_include, const ChrInfo* cip, cons
       reterr = write_ctx.reterr;
       goto VcorTable_ret_1;
     }
+    if (unlikely(CswriteCloseNull(&write_ctx.css, write_ctx.cswritep))) {
+      goto VcorTable_ret_WRITE_FAIL;
+    }
     fputs("\r", stdout);
     logprintfww("%s: Results written to %s .\n", flagname, outname);
   }
   while (0) {
   VcorTable_ret_NOMEM:
     reterr = kPglRetNomem;
+    break;
+  VcorTable_ret_WRITE_FAIL:
+    reterr = kPglRetWriteFail;
     break;
   VcorTable_ret_INCONSISTENT_INPUT:
     reterr = kPglRetInconsistentInput;

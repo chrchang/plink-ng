@@ -9164,6 +9164,11 @@ PglErr GlmFirthPerm(const char* cur_pheno_name, const uintptr_t* orig_pheno_cc, 
     if (converge_fail_ct) {
       logerrprintfww("Warning: %" PRIuPTR " permutation%s skipped due to residual convergence failure.\n", converge_fail_ct, (converge_fail_ct == 1)? "" : "s");
     }
+    if (mperm_best_file) {
+      if (unlikely(fclose_null(&mperm_best_file))) {
+        goto GlmFirthPerm_ret_WRITE_FAIL;
+      }
+    }
     if (mperm_all_stats) {
       if (unlikely(CswriteCloseNull(&mperm_all_css, mperm_all_cswritep))) {
         goto GlmFirthPerm_ret_WRITE_FAIL;
