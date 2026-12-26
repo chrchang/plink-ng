@@ -1271,7 +1271,10 @@ PglErr MetaAnalysis(const MetaInfo* mip, uint32_t max_thread_ct, char* outname, 
       }
       double sum_w = 0.0;
       double sum_wbeta = 0.0;
-      double sum_w2 = 0.0;
+      // Sum of w_i * w_j over all i < j.  2 * sum_ww / sum_w is equal to the
+      // usual sum_w - (sum of squared weights) / sum_w, without the
+      // catastrophic cancellation when one weight dominates.
+      double sum_ww = 0.0;
       // METAL's weighted Z: each study's signed Z, weighted by the square root
       // of its effective sample size.
       double sum_wz = 0.0;
@@ -1285,8 +1288,8 @@ PglErr MetaAnalysis(const MetaInfo* mip, uint32_t max_thread_ct, char* outname, 
         const MetaRecord* cur_rec = &(group_recs[rec_idx]);
         const double cur_beta = cur_rec->beta;
         const double cur_w = 1.0 / (cur_rec->se * cur_rec->se);
+        sum_ww += cur_w * sum_w;
         sum_w += cur_w;
-        sum_w2 += cur_w * cur_w;
         sum_wbeta += cur_w * cur_beta;
         if (weighted_z) {
           const double abs_z = sqrt(LnPToChisq(cur_rec->ln_pval, 1));
@@ -1333,7 +1336,7 @@ PglErr MetaAnalysis(const MetaInfo* mip, uint32_t max_thread_ct, char* outname, 
         const double df = u31tod(used_ct - 1);
         if (qq > df) {
           i2 = 100.0 * (qq - df) / qq;
-          const double denom = sum_w - (sum_w2 / sum_w);
+          const double denom = 2 * (sum_ww / sum_w);
           if (denom > 0.0) {
             const double tau2 = (qq - df) / denom;
             double sum_wr = 0.0;

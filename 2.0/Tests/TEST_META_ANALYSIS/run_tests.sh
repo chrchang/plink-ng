@@ -157,3 +157,13 @@ grep -q "^Warning: 1 row discarded due to an unresolvable allele mismatch" plink
 # appearance in tmp_key2.txt (BETA (0.34 + 0.9) / 2).
 $BUILD/plink2 $EXTRA1 $EXTRA2 --meta-analysis tmp_key1.txt tmp_key2.txt + qt report-all no-map --out plink2_key_nomap
 awk '!/^#/ {print $1, $2, $5}' plink2_key_nomap.meta | tr '\n' ',' | grep -qx "rs_mm 2 0.62,rs_pos 2 0.4,rs_x 2 0.4,"
+# Random-effects estimate when one study's weight dominates: the variance
+# denominator used to round to zero, and the fixed-effects result was then
+# reported.  Q = 4, so tau^2 = 1.5 and the weights are 1/1.5 and 1/2.5, for a
+# pooled effect of 0.75 with SE sqrt(1.5 * 2.5 / 4) and P = 0.438578.
+printf 'SNP BETA SE\nrs1 0 1e-9\n' > tmp_prec1.txt
+printf 'SNP BETA SE\nrs1 2 1\n' > tmp_prec2.txt
+for files in "tmp_prec1.txt tmp_prec2.txt" "tmp_prec2.txt tmp_prec1.txt"; do
+    $BUILD/plink2 $EXTRA1 $EXTRA2 --meta-analysis $files + qt no-map --out plink2_prec
+    awk 'NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } { b = $col["BETA_R"]; p = $col["P_R"]; if ((b < 0.74999) || (b > 0.75001) || (p < 0.43857) || (p > 0.43859)) exit 1; ++n } END { exit ((NR != 2) || (n != 1)) }' plink2_prec.meta
+done
