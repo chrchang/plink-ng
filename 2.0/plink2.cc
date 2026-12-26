@@ -9417,14 +9417,15 @@ int main(int argc, char** argv) {
               }
             }
           } else {
+            // must check for non-integers before clamping
+            if (unlikely((first_paramd < 1.0) || (first_paramd != floor(first_paramd)))) {
+              snprintf(g_logbuf, kLogbufSize, "Error: Invalid --%s window size '%s'.\n", flagname_p, cur_modif);
+              goto main_ret_INVALID_CMDLINE_WWA;
+            }
             if (first_paramd > 2147483647) {
               pc.ld_info.prune_window_size = 2147483647;
             } else {
               pc.ld_info.prune_window_size = S_CAST(int32_t, first_paramd);
-              if (unlikely((!pc.ld_info.prune_window_size) || (first_paramd != S_CAST(double, pc.ld_info.prune_window_size)))) {
-                snprintf(g_logbuf, kLogbufSize, "Error: Invalid --%s window size '%s'.\n", flagname_p, cur_modif);
-                goto main_ret_INVALID_CMDLINE_WWA;
-              }
             }
           }
           if (unlikely(next_param_idx + 2 == param_ct)) {

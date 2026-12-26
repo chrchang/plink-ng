@@ -81,7 +81,7 @@ fi
 # --- --indep... window size parsing ---
 # Trailing garbage and fractional variant counts used to be ignored.
 for cmd in pairwise pairphase; do
-    for window in 10garbage 10kbx 2.5 "10x kb"; do
+    for window in 0 0.5 10garbage 10kbx 2.5 2147483647.5 "10x kb"; do
         if $plink2 --pfile tmp_swap --indep-$cmd $window 1 0.5 --out tmp_bad > /dev/null 2>&1; then
             exit 1
         fi
@@ -90,6 +90,10 @@ for cmd in pairwise pairphase; do
     $plink2 --pfile tmp_swap --indep-$cmd 2.5kb 0.5 --out tmp_frac > /dev/null
     $plink2 --pfile tmp_swap --indep-$cmd 2.5 kb 0.5 --out tmp_frac2 > /dev/null
     diff -q tmp_frac.prune.in tmp_frac2.prune.in
+    # Oversized integers are clamped.
+    $plink2 --pfile tmp_swap --indep-$cmd 2147483647 1 0.5 --out tmp_max > /dev/null
+    $plink2 --pfile tmp_swap --indep-$cmd 2147483648 1 0.5 --out tmp_max2 > /dev/null
+    diff -q tmp_max.prune.in tmp_max2.prune.in
 done
 
 # --- --ld-window-cm ---
