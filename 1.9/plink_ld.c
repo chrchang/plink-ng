@@ -654,35 +654,6 @@ uint32_t ld_prune_next_valid_chrom_start(uintptr_t* marker_exclude, uint32_t cur
   return cur_uidx;
 }
 
-int32_t ld_prune_check_ids(const uintptr_t* marker_exclude, uintptr_t unfiltered_marker_ct, const char* marker_ids, uintptr_t max_marker_id_len, const Chrom_info* chrom_info_ptr, uint32_t chrom_code_end, const char* flag_suffix) {
-  // .prune.in/.prune.out are only usable with --extract/--exclude when the
-  // variant IDs are unique.  Unplaced variants are not written to either file,
-  // so they're exempt.
-  unsigned char* bigstack_mark = g_bigstack_base;
-  uintptr_t unfiltered_marker_ctl = BITCT_TO_WORDCT(unfiltered_marker_ct);
-  int32_t retval = 0;
-  uintptr_t* cur_exclude;
-  uint32_t* id_htable;
-  uint32_t id_htable_size;
-  if (bigstack_alloc_ul(unfiltered_marker_ctl, &cur_exclude)) {
-    return RET_NOMEM;
-  }
-  memcpy(cur_exclude, marker_exclude, unfiltered_marker_ctl * sizeof(intptr_t));
-  for (uint32_t chrom_fo_idx = 0; chrom_fo_idx < chrom_info_ptr->chrom_ct; chrom_fo_idx++) {
-    const uint32_t chrom_idx = chrom_info_ptr->chrom_file_order[chrom_fo_idx];
-    if ((!chrom_idx) || (chrom_idx >= chrom_code_end)) {
-      const uint32_t chrom_start = chrom_info_ptr->chrom_fo_vidx_start[chrom_fo_idx];
-      fill_bits(chrom_start, chrom_info_ptr->chrom_fo_vidx_start[chrom_fo_idx + 1] - chrom_start, cur_exclude);
-    }
-  }
-  retval = alloc_and_populate_id_htable(unfiltered_marker_ct, cur_exclude, unfiltered_marker_ct - popcount_longs(cur_exclude, unfiltered_marker_ctl), marker_ids, max_marker_id_len, 0, &id_htable_size, &id_htable);
-  if (retval == RET_INVALID_FORMAT) {
-    LOGERRPRINTFWW("--indep%s requires unique variant IDs, since its output files identify variants by ID alone. (--set-missing-var-ids may help.)\n", flag_suffix);
-  }
-  bigstack_reset(bigstack_mark);
-  return retval;
-}
-
 uint32_t ld_prune_constants(const uint32_t* live_indices, const uintptr_t* constant_arr, uint32_t cur_window_size, uintptr_t* pruned_arr, uintptr_t* cur_exclude_ct_ptr) {
   // Constant sites are treated as MAF=0 sites in LD with everything else in
   // the window: they're all removed if there's a non-constant site in the
@@ -925,10 +896,6 @@ int32_t ld_prune(Ld_info* ldip, FILE* bedfile, uintptr_t bed_offset, uintptr_t m
   if (marker_ct < 2) {
     LOGERRPRINTF("Error: Too few valid variants for --indep%s.\n", pairwise? "-pairwise" : "");
     goto ld_prune_ret_INVALID_FORMAT;
-  }
-  retval = ld_prune_check_ids(marker_exclude, unfiltered_marker_ct, marker_ids, max_marker_id_len, chrom_info_ptr, chrom_code_end, pairwise? "-pairwise" : "");
-  if (retval) {
-    goto ld_prune_ret_1;
   }
 
   // force founder_male_include2 allocation
@@ -10674,10 +10641,6 @@ int32_t indep_pairphase(Ld_info* ldip, FILE* bedfile, uintptr_t bed_offset, uint
   if (marker_ct < 2) {
     logerrprint("Error: Too few variants for --indep-pairphase.\n");
     goto indep_pairphase_ret_INVALID_FORMAT;
-  }
-  retval = ld_prune_check_ids(marker_exclude, unfiltered_marker_ct, marker_ids, max_marker_id_len, chrom_info_ptr, chrom_code_end, "-pairphase");
-  if (retval) {
-    goto indep_pairphase_ret_1;
   }
 
   // no need to force founder_male_include2 initialization here
