@@ -83,6 +83,39 @@ if $plink2 --pfile tmp_data --king-cutoff tmp_bsq 0.177 --out tmp_cut_sq > /dev/
     exit 1
 fi
 
+# The .king.id file can contain samples which have been filtered out; the
+# .king.bin rows must still be matched up correctly.
+for remove in A "B D" "A C F" "A B C D E" "A B C D E F"; do
+    printf '%s\n' $remove > tmp_remove.txt
+    $plink2 --pfile tmp_data --remove tmp_remove.txt --king-cutoff-table tmp_table.kin0 0.177 --out tmp_sub_expected > /dev/null
+    for prefix in tmp_btri tmp_b4tri; do
+        $plink2 --pfile tmp_data --remove tmp_remove.txt --king-cutoff $prefix 0.177 --out tmp_sub > /dev/null
+        cmp tmp_sub.king.cutoff.in.id tmp_sub_expected.king.cutoff.in.id
+        cmp tmp_sub.king.cutoff.out.id tmp_sub_expected.king.cutoff.out.id
+    done
+done
+# No overlap at all is an error.
+printf '#IID\nX\nY\n' > tmp_nomatch.king.id
+head -c 8 tmp_btri.king.bin > tmp_nomatch.king.bin
+if $plink2 --pfile tmp_data --king-cutoff tmp_nomatch 0.177 --out tmp_cut_nomatch > /dev/null 2> tmp_err_nomatch.txt; then
+    exit 1
+fi
+grep -q "No sample IDs in tmp_nomatch.king.id" tmp_err_nomatch.txt
+
+# --king-table-filter excludes pairs with undefined kinship.  Here, A has no
+# calls in common with the other samples.
+awk 'BEGIN { FS = OFS = "\t" }
+    /^#/ { print; next }
+    { for (i = 10; i <= NF; ++i) { if ((i == 10) == (NR % 2)) { $i = "./." } }; print }' tmp_data.vcf > tmp_nan.vcf
+$plink2 --vcf tmp_nan.vcf --make-king-table --out tmp_nan > /dev/null
+test "$(awk '$6 == "nan"' tmp_nan.kin0 | wc -l)" -eq 6
+awk -F '\t' 'NR == 1 || ($6 != "nan" && $6 >= 0.1)' tmp_nan.kin0 > tmp_nan_expected.txt
+test "$(wc -l < tmp_nan_expected.txt)" -gt 1
+$plink2 --vcf tmp_nan.vcf --make-king-table --king-table-filter 0.1 --out tmp_nanf > /dev/null
+cmp tmp_nanf.kin0 tmp_nan_expected.txt
+$plink2 --vcf tmp_nan.vcf --make-king-table --king-table-subset tmp_nan.kin0 --king-table-filter 0.1 --out tmp_nanfs > /dev/null
+cmp tmp_nanfs.kin0 tmp_nan_expected.txt
+
 # --king-table-require: only pairs involving E or C.
 printf 'E\nC\n' > tmp_require.txt
 $plink2 --pfile tmp_data --make-king-table --king-table-require tmp_require.txt --out tmp_req > /dev/null

@@ -441,7 +441,10 @@ PglErr KingCutoffBatchBinary(const SampleIdInfo* siip, uint32_t raw_sample_ct, d
       goto KingCutoffBatchBinary_ret_NOMEM;
     }
     SetAllU32Arr(raw_sample_ct, sample_uidx_to_king_uidx);
+    // king_id_ct counts all .king.id entries, not just those in the current
+    // sample set, since it determines the .king.bin dimensions.
     uintptr_t king_id_ct = 0;
+    uint32_t match_ct = 0;
     if (*line_start == '#') {
       ++line_idx;
       line_start = TextGet(&txs);
@@ -453,6 +456,7 @@ PglErr KingCutoffBatchBinary(const SampleIdInfo* siip, uint32_t raw_sample_ct, d
         if (unlikely(!linebuf_iter)) {
           goto KingCutoffBatchBinary_ret_MISSING_TOKENS;
         }
+        ++king_id_ct;
         continue;
       }
       if (unlikely(sample_uidx_to_king_uidx[sample_uidx] != UINT32_MAX)) {
@@ -467,9 +471,14 @@ PglErr KingCutoffBatchBinary(const SampleIdInfo* siip, uint32_t raw_sample_ct, d
       }
       sample_uidx_to_king_uidx[sample_uidx] = king_id_ct;
       ++king_id_ct;
+      ++match_ct;
     }
     if (unlikely(TextStreamErrcode2(&txs, &reterr))) {
       goto KingCutoffBatchBinary_ret_TSTREAM_FAIL;
+    }
+    if (unlikely(!match_ct)) {
+      logerrprintfww("Error: No sample IDs in %s are in the current sample set.\n", king_cutoff_fprefix);
+      goto KingCutoffBatchBinary_ret_INCONSISTENT_INPUT;
     }
 
     BigstackReset(TextStreamMemStart(&txs));
@@ -631,6 +640,9 @@ PglErr KingCutoffBatchBinary(const SampleIdInfo* siip, uint32_t raw_sample_ct, d
     logerrputsb();
   KingCutoffBatchBinary_ret_MALFORMED_INPUT:
     reterr = kPglRetMalformedInput;
+    break;
+  KingCutoffBatchBinary_ret_INCONSISTENT_INPUT:
+    reterr = kPglRetInconsistentInput;
     break;
   }
  KingCutoffBatchBinary_ret_1:
@@ -2636,7 +2648,8 @@ PglErr CalcKing(const PedigreeIdInfo* piip, const uintptr_t* founder_info, const
               // edge case fix (18 Nov 2017): kinship_coeff can be -inf when
               // smaller_het_ct is zero.  Don't filter those lines out when
               // --king-table-filter wasn't specified.
-              if ((king_table_filter != -DBL_MAX) && (kinship_coeff < king_table_filter)) {
+              // When it was, filter out NaNs too.
+              if ((king_table_filter != -DBL_MAX) && (!(kinship_coeff >= king_table_filter))) {
                 ++king_table_filter_ct;
                 continue;
               }
@@ -4076,7 +4089,7 @@ PglErr CalcKingTableSubset(const uintptr_t* orig_sample_include, const PedigreeI
         const uint32_t het1hom2_ct = results_iter[kKingOffsetHet1Hom2];
         const intptr_t smaller_het_ct = hethet_ct + MINV(het1hom2_ct, het2hom1_ct);
         const double kinship_coeff = 0.5 - (S_CAST(double, 4 * S_CAST(intptr_t, ibs0_ct) + het1hom2_ct + het2hom1_ct) / S_CAST(double, 4 * smaller_het_ct));
-        if ((king_table_filter != -DBL_MAX) && (kinship_coeff < king_table_filter)) {
+        if ((king_table_filter != -DBL_MAX) && (!(kinship_coeff >= king_table_filter))) {
           ++king_table_filter_ct;
           continue;
         }
@@ -9545,8 +9558,24 @@ PglErr CalcPca(const uintptr_t* sample_include, const SampleIdInfo* siip, const 
       vwctx.sample_ct = pca_sample_ct;
       vwctx.pc_ct = pc_ct;
       vwctx.sample_wts_smaj = eigvecs_smaj;
-      for (uint32_t pc_idx = 0; pc_idx != pc_ct; ++pc_idx) {
-        eigval_inv_sqrts[pc_idx] = 1.0 / sqrt(eigvals[pc_idx]);
+      // eigvals[] is in decreasing order.  Trailing values can be nonpositive
+      // (up to rounding error), since the GRM may be singular, or even
+      // indefinite when genotypes are missing.  Weights are undefined for
+      // those PCs.
+      const double min_eigval = eigvals[0] * kEpsilon;
+      uint32_t valid_pc_ct = 0;
+      for (; valid_pc_ct != pc_ct; ++valid_pc_ct) {
+        const double cur_eigval = eigvals[valid_pc_ct];
+        if (!(cur_eigval > min_eigval)) {
+          break;
+        }
+        eigval_inv_sqrts[valid_pc_ct] = 1.0 / sqrt(cur_eigval);
+      }
+      if (valid_pc_ct != pc_ct) {
+        for (uint32_t pc_idx = valid_pc_ct; pc_idx != pc_ct; ++pc_idx) {
+          eigval_inv_sqrts[pc_idx] = S_CAST(double, NAN);
+        }
+        logerrprintfww("Warning: Only %u of the top %u eigenvalues %s positive. --pca %s weights are undefined for the other PCs, and will be reported as 'nan'.\n", valid_pc_ct, pc_ct, (valid_pc_ct == 1)? "is" : "are", (pca_flags & kfPcaAlleleWts)? "allele" : "variant");
       }
 
       const uint32_t allele_wts = (pca_flags / kfPcaAlleleWts) & 1;

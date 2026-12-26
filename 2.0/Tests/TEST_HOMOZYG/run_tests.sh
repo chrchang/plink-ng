@@ -279,3 +279,23 @@ for opt in "--homozyg-window-missing 2" "--homozyg-window-threshold 0.5" "--homo
         exit 1
     fi
 done
+
+# 13. On a chromosome with fewer than 2 * (window size) - 1 variants, no
+#     variant is contained in a full window_size windows.  An all-homozygous
+#     chromosome must still be reported as a single run, even when every
+#     containing window is required to be a hit.
+for variant_ct in 20 21 30 38 39 40; do
+    awk -v n=$variant_ct 'BEGIN {
+        OFS = "\t"
+        print "##fileformat=VCFv4.2"
+        print "##contig=<ID=1,length=10000000>"
+        print "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">"
+        print "#CHROM", "POS", "ID", "REF", "ALT", "QUAL", "FILTER", "INFO", "FORMAT", "s1", "s2"
+        for (v = 1; v <= n; ++v) { print 1, v * 1000, "v" v, "A", "C", ".", ".", ".", "GT", "0/0", "1/1" }
+    }' > tmp_short.vcf
+    for threshold in 0.05 0.5 1; do
+        $1/plink2 $2 $3 --vcf tmp_short.vcf --homozyg --homozyg-min-af 0 --homozyg-snp 10 --homozyg-kb 1 --homozyg-window-snp 20 --homozyg-window-threshold $threshold --out plink2_short
+        test "$(awk -v n=$variant_ct '!/^#/ && $NF == 0 && $0 ~ ("\tv1\tv" n "\t")' plink2_short.hom | wc -l)" -eq 2
+        test "$(grep -vc '^#' plink2_short.hom)" -eq 2
+    done
+done

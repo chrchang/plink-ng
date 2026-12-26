@@ -63,3 +63,33 @@ awk 'function abs(x) { return (x < 0)? -x : x }
          if (abs(c) < 0.99999) { exit 1 }
        }
      }' tmp_ref.eigenvec tmp_proj.sscore
+
+# With 5 biallelic variants, the GRM has rank 5, so weights are undefined for
+# PC6-PC8.
+$plink2 --dummy 60 5 acgt --seed 1 --make-pgen --out tmp_lowrank > /dev/null
+for mode in allele-wts biallelic-var-wts; do
+    suffix=allele
+    [[ $mode == biallelic-var-wts ]] && suffix=var
+    $plink2 --pfile tmp_lowrank --pca 5 $mode --out tmp_pc5 > /dev/null 2> tmp_pc5_err.txt
+    if grep -q "eigenvalues" tmp_pc5_err.txt; then
+        exit 1
+    fi
+    $plink2 --pfile tmp_lowrank --pca 8 $mode --out tmp_pc8 > /dev/null 2> tmp_pc8_err.txt
+    grep -q "Only 5 of the top 8 eigenvalues are positive" tmp_pc8_err.txt
+    test "$(awk '{ print NF }' tmp_pc8.eigenvec | sort -u)" -eq 9
+    test "$(wc -l < tmp_pc8.eigenval)" -eq 8
+    # PC1-PC5 are defined and unchanged, up to sign and rounding.
+    awk 'function abs(x) { return (x < 0)? -x : x }
+         NR == FNR { for (i = 1; i <= NF; ++i) { v[FNR, i] = $i }; nf = NF; nr = FNR; next }
+         FNR == 1 { next }
+         {
+           if (NF != nf + 3) { print "unexpected column count"; exit 1 }
+           for (i = nf - 4; i <= nf; ++i) {
+             if ($i ~ /nan/ || abs(abs($i) - abs(v[FNR, i])) > 1e-4) { print "PC mismatch: " $0; exit 1 }
+           }
+           for (i = nf + 1; i <= NF; ++i) {
+             if ($i != "nan") { print "expected nan: " $0; exit 1 }
+           }
+         }' tmp_pc5.eigenvec.$suffix tmp_pc8.eigenvec.$suffix
+    test "$(wc -l < tmp_pc5.eigenvec.$suffix)" -eq "$(wc -l < tmp_pc8.eigenvec.$suffix)"
+done

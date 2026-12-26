@@ -12002,10 +12002,11 @@ static uint32_t HomozygScanRange(const HomozygScanCtx* ctx, uint32_t chr_variant
     const uint32_t older_row = marker_cidx? (marker_cidx - 1) : 0;
     const uint32_t old_uidx = uidx_buf[old_row % ring_size];
     const uint32_t older_uidx = uidx_buf[older_row % ring_size];
-    // Number of scanning-window slots currently in play: the window is still
-    // filling at the start of the chromosome, and shrinking at the end.
+    // Number of scanning windows containing the current variant.  This is
+    // smaller than window_size near the start and end of the chromosome.  On a
+    // short chromosome, it's also limited by the total number of windows.
     const uint32_t in_main_phase = (marker_cidx + window_size <= chr_variant_ct);
-    const uint32_t active_ct = in_main_phase? MINV(marker_cidx + 1, window_size) : (chr_variant_ct - marker_cidx);
+    const uint32_t active_ct = in_main_phase? MINV(marker_cidx + 1, window_size) : MINV(chr_variant_ct - marker_cidx, chr_variant_ct - window_size + 1);
     const uint32_t swhit_min = S_CAST(uint32_t, S_CAST(int32_t, u31tod(active_ct) * ctx->hit_threshold + 1.0 - kRohEpsilon));
     const uintptr_t* cur_row = has_row? (&(readbuf[S_CAST(uintptr_t, marker_cidx % ring_size) * sample_ctl2])) : nullptr;
     uintptr_t* swbuf_cur = &(swbuf[S_CAST(uintptr_t, marker_cidx % window_size) * sample_ctl2]);
