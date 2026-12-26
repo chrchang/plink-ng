@@ -224,7 +224,7 @@ check("--indep singular matrix, later window", prune_in("--indep 4 2 2") == expe
 var = dict((name, []) for name in ["x", "x_neg", "y", "b", "c", "d", "e"])
 for i in range(64):
     x, y, b, d, e, h = [(i >> k) & 1 for k in range(6)]
-    for name, val in [("x", 2 * x), ("x_neg", 2 - 2 * x), ("y", 2 * y if h else 2 * b), ("b", 2 * b), ("c", "." if h else 2 - 2 * b), ("d", 2 * d), ("e", 2 * e)]:
+    for name, val in [("x", 2 * x), ("x_neg", 2 - 2 * x), ("y", 2 * b if h else 2 * y), ("b", 2 * b), ("c", "." if h else 2 - 2 * b), ("d", 2 * d), ("e", 2 * e)]:
         var[name].append(str(val))
 names = ["x", "y", "b", "c", "d", "e"]
 fixture(["".join(var[name]) for name in names], ids=names)
