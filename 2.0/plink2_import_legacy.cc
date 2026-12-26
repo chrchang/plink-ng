@@ -382,6 +382,9 @@ PglErr MapToPvar(const char* mapname, const ChrInfo* cip, const char* const* all
         }
       } while (line_iter[0] == '#');
     }
+    if (unlikely(CswriteCloseNull(&css, cswritep))) {
+      goto MapToPvar_ret_WRITE_FAIL;
+    }
   }
   while (0) {
   MapToPvar_ret_TSTREAM_REWIND_FAIL:
@@ -1282,6 +1285,9 @@ PglErr TpedToPgen(const char* tpedname, const char* tfamname, const char* missin
     reterr = SpgwFinish(&spgw);
     if (unlikely(reterr)) {
       goto TpedToPgen_ret_1;
+    }
+    if (unlikely(CswriteCloseNull(&pvar_css, pvar_cswritep))) {
+      goto TpedToPgen_ret_WRITE_FAIL;
     }
     putc_unlocked('\r', stdout);
     char* write_iter = strcpya_k(g_logbuf, "--tped: ");

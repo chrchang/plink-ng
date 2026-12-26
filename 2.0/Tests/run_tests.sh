@@ -778,4 +778,9 @@ cd TEST_SMAJ_MAKE_PGEN
 cd ..
 echo "TEST_SMAJ_MAKE_PGEN passed."
 
+cd TEST_CLOSE_WRITE_FAIL
+./run_tests.sh $d $2 $3 > TEST_CLOSE_WRITE_FAIL.log
+cd ..
+echo "TEST_CLOSE_WRITE_FAIL passed."
+
 echo "All tests passed."
