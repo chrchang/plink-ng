@@ -111,7 +111,7 @@ awk 'BEGIN {
             if (v == 1) { a = b }
             if (v == 2) { a = h? "." : (1 - b) }
             if (v == 3) { a = x }
-            if (v == 4) { a = h? (int(i / 4) % 2) : b }
+            if (v == 4) { a = h? b : (int(i / 4) % 2) }
             if (v == 5) { a = 1 - x }
             line = line "\t" a "/" a
         }
