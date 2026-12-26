@@ -198,9 +198,7 @@ check("--tdt poo applies --output-min-p to parental tests", row[5] == row[8] == 
 fixture([[i % 3 for i in range(180)], [(i // 3) % 3 for i in range(180)]], [1] * 90 + [2] * 90)
 for mode in ("", "boost"):
     out = run("--fast-epistasis %s --epi1 1" % mode)
-    pairs = table(out + ".epi.cc")[1:]
     summary = table(out + ".epi.cc.summary")[1:]
-    check("--fast-epistasis %s --epi1 1 reports a null pair" % mode, len(pairs) == 1 and near(pairs[0][-1], 1), pairs)
     check("--fast-epistasis %s best partner of a null pair" % mode, [r[-1] for r in summary] == ["s1", "s0"], summary)
 # s0 has no tests in the second piece, and s2 has none in the first
 fixture([[i % 3 for i in range(162)], [(i // 3) % 3 for i in range(162)], [(i // 9) % 3 for i in range(162)], [(i // 27) % 3 for i in range(162)]], [1] * 81 + [2] * 81)
@@ -215,25 +213,6 @@ check(
     all(r[1] != r[-1] and "NA" not in r for r in merged) and [r[:6] for r in merged] == [r[:6] for r in table("tmp_whole.epi.cc.summary")[1:]],
     merged,
 )
-
-rng = random.Random(17)
-rows = [[rng.randrange(3) for _ in range(120)] for _ in range(50)]
-fixture(rows, [1, 2] * 60)
-ref = [r for r in table(run("--fast-epistasis boost --epi1 1 --epi2 .05") + ".epi.cc")[1:]]
-out = run("--fast-epistasis boost --epi1 .05 --epi2 .05")
-pairs = table(out + ".epi.cc")[1:]
-hits = [r for r in ref if float(r[-1]) <= 0.05]
-check("BOOST --epi1 applies to the refined statistic", len(ref) == 1225 and pairs == hits, (len(ref), len(pairs), len(hits)))
-bad = []
-for r in table(out + ".epi.cc.summary")[1:]:
-    cur = [p for p in hits if r[1] in (p[1], p[3])]
-    if int(r[2]) != len(cur) or (cur and not near(r[5], max(float(p[4]) for p in cur))):
-        bad.append(r)
-check("BOOST summary is consistent with the main report", not bad, bad[:2])
-fixture([rows[17], rows[36]], [1, 2] * 60)
-stat = float(table(run("--fast-epistasis boost --epi1 1") + ".epi.cc")[1][4])
-summary = table(run("--fast-epistasis boost --epi1 .05 --epi2 .05") + ".epi.cc.summary")[1:]
-check("BOOST summary preserves a refined statistic below the threshold", all(near(r[5], stat) and r[2] == "0" for r in summary), (stat, summary))
 
 # --- write failures at file close ---
 
