@@ -398,6 +398,38 @@ static inline uint32_t are_marker_pos_needed(uint64_t calculation_type, uint64_t
   return (calculation_type & (CALC_MAKE_BED | CALC_MAKE_BIM | CALC_RECODE | CALC_GENOME | CALC_HOMOZYG | CALC_LD_PRUNE | CALC_MODEL | CALC_GLM | CALC_CLUMP | CALC_BLOCKS | CALC_FLIPSCAN | CALC_TDT | CALC_QFAM | CALC_FST | CALC_SHOW_TAGS | CALC_DUPVAR | CALC_RPLUGIN | CALC_TUCC)) || (misc_flags & (MISC_EXTRACT_RANGE | MISC_EXCLUDE_RANGE)) || cm_map_fname || set_fname || min_bp_space || genome_skip_write || ((calculation_type & CALC_LD) && (!(ld_modifier & LD_MATRIX_SHAPEMASK))) || ((calculation_type & CALC_EPI) && (epi_modifier & EPI_FAST_CASE_ONLY)) || ((calculation_type & CALC_CMH) && (!(cluster_modifier & CLUSTER_CMH2)));
 }
 
+// Accepts "<int>", "<int>kb", and (when kb_param is set, i.e. "kb" was a
+// separate parameter) "<int>".  kb windows are converted to bp.  Returns 1 on
+// failure.
+static uint32_t parse_prune_window_size(const char* ss, uint32_t kb_param, Ld_info* ldip) {
+  uint32_t is_kb = kb_param;
+  uint32_t window_size;
+  if (scan_posint_defcap(ss, &window_size)) {
+    return 1;
+  }
+  if (*ss == '+') {
+    ss++;
+  }
+  while ((*ss >= '0') && (*ss <= '9')) {
+    ss++;
+  }
+  if (*ss) {
+    if (kb_param || (!match_upper(ss, "KB"))) {
+      return 1;
+    }
+    is_kb = 1;
+  }
+  if (is_kb) {
+    ldip->modifier |= LD_PRUNE_KB_WINDOW;
+    // bp coordinates are less than 2^31
+    window_size = (window_size > 2147483)? 0x7ffffffe : (window_size * 1000);
+  } else if (window_size == 1) {
+    return 1;
+  }
+  ldip->prune_window_size = window_size;
+  return 0;
+}
+
 static inline uint32_t are_marker_cms_needed(uint64_t calculation_type, char* cm_map_fname, Two_col_params* update_cm, Ld_info* ldip) {
   if ((calculation_type & CALC_LD) && (!(ldip->modifier & LD_MATRIX_SHAPEMASK)) && (ldip->window_cm != -1)) {
     return MARKER_CMS_FORCED;
@@ -7688,7 +7720,7 @@ int32_t main(int32_t argc, char** argv) {
 	  goto main_ret_INVALID_CMDLINE_2A;
 	}
 	// may want to permit decimal here
-	if (scan_posint_defcap(argv[cur_arg + 1], &ld_info.prune_window_size) || ((ld_info.prune_window_size == 1) && (param_ct == 3))) {
+	if (parse_prune_window_size(argv[cur_arg + 1], (param_ct == 4), &ld_info)) {
 	  snprintf(g_logbuf, LOGBUFLEN, "Error: Invalid --%s window size '%s'.\n", argptr, argv[cur_arg + 1]);
 	  goto main_ret_INVALID_CMDLINE_WWA;
 	}
@@ -7696,12 +7728,6 @@ int32_t main(int32_t argc, char** argv) {
 	  if (!match_upper(argv[cur_arg + 2], "KB")) {
 	    snprintf(g_logbuf, LOGBUFLEN, "Error: Invalid --%s parameter sequence.\n", argptr);
 	    goto main_ret_INVALID_CMDLINE_2A;
-	  }
-	  ld_info.modifier |= LD_PRUNE_KB_WINDOW;
-	} else {
-	  uii = strlen(argv[cur_arg + 1]);
-	  if ((uii > 2) && match_upper(&(argv[cur_arg + 1][uii - 2]), "KB")) {
-	    ld_info.modifier |= LD_PRUNE_KB_WINDOW;
 	  }
 	}
 	if (scan_posint_defcapx(argv[cur_arg + param_ct - 1], &ld_info.prune_window_incr)) {
@@ -7729,7 +7755,7 @@ int32_t main(int32_t argc, char** argv) {
 	if (enforce_param_ct_range(param_ct, argv[cur_arg], 3, 4)) {
 	  goto main_ret_INVALID_CMDLINE_2A;
 	}
-	if (scan_posint_defcapx(argv[cur_arg + 1], &ld_info.prune_window_size) || ((ld_info.prune_window_size == 1) && (param_ct == 3))) {
+	if (parse_prune_window_size(argv[cur_arg + 1], (param_ct == 4), &ld_info)) {
 	  snprintf(g_logbuf, LOGBUFLEN, "Error: Invalid --indep window size '%s'.\n", argv[cur_arg + 1]);
 	  goto main_ret_INVALID_CMDLINE_WWA;
 	}
@@ -7737,12 +7763,6 @@ int32_t main(int32_t argc, char** argv) {
 	  if (!match_upper(argv[cur_arg + 2], "KB")) {
 	    logerrprint("Error: Invalid --indep parameter sequence.\n");
 	    goto main_ret_INVALID_CMDLINE_A;
-	  }
-	  ld_info.modifier |= LD_PRUNE_KB_WINDOW;
-	} else {
-	  uii = strlen(argv[cur_arg + 1]);
-	  if ((uii > 2) && match_upper(&(argv[cur_arg + 1][uii - 2]), "KB")) {
-	    ld_info.modifier |= LD_PRUNE_KB_WINDOW;
 	  }
 	}
 	if (scan_posint_defcapx(argv[cur_arg + param_ct - 1], &ld_info.prune_window_incr)) {
@@ -13322,6 +13342,14 @@ int32_t main(int32_t argc, char** argv) {
     }
   }
   if ((!(calculation_type & CALC_LD)) || ((calculation_type & CALC_LD) && (ld_info.modifier & (LD_MATRIX_SHAPEMASK | LD_INTER_CHR)))) {
+    if (ld_info.window_cm != -1) {
+      if (calculation_type & CALC_LD) {
+	logerrprint("Error: --ld-window-cm flag cannot be used with the --r/--r2 'inter-chr' or\nmatrix output modifiers.\n");
+      } else {
+	logerrprint("Error: --ld-window-cm flag must be used with --r/--r2.\n");
+      }
+      goto main_ret_INVALID_CMDLINE_A;
+    }
     if ((ld_info.snpstr || ld_info.snps_rl.name_ct) && (!(ld_info.modifier & LD_INTER_CHR))) {
       if (calculation_type & CALC_LD) {
 	logerrprint("Error: --ld-snp/--ld-snps/--ld-snp-list cannot be used with the --r/--r2 matrix\noutput modifiers.\n");
