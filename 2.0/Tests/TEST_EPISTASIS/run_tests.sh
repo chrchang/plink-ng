@@ -68,6 +68,14 @@ plink --bfile tmp_data --fast-epistasis boost --epi1 1 --epi2 0.05 --out plink19
 $1/plink2 $2 $3 --bfile tmp_data --epistasis-boost --epi1 1 --epi2 0.05 --out plink2_s
 summary_compare plink19_s.epi.cc.summary plink2_s.PHENO1.epi.cc.summary
 
+# 5b. When every two-locus genotype is equally common in cases and controls, the
+#     screening statistic is zero up to rounding error, which must not make
+#     BEST_CHISQ negative.
+awk 'BEGIN { for (i = 0; i < 18; i++) { print "F" i, "I" i, 0, 0, 1, 1 + int(i / 9), 1 + (int(i / 3) % 3 > 0), 1 + (int(i / 3) % 3 > 1), 1 + (i % 3 > 0), 1 + (i % 3 > 1) } }' > tmp_null.ped
+printf '1 s0 0 1\n1 s1 0 2\n' > tmp_null.map
+$1/plink2 $2 $3 --pedmap tmp_null --epistasis-boost --out plink2_null
+awk 'NR > 1 { ct++; if ($6 < 0) { print "negative BEST_CHISQ: " $0; bad = 1 } } END { exit bad || (ct != 2) }' plink2_null.PHENO1.epi.cc.summary
+
 # 6. --epi1 filters the main report without changing the summary's N_TOT, which
 #    counts every pair the fit stage could have been reached from.
 $1/plink2 $2 $3 --bfile tmp_data --epistasis-boost --epi1 0.001 --epi2 0.05 --out plink2_p1

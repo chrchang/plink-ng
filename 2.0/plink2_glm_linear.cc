@@ -6569,6 +6569,11 @@ PglErr GlmLinearPerm(const char* cur_pheno_name, const double* orig_pheno_qt, co
       fputs("                    ", stdout);
     }
     logputs("\n");
+    if (mperm_best_file) {
+      if (unlikely(fclose_null(&mperm_best_file))) {
+        goto GlmLinearPerm_ret_WRITE_FAIL;
+      }
+    }
     if (mperm_all_stats) {
       if (unlikely(CswriteCloseNull(&mperm_all_css, mperm_all_cswritep))) {
         goto GlmLinearPerm_ret_WRITE_FAIL;

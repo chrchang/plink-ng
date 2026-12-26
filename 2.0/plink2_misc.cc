@@ -1280,6 +1280,11 @@ PglErr UpdateVarAlleles(const uintptr_t* variant_include, const char* const* var
     if (unlikely(TextStreamErrcode2(&txs, &reterr))) {
       goto UpdateVarAlleles_ret_TSTREAM_FAIL;
     }
+    if (errfile) {
+      if (unlikely(fclose_null(&errfile))) {
+        goto UpdateVarAlleles_ret_WRITE_FAIL;
+      }
+    }
     *max_allele_slen_ptr = max_allele_slen;
     if (miss_ct) {
       snprintf(g_logbuf, kLogbufSize, "--update-alleles: %u variant%s updated, %" PRIuPTR " ID%s not present.\n", hit_ct, (hit_ct == 1)? "" : "s", miss_ct, (miss_ct == 1)? "" : "s");
