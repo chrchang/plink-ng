@@ -869,6 +869,16 @@ static inline double SeparationDotprod(const double* aa, const double* bb, uint3
   return result;
 }
 
+// Kahan summation.  Without this, the rounding error in a sum over all samples
+// tends to grow with the sample count.
+static inline void SeparationAdd(double term, double* sum_ptr, double* comp_ptr) {
+  const double adj_term = term - (*comp_ptr);
+  const double prev_sum = *sum_ptr;
+  const double new_sum = prev_sum + adj_term;
+  *comp_ptr = (new_sum - prev_sum) - adj_term;
+  *sum_ptr = new_sum;
+}
+
 // Tries to prove (quasi-)complete separation, by finding a linear combination
 // of the predictors which is zero for some samples, positive for the other
 // cases, and negative for the other controls.  Returns 1 on success.  0 does
@@ -881,13 +891,14 @@ static inline double SeparationDotprod(const double* aa, const double* bb, uint3
 // combinations which are actually zero on it, and check the result against
 // every sample.
 //
-// gram must have space for predictor_ct^2 elements, and buf 3 * predictor_ct.
+// gram must have space for predictor_ct^2 elements, and buf 4 * predictor_ct.
 static uint32_t SeparationIsProven(const SeparationInput* sip, const double* step, double* gram, double* buf) {
   const uint32_t sample_ct = sip->sample_ct;
   const uint32_t predictor_ct = sip->predictor_ct;
   double* xx_row = buf;
   double* means = &(buf[predictor_ct]);
   double* dir = &(buf[2 * predictor_ct]);
+  double* corrections = &(buf[3 * predictor_ct]);
   const double kMinToward = 0.1;
 
   ZeroDArr(predictor_ct, means);
@@ -934,18 +945,20 @@ static uint32_t SeparationIsProven(const SeparationInput* sip, const double* ste
   }
 
   // Cholesky decomposition, skipping predictors which are linear combinations
-  // of the previous ones on the zero set.  (A misjudgment here can't cause a
-  // false positive, since we check the final result.)
+  // of the previous ones on the zero set.  A misjudgment here can't cause a
+  // false positive, since we check the final result; so the tolerance is loose
+  // enough to cover rounding error in the sums above.
   // Each skipped predictor corresponds to a null vector where its own
   // coefficient is nonzero, and the other skipped predictors' coefficients are
   // zero.
+  const double rel_tol = 1e-10 + u31tod(zero_ct) * k2m52;
   uint32_t skip_ct = 0;
   ZeroDArr(predictor_ct, dir);
   for (uint32_t row_idx = 1; row_idx != predictor_ct; ++row_idx) {
     double* cur_row = &(gram[row_idx * predictor_ct]);
     double diag = cur_row[row_idx];
     const double mean_err = 16 * k2m52 * means[row_idx];
-    const double min_diag = 1e-13 * diag + u31tod(zero_ct) * mean_err * mean_err;
+    const double min_diag = rel_tol * diag + u31tod(zero_ct) * mean_err * mean_err;
     for (uint32_t col_idx = 1; col_idx != row_idx; ++col_idx) {
       const double* col_row = &(gram[col_idx * predictor_ct]);
       if (col_row[col_idx] == 0.0) {
@@ -987,6 +1000,50 @@ static uint32_t SeparationIsProven(const SeparationInput* sip, const double* ste
     }
   }
 
+  // One round of iterative refinement: regress dir's (ideally zero) values on
+  // the zero set on the non-skipped predictors, and subtract the result.
+  ZeroDArr(predictor_ct, corrections);
+  double intercept = 0.0;
+  for (uint32_t sample_idx = 0; sample_idx != sample_ct; ++sample_idx) {
+    const uint32_t is_case = SeparationLoadSample(sip, sample_idx, xx_row);
+    const double eta_change = -SeparationDotprod(xx_row, step, predictor_ct);
+    if ((is_case? eta_change : (-eta_change)) > kMinToward) {
+      continue;
+    }
+    double cur_err = 0.0;
+    for (uint32_t pred_idx = 1; pred_idx != predictor_ct; ++pred_idx) {
+      const double cur_x = xx_row[pred_idx] - means[pred_idx];
+      xx_row[pred_idx] = cur_x;
+      cur_err += cur_x * dir[pred_idx];
+    }
+    intercept -= cur_err;
+    for (uint32_t pred_idx = 1; pred_idx != predictor_ct; ++pred_idx) {
+      corrections[pred_idx] += cur_err * xx_row[pred_idx];
+    }
+  }
+  intercept *= zero_ct_recip;
+  for (uint32_t row_idx = 1; row_idx != predictor_ct; ++row_idx) {
+    const double* cur_row = &(gram[row_idx * predictor_ct]);
+    if (cur_row[row_idx] == 0.0) {
+      corrections[row_idx] = 0.0;
+      continue;
+    }
+    corrections[row_idx] = (corrections[row_idx] - SeparationDotprod(&(cur_row[1]), &(corrections[1]), row_idx - 1)) / cur_row[row_idx];
+  }
+  for (uint32_t row_idx = predictor_ct - 1; row_idx; --row_idx) {
+    const double* cur_row = &(gram[row_idx * predictor_ct]);
+    if (cur_row[row_idx] == 0.0) {
+      continue;
+    }
+    const double dxx = corrections[row_idx] / cur_row[row_idx];
+    dir[row_idx] -= dxx;
+    for (uint32_t col_idx = 1; col_idx != row_idx; ++col_idx) {
+      if (gram[col_idx * (predictor_ct + 1)] != 0.0) {
+        corrections[col_idx] -= dxx * cur_row[col_idx];
+      }
+    }
+  }
+
   // The tolerances only need to cover rounding error, and must be relative to
   // the individual sample's values: a tiny value in the wrong direction rules
   // out separation.
@@ -998,7 +1055,7 @@ static uint32_t SeparationIsProven(const SeparationInput* sip, const double* ste
   double max_toward = 0.0;
   for (uint32_t sample_idx = 0; sample_idx != sample_ct; ++sample_idx) {
     const uint32_t is_case = SeparationLoadSample(sip, sample_idx, xx_row);
-    double eta_change = 0.0;
+    double eta_change = intercept;
     double tol = 0.0;
     for (uint32_t pred_idx = 1; pred_idx != predictor_ct; ++pred_idx) {
       const double term = (xx_row[pred_idx] - means[pred_idx]) * dir[pred_idx];
@@ -1041,9 +1098,12 @@ CONSTI32(kSeparationMaxit, 50);
 static uint32_t SeparationResolve(const SeparationInput* sip, const double* first_step, double* coef, double* ll, double* buf) {
   const uint32_t sample_ct = sip->sample_ct;
   const uint32_t predictor_ct = sip->predictor_ct;
+  // proof_buf overlaps xx_row, comps, and means, since they aren't needed at the
+  // same time as SeparationIsProven().
   double* proof_buf = buf;
   double* xx_row = buf;
-  double* means = &(buf[3 * predictor_ct]);
+  double* comps = &(buf[predictor_ct]);
+  double* means = &(buf[2 * predictor_ct]);
   double* step = &(buf[4 * predictor_ct]);
   if (SeparationIsProven(sip, first_step, ll, proof_buf)) {
     return 1;
@@ -1052,19 +1112,22 @@ static uint32_t SeparationResolve(const SeparationInput* sip, const double* firs
   for (uint32_t iteration = 0; iteration != kSeparationMaxit; ++iteration) {
     // Weighted means.
     ZeroDArr(predictor_ct, means);
+    ZeroDArr(predictor_ct, comps);
     double weight_sum = 0.0;
+    double weight_comp = 0.0;
     double resid_sum = 0.0;
+    double resid_comp = 0.0;
     for (uint32_t sample_idx = 0; sample_idx != sample_ct; ++sample_idx) {
       const uint32_t is_case = SeparationLoadSample(sip, sample_idx, xx_row);
       const double eta = SeparationDotprod(xx_row, coef, predictor_ct);
       const double pp = 1.0 / (1.0 + exp(-eta));
       const double one_minus_pp = 1.0 / (1.0 + exp(eta));
       const double weight = pp * one_minus_pp;
-      weight_sum += weight;
+      SeparationAdd(weight, &weight_sum, &weight_comp);
       // Avoid 1 - p cancellation.
-      resid_sum += is_case? (-one_minus_pp) : pp;
+      SeparationAdd(is_case? (-one_minus_pp) : pp, &resid_sum, &resid_comp);
       for (uint32_t pred_idx = 1; pred_idx != predictor_ct; ++pred_idx) {
-        means[pred_idx] += weight * xx_row[pred_idx];
+        SeparationAdd(weight * xx_row[pred_idx], &(means[pred_idx]), &(comps[pred_idx]));
       }
     }
     if (!(weight_sum > 0.0)) {
@@ -1076,7 +1139,11 @@ static uint32_t SeparationResolve(const SeparationInput* sip, const double* firs
     }
 
     // step[] := centered gradient, ll := centered hessian
+    // Only the lower triangle of the hessian is needed, and row and column 0
+    // aren't.  So the Kahan compensation term for element (i, j) is stored in
+    // element (j, i) when i > j, and (0, i) when i == j.
     ZeroDArr(predictor_ct, step);
+    ZeroDArr(predictor_ct, comps);
     ZeroDArr(predictor_ct * predictor_ct, ll);
     for (uint32_t sample_idx = 0; sample_idx != sample_ct; ++sample_idx) {
       const uint32_t is_case = SeparationLoadSample(sip, sample_idx, xx_row);
@@ -1088,12 +1155,13 @@ static uint32_t SeparationResolve(const SeparationInput* sip, const double* firs
       for (uint32_t pred_idx = 1; pred_idx != predictor_ct; ++pred_idx) {
         const double cur_x = xx_row[pred_idx] - means[pred_idx];
         xx_row[pred_idx] = cur_x;
-        step[pred_idx] += cur_x * resid;
+        SeparationAdd(cur_x * resid, &(step[pred_idx]), &(comps[pred_idx]));
         const double cur_xw = cur_x * weight;
         double* ll_row = &(ll[pred_idx * predictor_ct]);
-        for (uint32_t pred_idx2 = 1; pred_idx2 <= pred_idx; ++pred_idx2) {
-          ll_row[pred_idx2] += cur_xw * xx_row[pred_idx2];
+        for (uint32_t pred_idx2 = 1; pred_idx2 != pred_idx; ++pred_idx2) {
+          SeparationAdd(cur_xw * xx_row[pred_idx2], &(ll_row[pred_idx2]), &(ll[pred_idx2 * predictor_ct + pred_idx]));
         }
+        SeparationAdd(cur_xw * cur_x, &(ll_row[pred_idx]), &(ll[pred_idx]));
       }
     }
 

@@ -194,4 +194,23 @@ for flags in ("no-firth", "intercept no-firth", "firth-fallback cols=+firth"):
         row,
     )
 
+# (covariate - genotype) is zero when both outcomes are present, and positive for
+# the remaining cases.  With many samples, rounding error must not hide this
+# exact linear dependency.
+for ct in (5000, 50000):
+    geno = []
+    pheno = []
+    cov = []
+    for g in (0, 1):
+        for c, ctrl_ct, case_ct in ((g, ct, ct), (g + 1, 0, 100)):
+            geno += [g] * (ctrl_ct + case_ct)
+            pheno += [1] * ctrl_ct + [2] * case_ct
+            cov += [c] * (ctrl_ct + case_ct)
+    write_fileset(geno, pheno, cov)
+    for flags in ("", "intercept "):
+        row = [r for r in glm(flags + "no-firth --covar tmp_cov.txt --vif 1000") if r["TEST"] == "C0"][0]
+        check("large-sample separation (%d): no-firth %s" % (ct, flags), row["ERRCODE"] == "LOGISTIC_CONVERGE_FAIL", row)
+        row = [r for r in glm(flags + "firth-fallback cols=+firth --covar tmp_cov.txt --vif 1000") if r["TEST"] == "C0"][0]
+        check("large-sample separation (%d): firth-fallback %s" % (ct, flags), row["FIRTH?"] == "Y" and row["ERRCODE"] == ".", row)
+
 sys.exit(failed)
