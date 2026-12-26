@@ -9762,8 +9762,8 @@ int main(int argc, char** argv) {
             pc.ld_info.prune_flags |= kfLdPrunePairwise;
           }
         } else if (strequal_k_unsafe(flagname_p2, "ndep-preferred")) {
-          if (!(pc.ld_info.prune_flags & (kfLdPrunePairwise | kfLdPrunePairphase))) {
-            logerrputs("Error: --indep-preferred must be used with --indep-pairwise or\n--indep-pairphase.\n");
+          if (unlikely(!(pc.command_flags1 & kfCommand1LdPrune))) {
+            logerrputs("Error: --indep-preferred must be used with --indep, --indep-pairwise, or\n--indep-pairphase.\n");
             goto main_ret_INVALID_CMDLINE;
           }
           if (unlikely(EnforceParamCtRange(argvk[arg_idx], param_ct, 1, 1))) {

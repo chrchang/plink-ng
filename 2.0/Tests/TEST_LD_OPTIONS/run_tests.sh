@@ -62,6 +62,54 @@ for cmd in pairwise pairphase; do
     done
 done
 
+# --- --indep with --indep-preferred ---
+# a, b, c, d are independent, and x is a noisy sum of them.  VIFs are 10 for x,
+# and 3.25 for the others.
+awk 'BEGIN {
+    OFS = "\t"
+    print "##fileformat=VCFv4.2"
+    print "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">"
+    line = "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT"
+    for (i = 0; i < 64; ++i) { line = line "\tS" i }
+    print line
+    split("a b x c d", ids, " ")
+    split("1 2 0 4 8", bits, " ")
+    for (v = 1; v <= 5; ++v) {
+        line = "1\t" (1000 * v) "\t" ids[v] "\tA\tC\t.\t.\t.\tGT"
+        for (i = 0; i < 64; ++i) {
+            if (bits[v]) {
+                dosage = 2 * (int(i / bits[v]) % 2)
+            } else {
+                dosage = (i % 2) + (int(i / 2) % 2) + (int(i / 4) % 2) + (int(i / 8) % 2) - 1
+                if (dosage < 0) { dosage = 0 }
+                if (dosage > 2) { dosage = 2 }
+            }
+            line = line "\t" ((dosage == 0)? "0/0" : ((dosage == 1)? "0/1" : "1/1"))
+        }
+        print line
+    }
+}' > tmp_vif.vcf
+$plink2 --vcf tmp_vif.vcf --make-pgen --out tmp_vif > /dev/null
+$plink2 --pfile tmp_vif --indep 5 1 5 --out tmp_vif0 > /dev/null
+test "$(tr '\n' ' ' < tmp_vif0.prune.in)" = "a b c d "
+# Only x exceeds the threshold, but removing any other variant is enough to fix
+# that.
+echo x > tmp_vif_pref1.txt
+$plink2 --pfile tmp_vif --indep 5 1 5 --indep-preferred tmp_vif_pref1.txt --out tmp_vif1 > /dev/null
+grep -qx x tmp_vif1.prune.in
+test "$(wc -l < tmp_vif1.prune.in)" -eq 4
+# If everything is preferred, the result is the same as without the flag.
+printf 'a\nb\nx\nc\nd\n' > tmp_vif_pref2.txt
+$plink2 --pfile tmp_vif --indep 5 1 5 --indep-preferred tmp_vif_pref2.txt --out tmp_vif2 > /dev/null
+diff -q tmp_vif0.prune.in tmp_vif2.prune.in
+# Preferred variants are pruned as if the others were absent.
+awk '!/^#/ && NR % 3 == 0 {print $3}' tmp_data.pvar > tmp_vif_pref3.txt
+$plink2 --pfile tmp_data --indep 1000kb 1.5 --indep-preferred tmp_vif_pref3.txt --out tmp_vif3 > /dev/null
+$plink2 --pfile tmp_data --extract tmp_vif_pref3.txt --indep 1000kb 1.5 --out tmp_vif4 > /dev/null
+grep -Fxf tmp_vif_pref3.txt tmp_vif3.prune.in | diff -q - tmp_vif4.prune.in
+test "$(wc -l < tmp_vif4.prune.in)" -gt 1
+test "$(wc -l < tmp_vif4.prune.out)" -gt 1
+
 # --- constant variants ---
 # These are treated as MAF=0 variants in LD with every other variant in the
 # window: removed when there's a non-constant variant in the window, and
@@ -100,7 +148,7 @@ done
 # are only displaced by other preferred variants.
 printf 'v5\nv8\nv11\n' > tmp_const_pref1.txt
 printf 'v4\nv5\nv8\nv9\nv11\nv12\n' > tmp_const_pref2.txt
-for args in "--indep-pairwise 1kb 0.5" "--indep-pairwise 1kb 0.5 --indep-order 1" "--indep-pairphase 1kb 0.5" "--indep-pairphase 1kb 0.5 --indep-order 1"; do
+for args in "--indep 1kb 2" "--indep-pairwise 1kb 0.5" "--indep-pairwise 1kb 0.5 --indep-order 1" "--indep-pairphase 1kb 0.5" "--indep-pairphase 1kb 0.5 --indep-order 1"; do
     $plink2 --pfile tmp_const $args --indep-preferred tmp_const_pref1.txt --out tmp_const2 > /dev/null
     test "$(tr '\n' ' ' < tmp_const2.prune.in)" = "v1 v2 v3 v4 v5 v6 v8 v11 v12 "
     $plink2 --pfile tmp_const $args --indep-preferred tmp_const_pref2.txt --out tmp_const3 > /dev/null

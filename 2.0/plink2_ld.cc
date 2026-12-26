@@ -2836,6 +2836,7 @@ typedef struct IndepVifCtxStruct {
   const uintptr_t* allele_idx_offsets;
   const AlleleCode* maj_alleles;
   const double* allele_freqs;
+  const uintptr_t* preferred_variants;
   const uint32_t* variant_idx_of_uidx;
   const uintptr_t* founder_male_collapsed;
   const uintptr_t* founder_nonfemale_collapsed;
@@ -2881,6 +2882,7 @@ typedef struct IndepVifCtxStruct {
   uint32_t** collapsed_idxs;
   unsigned char** dropped;
   uint32_t** slots;
+  uint32_t** other_slots;  // only allocated if preferred_variants non-null
   uint32_t** idx_remaps;
   double** corr_matrices;
   double** sub_matrices;
@@ -2892,6 +2894,141 @@ typedef struct IndepVifCtxStruct {
   uint32_t* cur_loaded;
   uint32_t* cur_tvidx_base;
 } IndepVifCtx;
+
+// Prunes the variants in slots[0..slot_ct), given their pairwise correlations.
+// The first protected_ct variants are never removed; they must already be the
+// result of an IndepVifPruneSlots() call with protected_ct == 0.
+// slots[] is updated to contain only the remaining variants, and their number
+// is returned.
+static uint32_t IndepVifPruneSlots(const double* corr_matrix, const double* mafs, const uint32_t* collapsed_idxs, uintptr_t window_max, double vif_thresh, uint32_t protected_ct, uint32_t slot_ct, uint32_t* slots, unsigned char* dropped, uint32_t* idx_remap, double* sub_matrix, double* invert_buf2, MatrixInvertBuf1* invert_buf1, uintptr_t* removed_local) {
+  // PLINK 1.9 pre-prunes pairs in near-perfect LD before the VIF loop, to keep
+  // the correlation matrix invertible.
+  const double perfect_ld_thresh = 0.999999;
+  // Pass 1: drop near-perfect-LD pairs, keeping the higher-MAF member.
+  uint32_t at_least_one_prune;
+  do {
+    at_least_one_prune = 0;
+    for (uint32_t mi = 0; mi + 1 < slot_ct; ++mi) {
+      const uint32_t ii = slots[mi];
+      if (dropped[ii]) {
+        continue;
+      }
+      for (uint32_t mj = mi + 1; mj != slot_ct; ++mj) {
+        const uint32_t jj = slots[mj];
+        if (dropped[jj]) {
+          continue;
+        }
+        if (corr_matrix[ii * window_max + jj] > perfect_ld_thresh) {
+          at_least_one_prune = 1;
+          uint32_t victim;
+          if ((mi >= protected_ct) && (mafs[ii] < (1 - kSmallEpsilon) * mafs[jj])) {
+            victim = ii;
+          } else {
+            victim = jj;
+          }
+          dropped[victim] = 1;
+          SetBit(collapsed_idxs[victim], removed_local);
+          if (victim == ii) {
+            break;
+          }
+        }
+      }
+    }
+  } while (at_least_one_prune);
+
+  // Pass 2: VIF loop.
+  uint32_t window_rem = 0;
+  for (uint32_t mi = 0; mi != slot_ct; ++mi) {
+    const uint32_t ii = slots[mi];
+    if (!dropped[ii]) {
+      idx_remap[window_rem++] = ii;
+    }
+  }
+  while (window_rem > 1) {
+    while (IndepVifInvertSub(corr_matrix, idx_remap, window_max, window_rem, sub_matrix, invert_buf1, invert_buf2)) {
+      // Singular: binary-search for the shortest leading submatrix that
+      // is still invertible, then drop the row/column just past it,
+      // exactly as PLINK 1.9 does.
+      // (Protected variants come first, and are known to be fine by
+      // themselves.)
+      uint32_t bsearch_min = (protected_ct < window_rem)? protected_ct : 0;
+      uint32_t bsearch_max = window_rem - 1;
+      while (bsearch_min < bsearch_max) {
+        const uint32_t bsearch_cur = (bsearch_min + bsearch_max) / 2;
+        if (!bsearch_cur) {
+          bsearch_min = 1;
+          continue;
+        }
+        if (!IndepVifInvertSub(corr_matrix, idx_remap, window_max, bsearch_cur, sub_matrix, invert_buf1, invert_buf2)) {
+          bsearch_min = bsearch_cur + 1;
+        } else {
+          bsearch_max = bsearch_cur;
+        }
+      }
+      const uint32_t victim_widx = idx_remap[bsearch_min];
+      dropped[victim_widx] = 1;
+      SetBit(collapsed_idxs[victim_widx], removed_local);
+      --window_rem;
+      for (uint32_t uii = bsearch_min; uii != window_rem; ++uii) {
+        idx_remap[uii] = idx_remap[uii + 1];
+      }
+      if (window_rem < 2) {
+        break;
+      }
+    }
+    if (window_rem < 2) {
+      break;
+    }
+    if (window_rem == protected_ct) {
+      break;
+    }
+    double max_vif = sub_matrix[protected_ct * (window_rem + 1)];
+    uint32_t max_idx = protected_ct;
+    for (uint32_t uii = protected_ct + 1; uii != window_rem; ++uii) {
+      const double cur_vif = sub_matrix[uii * (window_rem + 1)];
+      if (cur_vif > max_vif) {
+        max_vif = cur_vif;
+        max_idx = uii;
+      }
+    }
+    if (max_vif <= vif_thresh) {
+      uint32_t max_protected_idx = 0;
+      double max_protected_vif = 0.0;
+      for (uint32_t uii = 0; uii != protected_ct; ++uii) {
+        const double cur_vif = sub_matrix[uii * (window_rem + 1)];
+        if (cur_vif > max_protected_vif) {
+          max_protected_vif = cur_vif;
+          max_protected_idx = uii;
+        }
+      }
+      if (max_protected_vif <= vif_thresh) {
+        break;
+      }
+      // Only protected variants are above the threshold.  Remove the
+      // unprotected variant responsible for the largest part of the highest
+      // VIF: if P is the inverse, removing variant j reduces P_{ii} by
+      // P_{ij}^2 / P_{jj}.
+      const double* protected_row = &(sub_matrix[max_protected_idx * S_CAST(uintptr_t, window_rem)]);
+      double max_reduction = 0.0;
+      for (uint32_t uii = protected_ct; uii != window_rem; ++uii) {
+        const double cur_reduction = protected_row[uii] * protected_row[uii] / sub_matrix[uii * (window_rem + 1)];
+        if (cur_reduction > max_reduction) {
+          max_reduction = cur_reduction;
+          max_idx = uii;
+        }
+      }
+    }
+    const uint32_t victim_widx = idx_remap[max_idx];
+    dropped[victim_widx] = 1;
+    SetBit(collapsed_idxs[victim_widx], removed_local);
+    --window_rem;
+    for (uint32_t uii = max_idx; uii != window_rem; ++uii) {
+      idx_remap[uii] = idx_remap[uii + 1];
+    }
+  }
+  memcpy(slots, idx_remap, window_rem * sizeof(int32_t));
+  return window_rem;
+}
 
 THREAD_FUNC_DECL IndepVifThread(void* raw_arg) {
   ThreadGroupFuncArg* arg = S_CAST(ThreadGroupFuncArg*, raw_arg);
@@ -2907,13 +3044,11 @@ THREAD_FUNC_DECL IndepVifThread(void* raw_arg) {
   const uint32_t window_is_bp = ctx->window_is_bp;
   const uint32_t tvidx_batch_size = ctx->tvidx_batch_size;
   const double vif_thresh = ctx->vif_thresh;
-  // PLINK 1.9 pre-prunes pairs in near-perfect LD before the VIF loop, to keep
-  // the correlation matrix invertible.
-  const double perfect_ld_thresh = 0.999999;
   const uint32_t* variant_bps = ctx->variant_bps;
   const uintptr_t* allele_idx_offsets = ctx->allele_idx_offsets;
   const AlleleCode* maj_alleles = ctx->maj_alleles;
   const double* allele_freqs = ctx->allele_freqs;
+  const uintptr_t* preferred_variants = ctx->preferred_variants;
   const uint32_t* variant_idx_of_uidx = ctx->variant_idx_of_uidx;
   const uintptr_t* founder_male_collapsed = ctx->founder_male_collapsed;
   const uintptr_t* founder_nonfemale_collapsed = ctx->founder_nonfemale_collapsed;
@@ -2936,6 +3071,7 @@ THREAD_FUNC_DECL IndepVifThread(void* raw_arg) {
   uint32_t* collapsed_idxs = ctx->collapsed_idxs[tidx];
   unsigned char* dropped = ctx->dropped[tidx];
   uint32_t* slots = ctx->slots[tidx];
+  uint32_t* other_slots = preferred_variants? ctx->other_slots[tidx] : nullptr;
   uint32_t* idx_remap = ctx->idx_remaps[tidx];
   double* corr_matrix = ctx->corr_matrices[tidx];
   double* sub_matrix = ctx->sub_matrices[tidx];
@@ -3096,115 +3232,58 @@ THREAD_FUNC_DECL IndepVifThread(void* raw_arg) {
         slots[cur_window_size++] = widx;
       }
       if (constant_ct && (cur_window_size > 1)) {
-        // Keep one constant variant if there's nothing else in the window,
-        // otherwise remove all of them.
+        // See LdPruneConstants().
         const uint32_t orig_window_size = cur_window_size;
-        uint32_t keep_next_constant = (constant_ct == cur_window_size);
+        uint32_t keep_widx = UINT32_MAX;
+        uint32_t keep_is_preferred = 0;
+        uint32_t preferred_nonconstant_exists = 0;
+        for (uint32_t mi = 0; mi != orig_window_size; ++mi) {
+          const uint32_t widx = slots[mi];
+          const uint32_t is_preferred = preferred_variants && IsSet(preferred_variants, win_uidxs[widx]);
+          if (mafs[widx] >= -0.5) {
+            preferred_nonconstant_exists |= is_preferred;
+          } else if ((keep_widx == UINT32_MAX) || (is_preferred && (!keep_is_preferred))) {
+            keep_widx = widx;
+            keep_is_preferred = is_preferred;
+          }
+        }
+        if ((constant_ct != orig_window_size) && (preferred_nonconstant_exists || (!keep_is_preferred))) {
+          keep_widx = UINT32_MAX;
+        }
+        // Even when a constant variant is kept, it's excluded from the
+        // calculations below.
         cur_window_size = 0;
         for (uint32_t mi = 0; mi != orig_window_size; ++mi) {
           const uint32_t widx = slots[mi];
-          if ((mafs[widx] < -0.5) && (!keep_next_constant)) {
+          if (mafs[widx] >= -0.5) {
+            slots[cur_window_size++] = widx;
+          } else if (widx != keep_widx) {
             dropped[widx] = 1;
             SetBit(collapsed_idxs[widx], removed_local);
-            continue;
           }
-          keep_next_constant = 0;
-          slots[cur_window_size++] = widx;
         }
       }
       if (cur_window_size > 1) {
-        // Pass 1: drop near-perfect-LD pairs, keeping the higher-MAF member.
-        uint32_t at_least_one_prune;
-        do {
-          at_least_one_prune = 0;
-          for (uint32_t mi = 0; mi + 1 < cur_window_size; ++mi) {
-            const uint32_t ii = slots[mi];
-            if (dropped[ii]) {
-              continue;
-            }
-            for (uint32_t mj = mi + 1; mj != cur_window_size; ++mj) {
-              const uint32_t jj = slots[mj];
-              if (dropped[jj]) {
-                continue;
-              }
-              if (corr_matrix[ii * window_max + jj] > perfect_ld_thresh) {
-                at_least_one_prune = 1;
-                uint32_t victim;
-                if (mafs[ii] < (1 - kSmallEpsilon) * mafs[jj]) {
-                  victim = ii;
-                } else {
-                  victim = jj;
-                }
-                dropped[victim] = 1;
-                SetBit(collapsed_idxs[victim], removed_local);
-                if (victim == ii) {
-                  break;
-                }
-              }
+        uint32_t preferred_ct = 0;
+        if (preferred_variants) {
+          // Move preferred variants to the front, and prune them first.
+          uint32_t other_ct = 0;
+          for (uint32_t mi = 0; mi != cur_window_size; ++mi) {
+            const uint32_t widx = slots[mi];
+            if (IsSet(preferred_variants, win_uidxs[widx])) {
+              slots[preferred_ct++] = widx;
+            } else {
+              other_slots[other_ct++] = widx;
             }
           }
-        } while (at_least_one_prune);
-
-        // Pass 2: VIF loop.
-        uint32_t window_rem = 0;
-        for (uint32_t mi = 0; mi != cur_window_size; ++mi) {
-          const uint32_t ii = slots[mi];
-          if (!dropped[ii]) {
-            idx_remap[window_rem++] = ii;
+          if (preferred_ct > 1) {
+            preferred_ct = IndepVifPruneSlots(corr_matrix, mafs, collapsed_idxs, window_max, vif_thresh, 0, preferred_ct, slots, dropped, idx_remap, sub_matrix, invert_buf2, invert_buf1, removed_local);
           }
+          memcpy(&(slots[preferred_ct]), other_slots, other_ct * sizeof(int32_t));
+          cur_window_size = preferred_ct + other_ct;
         }
-        while (window_rem > 1) {
-          while (IndepVifInvertSub(corr_matrix, idx_remap, window_max, window_rem, sub_matrix, invert_buf1, invert_buf2)) {
-            // Singular: binary-search for the shortest leading submatrix that
-            // is still invertible, then drop the row/column just past it,
-            // exactly as PLINK 1.9 does.
-            uint32_t bsearch_min = 0;
-            uint32_t bsearch_max = window_rem - 1;
-            while (bsearch_min < bsearch_max) {
-              const uint32_t bsearch_cur = (bsearch_min + bsearch_max) / 2;
-              if (!bsearch_cur) {
-                bsearch_min = 1;
-                continue;
-              }
-              if (!IndepVifInvertSub(corr_matrix, idx_remap, window_max, bsearch_cur, sub_matrix, invert_buf1, invert_buf2)) {
-                bsearch_min = bsearch_cur + 1;
-              } else {
-                bsearch_max = bsearch_cur;
-              }
-            }
-            const uint32_t victim_widx = idx_remap[bsearch_min];
-            dropped[victim_widx] = 1;
-            SetBit(collapsed_idxs[victim_widx], removed_local);
-            --window_rem;
-            for (uint32_t uii = bsearch_min; uii != window_rem; ++uii) {
-              idx_remap[uii] = idx_remap[uii + 1];
-            }
-            if (window_rem < 2) {
-              break;
-            }
-          }
-          if (window_rem < 2) {
-            break;
-          }
-          double max_vif = sub_matrix[0];
-          uint32_t max_idx = 0;
-          for (uint32_t uii = 1; uii != window_rem; ++uii) {
-            const double cur_vif = sub_matrix[uii * (window_rem + 1)];
-            if (cur_vif > max_vif) {
-              max_vif = cur_vif;
-              max_idx = uii;
-            }
-          }
-          if (max_vif <= vif_thresh) {
-            break;
-          }
-          const uint32_t victim_widx = idx_remap[max_idx];
-          dropped[victim_widx] = 1;
-          SetBit(collapsed_idxs[victim_widx], removed_local);
-          --window_rem;
-          for (uint32_t uii = max_idx; uii != window_rem; ++uii) {
-            idx_remap[uii] = idx_remap[uii + 1];
-          }
+        if (cur_window_size > preferred_ct) {
+          IndepVifPruneSlots(corr_matrix, mafs, collapsed_idxs, window_max, vif_thresh, preferred_ct, cur_window_size, slots, dropped, idx_remap, sub_matrix, invert_buf2, invert_buf1, removed_local);
         }
       }
 
@@ -3229,7 +3308,7 @@ THREAD_FUNC_DECL IndepVifThread(void* raw_arg) {
   THREAD_RETURN;
 }
 
-PglErr IndepVif(const uintptr_t* variant_include, const ChrInfo* cip, const uint32_t* variant_bps, const uintptr_t* allele_idx_offsets, const AlleleCode* maj_alleles, const double* allele_freqs, const uintptr_t* founder_info, const uintptr_t* sex_male, const uintptr_t* founder_nonfemale, const LdInfo* ldip, uint32_t raw_variant_ct, uint32_t variant_ct, uint32_t raw_sample_ct, uint32_t founder_ct, uint32_t max_thread_ct, PgenReader* simple_pgrp, uintptr_t* removed_variants_collapsed) {
+PglErr IndepVif(const uintptr_t* variant_include, const ChrInfo* cip, const uint32_t* variant_bps, const uintptr_t* allele_idx_offsets, const AlleleCode* maj_alleles, const double* allele_freqs, const uintptr_t* founder_info, const uintptr_t* sex_male, const uintptr_t* founder_nonfemale, const LdInfo* ldip, const uintptr_t* preferred_variants, uint32_t raw_variant_ct, uint32_t variant_ct, uint32_t raw_sample_ct, uint32_t founder_ct, uint32_t max_thread_ct, PgenReader* simple_pgrp, uintptr_t* removed_variants_collapsed) {
   unsigned char* bigstack_mark = g_bigstack_base;
   ThreadGroup tg;
   PreinitThreads(&tg);
@@ -3380,7 +3459,7 @@ PglErr IndepVif(const uintptr_t* variant_include, const ChrInfo* cip, const uint
     const uintptr_t window_maxd = window_max;
     uintptr_t fixed_per_thread = RoundUpPow2(3 * window_maxd * bv_stride * sizeof(intptr_t), kCacheline) +
       2 * RoundUpPow2(bv_stride * sizeof(intptr_t), kCacheline) +
-      6 * RoundUpPow2(window_maxd * sizeof(int32_t), kCacheline) +
+      (7 + (preferred_variants != nullptr)) * RoundUpPow2(window_maxd * sizeof(int32_t), kCacheline) +
       2 * RoundUpPow2(window_maxd * sizeof(double), kCacheline) +
       RoundUpPow2(window_maxd, kCacheline) +
       3 * RoundUpPow2(window_maxd * window_maxd * sizeof(double), kCacheline) +
@@ -3467,6 +3546,7 @@ PglErr IndepVif(const uintptr_t* variant_include, const ChrInfo* cip, const uint
     ctx.allele_idx_offsets = allele_idx_offsets;
     ctx.maj_alleles = maj_alleles;
     ctx.allele_freqs = allele_freqs;
+    ctx.preferred_variants = preferred_variants;
     ctx.variant_idx_of_uidx = variant_idx_of_uidx;
     ctx.founder_male_collapsed = founder_male_collapsed;
     ctx.founder_nonfemale_collapsed = founder_nonfemale_collapsed;
@@ -3504,6 +3584,7 @@ PglErr IndepVif(const uintptr_t* variant_include, const ChrInfo* cip, const uint
                  bigstack_alloc_u32p(calc_thread_ct, &ctx.collapsed_idxs) ||
                  bigstack_alloc_ucp(calc_thread_ct, &ctx.dropped) ||
                  bigstack_alloc_u32p(calc_thread_ct, &ctx.slots) ||
+                 bigstack_alloc_u32p(calc_thread_ct, &ctx.other_slots) ||
                  bigstack_alloc_u32p(calc_thread_ct, &ctx.idx_remaps) ||
                  bigstack_alloc_dp(calc_thread_ct, &ctx.corr_matrices) ||
                  bigstack_alloc_dp(calc_thread_ct, &ctx.sub_matrices) ||
@@ -3533,6 +3614,7 @@ PglErr IndepVif(const uintptr_t* variant_include, const ChrInfo* cip, const uint
                    bigstack_alloc_u32(window_max, &(ctx.collapsed_idxs[tidx])) ||
                    BIGSTACK_ALLOC_X(unsigned char, window_max, &(ctx.dropped[tidx])) ||
                    bigstack_alloc_u32(window_max, &(ctx.slots[tidx])) ||
+                   (preferred_variants && bigstack_alloc_u32(window_max, &(ctx.other_slots[tidx]))) ||
                    bigstack_alloc_u32(window_max, &(ctx.idx_remaps[tidx])) ||
                    bigstack_alloc_d(window_max * window_max, &(ctx.corr_matrices[tidx])) ||
                    bigstack_alloc_d(window_max * window_max, &(ctx.sub_matrices[tidx])) ||
@@ -3803,7 +3885,7 @@ PglErr LdPrune(const uintptr_t* orig_variant_include, const ChrInfo* cip, const 
       BigstackEndReset(bigstack_end_mark);
 
       if (is_vif) {
-        reterr = IndepVif(variant_include, cip, variant_bps, allele_idx_offsets, maj_alleles, allele_freqs, founder_info, sex_male, founder_nonfemale, ldip, raw_variant_ct, variant_ct, raw_sample_ct, founder_ct, max_thread_ct, simple_pgrp, removed_variants_collapsed);
+        reterr = IndepVif(variant_include, cip, variant_bps, allele_idx_offsets, maj_alleles, allele_freqs, founder_info, sex_male, founder_nonfemale, ldip, preferred_variants, raw_variant_ct, variant_ct, raw_sample_ct, founder_ct, max_thread_ct, simple_pgrp, removed_variants_collapsed);
       } else if (is_pairphase) {
         reterr = IndepPairphase(variant_include, cip, variant_bps, allele_idx_offsets, maj_alleles, allele_freqs, founder_info, founder_info_cumulative_popcounts, founder_nonmale, founder_male, founder_nonfemale, ldip, preferred_variants, subcontig_info, subcontig_thread_assignments, raw_sample_ct, founder_ct, founder_male_ct, founder_nonfemale_ct, subcontig_ct, window_max, max_thread_ct, max_load, simple_pgrp, removed_variants_collapsed);
       } else {
