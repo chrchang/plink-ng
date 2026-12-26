@@ -749,7 +749,7 @@ CONSTI32(kSeparationMaxit, 25);
 
 // If a Cholesky pivot is smaller than this multiple of the corresponding
 // hessian diagonal element, it's likely to be dominated by rounding error.
-static const double kSeparationMinPivotRatio = 1e-10;
+static const double kSeparationMinPivotRatio = 1e-12;
 
 // Tracks the effect of a Newton step on all samples' log-odds, to distinguish
 // separation from slow convergence.
@@ -783,8 +783,21 @@ static inline void UpdateSeparationStats(double toward, double vv, SeparationSta
   }
 }
 
-static inline uint32_t StepIsNegligible(const SeparationStats* ssp) {
-  return (ssp->max_toward < 1e-6) && (ssp->max_away < 1e-6);
+// The coefficients have settled when
+// 1. the last step is tiny relative to the standard errors, and
+// 2. it changes each sample's log-odds by a tiny amount, relative to the
+//    log-odds.
+// Under separation, the first condition can be satisfied, but the second can't
+// be: the change is ~1 or more, while probabilities are numerically
+// indistinguishable from 0 or 1 when the log-odds are beyond +/-40.
+// Conversely, when a covariate has an extreme outlier, rounding error may
+// prevent that sample's log-odds from settling in absolute terms.
+static inline uint32_t StepIsSmallVsStderrs(const SeparationStats* ssp) {
+  return ssp->toward_info + ssp->other_info < 1e-8;
+}
+
+static inline uint32_t LogOddsHaveSettled(double eta_change, double eta) {
+  return fabs(eta_change) <= 1e-4 * MAXV(fabs(eta), 1.0);
 }
 
 static inline uint32_t SeparationIsClear(const SeparationStats* ssp) {
@@ -917,7 +930,24 @@ static uint32_t LogisticIsSeparatedF(const float* yy, const float* xx, const flo
     if (SeparationIsClear(&ss)) {
       return 1;
     }
-    if (StepIsNegligible(&ss)) {
+    if (!StepIsSmallVsStderrs(&ss)) {
+      continue;
+    }
+    uint32_t sample_idx = 0;
+    for (; sample_idx != sample_ct; ++sample_idx) {
+      const float* xx_col = &(xx[sample_idx]);
+      double eta_change = 0.0;
+      double eta = 0.0;
+      for (pred_idx = 0; pred_idx != predictor_ct; ++pred_idx) {
+        const double cur_x = S_CAST(double, xx_col[pred_idx * sample_ctav]);
+        eta_change += cur_x * step[pred_idx];
+        eta += cur_x * coef_d[pred_idx];
+      }
+      if (!LogOddsHaveSettled(eta_change, eta)) {
+        break;
+      }
+    }
+    if (sample_idx == sample_ct) {
       const uintptr_t predictor_ctav = RoundUpPow2(predictor_ct, kFloatPerFVec);
       for (uint32_t row_idx = 0; row_idx != predictor_ct; ++row_idx) {
         coef[row_idx] = S_CAST(float, coef_d[row_idx]);
@@ -3223,7 +3253,18 @@ static uint32_t LogisticIsSeparatedD(const double* yy, const double* xx, uint32_
     if (SeparationIsClear(&ss)) {
       return 1;
     }
-    if (StepIsNegligible(&ss)) {
+    if (!StepIsSmallVsStderrs(&ss)) {
+      continue;
+    }
+    double* eta = vv;
+    ColMajorMatrixVectorMultiplyStrided(xx, coef, sample_ct, sample_ctav, predictor_ct, eta);
+    uint32_t sample_idx = 0;
+    for (; sample_idx != sample_ct; ++sample_idx) {
+      if (!LogOddsHaveSettled(eta_change[sample_idx], eta[sample_idx])) {
+        break;
+      }
+    }
+    if (sample_idx == sample_ct) {
       *is_unfinished_ptr = 0;
       return 0;
     }

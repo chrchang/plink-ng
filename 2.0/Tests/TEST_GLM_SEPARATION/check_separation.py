@@ -105,8 +105,9 @@ for model, cells in (("genotypic", {0: (40, 20), 1: (30, 30), 2: (12, 1)}), ("",
 
 # A covariate with an extreme outlier: until that sample's fitted probability is
 # close enough to 1, Newton's method behaves as if there is separation, but the
-# regular estimate exists.
-for outlier, ct in ((500, 1000), (5000, 50000)):
+# regular estimate exists.  Adding a constant to the covariate makes rounding
+# error larger, but shouldn't change the result.
+for outlier, ct, offset in ((500, 1000, 0), (5000, 50000, 0), (5000, 50000, 10), (5000, 50000, 50), (5000, 50000, 100)):
     geno = []
     pheno = []
     cov = []
@@ -114,15 +115,16 @@ for outlier, ct in ((500, 1000), (5000, 50000)):
         for c, ctrl_ct, case_ct in ((0, ct, ct), (1, 4, 6), (outlier, 0, 1)):
             geno += [g] * (ctrl_ct + case_ct)
             pheno += [1] * ctrl_ct + [2] * case_ct
-            cov += [c] * (ctrl_ct + case_ct)
+            cov += [c + offset] * (ctrl_ct + case_ct)
     write_fileset(geno, pheno, cov)
     # sqrt(1/8 + 1/12 + (negligible contribution from the other samples))
     expected_se = (5.0 / 24 + 1.0 / ct) ** 0.5
-    for prec in ("", "single-prec-cc"):
+    # With an offset, the single-precision regression itself can fail here.
+    for prec in ("",) if offset else ("", "single-prec-cc"):
         for mode in ("firth-fallback cols=+firth", "no-firth"):
             row = glm("%s %s --covar tmp_cov.txt" % (prec, mode))[1]
             check(
-                "covariate outlier (%d) isn't mistaken for separation: %s %s" % (outlier, prec, mode),
+                "covariate outlier (%d, offset %d) isn't mistaken for separation: %s %s" % (outlier, offset, prec, mode),
                 row.get("FIRTH?", "N") == "N" and row["ERRCODE"] == "." and abs(float(row["OR"]) - 1.5) < 0.001 and abs(float(row["LOG(OR)_SE"]) - expected_se) < 0.001,
                 row,
             )
