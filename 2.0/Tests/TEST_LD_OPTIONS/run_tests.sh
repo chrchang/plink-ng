@@ -138,6 +138,11 @@ if $plink2 --bfile tmp_data --indep-pairphase 10 1 0.5 --out tmp_bad > /dev/null
     exit 1
 fi
 
+# --- --indep with a large window ---
+# This used to segfault on Linux, when OpenBLAS was multithreaded.
+$plink2 --pfile tmp_data --indep 300 300 100 --out tmp_large > /dev/null
+test "$(cat tmp_large.prune.in tmp_large.prune.out | wc -l)" -eq 300
+
 # --- --indep... window size parsing ---
 # Trailing garbage and fractional variant counts used to be ignored.
 for cmd in pairwise pairphase; do

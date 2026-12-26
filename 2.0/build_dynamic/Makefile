@@ -220,6 +220,18 @@ ifdef CBLAS_LAPACKE
   endif
 endif
 
+# OpenBLAS is multithreaded by default.  Without USE_OPENBLAS, plink2 can't turn
+# that off, and OpenBLAS's multithreaded LAPACK functions need more stack space
+# than plink2's worker threads have.
+ifneq ($(UNAME), Darwin)
+  ifeq ($(NO_LAPACK)$(DYNAMIC_MKL)$(STATIC_AOCL)$(CBLAS_LAPACKE),)
+    # -lopenblas..., or a path to libopenblas...
+    ifneq ($(filter -lopenblas% -l:libopenblas%,$(BLASLIBS))$(filter libopenblas%,$(notdir $(filter-out -%,$(BLASLIBS)))),)
+      BASEFLAGS += -DUSE_OPENBLAS
+    endif
+  endif
+endif
+
 ifdef NO_LAPACK
   BASEFLAGS += -DNOLAPACK
   BLASFLAGS =
