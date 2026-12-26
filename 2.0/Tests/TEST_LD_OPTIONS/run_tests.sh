@@ -62,6 +62,66 @@ for cmd in pairwise pairphase; do
     done
 done
 
+# --- --indep singular correlation matrix ---
+# x3 = x1 + x2, while x4 and x5 are independent of everything else.  Only x3
+# should be removed.
+awk 'BEGIN {
+    OFS = "\t"
+    print "##fileformat=VCFv4.2"
+    print "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">"
+    line = "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT"
+    for (i = 0; i < 72; ++i) { line = line "\tS" i }
+    print line
+    for (v = 1; v <= 5; ++v) {
+        line = "1\t" (1000 * v) "\tx" v "\tA\tC\t.\t.\t.\tGT"
+        for (i = 0; i < 72; ++i) {
+            x1 = i % 2
+            x2 = int(i / 2) % 2
+            if (v == 1) { dosage = x1 }
+            if (v == 2) { dosage = x2 }
+            if (v == 3) { dosage = x1 + x2 }
+            if (v == 4) { dosage = int(i / 4) % 3 }
+            if (v == 5) { dosage = int(i / 12) % 2 }
+            line = line "\t" ((dosage == 0)? "0/0" : ((dosage == 1)? "0/1" : "1/1"))
+        }
+        print line
+    }
+}' > tmp_singular.vcf
+$plink2 --vcf tmp_singular.vcf --make-pgen --out tmp_singular > /dev/null
+$plink2 --pfile tmp_singular --indep 50 5 2 --out tmp_singular > /dev/null
+test "$(tr '\n' ' ' < tmp_singular.prune.in)" = "x1 x2 x4 x5 "
+# With missing genotypes, the correlation matrix can be indefinite.  Here,
+# r(y,b) = 0.5, r(b,c) = -1, r(x,x_neg) = -1, and all other pairs, including
+# (y,c), are uncorrelated.  c is redundant given b, even though the only linear
+# dependency in the full matrix is between x and x_neg.
+awk 'BEGIN {
+    OFS = "\t"
+    print "##fileformat=VCFv4.2"
+    print "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">"
+    line = "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT"
+    for (i = 0; i < 64; ++i) { line = line "\tS" i }
+    print line
+    split("b c x y x_neg", ids, " ")
+    for (v = 1; v <= 5; ++v) {
+        line = "1\t" (1000 * v) "\t" ids[v] "\tA\tC\t.\t.\t.\tGT"
+        for (i = 0; i < 64; ++i) {
+            b = i % 2
+            x = int(i / 2) % 2
+            h = int(i / 8) % 2
+            if (v == 1) { a = b }
+            if (v == 2) { a = h? "." : (1 - b) }
+            if (v == 3) { a = x }
+            if (v == 4) { a = h? b : (int(i / 4) % 2) }
+            if (v == 5) { a = 1 - x }
+            line = line "\t" a "/" a
+        }
+        print line
+    }
+}' > tmp_indef.vcf
+$plink2 --vcf tmp_indef.vcf --make-pgen --out tmp_indef > /dev/null
+$plink2 --pfile tmp_indef --indep 5 5 2 --out tmp_indef > /dev/null
+test "$(tr '\n' ' ' < tmp_indef.prune.in)" = "b x y "
+
 # --- --indep-pairphase ---
 # v5swap has the same genotypes as v5 (genotype r^2 = 1), but opposite phase
 # at every het, so haplotype r^2 is low: --indep-pairwise prunes one of the
