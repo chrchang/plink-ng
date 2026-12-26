@@ -839,7 +839,6 @@ int32_t ld_prune(Ld_info* ldip, FILE* bedfile, uintptr_t bed_offset, uintptr_t m
   uint32_t window_unfiltered_start;
   uint32_t window_unfiltered_end;
   uint32_t cur_window_size;
-  uint32_t old_window_size;
   uint32_t uii;
   uint32_t ujj;
   uint32_t ukk;
@@ -871,7 +870,6 @@ int32_t ld_prune(Ld_info* ldip, FILE* bedfile, uintptr_t bed_offset, uintptr_t m
   uint32_t constant_present = 0;
   uint32_t prev_end;
   __CLPK_integer window_rem_li;
-  uint32_t old_window_rem;
   uint32_t window_rem;
   uint32_t bsearch_min;
   uint32_t bsearch_max;
@@ -1003,7 +1001,6 @@ int32_t ld_prune(Ld_info* ldip, FILE* bedfile, uintptr_t bed_offset, uintptr_t m
 	weighted_founder_ct = founder_ct;
       }
     }
-    old_window_size = 0;
     cur_exclude_ct = 0;
     if (cur_window_size > 1) {
       for (ulii = 0; ulii < (uintptr_t)cur_window_size; ulii++) {
@@ -1132,14 +1129,7 @@ int32_t ld_prune(Ld_info* ldip, FILE* bedfile, uintptr_t bed_offset, uintptr_t m
 	} while (at_least_one_prune);
 	if (!pairwise) {
 	  window_rem = 0;
-	  for (uii = 0; uii < old_window_size; uii++) {
-	    if (IS_SET(pruned_arr, live_indices[uii])) {
-	      continue;
-	    }
-            idx_remap[window_rem++] = uii;
-	  }
-	  old_window_rem = window_rem;
-	  for (; uii < cur_window_size; uii++) {
+	  for (uii = 0; uii < cur_window_size; uii++) {
 	    if (IS_SET(pruned_arr, live_indices[uii])) {
 	      continue;
 	    }
@@ -1158,23 +1148,25 @@ int32_t ld_prune(Ld_info* ldip, FILE* bedfile, uintptr_t bed_offset, uintptr_t m
 	    }
 	    window_rem_li = window_rem;
 	    ii = invert_matrix_checked(window_rem_li, new_cov_matrix, irow, work);
-	    // Leading submatrices smaller than this are nonsingular.
-	    bsearch_min = old_window_rem? (old_window_rem + 1) : 2;
+	    // The leading submatrix of size (bsearch_min - 1) is always
+	    // nonsingular.
+	    // (Don't assume that the part of the window retained from the previous
+	    // window is nonsingular.  With missing genotypes, the correlation
+	    // matrix may be indefinite, and then a nonsingular matrix can have a
+	    // singular submatrix.)
+	    bsearch_min = 2;
 	    while (ii) {
 #ifdef NOLAPACK
 	      if (ii == -1) {
 		goto ld_prune_ret_NOMEM;
 	      }
 #endif
-	      // 1. binary search for the size of the smallest singular leading
-	      //    submatrix
+	      // 1. binary search for a singular leading submatrix, where the
+	      //    next-smaller leading submatrix is nonsingular
+	      //    (this is the smallest singular leading submatrix, unless the
+	      //    correlation matrix is indefinite)
 	      if (bsearch_min > window_rem) {
-		// Normally we can assume that only loci not in the previous
-		// window need to be considered here.  But, thanks to numeric
-		// instability, we might still need to properly handle an
-		// apparently-singular old submatrix?
-		old_window_size = 0;
-		old_window_rem = 0;
+		// Only possible with numeric instability.
 		bsearch_min = 2;
 	      }
 	      bsearch_max = window_rem;
@@ -1199,8 +1191,11 @@ int32_t ld_prune(Ld_info* ldip, FILE* bedfile, uintptr_t bed_offset, uintptr_t m
 		}
 	      }
 
-	      // 2. the last row/column of that submatrix must be part of some linear
-	      //    combination.  prune *just* that, and retry.
+	      // 2. the last row/column of that submatrix must be a linear
+	      //    combination of the others.  prune *just* that, and retry.
+	      //    (this is intentional even when later variants make the full
+	      //    matrix's null space exclude it: it's still redundant given the
+	      //    earlier variants.)
 	      ujj = bsearch_min - 1;
 	      // bug reported by Kaustubh was a violation of this:
 	      // assert(!IS_SET(pruned_arr, live_indices[idx_remap[ujj]]));
@@ -1235,9 +1230,6 @@ int32_t ld_prune(Ld_info* ldip, FILE* bedfile, uintptr_t bed_offset, uintptr_t m
 	      SET_BIT(live_indices[idx_remap[ujj]], pruned_arr);
 	      cur_exclude_ct++;
 	      window_rem--;
-	      if (idx_remap[ujj] < (uint32_t)old_window_size) {
-                old_window_rem--;
-	      }
 	      for (uii = ujj; uii < window_rem; uii++) {
                 idx_remap[uii] = idx_remap[uii + 1];
 	      }
@@ -1315,7 +1307,6 @@ int32_t ld_prune(Ld_info* ldip, FILE* bedfile, uintptr_t bed_offset, uintptr_t m
       } else {
 	ujj = ld_window_incr;
       }
-      old_window_size = cur_window_size;
       for (uii = 0; uii < ujj; uii++) {
 	if (window_unfiltered_end == chrom_end) {
 	  break;
