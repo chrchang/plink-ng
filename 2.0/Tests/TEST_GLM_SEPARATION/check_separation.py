@@ -30,6 +30,10 @@ def fixture(cells):
         for status, ct in enumerate(cells[g]):
             geno += [g] * ct
             pheno += [status + 1] * ct
+    write_fileset(geno, pheno, [(i * 7) % 11 - 5 for i in range(len(geno))])
+
+
+def write_fileset(geno, pheno, cov):
     n = len(geno)
     with open("tmp_s.fam", "w") as f:
         f.write("".join("F i%d 0 0 %d %d\n" % (i, 1 + i % 2, pheno[i]) for i in range(n)))
@@ -41,7 +45,7 @@ def fixture(cells):
     with open("tmp_s.bed", "wb") as f:
         f.write(buf)
     with open("tmp_cov.txt", "w") as f:
-        f.write("#FID IID C0\n" + "".join("F i%d %g\n" % (i, (i * 7) % 11 - 5) for i in range(n)))
+        f.write("#FID IID C0\n" + "".join("F i%d %g\n" % (i, cov[i]) for i in range(n)))
 
 
 def glm(flags):
@@ -96,6 +100,26 @@ for model, cells in (("genotypic", {0: (40, 20), 1: (30, 30), 2: (12, 1)}), ("",
         check(
             "logistic regression is still used without separation: %s %s" % (model or "additive", prec),
             all(r["FIRTH?"] == "N" and r["ERRCODE"] == "." for r in rows),
+            rows,
+        )
+
+# A covariate with an extreme outlier: a tiny final coefficient adjustment has a
+# large effect on that sample's log-odds, but the regular estimate exists.
+geno = []
+pheno = []
+cov = []
+for g in (0, 1):
+    for c, ctrl_ct, case_ct in ((0, 1000, 1000), (1, 4, 6), (500, 0, 1)):
+        geno += [g] * (ctrl_ct + case_ct)
+        pheno += [1] * ctrl_ct + [2] * case_ct
+        cov += [c] * (ctrl_ct + case_ct)
+write_fileset(geno, pheno, cov)
+for prec in ("", "single-prec-cc"):
+    for mode in ("firth-fallback cols=+firth", "no-firth"):
+        rows = glm("%s %s --covar tmp_cov.txt" % (prec, mode))
+        check(
+            "covariate outlier isn't mistaken for separation: %s %s" % (prec, mode),
+            all(r.get("FIRTH?", "N") == "N" and r["ERRCODE"] == "." for r in rows) and abs(float(rows[1]["OR"]) - 1.5) < 0.001,
             rows,
         )
 
