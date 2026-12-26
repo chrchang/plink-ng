@@ -489,6 +489,8 @@ uint32_t glm_linear(uintptr_t cur_batch_size, uintptr_t param_ct, uintptr_t samp
   // element) are saved to linear_results[(perm_idx * (param_ct - 1))..
   // ((perm_idx + 1) * (param_ct - 1) - 1)].
   // If not all permutations yield valid results, bits in perm_fails[] are set.
+  // On success, param_2d_buf2[0] is the last permutation's intercept variance.
+  // (This is only meaningful if that permutation didn't fail.)
   // A return value of 1 reports that ALL permutations failed.  In this case,
   // perm_fails is not necessarily updated.
   uintptr_t param_ct_p1 = param_ct + 1; // diagonals of param * param matrix
@@ -504,6 +506,7 @@ uint32_t glm_linear(uintptr_t cur_batch_size, uintptr_t param_ct, uintptr_t samp
   double* pheno_ptr;
   double partial;
   double min_sigma;
+  double sigma = 0.0;
   double pheno_sum;
   double pheno_ssq;
   uintptr_t sample_uidx;
@@ -628,6 +631,7 @@ uint32_t glm_linear(uintptr_t cur_batch_size, uintptr_t param_ct, uintptr_t samp
   dptr = linear_results;
   for (perm_idx = 0; perm_idx < cur_batch_size; perm_idx++) {
     dyy = dxx * (*dptr); // sigma = (previous sigma) / (nind-np)
+    sigma = dyy;
     if (dyy < min_sigma) {
       dyy = 0;
       perm_fail_ct++;
@@ -666,6 +670,7 @@ uint32_t glm_linear(uintptr_t cur_batch_size, uintptr_t param_ct, uintptr_t samp
       }
     }
   }
+  param_2d_buf2[0] = param_2d_buf[0] * sigma;
   *perm_fail_ct_ptr = perm_fail_ct;
   return 0;
 }
@@ -5986,6 +5991,9 @@ int32_t glm_linear_assoc(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset
 	}
       }
     }
+    if (outfile_msa && fclose_null(&outfile_msa)) {
+      goto glm_linear_assoc_ret_WRITE_FAIL;
+    }
     putc_unlocked('\r', stdout);
     LOGPRINTF("%u %s permutation%s complete.\n", g_perms_done, perm_maxt_nst? "max(T)" : "(adaptive)", (g_perms_done != 1)? "s" : "");
 
@@ -7393,7 +7401,7 @@ int32_t glm_logistic_assoc(pthread_t* threads, FILE* bedfile, uintptr_t bed_offs
     }
     if (!is_set_test) {
       if (mtest_adjust) {
-	retval = multcomp(outname, outname_end, marker_idx_to_uidx, marker_initial_ct, marker_ids, max_marker_id_len, plink_maxsnp, chrom_info_ptr, nullptr, pfilter, output_min_p, mtest_adjust, constraint_ct_max, adjust_lambda, nullptr, orig_pvals);
+	retval = multcomp(outname, outname_end, marker_idx_to_uidx, marker_initial_ct, marker_ids, max_marker_id_len, plink_maxsnp, chrom_info_ptr, constraint_ct_max? nullptr : g_orig_stats, pfilter, output_min_p, mtest_adjust, constraint_ct_max, adjust_lambda, nullptr, orig_pvals);
 	if (retval) {
 	  goto glm_logistic_assoc_ret_1;
 	}
@@ -7470,6 +7478,9 @@ int32_t glm_logistic_assoc(pthread_t* threads, FILE* bedfile, uintptr_t bed_offs
 	  }
 	}
       }
+    }
+    if (outfile_msa && fclose_null(&outfile_msa)) {
+      goto glm_logistic_assoc_ret_WRITE_FAIL;
     }
     putc_unlocked('\r', stdout);
     LOGPRINTF("%u %s permutation%s complete.\n", g_perms_done, perm_maxt_nst? "max(T)" : "(adaptive)", (g_perms_done != 1)? "s" : "");
