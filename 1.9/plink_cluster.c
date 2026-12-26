@@ -1417,6 +1417,14 @@ int32_t read_genome(char* read_genome_fname, uintptr_t unfiltered_sample_ct, uin
   uint32_t uii;
   int32_t ii;
   int32_t retval;
+#ifndef __LP64__
+  // sample_ct * (sample_ct - 1) must not overflow
+  if (sample_ct > 65536) {
+    logerrprint("Error: 32-bit " PROG_NAME_CAPS " --read-genome cannot handle >65536 samples.\n");
+    retval = RET_CALC_NOT_YET_SUPPORTED;
+    goto read_genome_ret_1;
+  }
+#endif
   retval = sort_item_ids(unfiltered_sample_ct, sample_exclude, unfiltered_sample_ct - sample_ct, sample_ids, max_sample_id_len, 0, 1, strcmp_deref, &sorted_ids, &id_map);
   if (retval) {
     goto read_genome_ret_1;

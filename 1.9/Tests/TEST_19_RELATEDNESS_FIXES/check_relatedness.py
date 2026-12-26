@@ -141,6 +141,10 @@ def test_rel_cutoff_batch():
         ("trailing characters in first index", 1, "2.1 1 10 0.5"),
         ("trailing characters in second index", 1, "2 1x 10 0.5"),
         ("trailing characters in observation count", 1, "2 1 10junk 0.5"),
+        ("negative observation count", 1, "2 1 -10 0.5"),
+        ("undefined observation count", 1, "2 1 nan 0.5"),
+        ("infinite observation count", 1, "2 1 inf 0.5"),
+        ("observation count overflows float", 1, "2 1 1%s 0.5" % ("0" * 39)),
         ("trailing characters in relationship", 1, "2 1 10 0.5junk"),
     ):
         write_grm_gz(good[:idx] + [line] + good[idx + 1 :])

@@ -5495,14 +5495,15 @@ int32_t read_grm_gz_line(gzFile gz_infile, uint32_t row, uint32_t col, double* r
   if (scan_grm_gz_idx(&bufptr, row + 1) || scan_grm_gz_idx(&bufptr, col + 1) || no_more_tokens_kns(bufptr)) {
     return RET_INVALID_FORMAT;
   }
-  // observation count is almost always a nonnegative integer; only fall back
-  // on strtod() when it isn't
+  // Observation count must be nonnegative, and representable as a finite
+  // float.  It's almost always a short integer; only fall back on strtod()
+  // when it isn't.
   bufptr2 = bufptr;
   while (is_digit(*bufptr2)) {
     bufptr2++;
   }
-  if (!is_space_or_eoln(*bufptr2)) {
-    if (scan_doublex(bufptr, &dxx)) {
+  if ((!is_space_or_eoln(*bufptr2)) || (bufptr2 - bufptr > 38)) {
+    if (scan_doublex(bufptr, &dxx) || (!((dxx >= 0.0) && (dxx <= FLT_MAX)))) {
       return RET_INVALID_FORMAT;
     }
     bufptr2 = token_endnn(bufptr);
