@@ -62,6 +62,51 @@ for cmd in pairwise pairphase; do
     done
 done
 
+# --- constant variants ---
+# These are treated as MAF=0 variants in LD with every other variant in the
+# window: removed when there's a non-constant variant in the window, and
+# otherwise one is kept.  (They used to be removed unless isolated.)
+# chr1: v1 non-constant; v2, v3 constant and isolated.
+# chr2: v4 non-constant, v5 constant, same window.
+# chr3: v6 constant, alone on its chromosome.
+# chr4: v7-v9 constant, same window.
+# chr5: v10-v11 constant, v12 non-constant.  v10-v11 and v11-v12 share windows,
+#       v10-v12 do not.
+awk 'BEGIN {
+    OFS = "\t"
+    print "##fileformat=VCFv4.2"
+    print "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">"
+    line = "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT"
+    for (i = 0; i < 60; ++i) { line = line "\tS" i }
+    print line
+    split("1 1 1 2 2 3 4 4 4 5 5 5", chr, " ")
+    split("100000 200000 300000 100000 100100 100000 100000 100100 100200 100000 100900 101800", pos, " ")
+    split("p r a p r r r a r r r p", kind, " ")
+    for (v = 1; v <= 12; ++v) {
+        line = chr[v] "\t" pos[v] "\tv" v "\tA\tC\t.\t.\t.\tGT"
+        for (i = 0; i < 60; ++i) {
+            line = line "\t" ((kind[v] == "a")? "1|1" : ((kind[v] == "r")? "0|0" : ((i % 2)? "0|1" : "1|1")))
+        }
+        print line
+    }
+}' > tmp_const.vcf
+$plink2 --vcf tmp_const.vcf --make-pgen --out tmp_const > /dev/null
+for args in "--indep 1kb 2" "--indep-pairwise 1kb 0.5" "--indep-pairwise 1kb 0.5 --indep-order 1" "--indep-pairphase 1kb 0.5" "--indep-pairphase 1kb 0.5 --indep-order 1"; do
+    $plink2 --pfile tmp_const $args --out tmp_const1 > /dev/null
+    test "$(tr '\n' ' ' < tmp_const1.prune.in)" = "v1 v2 v3 v4 v6 v7 v10 v12 "
+    test "$(tr '\n' ' ' < tmp_const1.prune.out)" = "v5 v8 v9 v11 "
+done
+# --indep-preferred constant variants do not displace non-constant variants, and
+# are only displaced by other preferred variants.
+printf 'v5\nv8\nv11\n' > tmp_const_pref1.txt
+printf 'v4\nv5\nv8\nv9\nv11\nv12\n' > tmp_const_pref2.txt
+for args in "--indep-pairwise 1kb 0.5" "--indep-pairwise 1kb 0.5 --indep-order 1" "--indep-pairphase 1kb 0.5" "--indep-pairphase 1kb 0.5 --indep-order 1"; do
+    $plink2 --pfile tmp_const $args --indep-preferred tmp_const_pref1.txt --out tmp_const2 > /dev/null
+    test "$(tr '\n' ' ' < tmp_const2.prune.in)" = "v1 v2 v3 v4 v5 v6 v8 v11 v12 "
+    $plink2 --pfile tmp_const $args --indep-preferred tmp_const_pref2.txt --out tmp_const3 > /dev/null
+    test "$(tr '\n' ' ' < tmp_const3.prune.in)" = "v1 v2 v3 v4 v6 v8 v12 "
+done
+
 # --- --indep-pairphase ---
 # v5swap has the same genotypes as v5 (genotype r^2 = 1), but opposite phase
 # at every het, so haplotype r^2 is low: --indep-pairwise prunes one of the
