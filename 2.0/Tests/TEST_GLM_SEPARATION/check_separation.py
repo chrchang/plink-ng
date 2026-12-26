@@ -103,24 +103,28 @@ for model, cells in (("genotypic", {0: (40, 20), 1: (30, 30), 2: (12, 1)}), ("",
             rows,
         )
 
-# A covariate with an extreme outlier: a tiny final coefficient adjustment has a
-# large effect on that sample's log-odds, but the regular estimate exists.
-geno = []
-pheno = []
-cov = []
-for g in (0, 1):
-    for c, ctrl_ct, case_ct in ((0, 1000, 1000), (1, 4, 6), (500, 0, 1)):
-        geno += [g] * (ctrl_ct + case_ct)
-        pheno += [1] * ctrl_ct + [2] * case_ct
-        cov += [c] * (ctrl_ct + case_ct)
-write_fileset(geno, pheno, cov)
-for prec in ("", "single-prec-cc"):
-    for mode in ("firth-fallback cols=+firth", "no-firth"):
-        rows = glm("%s %s --covar tmp_cov.txt" % (prec, mode))
-        check(
-            "covariate outlier isn't mistaken for separation: %s %s" % (prec, mode),
-            all(r.get("FIRTH?", "N") == "N" and r["ERRCODE"] == "." for r in rows) and abs(float(rows[1]["OR"]) - 1.5) < 0.001,
-            rows,
-        )
+# A covariate with an extreme outlier: until that sample's fitted probability is
+# close enough to 1, Newton's method behaves as if there is separation, but the
+# regular estimate exists.
+for outlier, ct in ((500, 1000), (5000, 50000)):
+    geno = []
+    pheno = []
+    cov = []
+    for g in (0, 1):
+        for c, ctrl_ct, case_ct in ((0, ct, ct), (1, 4, 6), (outlier, 0, 1)):
+            geno += [g] * (ctrl_ct + case_ct)
+            pheno += [1] * ctrl_ct + [2] * case_ct
+            cov += [c] * (ctrl_ct + case_ct)
+    write_fileset(geno, pheno, cov)
+    # sqrt(1/8 + 1/12 + (negligible contribution from the other samples))
+    expected_se = (5.0 / 24 + 1.0 / ct) ** 0.5
+    for prec in ("", "single-prec-cc"):
+        for mode in ("firth-fallback cols=+firth", "no-firth"):
+            row = glm("%s %s --covar tmp_cov.txt" % (prec, mode))[1]
+            check(
+                "covariate outlier (%d) isn't mistaken for separation: %s %s" % (outlier, prec, mode),
+                row.get("FIRTH?", "N") == "N" and row["ERRCODE"] == "." and abs(float(row["OR"]) - 1.5) < 0.001 and abs(float(row["LOG(OR)_SE"]) - expected_se) < 0.001,
+                row,
+            )
 
 sys.exit(failed)
