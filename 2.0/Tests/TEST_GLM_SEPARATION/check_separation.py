@@ -125,13 +125,18 @@ for outlier, ct, offset in ((500, 1000, 0), (5000, 50000, 0), (5000, 50000, 10),
     expected_se = (5.0 / 24 + 1.0 / ct) ** 0.5
     # With an offset, the single-precision regression itself can fail here.
     for prec in ("",) if offset else ("", "single-prec-cc"):
-        # The single-precision convergence criterion is looser.
-        or_tol = 0.01 if prec else 0.001
+        # Single-precision isn't recommended for >100k samples: whether the
+        # regular convergence criterion is satisfied, and how close the estimate
+        # is, then depends on the BLAS library's rounding behavior.
+        is_imprecise = prec and (ct == 50000)
+        or_tol = 0.05 if is_imprecise else 0.001
+        se_tol = 0.01 if is_imprecise else 0.001
+        ok_errcodes = (".", "UNFINISHED") if is_imprecise else (".",)
         for mode in ("firth-fallback cols=+firth", "no-firth"):
             row = glm("%s %s --covar tmp_cov.txt" % (prec, mode))[1]
             check(
                 "covariate outlier (%d, offset %d) isn't mistaken for separation: %s %s" % (outlier, offset, prec, mode),
-                row.get("FIRTH?", "N") == "N" and row["ERRCODE"] == "." and abs(float(row["OR"]) - 1.5) < or_tol and abs(float(row["LOG(OR)_SE"]) - expected_se) < 0.001,
+                row.get("FIRTH?", "N") == "N" and row["ERRCODE"] in ok_errcodes and abs(float(row["OR"]) - 1.5) < or_tol and abs(float(row["LOG(OR)_SE"]) - expected_se) < se_tol,
                 row,
             )
 
