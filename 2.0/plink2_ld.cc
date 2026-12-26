@@ -2896,8 +2896,9 @@ typedef struct IndepVifCtxStruct {
 } IndepVifCtx;
 
 // Prunes the variants in slots[0..slot_ct), given their pairwise correlations.
-// The first protected_ct variants are never removed; they must already be the
-// result of an IndepVifPruneSlots() call with protected_ct == 0.
+// The first protected_ct variants are never removed.  If there's more than one,
+// they must already be the result of an IndepVifPruneSlots() call with
+// protected_ct == 0, so their correlation matrix is known to be nonsingular.
 // slots[] is updated to contain only the remaining variants, and their number
 // is returned.
 static uint32_t IndepVifPruneSlots(const double* corr_matrix, const double* mafs, const uint32_t* collapsed_idxs, uintptr_t window_max, double vif_thresh, uint32_t protected_ct, uint32_t slot_ct, uint32_t* slots, unsigned char* dropped, uint32_t* idx_remap, double* sub_matrix, double* invert_buf2, MatrixInvertBuf1* invert_buf1, uintptr_t* removed_local) {
@@ -2944,42 +2945,45 @@ static uint32_t IndepVifPruneSlots(const double* corr_matrix, const double* mafs
       idx_remap[window_rem++] = ii;
     }
   }
-  while (window_rem > 1) {
+  const uint32_t min_rem = MAXV(protected_ct, 1);
+  while (window_rem > min_rem) {
+    // The leading submatrix of size (bsearch_min - 1) is always nonsingular.
+    uint32_t bsearch_min = min_rem + 1;
     while (IndepVifInvertSub(corr_matrix, idx_remap, window_max, window_rem, sub_matrix, invert_buf1, invert_buf2)) {
-      // Singular: binary-search for the shortest leading submatrix that
-      // is still invertible, then drop the row/column just past it,
-      // exactly as PLINK 1.9 does.
-      // (Protected variants come first, and are known to be fine by
-      // themselves.)
-      uint32_t bsearch_min = (protected_ct < window_rem)? protected_ct : 0;
-      uint32_t bsearch_max = window_rem - 1;
+      // Singular: binary-search for a singular leading submatrix where the
+      // next-smaller leading submatrix is nonsingular, then drop its last
+      // row/column, since that must be a linear combination of the others.
+      // This is the smallest singular leading submatrix, unless the
+      // correlation matrix is indefinite (possible with missing genotypes).
+      // In the latter case, later variants may make the full matrix's null
+      // space exclude the dropped variant; that's fine, since it's still
+      // redundant given the earlier variants.
+      if (unlikely(bsearch_min > window_rem)) {
+        // Only possible with numeric instability.
+        bsearch_min = min_rem + 1;
+      }
+      uint32_t bsearch_max = window_rem;
       while (bsearch_min < bsearch_max) {
         const uint32_t bsearch_cur = (bsearch_min + bsearch_max) / 2;
-        if (!bsearch_cur) {
-          bsearch_min = 1;
-          continue;
-        }
         if (!IndepVifInvertSub(corr_matrix, idx_remap, window_max, bsearch_cur, sub_matrix, invert_buf1, invert_buf2)) {
           bsearch_min = bsearch_cur + 1;
         } else {
           bsearch_max = bsearch_cur;
         }
       }
-      const uint32_t victim_widx = idx_remap[bsearch_min];
+      const uint32_t victim_idx = bsearch_min - 1;
+      const uint32_t victim_widx = idx_remap[victim_idx];
       dropped[victim_widx] = 1;
       SetBit(collapsed_idxs[victim_widx], removed_local);
       --window_rem;
-      for (uint32_t uii = bsearch_min; uii != window_rem; ++uii) {
+      for (uint32_t uii = victim_idx; uii != window_rem; ++uii) {
         idx_remap[uii] = idx_remap[uii + 1];
       }
-      if (window_rem < 2) {
+      if (window_rem == min_rem) {
         break;
       }
     }
-    if (window_rem < 2) {
-      break;
-    }
-    if (window_rem == protected_ct) {
+    if (window_rem == min_rem) {
       break;
     }
     double max_vif = sub_matrix[protected_ct * (window_rem + 1)];

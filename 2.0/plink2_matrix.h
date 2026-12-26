@@ -143,6 +143,8 @@ extern "C" {
 #    endif
 #    ifdef USE_OPENBLAS
 #      define USE_MTBLAS
+// Not declared if cblas.h isn't OpenBLAS's version.
+extern "C" void openblas_set_num_threads(int num_threads);
 #      define BLAS_SET_NUM_THREADS openblas_set_num_threads
 #    elif defined(USE_CBLAS_LAPACKE)
 // Non-PIE executables fix unresolved weak symbols to null at link time, which
