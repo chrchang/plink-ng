@@ -202,6 +202,40 @@ for flag, thresh in [("--indep-pairwise", ".5"), ("--indep-pairphase", ".5"), ("
     )
     check(flag + " constant sites", prune_in("%s 2 kb 1 %s" % (flag, thresh)) == ["s0", "s1", "s2", "s3", "s5", "s6", "s8", "s10"])
 
+# --- --indep singular correlation matrix
+# a+b is the only variant which depends on the others
+genos = [[], [], [], [], [], []]
+for a in range(2):
+    for b in range(2):
+        for c in range(3):
+            for d in range(2):
+                for e in range(2):
+                    for row, val in zip(genos, [c, d, a, b, a + b, e]):
+                        row.append(str(val) * 2)
+fixture(["".join(row) for row in genos])
+expected = ["s0", "s1", "s2", "s3", "s5"]
+check("--indep singular matrix", prune_in("--indep 50 5 2") == expected)
+# a and b are in the first window, a+b is not
+check("--indep singular matrix, later window", prune_in("--indep 4 2 2") == expected)
+
+# --- --indep indefinite correlation matrix
+# This is possible with missing genotypes: r(y,b) = 0.5 and r(b,c) = -1, while
+# all other pairs, including (y,c), are uncorrelated.
+var = dict((name, []) for name in ["x", "x_neg", "y", "b", "c", "d", "e"])
+for i in range(64):
+    x, y, b, d, e, h = [(i >> k) & 1 for k in range(6)]
+    for name, val in [("x", 2 * x), ("x_neg", 2 - 2 * x), ("y", 2 * b if h else 2 * y), ("b", 2 * b), ("c", "." if h else 2 - 2 * b), ("d", 2 * d), ("e", 2 * e)]:
+        var[name].append(str(val))
+names = ["x", "y", "b", "c", "d", "e"]
+fixture(["".join(var[name]) for name in names], ids=names)
+# (x, y, b, c) is nonsingular, but (b, c) in the next window is singular.
+check("--indep singular overlap", prune_in("--indep 4 2 2") == ["x", "y", "b", "d", "e"])
+# c is redundant given b, even though the only linear dependency in the full
+# matrix is between x and x_neg.
+names = ["b", "c", "x", "y", "x_neg"]
+fixture(["".join(var[name]) for name in names], ids=names)
+check("--indep indefinite matrix", prune_in("--indep 5 5 2") == ["b", "x", "y"])
+
 os.chdir("..")
 shutil.rmtree("tmp_case")
 sys.exit(failed)
