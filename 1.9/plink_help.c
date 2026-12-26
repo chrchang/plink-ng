@@ -635,7 +635,10 @@ int32_t disp_help(uint32_t param_ct, char** argv) {
 "    units.  (Pre-'kb' space is optional, i.e. \"--indep-pairwise 500 kb 5 0.5\"\n"
 "    and \"--indep-pairwise 500kb 5 0.5\" have the same effect.)\n"
 "    Note that you need to rerun " PROG_NAME_CAPS " using --extract or --exclude on the\n"
-"    .prune.in/.prune.out file to apply the list to another computation.\n\n"
+"    .prune.in/.prune.out file to apply the list to another computation.\n"
+"    Constant variants are treated as MAF=0 variants in LD with every other\n"
+"    variant in the window.  So they are removed when there is a non-constant\n"
+"    variant in the window, and otherwise one is kept.\n\n"
 		);
     help_print("r\tr2\tmatrix\tinter-chr\tD\tdprime\twith-freqs\tld", &help_ctrl, 1,
 "  --r [{square | square0 | triangle | inter-chr}] [{gz | bin | bin4}]\n"
@@ -691,6 +694,8 @@ int32_t disp_help(uint32_t param_ct, char** argv) {
 "    Blocks in the Human Genome.\n"
 "    * Normally, samples with missing phenotypes are not considered by this\n"
 "      computation; the 'no-pheno-req' modifier lifts this restriction.\n"
+"      (Exception: the --blocks-min-maf filter always uses the same allele\n"
+"      frequencies as --maf.)\n"
 "    * Normally, size-2 blocks may not span more than 20kb, and size-3 blocks\n"
 "      are limited to 30kb.  The 'no-small-max-span' modifier removes these\n"
 "      limits.\n"
