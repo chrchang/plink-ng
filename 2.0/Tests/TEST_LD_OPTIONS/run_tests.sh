@@ -62,22 +62,6 @@ for cmd in pairwise pairphase; do
     done
 done
 
-# --- --indep-pairphase ---
-# v5swap has the same genotypes as v5 (genotype r^2 = 1), but opposite phase
-# at every het, so haplotype r^2 is low: --indep-pairwise prunes one of the
-# two, --indep-pairphase keeps both.
-$plink2 --vcf tmp_swap.vcf --make-pgen --out tmp_swap > /dev/null
-$plink2 --pfile tmp_swap --indep-pairwise 10 1 0.5 --out tmp_pw > /dev/null
-$plink2 --pfile tmp_swap --indep-pairphase 10 1 0.5 --out tmp_pp > /dev/null
-test "$(grep -cxE 'v5|v5swap' tmp_pw.prune.in)" -eq 1
-test "$(grep -cxE 'v5|v5swap' tmp_pp.prune.in)" -eq 2
-$plink2 --pfile tmp_swap --indep-pairphase 10kb 0.5 --out tmp_ppkb > /dev/null
-test "$(grep -cxE 'v5|v5swap' tmp_ppkb.prune.in)" -eq 2
-# It requires phased genotypes.
-if $plink2 --bfile tmp_data --indep-pairphase 10 1 0.5 --out tmp_bad > /dev/null 2>&1; then
-    exit 1
-fi
-
 # --- constant variants ---
 # These are treated as MAF=0 variants in LD with every other variant in the
 # window: removed when there's a non-constant variant in the window, and
@@ -122,6 +106,22 @@ for args in "--indep-pairwise 1kb 0.5" "--indep-pairwise 1kb 0.5 --indep-order 1
     $plink2 --pfile tmp_const $args --indep-preferred tmp_const_pref2.txt --out tmp_const3 > /dev/null
     test "$(tr '\n' ' ' < tmp_const3.prune.in)" = "v1 v2 v3 v4 v6 v8 v12 "
 done
+
+# --- --indep-pairphase ---
+# v5swap has the same genotypes as v5 (genotype r^2 = 1), but opposite phase
+# at every het, so haplotype r^2 is low: --indep-pairwise prunes one of the
+# two, --indep-pairphase keeps both.
+$plink2 --vcf tmp_swap.vcf --make-pgen --out tmp_swap > /dev/null
+$plink2 --pfile tmp_swap --indep-pairwise 10 1 0.5 --out tmp_pw > /dev/null
+$plink2 --pfile tmp_swap --indep-pairphase 10 1 0.5 --out tmp_pp > /dev/null
+test "$(grep -cxE 'v5|v5swap' tmp_pw.prune.in)" -eq 1
+test "$(grep -cxE 'v5|v5swap' tmp_pp.prune.in)" -eq 2
+$plink2 --pfile tmp_swap --indep-pairphase 10kb 0.5 --out tmp_ppkb > /dev/null
+test "$(grep -cxE 'v5|v5swap' tmp_ppkb.prune.in)" -eq 2
+# It requires phased genotypes.
+if $plink2 --bfile tmp_data --indep-pairphase 10 1 0.5 --out tmp_bad > /dev/null 2>&1; then
+    exit 1
+fi
 
 # --- --ld-score-founders / --ld-score-window-cm ---
 # cM = bp / 10000, so 1 cM = 10 kb; every fifth sample is a nonfounder.
