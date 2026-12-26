@@ -2907,6 +2907,8 @@ static unsigned char* g_perm_adapt_stop;
 static uint32_t g_adapt_m_table[MODEL_BLOCKSIZE];
 static double* g_orig_stat;
 static double* g_pheno_d2;
+static double* g_qfam_pheno_raw;
+static double* g_qfam_pheno_buf;
 static double* g_qfam_b;
 static double* g_qfam_w;
 static double* g_beta_sum;
@@ -5581,6 +5583,43 @@ static uint32_t qfam_pheno_constant(const uintptr_t* nm_lm, const double* pheno_
   return 1;
 }
 
+static double* qfam_recenter_pheno(const uintptr_t* nm_lm, const double* pheno_raw, double qt_ssq_all, uint32_t lm_ct, uint32_t nind, double* pheno_d2, double* pheno_buf, double* qt_sum_ptr, double* qt_ssq_ptr) {
+  // pheno_d2[] is centered across all lm_ct samples.  If samples missing from
+  // the current variant's regression account for most of the variance, that
+  // isn't good enough: cancellation error becomes significant, and
+  // qfam_regress()'s exact-fit tolerance becomes too large.  In that case, this
+  // centers the included samples' phenotypes, and updates the sums.
+  // Returns the phenotype array to use.  nm_lm must not have been processed by
+  // flip_precalc() yet.
+  double qt_sum = *qt_sum_ptr;
+  double qt_ssq;
+  double qt_mean;
+  double dxx;
+  uint32_t sample_idx;
+  uint32_t uii;
+  if ((nind == lm_ct) || (nind < 3) || ((*qt_ssq_ptr) - qt_sum * qt_sum / ((double)((int32_t)nind)) > 0.01 * qt_ssq_all)) {
+    return pheno_d2;
+  }
+  qt_sum = 0.0;
+  for (sample_idx = 0, uii = 0; uii < nind; sample_idx++, uii++) {
+    next_set_unsafe_ck(nm_lm, &sample_idx);
+    qt_sum += pheno_raw[sample_idx];
+  }
+  qt_mean = qt_sum / ((double)((int32_t)nind));
+  qt_sum = 0.0;
+  qt_ssq = 0.0;
+  for (sample_idx = 0, uii = 0; uii < nind; sample_idx++, uii++) {
+    next_set_unsafe_ck(nm_lm, &sample_idx);
+    dxx = pheno_raw[sample_idx] - qt_mean;
+    pheno_buf[sample_idx] = dxx;
+    qt_sum += dxx;
+    qt_ssq += dxx * dxx;
+  }
+  *qt_sum_ptr = qt_sum;
+  *qt_ssq_ptr = qt_ssq;
+  return pheno_buf;
+}
+
 // Sums of squares below this multiple of the corresponding uncentered sum of
 // squares are treated as rounding error.
 #define QFAM_SSQ_EPSILON 1e-13
@@ -5683,6 +5722,9 @@ THREAD_RET_TYPE qfam_thread(void* arg) {
   double* qfam_b = &(g_qfam_b[tidx * round_up_pow2(fss_ct, CACHELINE_DBL)]);
   double* qfam_w = &(g_qfam_w[tidx * round_up_pow2(lm_ct, CACHELINE_DBL)]);
   double* pheno_d2 = g_pheno_d2;
+  double* pheno_raw = g_qfam_pheno_raw;
+  double* pheno_buf = &(g_qfam_pheno_buf[tidx * round_up_pow2(lm_ct, CACHELINE_DBL)]);
+  double* cur_pheno;
   double* beta_sum = g_beta_sum;
   double* beta_ssq = g_beta_ssq;
   uint32_t* qfam_permute = only_within? nullptr : g_qfam_permute;
@@ -5768,8 +5810,9 @@ THREAD_RET_TYPE qfam_thread(void* arg) {
       cur_fss_ct = popcount_longs(nm_fss, fss_ctl);
       nind = popcount_longs(nm_lm, lm_ctl);
       nind_recip = 1.0 / ((double)((int32_t)nind));
+      cur_pheno = qfam_recenter_pheno(nm_lm, pheno_raw, qt_ssq_all, lm_ct, nind, pheno_d2, pheno_buf, &qt_sum, &qt_ssq);
       if (only_within) {
-	flip_precalc(lm_ct, qfam_w, pheno_d2, nm_lm, &geno_sum, &geno_ssq, &qt_g_prod);
+	flip_precalc(lm_ct, qfam_w, cur_pheno, nm_lm, &geno_sum, &geno_ssq, &qt_g_prod);
       }
       cur_beta_sum = 0.0;
       cur_beta_ssq = 0.0;
@@ -5803,7 +5846,7 @@ THREAD_RET_TYPE qfam_thread(void* arg) {
 	    perm_ptr = permute_edit_buf;
 	  }
 	}
-	if (!qfam_regress(test_type, nind, lm_ct, sample_lm_to_fss_idx, nm_lm, pheno_d2, qfam_b, qfam_w, perm_ptr, &(qfam_flip[pidx * flip_ctl]), nind_recip, qt_sum, qt_ssq, geno_sum, geno_ssq, qt_g_prod, &beta, &tstat)) {
+	if (!qfam_regress(test_type, nind, lm_ct, sample_lm_to_fss_idx, nm_lm, cur_pheno, qfam_b, qfam_w, perm_ptr, &(qfam_flip[pidx * flip_ctl]), nind_recip, qt_sum, qt_ssq, geno_sum, geno_ssq, qt_g_prod, &beta, &tstat)) {
 	  cur_beta_sum += beta;
 	  cur_beta_ssq += beta * beta;
 	  tstat = fabs(tstat);
@@ -5901,6 +5944,9 @@ int32_t qfam(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, char* outn
   char* bufptr;
   unsigned char* perm_adapt_stop;
   double* pheno_d2;
+  double* pheno_raw;
+  double* pheno_buf;
+  double* cur_pheno;
   double* qfam_b;
   double* qfam_w;
   double* orig_stat_ptr;
@@ -6089,6 +6135,8 @@ int32_t qfam(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, char* outn
       bigstack_alloc_ul(round_up_pow2(fss_ct, CACHELINE_BIT) * qfam_thread_ct, &nm_fss) ||
       bigstack_alloc_ul(round_up_pow2(lm_ct, CACHELINE_BIT) * qfam_thread_ct, &nm_lm) ||
       bigstack_alloc_d(lm_ct, &pheno_d2) ||
+      bigstack_alloc_d(lm_ct, &pheno_raw) ||
+      bigstack_alloc_d(round_up_pow2(lm_ct, CACHELINE_DBL) * qfam_thread_ct, &pheno_buf) ||
       bigstack_alloc_d(round_up_pow2(fss_ct, CACHELINE_DBL) * qfam_thread_ct, &qfam_b) ||
       bigstack_alloc_d(round_up_pow2(lm_ct, CACHELINE_DBL) * qfam_thread_ct, &qfam_w) ||
       bigstack_alloc_ui(fss_ct, &dummy_perm) ||
@@ -6103,6 +6151,7 @@ int32_t qfam(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, char* outn
       continue;
     }
     dxx = pheno_d[uii];
+    pheno_raw[ukk] = dxx;
     pheno_d2[ukk++] = dxx;
     qt_sum_all += dxx;
   }
@@ -6119,6 +6168,8 @@ int32_t qfam(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, char* outn
   g_qfam_b = qfam_b;
   g_qfam_w = qfam_w;
   g_pheno_d2 = pheno_d2;
+  g_qfam_pheno_raw = pheno_raw;
+  g_qfam_pheno_buf = pheno_buf;
   g_qt_sum_all = qt_sum_all;
   g_qt_ssq_all = qt_ssq_all;
   precompute_mods(fss_ct, precomputed_mods);
@@ -6266,11 +6317,12 @@ int32_t qfam(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, char* outn
 	  bufptr = memcpya(bufptr, qfam_test_ptr, 5);
 	  bufptr = uint32toa_w8x(nind, ' ', bufptr);
 	  nind_recip = 1.0 / ((double)((int32_t)nind));
-	  uii = qfam_pheno_constant(nm_lm, pheno_d2, lm_ct);
+	  cur_pheno = qfam_recenter_pheno(nm_lm, pheno_raw, qt_ssq_all, lm_ct, nind, pheno_d2, pheno_buf, &qt_sum, &qt_ssq);
+	  uii = qfam_pheno_constant(nm_lm, cur_pheno, lm_ct);
 	  if (only_within) {
-	    flip_precalc(lm_ct, qfam_w, pheno_d2, nm_lm, &geno_sum, &geno_ssq, &qt_g_prod);
+	    flip_precalc(lm_ct, qfam_w, cur_pheno, nm_lm, &geno_sum, &geno_ssq, &qt_g_prod);
           }
-	  if ((!uii) && (!qfam_regress(test_type, nind, lm_ct, sample_lm_to_fss_idx, nm_lm, pheno_d2, qfam_b, qfam_w, dummy_perm, dummy_flip, nind_recip, qt_sum, qt_ssq, geno_sum, geno_ssq, qt_g_prod, &beta, &tstat)) && realnum(tstat)) {
+	  if ((!uii) && (!qfam_regress(test_type, nind, lm_ct, sample_lm_to_fss_idx, nm_lm, cur_pheno, qfam_b, qfam_w, dummy_perm, dummy_flip, nind_recip, qt_sum, qt_ssq, geno_sum, geno_ssq, qt_g_prod, &beta, &tstat)) && realnum(tstat)) {
 	    bufptr = dtoa_g_wxp4x(beta, 10, ' ', bufptr);
 	    bufptr = dtoa_g_wxp4x(tstat, 12, ' ', bufptr);
 	    // do not apply --output-min-p since only the empirical p-value is

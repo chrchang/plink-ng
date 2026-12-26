@@ -306,12 +306,14 @@ int32_t multcomp(char* outname, char* outname_end, uint32_t* marker_uidxs, uintp
       bigstack_alloc_ui(chi_ct, &new_order)) {
     goto multcomp_ret_NOMEM;
   }
+  // new_order[] contains original indexes for now, so the GC-adjusted p-values
+  // can be computed from the right statistics; converted to marker_uidx below.
   if (pvals) {
     for (cur_idx = 0; cur_idx < chi_ct; cur_idx++) {
       dxx = pvals[cur_idx];
       if (dxx >= 0) {
 	sp[uii] = dxx;
-	new_order[uii] = marker_uidxs[cur_idx];
+	new_order[uii] = cur_idx;
 	if (skip_gc) {
 	  schi[uii] = 0.0;
 	} else {
@@ -328,8 +330,6 @@ int32_t multcomp(char* outname, char* outname_end, uint32_t* marker_uidxs, uintp
 	dyy = calc_tprob(dxx, ujj);
 	if (dyy > -1) {
 	  sp[uii] = dyy;
-	  // original index for now, so the GC-adjusted p-value can be computed
-	  // with the right df; converted to marker_uidx below
 	  new_order[uii] = cur_idx;
 	  schi[uii] = dxx * dxx;
 	  uii++;
@@ -343,7 +343,7 @@ int32_t multcomp(char* outname, char* outname_end, uint32_t* marker_uidxs, uintp
 	dyy = chiprob_p(dxx, 1);
 	if (dyy > -1) {
 	  sp[uii] = dyy;
-	  new_order[uii] = marker_uidxs[cur_idx];
+	  new_order[uii] = cur_idx;
 	  schi[uii] = dxx;
 	  uii++;
 	}
@@ -397,35 +397,50 @@ int32_t multcomp(char* outname, char* outname_end, uint32_t* marker_uidxs, uintp
     unadj = sp;
     sp = pv_gc;
   }
-  uii = chi_ct;
-  if (tcnt) {
-    // t-statistic order need not match p-value order when df varies, so
-    // this can't be read off the sorted schi[] array
+  if (chi && (!skip_gc)) {
+    // This can't be read off the sorted schi[] array: test statistic order need
+    // not match p-value order when df varies, or when multiple p-values
+    // underflow to zero.
+    ujj = 0;
     for (cur_idx = 0; cur_idx < chi_ct; cur_idx++) {
       uii = new_order[cur_idx];
       dxx = chi[uii];
-      pv_gc[cur_idx] = calc_tprob(sqrt(dxx * dxx * lambda_recip), tcnt[uii]);
+      if (tcnt) {
+        pv_gc[cur_idx] = calc_tprob(sqrt(dxx * dxx * lambda_recip), tcnt[uii]);
+      } else {
+        pv_gc[cur_idx] = chiprob_p(dxx * lambda_recip, 1);
+      }
+      if (cur_idx && (pv_gc[cur_idx] < pv_gc[cur_idx - 1])) {
+        ujj = 1;
+      }
     }
-    if (adjust_gc) {
-      // for the same reason, the GC-adjusted p-values need not be in
-      // ascending order here, and the step-down/step-up procedures below
-      // require that; re-sort, and recompute the unadjusted p-values in the
-      // new order
+    if (adjust_gc && ujj) {
+      // The step-down/step-up procedures below require p-values to be in
+      // ascending order; re-sort, and look up the unadjusted p-values in the
+      // new order.
       if (qsort_ext((char*)pv_gc, chi_ct, sizeof(double), double_cmp_deref_tiebreak, (char*)new_order, sizeof(int32_t))) {
         goto multcomp_ret_NOMEM;
       }
       for (cur_idx = 0; cur_idx < chi_ct; cur_idx++) {
         uii = new_order[cur_idx];
-        unadj[cur_idx] = calc_tprob(chi[uii], tcnt[uii]);
+        if (pvals) {
+          unadj[cur_idx] = pvals[uii];
+        } else if (tcnt) {
+          unadj[cur_idx] = calc_tprob(chi[uii], tcnt[uii]);
+        } else {
+          unadj[cur_idx] = chiprob_p(chi[uii], 1);
+        }
       }
     }
-    for (cur_idx = 0; cur_idx < chi_ct; cur_idx++) {
-      new_order[cur_idx] = marker_uidxs[new_order[cur_idx]];
-    }
   } else {
+    // schi[] was either computed from the p-values, or isn't needed
+    uii = chi_ct;
     for (cur_idx = 0; cur_idx < chi_ct; cur_idx++) {
       pv_gc[cur_idx] = chiprob_p(schi[--uii] * lambda_recip, 1);
     }
+  }
+  for (cur_idx = 0; cur_idx < chi_ct; cur_idx++) {
+    new_order[cur_idx] = marker_uidxs[new_order[cur_idx]];
   }
 
   dyy = sp[chi_ct - 1];

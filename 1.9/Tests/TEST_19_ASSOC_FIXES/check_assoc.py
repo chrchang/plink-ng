@@ -159,6 +159,31 @@ with open("tmp_out.log") as f:
 ps = sorted(float(r[-2]) for r in table(out + ".assoc.fisher")[1:])
 check("--assoc fisher --adjust lambda is right for tiny P", 1e-300 < ps[1] < 1e-200 and near(math.erfc(math.sqrt(lam * 0.456 / 2)), ps[1], 0.05), (lam, ps))
 
+# Genomic control when multiple p-values underflow to zero.
+n = 10000
+y = [1 + (i % 2) for i in range(n)]
+rng = random.Random(1)
+weak, strong = ([(v - 1 if rng.random() > flip else 2 - v) * 2 for v in y] for flip in (0.25, 0.1))
+for rows in ([weak, strong], [strong, weak]):
+    fixture(rows, y)
+    for cmd, suffix in (("logistic", ".assoc.logistic"), ("assoc", ".assoc")):
+        for gc in ("", "gc"):
+            out = run("--%s --adjust %s --lambda 100" % (cmd, gc))
+            report = table(out + suffix)
+            col = report[0].index("STAT" if cmd == "logistic" else "CHISQ")
+            expected = {}
+            for r in report[1:]:
+                chisq = float(r[col]) ** 2 if cmd == "logistic" else float(r[col])
+                expected[r[1]] = math.erfc(math.sqrt(chisq / 200))
+            adjusted = table(out + suffix + ".adjusted")
+            check(
+                "--%s --adjust %s assigns GC p-values to the right variants" % (cmd, gc),
+                all(r[2] == "0" and near(r[3], expected[r[1]], 0.05) for r in adjusted[1:]),
+                (adjusted, expected),
+            )
+            if gc:
+                check("--%s --adjust gc report is sorted" % cmd, float(adjusted[1][3]) < float(adjusted[2][3]), adjusted)
+
 # --- --qfam ---
 
 kids = [0, 1, 0, 1, 1, 1, 0, 1]
@@ -180,6 +205,16 @@ check("--qfam emp-se with one permutation", len(perm[0]) == len(perm[1]) and per
 for slope in (0.5, 0.7, -0.3):
     row, perm = qfam([1.3 + slope * k for k in kids], "mperm=99 emp-se")
     check("--qfam reports NA for an exact fit (slope %g)" % slope, row[-3:] == ["NA"] * 3 and perm[1][2:] == ["NA"] * 5, (row, perm))
+# A child with a missing genotype isn't in the regression, so their phenotype
+# shouldn't matter.
+geno9 = geno + [1, 0, 3]
+for kid_phenos in (range(8), [4.1] * 8, [1.3 + 0.7 * k for k in kids]):
+    reports = []
+    for excluded in (8, 67108864, 1e15):
+        fixture([geno9], [v for k in list(kid_phenos) + [excluded] for v in (5, 6, k)], 9)
+        out = run("--qfam mperm=99 emp-se")
+        reports.append(table(out + ".qfam.within") + table(out + ".qfam.within.perm"))
+    check("--qfam ignores phenotypes of samples with missing genotypes", reports[0] == reports[1] == reports[2], reports)
 # More families/singletons than eligible samples: this used to write past the
 # end of a buffer.  Unrelated founders aren't in the within-family regression,
 # so the main report is unaffected.
@@ -200,6 +235,11 @@ for mode in ("", "boost"):
     out = run("--fast-epistasis %s --epi1 1" % mode)
     summary = table(out + ".epi.cc.summary")[1:]
     check("--fast-epistasis %s best partner of a null pair" % mode, [r[-1] for r in summary] == ["s1", "s0"], summary)
+# Screening statistic is slightly negative before rounding error is handled.
+fixture([[i // 3 % 3 for i in range(18)], [i % 3 for i in range(18)]], [1] * 9 + [2] * 9)
+summary = table(run("--fast-epistasis boost") + ".epi.cc.summary")
+col = summary[0].index("BEST_CHISQ")
+check("--fast-epistasis boost BEST_CHISQ is nonnegative", all(float(r[col]) >= 0 for r in summary[1:]), summary)
 # s0 has no tests in the second piece, and s2 has none in the first
 fixture([[i % 3 for i in range(162)], [(i // 3) % 3 for i in range(162)], [(i // 9) % 3 for i in range(162)], [(i // 27) % 3 for i in range(162)]], [1] * 81 + [2] * 81)
 run("--fast-epistasis", out="tmp_whole")

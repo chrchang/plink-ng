@@ -3674,6 +3674,10 @@ double fepi_counts_to_boost_chisq(uint32_t* counts, double* p_bc, double* p_ca, 
   // interaction_measure = (interaction_measure + log(tau)) * sum * 2;
   sum_recip = recip_cache[sum];
   interaction_measure = 2 * (interaction_measure + ((int32_t)sum) * log(tau * sum_recip));
+  if (interaction_measure < 0.0) {
+    // rounding error
+    interaction_measure = 0.0;
+  }
   // > instead of >= for maximum compatibility, I guess
   if (interaction_measure > alpha1sq_ptr[df_adj]) {
     for (uii = 0; uii < 18; uii++) {
