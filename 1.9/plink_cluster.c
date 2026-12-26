@@ -1361,7 +1361,7 @@ int32_t read_dists(char* dist_fname, char* id_fname, uintptr_t unfiltered_sample
 
 void undefined_ibs_warning(uintptr_t undefined_ct) {
   if (undefined_ct) {
-    LOGPREPRINTFWW("Warning: %" PRIuPTR " sample pair%s no jointly-called variants. --cluster treats their IBS as zero, and --neighbour ignores them.\n", undefined_ct, (undefined_ct == 1)? " has" : "s have");
+    LOGPREPRINTFWW("Warning: %" PRIuPTR " sample pair%s undefined IBS (no jointly-called variants with nonzero weight). --cluster treats their IBS as zero, and --neighbour ignores them.\n", undefined_ct, (undefined_ct == 1)? " has" : "s have");
     logerrprintb();
   }
 }
@@ -1372,7 +1372,7 @@ void update_neighbor(uintptr_t sample_ct, uint32_t neighbor_n2, uintptr_t sample
   uintptr_t exceed_ct;
   uintptr_t cur_write;
   if (cur_ibs != cur_ibs) {
-    // no jointly-called variants
+    // undefined IBS
     return;
   }
   exceed_ct = nonincr_doublearr_leq_stride(&(neighbor_quantiles[sample_idx1]), neighbor_n2, sample_ct, cur_ibs);
@@ -1476,11 +1476,11 @@ int32_t read_genome(char* read_genome_fname, uintptr_t unfiltered_sample_ct, uin
     } else {
       tcoord = tri_coord_no_diag(sample_idx2, sample_idx1);
     }
-    if (is_set(pairs_seen, tcoord)) {
+    if (is_set_ul(pairs_seen, tcoord)) {
       snprintf(g_logbuf, LOGBUFLEN, "Error: Duplicate sample pair on line %" PRIuPTR " of --read-genome file.\n", line_idx);
       goto read_genome_ret_INVALID_FORMAT_2;
     }
-    set_bit(tcoord, pairs_seen);
+    set_bit_ul(tcoord, pairs_seen);
     bufptr = next_token_mult(bufptr, 7); // distance
     fam_id = next_token(bufptr); // repurposed to PPC test value
     if (no_more_tokens_kns(fam_id)) {

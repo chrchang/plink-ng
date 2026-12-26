@@ -5325,7 +5325,7 @@ uint32_t rel_cutoff_batch_emitn(uint32_t overflow_ct, unsigned char* readbuf) {
 	  rel_cutoff_batch_emitn_read_fail();
 	}
 	if (rel_ct_arr[col++] != -1) {
-	  cptr = next_token_mult(g_textbuf, 2);
+	  cptr = next_token_mult(skip_initial_spaces(g_textbuf), 2);
 	  if (!cptr) {
 	    rel_cutoff_batch_emitn_read_fail();
 	  }
@@ -5462,30 +5462,53 @@ int32_t open_grm_bin_checked(const char* fname, uintptr_t sample_ct, FILE** infi
   return 0;
 }
 
+uint32_t scan_grm_gz_idx(char** bufptr_ptr, uint32_t expected_idx) {
+  // Verifies that the current token is the expected 1-based sample index, and
+  // advances to the next token.  Returns 1 on failure.
+  // (scan_posint_defcapx() is slower since it uses strtod().)
+  char* bufptr = *bufptr_ptr;
+  uint32_t uii;
+  if (scan_posint_defcap(bufptr, &uii) || (uii != expected_idx)) {
+    return 1;
+  }
+  bufptr++; // possible leading '+'
+  while (is_digit(*bufptr)) {
+    bufptr++;
+  }
+  if (!is_space_or_eoln(*bufptr)) {
+    return 1;
+  }
+  *bufptr_ptr = skip_initial_spaces(bufptr);
+  return 0;
+}
+
 int32_t read_grm_gz_line(gzFile gz_infile, uint32_t row, uint32_t col, double* rel_ptr) {
   // Reads the next .grm.gz line, and verifies that it's for the given 0-based
   // sample pair and has valid observation-count and relationship fields.
   char* bufptr;
+  char* bufptr2;
   double dxx;
-  uint32_t uii;
   if (!gzgets(gz_infile, g_textbuf, MAXLINELEN)) {
     return RET_READ_FAIL;
   }
   bufptr = skip_initial_spaces(g_textbuf);
-  if (scan_posint_defcap(bufptr, &uii) || (uii != row + 1)) {
+  if (scan_grm_gz_idx(&bufptr, row + 1) || scan_grm_gz_idx(&bufptr, col + 1) || no_more_tokens_kns(bufptr)) {
     return RET_INVALID_FORMAT;
   }
-  bufptr = next_token(bufptr);
-  if (no_more_tokens_kns(bufptr) || scan_posint_defcap(bufptr, &uii) || (uii != col + 1)) {
-    return RET_INVALID_FORMAT;
+  // observation count is almost always a nonnegative integer; only fall back
+  // on strtod() when it isn't
+  bufptr2 = bufptr;
+  while (is_digit(*bufptr2)) {
+    bufptr2++;
   }
-  bufptr = next_token(bufptr);
-  // scan_double() can't fail when the first character is a digit
-  if (no_more_tokens_kns(bufptr) || ((((unsigned char)(*bufptr)) - 48U >= 10) && scan_double(bufptr, &dxx))) {
-    return RET_INVALID_FORMAT;
+  if (!is_space_or_eoln(*bufptr2)) {
+    if (scan_doublex(bufptr, &dxx)) {
+      return RET_INVALID_FORMAT;
+    }
+    bufptr2 = token_endnn(bufptr);
   }
-  bufptr = next_token(bufptr);
-  if (no_more_tokens_kns(bufptr) || scan_double(bufptr, rel_ptr)) {
+  bufptr = skip_initial_spaces(bufptr2);
+  if (no_more_tokens_kns(bufptr) || scan_doublex(bufptr, rel_ptr)) {
     return RET_INVALID_FORMAT;
   }
   return 0;
@@ -6045,7 +6068,7 @@ int32_t rel_cutoff_batch(uint32_t load_grm_bin, char* grmname, char* outname, ch
 		goto rel_cutoff_batch_ret_READ_FAIL;
 	      }
 	      if (rel_ct_arr[col++] != -1) {
-		bufptr = next_token_mult(g_textbuf, 2);
+		bufptr = next_token_mult(skip_initial_spaces(g_textbuf), 2);
 		if (no_more_tokens_kns(bufptr) || scan_float(bufptr, &fxx)) {
 		  goto rel_cutoff_batch_ret_INVALID_FORMAT_GENERIC;
 		}
@@ -7283,38 +7306,16 @@ int32_t calc_pca(FILE* bedfile, uintptr_t bed_offset, char* outname, char* outna
     goto calc_pca_ret_DEGENERATE_DATA;
   }
 
-  ulii = 0; // number of eigenvectors to skip
-  if (var_wts || proj_sample_ct) {
-    // Variant weights and projections are scaled by 1 / sqrt(eigenvalue).
-    // out_w[] is in increasing order, and can contain nonpositive values since
-    // the GRM may be singular, or even indefinite when genotypes are missing.
-    dxx = out_w[pc_ct - 1] * EPSILON;
-    while ((ulii < pc_ct) && (!(out_w[ulii] > dxx))) {
-      ulii++;
-    }
-    if (ulii) {
-      logprint("\n");
-      if (ulii == pc_ct) {
-	logerrprint("Error: GRM has no positive eigenvalues.\n");
-	goto calc_pca_ret_DEGENERATE_DATA;
-      }
-      LOGPREPRINTFWW("Warning: Only %u of the top %u eigenvalues are positive. Omitting the other PCs, since variant weights and projections are undefined for them.\n", (uint32_t)(pc_ct - ulii), pc_ct);
-      logerrprintb();
-      pc_ct -= ulii;
-      out_w = &(out_w[ulii]);
-    }
-  }
-  dptr2 = &(out_z[ulii * pca_sample_ct]);
-
   // * out_w[0..(pc_ct-1)] contains eigenvalues
-  // * dptr2[(ii*pca_sample_ct)..((ii+1)*pca_sample_ct - 1)] is eigenvector
-  //   corresponding to out_w[ii]
+  // * out_z[(ii*ulii)..(ii*ulii + ulii - 1)] is eigenvector corresponding to
+  //   out_w[ii]
   sample_loadings = rel_dists; // PC-major
   dptr = sample_loadings;
   // transpose out_z to sample-major.  eigenvals/vecs still "backwards"
   for (sample_idx = 0; sample_idx < pca_sample_ct; sample_idx++) {
+    dptr2 = &(out_z[sample_idx]);
     for (pc_idx = 0; pc_idx < pc_ct; pc_idx++) {
-      *dptr++ = dptr2[pc_idx * pca_sample_ct + sample_idx];
+      *dptr++ = dptr2[pc_idx * pca_sample_ct];
     }
   }
   bigstack_reset(out_z);
@@ -7334,8 +7335,24 @@ int32_t calc_pca(FILE* bedfile, uintptr_t bed_offset, char* outname, char* outna
 	pc_sums[pc_idx] += *dptr++;
       }
     }
+    // out_w[] is in increasing order.  The first values can be nonpositive (up
+    // to rounding error), since the GRM may be singular, or even indefinite
+    // when genotypes are missing.  Variant weights and projections are
+    // undefined for those PCs.
+    dxx = out_w[pc_ct - 1] * EPSILON;
+    uii = 0; // number of undefined PCs
     for (pc_idx = 0; pc_idx < pc_ct; pc_idx++) {
-      eigval_inv_sqrts[pc_idx] = sqrt(1 / out_w[pc_idx]);
+      if (out_w[pc_idx] > dxx) {
+	eigval_inv_sqrts[pc_idx] = sqrt(1 / out_w[pc_idx]);
+      } else {
+	eigval_inv_sqrts[pc_idx] = NAN;
+	uii++;
+      }
+    }
+    if (uii) {
+      logprint("\n");
+      LOGPREPRINTFWW("Warning: Only %u of the top %u eigenvalues %s positive. %s are undefined for the other PCs, and will be reported as 'nan'.\n", pc_ct - uii, pc_ct, (pc_ct - uii == 1)? "is" : "are", var_wts? (proj_sample_ct? "Variant weights and projections" : "Variant weights") : "Projections");
+      logerrprintb();
     }
     if (proj_sample_ct) {
       if (bigstack_alloc_ul(unfiltered_sample_ctl, &sample_exclude_proj) ||

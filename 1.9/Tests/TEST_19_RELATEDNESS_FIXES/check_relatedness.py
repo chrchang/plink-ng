@@ -138,10 +138,23 @@ def test_rel_cutoff_batch():
         ("nonnumeric observation count", 4, "3 2 x 0.125"),
         ("duplicate pair", 4, "3 1 10 0.125"),
         ("out-of-order pair", 1, "1 2 10 0.5"),
+        ("trailing characters in first index", 1, "2.1 1 10 0.5"),
+        ("trailing characters in second index", 1, "2 1x 10 0.5"),
+        ("trailing characters in observation count", 1, "2 1 10junk 0.5"),
+        ("trailing characters in relationship", 1, "2 1 10 0.5junk"),
     ):
         write_grm_gz(good[:idx] + [line] + good[idx + 1 :])
         for arg in ("", " --make-grm-bin", " --make-grm-gz", " --make-grm-gz no-gz"):
             rejected("batch --rel-cutoff%s: %s" % (arg, name), "--rel-cutoff" + arg, "Improperly formatted .grm.gz file", "--grm-gz g")
+
+    # leading/repeated whitespace, non-integer counts, and undefined
+    # relationships are ok
+    write_grm_gz(["  1 1 10 1", "\t2  1 10.5 0.1", " 2 2 1e1 1 ", "3 1 10 nan", "3 2 10 0.125", "  3\t3\t10\t1"])
+    run_ok("--rel-cutoff 0.2 --make-grm-bin", source="--grm-gz g")
+    expected = (1, 0.1, 1, math.nan, 0.125, 1)
+    check("batch --rel-cutoff: whitespace, .grm.bin", read("z.grm.bin", "rb") == struct.pack("6f", *expected) and read("z.grm.N.bin", "rb") == struct.pack("6f", 10, 10.5, 10, 10, 10, 10))
+    run_ok("--rel-cutoff 0.2 --make-grm-gz no-gz", source="--grm-gz g")
+    check("batch --rel-cutoff: whitespace, .grm", [" ".join(row) for row in table("z.grm")] == ["1 1 10 1", "2 1 10.5 0.1", "2 2 1e1 1", "3 1 10 nan", "3 2 10 0.125", "3 3 10 1"])
 
     def write_bin(rel_ct, obs_ct):
         with open("g.grm.bin", "wb") as f:
@@ -289,12 +302,18 @@ def test_neighbour():
         rows = table("z.nearest")[1:]
         check(
             "--neighbour%s: no jointly-called variants" % extra,
-            output.count("1 sample pair has no jointly-called variants") == 1
+            output.count("1 sample pair has undefined IBS") == 1
             and [row[1] for row in rows if row[3:7] == ["NA"] * 4] == ["i0", "i1"]
             and all(row[2] == "3" for row in rows if "NA" in row),
         )
         merges = clusters("z")
         check("--cluster%s: no jointly-called variants" % extra, len(merges) == 4)
+
+    # i0 and i1 only have monomorphic variants in common.  --distance assigns
+    # zero weight to them.
+    fixture([[0, 3, 0, 1], [3, 2, 1, 2], [3, 1, 1, 2]] * 30 + [[0] * 4] * 30)
+    output = run_ok("--neighbour 1 3 --distance ibs")
+    check("--neighbour: zero shared weight", "1 sample pair has undefined IBS (no jointly-called variants with nonzero weight)" in output)
 
     fixture([[0, 1, 2, 2]] * 100, x_ct=50)
     run_ok("--genome --neighbour 1 1")
@@ -355,12 +374,11 @@ def test_pca():
     run_ok("--pca 4", "p")
     check("--pca: all eigenvalues reported without var-wts", len(table("p.eigenval")) == 4 and float(table("p.eigenval")[3][0]) < 0)
     output = run_ok("--pca 4 var-wts", "q")
-    pc_ct = len(table("q.eigenval"))
+    pc_ct = sum(float(row[0]) > 1e-9 for row in table("p.eigenval"))
     check("--pca var-wts: warning", "Only %d of the top 4 eigenvalues are positive" % pc_ct in output and 0 < pc_ct < 4)
-    check("--pca var-wts: eigenvalues", read("p.eigenval").splitlines()[:pc_ct] == read("q.eigenval").splitlines())
-    check("--pca var-wts: eigenvectors", [row[: 2 + pc_ct] for row in table("p.eigenvec")] == table("q.eigenvec"))
+    check("--pca var-wts: eigenvalues and eigenvectors", all(read("p" + ext) == read("q" + ext) for ext in (".eigenval", ".eigenvec")))
     rows = table("q.eigenvec.var")
-    check("--pca var-wts: weights", len(rows) == 10 and all(len(row) == 4 + pc_ct and all(math.isfinite(float(x)) for x in row[4:]) for row in rows))
+    check("--pca var-wts: weights", len(rows) == 10 and all(len(row) == 8 and all(math.isfinite(float(x)) for x in row[4 : 4 + pc_ct]) and row[4 + pc_ct :] == ["nan"] * (4 - pc_ct) for row in rows))
 
     # last sample duplicates i3
     rng = random.Random(5)
@@ -369,7 +387,14 @@ def test_pca():
     write("c", "".join("F i%d c\n" % i for i in range(8)))
     output = run_ok("--pca 8 var-wts --within c --pca-cluster-names c")
     vec = table("z.eigenvec")
-    check("--pca projection: duplicate sample", len(vec[3]) == len(vec[8]) > 4 and all(abs(float(x) - float(y)) < 1e-5 for x, y in zip(vec[3][2:], vec[8][2:])))
+    vals = [float(row[0]) for row in table("z.eigenval")]
+    pc_ct = sum(x > 1e-9 for x in vals)
+    check("--pca projection: warning", "Only %d of the top 8 eigenvalues are positive. Variant weights and projections are undefined" % pc_ct in output and 2 < pc_ct < 8)
+    check("--pca projection: reference samples", len(vals) == 8 and all(len(row) == 10 and "nan" not in row for row in vec[:8]))
+    check(
+        "--pca projection: duplicate sample",
+        all(abs(float(x) - float(y)) < 1e-5 for x, y in zip(vec[3][2 : 2 + pc_ct], vec[8][2 : 2 + pc_ct])) and vec[8][2 + pc_ct :] == ["nan"] * (8 - pc_ct),
+    )
     write("c", "F i0 c\nF i1 d\n")
     rejected("--pca-cluster-names: too few samples", "--pca --within c --pca-cluster-names c", "Too few samples")
 
