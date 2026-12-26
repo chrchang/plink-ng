@@ -62,6 +62,35 @@ for cmd in pairwise pairphase; do
     done
 done
 
+# --- --indep singular correlation matrix ---
+# x3 = x1 + x2, while x4 and x5 are independent of everything else.  Only x3
+# should be removed.
+awk 'BEGIN {
+    OFS = "\t"
+    print "##fileformat=VCFv4.2"
+    print "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">"
+    line = "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT"
+    for (i = 0; i < 72; ++i) { line = line "\tS" i }
+    print line
+    for (v = 1; v <= 5; ++v) {
+        line = "1\t" (1000 * v) "\tx" v "\tA\tC\t.\t.\t.\tGT"
+        for (i = 0; i < 72; ++i) {
+            x1 = i % 2
+            x2 = int(i / 2) % 2
+            if (v == 1) { dosage = x1 }
+            if (v == 2) { dosage = x2 }
+            if (v == 3) { dosage = x1 + x2 }
+            if (v == 4) { dosage = int(i / 4) % 3 }
+            if (v == 5) { dosage = int(i / 12) % 2 }
+            line = line "\t" ((dosage == 0)? "0/0" : ((dosage == 1)? "0/1" : "1/1"))
+        }
+        print line
+    }
+}' > tmp_singular.vcf
+$plink2 --vcf tmp_singular.vcf --make-pgen --out tmp_singular > /dev/null
+$plink2 --pfile tmp_singular --indep 50 5 2 --out tmp_singular > /dev/null
+test "$(tr '\n' ' ' < tmp_singular.prune.in)" = "x1 x2 x4 x5 "
+
 # --- --indep-pairphase ---
 # v5swap has the same genotypes as v5 (genotype r^2 = 1), but opposite phase
 # at every het, so haplotype r^2 is low: --indep-pairwise prunes one of the
