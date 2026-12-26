@@ -3565,6 +3565,114 @@ PglErr IndepVif(const uintptr_t* variant_include, const ChrInfo* cip, const uint
   return reterr;
 }
 
+// IndepPairwise() only loads variants which share a window with at least one
+// other variant.  This checks the rest, so that constant variants are removed
+// under the same conditions as --indep: chromosomes with only one variant are
+// still skipped.
+PglErr IndepPairwiseIsolated(const uintptr_t* variant_include, const ChrInfo* cip, const AlleleCode* maj_alleles, const uintptr_t* founder_info, const uintptr_t* founder_nonmale, const uintptr_t* founder_male, const uintptr_t* founder_nonfemale, const uint32_t* subcontig_info, uint32_t raw_sample_ct, uint32_t subcontig_ct, PgenReader* simple_pgrp, uintptr_t* removed_variants_collapsed) {
+  unsigned char* bigstack_mark = g_bigstack_base;
+  PglErr reterr = kPglRetSuccess;
+  {
+    const uint32_t raw_sample_ctl = BitCtToWordCt(raw_sample_ct);
+    const uint32_t raw_sample_ctv = BitCtToVecCt(raw_sample_ct);
+    uintptr_t* sample_masks[2];
+    uintptr_t* interleaved_vecs[2];
+    uint32_t* cumulative_popcounts[2];
+    for (uint32_t uii = 0; uii != 2; ++uii) {
+      if (unlikely(bigstack_alloc_w(raw_sample_ctv * kWordsPerVec, &(sample_masks[uii])) ||
+                   bigstack_alloc_w(raw_sample_ctv * kWordsPerVec, &(interleaved_vecs[uii])) ||
+                   bigstack_alloc_u32(raw_sample_ctl, &(cumulative_popcounts[uii])))) {
+        goto IndepPairwiseIsolated_ret_NOMEM;
+      }
+    }
+    const uint32_t all_haploid = IsSet(cip->haploid_mask, 0);
+    const uint32_t x_code = cip->xymt_codes[kChrOffsetX];
+    const uint32_t y_code = cip->xymt_codes[kChrOffsetY];
+    const uint32_t chr_ct = cip->chr_ct;
+    uint32_t subcontig_idx = 0;
+    uint32_t variant_idx = 0;
+    for (uint32_t chr_fo_idx = 0; chr_fo_idx != chr_ct; ++chr_fo_idx) {
+      const uint32_t chr_start = cip->chr_fo_vidx_start[chr_fo_idx];
+      const uint32_t chr_variant_ct = PopcountBitRange(variant_include, chr_start, cip->chr_fo_vidx_start[chr_fo_idx + 1]);
+      const uint32_t variant_idx_end = variant_idx + chr_variant_ct;
+      if (chr_variant_ct < 2) {
+        variant_idx = variant_idx_end;
+        continue;
+      }
+      const uint32_t chr_idx = cip->chr_file_order[chr_fo_idx];
+      uint32_t masks_ready = 0;
+      uint32_t mask_ct = 0;
+      uint32_t mask_sample_cts[2];
+      uint32_t mask_is_haploid[2];
+      uint32_t variant_uidx = chr_start;
+      while (variant_idx != variant_idx_end) {
+        // Jump over variants which IndepPairwise() has processed.
+        if ((subcontig_idx != subcontig_ct) && (subcontig_info[3 * subcontig_idx + 1] == variant_idx)) {
+          const uint32_t subcontig_len = subcontig_info[3 * subcontig_idx];
+          variant_idx += subcontig_len;
+          variant_uidx = 1 + FindNth1BitFrom(variant_include, variant_uidx, subcontig_len);
+          ++subcontig_idx;
+          continue;
+        }
+        variant_uidx = AdvTo1Bit(variant_include, variant_uidx);
+        if (!masks_ready) {
+          const uintptr_t* mask_srcs[2];
+          if (chr_idx == x_code) {
+            mask_srcs[0] = founder_male;
+            mask_is_haploid[0] = 1;
+            mask_srcs[1] = founder_nonmale;
+            mask_is_haploid[1] = all_haploid;
+            mask_ct = 2;
+          } else {
+            mask_srcs[0] = (chr_idx == y_code)? founder_nonfemale : founder_info;
+            mask_is_haploid[0] = IsSet(cip->haploid_mask, chr_idx);
+            mask_ct = 1;
+          }
+          for (uint32_t uii = 0; uii != mask_ct; ++uii) {
+            memcpy(sample_masks[uii], mask_srcs[uii], raw_sample_ctl * sizeof(intptr_t));
+            ZeroTrailingWords(raw_sample_ctl, sample_masks[uii]);
+            FillInterleavedMaskVec(sample_masks[uii], raw_sample_ctv, interleaved_vecs[uii]);
+            FillCumulativePopcounts(sample_masks[uii], raw_sample_ctl, cumulative_popcounts[uii]);
+            mask_sample_cts[uii] = PopcountWords(sample_masks[uii], raw_sample_ctl);
+          }
+          masks_ready = 1;
+        }
+        uint32_t geno_seen[3] = {0, 0, 0};
+        for (uint32_t uii = 0; uii != mask_ct; ++uii) {
+          if (!mask_sample_cts[uii]) {
+            continue;
+          }
+          PgrSampleSubsetIndex pssi;
+          PgrSetSampleSubsetIndex(cumulative_popcounts[uii], simple_pgrp, &pssi);
+          STD_ARRAY_DECL(uint32_t, 4, genocounts);
+          reterr = PgrGetInv1Counts(sample_masks[uii], interleaved_vecs[uii], pssi, mask_sample_cts[uii], variant_uidx, maj_alleles[variant_uidx], simple_pgrp, genocounts);
+          if (unlikely(reterr)) {
+            PgenErrPrintNV(reterr, variant_uidx);
+            goto IndepPairwiseIsolated_ret_1;
+          }
+          geno_seen[0] |= (genocounts[0] != 0);
+          // heterozygous haploid calls are treated as missing
+          geno_seen[1] |= (genocounts[1] != 0) && (!mask_is_haploid[uii]);
+          geno_seen[2] |= (genocounts[2] != 0);
+        }
+        if (geno_seen[0] + geno_seen[1] + geno_seen[2] < 2) {
+          SetBit(variant_idx, removed_variants_collapsed);
+        }
+        ++variant_idx;
+        ++variant_uidx;
+      }
+    }
+  }
+  while (0) {
+  IndepPairwiseIsolated_ret_NOMEM:
+    reterr = kPglRetNomem;
+    break;
+  }
+ IndepPairwiseIsolated_ret_1:
+  BigstackReset(bigstack_mark);
+  return reterr;
+}
+
 PglErr LdPrune(const uintptr_t* orig_variant_include, const ChrInfo* cip, const uint32_t* variant_bps, const char* const* variant_ids, const uintptr_t* allele_idx_offsets, const AlleleCode* maj_alleles, const double* allele_freqs, const uintptr_t* founder_info, const uintptr_t* sex_nm, const uintptr_t* sex_male, const LdInfo* ldip, const char* indep_preferred_fname, uint32_t raw_variant_ct, uint32_t variant_ct, uint32_t raw_sample_ct, uint32_t founder_ct, uint32_t nosex_ct, uint32_t max_thread_ct, PgenReader* simple_pgrp, char* outname, char* outname_end) {
   // common initialization between --indep-pairwise and --indep-pairphase
   unsigned char* bigstack_mark = g_bigstack_base;
@@ -3739,7 +3847,12 @@ PglErr LdPrune(const uintptr_t* orig_variant_include, const ChrInfo* cip, const 
       } else if (is_pairphase) {
         reterr = IndepPairphase(variant_include, cip, variant_bps, allele_idx_offsets, maj_alleles, allele_freqs, founder_info, founder_info_cumulative_popcounts, founder_nonmale, founder_male, founder_nonfemale, ldip, preferred_variants, subcontig_info, subcontig_thread_assignments, raw_sample_ct, founder_ct, founder_male_ct, founder_nonfemale_ct, subcontig_ct, window_max, max_thread_ct, max_load, simple_pgrp, removed_variants_collapsed);
       } else {
+        unsigned char* bigstack_mark2 = g_bigstack_base;
         reterr = IndepPairwise(variant_include, cip, variant_bps, allele_idx_offsets, maj_alleles, allele_freqs, founder_info, founder_info_cumulative_popcounts, founder_nonmale, founder_male, founder_nonfemale, ldip, preferred_variants, subcontig_info, subcontig_thread_assignments, raw_sample_ct, founder_ct, founder_male_ct, founder_nonfemale_ct, subcontig_ct, window_max, max_thread_ct, max_load, simple_pgrp, removed_variants_collapsed);
+        BigstackReset(bigstack_mark2);
+        if (likely(!reterr)) {
+          reterr = IndepPairwiseIsolated(variant_include, cip, maj_alleles, founder_info, founder_nonmale, founder_male, founder_nonfemale, subcontig_info, raw_sample_ct, subcontig_ct, simple_pgrp, removed_variants_collapsed);
+        }
       }
       if (unlikely(reterr)) {
         goto LdPrune_ret_1;
@@ -12340,7 +12453,7 @@ void UpdateVcorWindow(const uintptr_t* variant_include, const uint32_t* variant_
     uint32_t uidx_end_ceil = ExpsearchU32(variant_bps, uidx_end, chr_end_uidx, cur_bp + bp_radius + 1);
     if (variant_cms) {
       const double cur_cm = variant_cms[center_uidx];
-      uidx_end_ceil = ExpsearchD(variant_cms, uidx_end, uidx_end_ceil, cur_cm + cm_radius);
+      uidx_end_ceil = ExpsearchUpperD(variant_cms, uidx_end, uidx_end_ceil, cur_cm + cm_radius);
     }
     if (center_uidx + 1 + var_ct_radius < uidx_end_ceil) {
       const uint32_t trailing_var_ct = PopcountBitRange(variant_include, center_uidx + 1, uidx_end_ceil);
@@ -14654,6 +14767,11 @@ uint32_t HaploviewBlocksClassify(uint32_t* counts, uint32_t lowci_max, uint32_t 
           lnsurf_highstrong_thresh = total_prob * 20;
           for (quantile = strong_highci - 1; quantile >= recomb_highci; quantile--) {
             total_prob += exp(BlocksCalcLnlikeQuantile(known11, known12, known21, known22, unknown_dh, freqx1, freq1x, freq2x, freq11_expected, denom, quantile) - lnlike1);
+            // --blocks-recomb-highci can be low enough for this loop to reach
+            // the lowCI thresholds
+            if ((quantile <= lowci_max) && (quantile >= lowci_min)) {
+              right_sum[quantile] = total_prob;
+            }
           }
           lnsurf_highindiff_thresh = total_prob * 20;
           while (1) {
@@ -14663,7 +14781,8 @@ uint32_t HaploviewBlocksClassify(uint32_t* counts, uint32_t lowci_max, uint32_t 
             // still have work to do after resolving whether highCI >= 0.98,
             // but the reasoning is similar.
             if (total_prob >= lnsurf_highstrong_thresh) {
-              if (quantile >= center) {
+              // if quantile == center, the 1.0 has already been added
+              if (quantile > center) {
                 goto haploview_blocks_classify_no_highstrong_1;
               }
               goto haploview_blocks_classify_no_highstrong_2;
@@ -14680,7 +14799,8 @@ uint32_t HaploviewBlocksClassify(uint32_t* counts, uint32_t lowci_max, uint32_t 
               right_sum[quantile] = total_prob;
             }
             dxx *= u31tod(quantile);
-            if (total_prob + dxx < lnsurf_highstrong_thresh) {
+            // this bound is only valid once the likelihoods are declining
+            if ((quantile <= center) && (total_prob + dxx < lnsurf_highstrong_thresh)) {
               while (1) {
                 // Now we want to bound lowCI, optimizing for being able to
                 // quickly establish lowCI >= 0.71.
@@ -14743,10 +14863,15 @@ uint32_t HaploviewBlocksClassify(uint32_t* counts, uint32_t lowci_max, uint32_t 
     // okay, we'll sum the whole right tail.  May as well sum from the outside
     // in here for a bit more numerical stability, instead of adding exp(dxx)
     // first.
-    do {
+    for (; quantile > recomb_highci; quantile--) {
       total_prob += exp(BlocksCalcLnlikeQuantile(known11, known12, known21, known22, unknown_dh, freqx1, freq1x, freq2x, freq11_expected, denom, quantile) - lnlike1);
-    } while (--quantile > recomb_highci);
-    total_prob += exp(dxx);
+    }
+    if (quantile == recomb_highci) {
+      total_prob += exp(dxx);
+    } else {
+      // recomb_highci == strong_highci, already added
+      quantile = recomb_highci;
+    }
     lnsurf_highindiff_thresh = total_prob * 20;
   haploview_blocks_classify_no_highstrong_1:
     quantile--;
@@ -14762,7 +14887,8 @@ uint32_t HaploviewBlocksClassify(uint32_t* counts, uint32_t lowci_max, uint32_t 
         quantile--;
       }
       if (!center) {
-        return 1;
+        // the loop above doesn't check this when it has zero iterations
+        return (total_prob < lnsurf_highstrong_thresh);
       }
       total_prob += 1;
       quantile--;
@@ -14787,6 +14913,9 @@ uint32_t HaploviewBlocksClassify(uint32_t* counts, uint32_t lowci_max, uint32_t 
     total_prob += exp(BlocksCalcLnlikeQuantile(known11, known12, known21, known22, unknown_dh, freqx1, freq1x, freq2x, freq11_expected, denom, quantile) - lnlike1);
     if (quantile == strong_highci) {
       lnsurf_highstrong_thresh = total_prob * 20;
+    }
+    if ((quantile <= lowci_max) && (quantile >= lowci_min)) {
+      right_sum[quantile] = total_prob;
     }
   }
   if (total_prob < (1.0 / 19.0)) {

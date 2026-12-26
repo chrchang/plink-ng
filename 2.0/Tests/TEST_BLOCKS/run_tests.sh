@@ -57,6 +57,7 @@ for opt in "--blocks-max-kb 4" "--blocks-max-kb 8" "--blocks-max-kb 10" \
            "--blocks-max-kb 200 --blocks-strong-lowci 0.75" \
            "--blocks-max-kb 200 --blocks-strong-highci 0.9" \
            "--blocks-max-kb 200 --blocks-recomb-highci 0.8" \
+           "--blocks-max-kb 200 --blocks-recomb-highci 0.98" \
            "--blocks-max-kb 200 --blocks-inform-frac 0.9" \
            "--blocks-max-kb 200 --blocks-inform-frac 0.99"
 do
@@ -65,9 +66,9 @@ do
     compare plink19_opt.blocks plink2_opt.blocks plink19_opt.blocks.det plink2_opt.blocks.det
 done
 
-# 2b. A threshold strict enough to reject everything: both should find nothing.
-plink --bfile tmp_data --blocks no-pheno-req --blocks-recomb-highci 0.7 --out plink19_none
-$1/plink2 $2 $3 --bfile tmp_data --blocks --blocks-max-kb 200 --blocks-recomb-highci 0.7 --out plink2_none
+# 2b. A window too narrow for any pair: both should find nothing.
+plink --bfile tmp_data --blocks no-pheno-req --blocks-max-kb 0.5 --out plink19_none
+$1/plink2 $2 $3 --bfile tmp_data --blocks --blocks-max-kb 0.5 --out plink2_none
 test "$(grep -vc '^#' plink19_none.blocks)" -eq 0
 test "$(grep -vc '^#' plink2_none.blocks)" -eq 0
 
@@ -118,3 +119,15 @@ if diff -q plink2_phased.blocks.det plink2_unphased.blocks.det > /dev/null; then
     echo "erasing phase did not change the blocks"
     exit 1
 fi
+
+# 9. A lower recombination threshold can only reduce the number of
+#    "recombination" pairs, so these must not lose any of the planted blocks.
+#    (Values below ~0.83 previously resulted in reads of uninitialized
+#    confidence sums, and no blocks were found at 0.7.)
+for opt in "--blocks-recomb-highci 0.7" "--blocks-recomb-highci 0.5" \
+           "--blocks-recomb-highci 0.02" \
+           "--blocks-strong-highci 0.85 --blocks-recomb-highci 0.5"
+do
+    $1/plink2 $2 $3 --bfile tmp_data --blocks --blocks-max-kb 200 $opt --out plink2_low
+    test "$(grep -vc '^#' plink2_low.blocks)" -ge "$(grep -vc '^#' plink2.blocks)"
+done

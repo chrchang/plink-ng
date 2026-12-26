@@ -1,8 +1,8 @@
 #!/bin/bash
 
-# LD pruning and LD Score options with no other test coverage:
-# --indep-pairphase, --indep-order, --indep-preferred, --ld-score-founders,
-# and --ld-score-window-cm.
+# LD pruning, --r2 window, and LD Score options with no other test coverage:
+# --indep-pairphase, --indep-order, --indep-preferred, --ld-window-cm,
+# --ld-score-founders, and --ld-score-window-cm.
 # Requires plink (1.9) to be in the system PATH.
 #
 # Regression check: --ld-score's default 1 cM window was stored as exactly
@@ -77,6 +77,69 @@ test "$(grep -cxE 'v5|v5swap' tmp_ppkb.prune.in)" -eq 2
 if $plink2 --bfile tmp_data --indep-pairphase 10 1 0.5 --out tmp_bad > /dev/null 2>&1; then
     exit 1
 fi
+
+# --- --indep... window size parsing ---
+# Trailing garbage and fractional variant counts used to be ignored.
+for cmd in pairwise pairphase; do
+    for window in 10garbage 10kbx 2.5 "10x kb"; do
+        if $plink2 --pfile tmp_swap --indep-$cmd $window 1 0.5 --out tmp_bad > /dev/null 2>&1; then
+            exit 1
+        fi
+        grep -q "window size '${window% kb}'" tmp_bad.log
+    done
+    $plink2 --pfile tmp_swap --indep-$cmd 2.5kb 0.5 --out tmp_frac > /dev/null
+    $plink2 --pfile tmp_swap --indep-$cmd 2.5 kb 0.5 --out tmp_frac2 > /dev/null
+    diff -q tmp_frac.prune.in tmp_frac2.prune.in
+done
+
+# --- constant variants ---
+# --indep-pairwise removes a constant variant with no neighbor in its window
+# under the same conditions as --indep: another variant must be on the same
+# chromosome, and some window in the dataset must contain a pair.
+# (--indep-pairwise used to keep all of them.)
+# v1-v3: isolated, v2 and v3 constant.  v4-v5: pair, v5 constant.
+# v6: constant, alone on its chromosome.
+awk 'BEGIN {
+    OFS = "\t"
+    print "##fileformat=VCFv4.2"
+    print "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">"
+    line = "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT"
+    for (i = 0; i < 60; ++i) { line = line "\tS" i }
+    print line
+    split("1 1 1 2 2 3", chr, " ")
+    split("100000 200000 300000 100000 100100 100000", pos, " ")
+    split("p r h p r r", kind, " ")
+    for (v = 1; v <= 6; ++v) {
+        line = chr[v] "\t" pos[v] "\tv" v "\tA\tC\t.\t.\t.\tGT"
+        for (i = 0; i < 60; ++i) {
+            line = line "\t" ((kind[v] == "h")? "0/1" : ((kind[v] == "r")? "0/0" : ((i % 2)? "0/1" : "1/1")))
+        }
+        print line
+    }
+}' > tmp_const.vcf
+$plink2 --vcf tmp_const.vcf --make-pgen --out tmp_const > /dev/null
+for args in "--indep 1kb 2" "--indep-pairwise 1kb 0.5" "--indep-pairwise 1kb 0.5 --indep-order 1"; do
+    $plink2 --pfile tmp_const $args --out tmp_const1 > /dev/null
+    test "$(tr '\n' ' ' < tmp_const1.prune.in)" = "v1 v4 v6 "
+    test "$(tr '\n' ' ' < tmp_const1.prune.out)" = "v2 v3 v5 "
+    # no pairs in any window
+    $plink2 --pfile tmp_const --exclude-snp v5 $args --out tmp_const2 > /dev/null
+    test "$(wc -l < tmp_const2.prune.in)" -eq 5
+done
+
+# --- --ld-window-cm ---
+# A 0-cM window includes variants with the same coordinate, on both sides.
+# (It used to exclude the ones after the first variant.)
+awk 'BEGIN {OFS = "\t"} /^##/ {print; next} /^#CHROM/ {print $1, $2, $3, $4, $5, "CM"; next} {print $1, $2, $3, $4, $5, int(n++ / 4)}' tmp_data.pvar > tmp_tie.pvar
+cp tmp_data.pgen tmp_tie.pgen
+cp tmp_data.psam tmp_tie.psam
+for cm in 0 0.001 0.999; do
+    $plink2 --pfile tmp_tie --r2-unphased --ld-window-cm $cm --ld-window-r2 0 --out tmp_tie > /dev/null
+    # 75 groups of 4 variants
+    test "$(tail -n +2 tmp_tie.vcor | wc -l)" -eq 450
+    $plink2 --pfile tmp_tie --r2-unphased --ld-snp v6 --ld-window-cm $cm --ld-window-r2 0 --out tmp_tie1 > /dev/null
+    test "$(tail -n +2 tmp_tie1.vcor | wc -l)" -eq 3
+done
 
 # --- --ld-score-founders / --ld-score-window-cm ---
 # cM = bp / 10000, so 1 cM = 10 kb; every fifth sample is a nonfounder.

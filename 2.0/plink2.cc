@@ -9395,9 +9395,15 @@ int main(int argc, char** argv) {
           uint32_t next_param_idx = 2;
           if (MatchUpperK(first_param_end, "KB") && (!first_param_end[2])) {
             is_kb = 1;
-          } else if (MatchUpperK(argvk[arg_idx + 2], "KB") && (!argvk[arg_idx + 2][2])) {
-            is_kb = 1;
-            next_param_idx = 3;
+          } else {
+            if (unlikely(*first_param_end)) {
+              snprintf(g_logbuf, kLogbufSize, "Error: Invalid --%s window size '%s'.\n", flagname_p, cur_modif);
+              goto main_ret_INVALID_CMDLINE_WWA;
+            }
+            if (MatchUpperK(argvk[arg_idx + 2], "KB") && (!argvk[arg_idx + 2][2])) {
+              is_kb = 1;
+              next_param_idx = 3;
+            }
           }
           if (is_kb) {
             pc.ld_info.prune_flags |= kfLdPruneWindowBp;
@@ -9415,7 +9421,7 @@ int main(int argc, char** argv) {
               pc.ld_info.prune_window_size = 2147483647;
             } else {
               pc.ld_info.prune_window_size = S_CAST(int32_t, first_paramd);
-              if (unlikely(!pc.ld_info.prune_window_size)) {
+              if (unlikely((!pc.ld_info.prune_window_size) || (first_paramd != S_CAST(double, pc.ld_info.prune_window_size)))) {
                 snprintf(g_logbuf, kLogbufSize, "Error: Invalid --%s window size '%s'.\n", flagname_p, cur_modif);
                 goto main_ret_INVALID_CMDLINE_WWA;
               }
