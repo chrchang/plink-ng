@@ -807,6 +807,446 @@ BoolErr LogisticRegressionF(const float* yy, const float* xx, const float* sampl
   return LogisticRegressionCatF(yy, xx, sample_offsets, nullptr, sample_ct, predictor_ct, coef, is_unfinished_ptr, ll, pp, vv, hh, grad, dcoef);
 }
 
+// Returns 1 if the Newton step dcoef (to be *subtracted* from the coefficients)
+// increases some samples' log-odds in the direction of their phenotype by a
+// nontrivial amount, without moving any sample in the wrong direction by a
+// comparable amount.
+//
+// eta_buf must have space for sample_ct elements, rounded up to a vector
+// boundary.
+static uint32_t IsSeparatingStepF(const float* yy, const float* xx, const float* dcoef, uint32_t sample_ct, uint32_t predictor_ct, float* eta_buf) {
+  const uintptr_t sample_ctav = RoundUpPow2(sample_ct, kFloatPerFVec);
+  ColMajorFmatrixVectorMultiplyStrided(xx, dcoef, sample_ct, sample_ctav, predictor_ct, eta_buf);
+  float max_toward = S_CAST(float, 0.0);
+  float max_away = S_CAST(float, 0.0);
+  for (uint32_t sample_idx = 0; sample_idx != sample_ct; ++sample_idx) {
+    const float toward = (yy[sample_idx] != S_CAST(float, 0.0))? (-eta_buf[sample_idx]) : eta_buf[sample_idx];
+    if (toward > max_toward) {
+      max_toward = toward;
+    } else if (-toward > max_away) {
+      max_away = -toward;
+    }
+  }
+  return (max_toward > S_CAST(float, 0.5)) && (max_away < S_CAST(float, 0.1) * max_toward);
+}
+
+// The rest of the separation-detection code is always double-precision, and
+// supports both predictor matrix types.
+typedef struct SeparationInputStruct {
+  // Exactly one of {yy_f, xx_f} and {yy_d, xx_d} is non-null.
+  const float* yy_f;
+  const float* xx_f;
+  const double* yy_d;
+  const double* xx_d;
+  uintptr_t sample_ctav;
+  uint32_t sample_ct;
+  uint32_t predictor_ct;
+} SeparationInput;
+
+// Returns 1 for cases, 0 for controls.
+static inline uint32_t SeparationLoadSample(const SeparationInput* sip, uint32_t sample_idx, double* xx_row) {
+  const uintptr_t sample_ctav = sip->sample_ctav;
+  const uint32_t predictor_ct = sip->predictor_ct;
+  if (sip->xx_d) {
+    const double* xx_iter = &(sip->xx_d[sample_idx]);
+    for (uint32_t pred_idx = 0; pred_idx != predictor_ct; ++pred_idx) {
+      xx_row[pred_idx] = xx_iter[pred_idx * sample_ctav];
+    }
+    return (sip->yy_d[sample_idx] != 0.0);
+  }
+  const float* xx_iter = &(sip->xx_f[sample_idx]);
+  for (uint32_t pred_idx = 0; pred_idx != predictor_ct; ++pred_idx) {
+    xx_row[pred_idx] = S_CAST(double, xx_iter[pred_idx * sample_ctav]);
+  }
+  return (sip->yy_f[sample_idx] != S_CAST(float, 0.0));
+}
+
+static inline double SeparationDotprod(const double* aa, const double* bb, uint32_t ct) {
+  double result = 0.0;
+  for (uint32_t uii = 0; uii != ct; ++uii) {
+    result += aa[uii] * bb[uii];
+  }
+  return result;
+}
+
+// Tries to prove (quasi-)complete separation, by finding a linear combination
+// of the predictors which is zero for some samples, positive for the other
+// cases, and negative for the other controls.  Returns 1 on success.  0 does
+// not imply that there's no separation.
+//
+// step is a Newton step, to be subtracted from the coefficients.  Under
+// separation, Newton steps approach such a linear combination: some samples'
+// log-odds keep moving toward their phenotype by ~1, while the other samples'
+// log-odds settle.  So we guess the zero set from that, solve for linear
+// combinations which are actually zero on it, and check the result against
+// every sample.
+//
+// gram must have space for predictor_ct^2 elements, and buf 3 * predictor_ct.
+static uint32_t SeparationIsProven(const SeparationInput* sip, const double* step, double* gram, double* buf) {
+  const uint32_t sample_ct = sip->sample_ct;
+  const uint32_t predictor_ct = sip->predictor_ct;
+  double* xx_row = buf;
+  double* means = &(buf[predictor_ct]);
+  double* dir = &(buf[2 * predictor_ct]);
+  const double kMinToward = 0.1;
+
+  ZeroDArr(predictor_ct, means);
+  uint32_t zero_ct = 0;
+  for (uint32_t sample_idx = 0; sample_idx != sample_ct; ++sample_idx) {
+    const uint32_t is_case = SeparationLoadSample(sip, sample_idx, xx_row);
+    const double eta_change = -SeparationDotprod(xx_row, step, predictor_ct);
+    if ((is_case? eta_change : (-eta_change)) > kMinToward) {
+      continue;
+    }
+    ++zero_ct;
+    for (uint32_t pred_idx = 1; pred_idx != predictor_ct; ++pred_idx) {
+      means[pred_idx] += xx_row[pred_idx];
+    }
+  }
+  if (!zero_ct) {
+    // Complete separation.
+    return 1;
+  }
+  if (zero_ct == sample_ct) {
+    return 0;
+  }
+  const double zero_ct_recip = 1.0 / u31tod(zero_ct);
+  for (uint32_t pred_idx = 1; pred_idx != predictor_ct; ++pred_idx) {
+    means[pred_idx] *= zero_ct_recip;
+  }
+
+  // Centering on the zero set takes care of the intercept.
+  ZeroDArr(predictor_ct * predictor_ct, gram);
+  for (uint32_t sample_idx = 0; sample_idx != sample_ct; ++sample_idx) {
+    const uint32_t is_case = SeparationLoadSample(sip, sample_idx, xx_row);
+    const double eta_change = -SeparationDotprod(xx_row, step, predictor_ct);
+    if ((is_case? eta_change : (-eta_change)) > kMinToward) {
+      continue;
+    }
+    for (uint32_t pred_idx = 1; pred_idx != predictor_ct; ++pred_idx) {
+      const double cur_x = xx_row[pred_idx] - means[pred_idx];
+      xx_row[pred_idx] = cur_x;
+      double* gram_row = &(gram[pred_idx * predictor_ct]);
+      for (uint32_t pred_idx2 = 1; pred_idx2 <= pred_idx; ++pred_idx2) {
+        gram_row[pred_idx2] += cur_x * xx_row[pred_idx2];
+      }
+    }
+  }
+
+  // Cholesky decomposition, skipping predictors which are linear combinations
+  // of the previous ones on the zero set.  (A misjudgment here can't cause a
+  // false positive, since we check the final result.)
+  // Each skipped predictor corresponds to a null vector where its own
+  // coefficient is nonzero, and the other skipped predictors' coefficients are
+  // zero.
+  uint32_t skip_ct = 0;
+  ZeroDArr(predictor_ct, dir);
+  for (uint32_t row_idx = 1; row_idx != predictor_ct; ++row_idx) {
+    double* cur_row = &(gram[row_idx * predictor_ct]);
+    double diag = cur_row[row_idx];
+    const double mean_err = 16 * k2m52 * means[row_idx];
+    const double min_diag = 1e-13 * diag + u31tod(zero_ct) * mean_err * mean_err;
+    for (uint32_t col_idx = 1; col_idx != row_idx; ++col_idx) {
+      const double* col_row = &(gram[col_idx * predictor_ct]);
+      if (col_row[col_idx] == 0.0) {
+        cur_row[col_idx] = 0.0;
+        continue;
+      }
+      const double dxx = (cur_row[col_idx] - SeparationDotprod(&(cur_row[1]), &(col_row[1]), col_idx - 1)) / col_row[col_idx];
+      cur_row[col_idx] = dxx;
+      diag -= dxx * dxx;
+    }
+    if (diag > min_diag) {
+      cur_row[row_idx] = sqrt(diag);
+      continue;
+    }
+    cur_row[row_idx] = 0.0;
+    ++skip_ct;
+    const double cur_coef = -step[row_idx];
+    for (uint32_t col_idx = 1; col_idx != row_idx; ++col_idx) {
+      // Coefficients of skipped predictors are final, and have
+      // cur_row[col_idx] == 0.
+      dir[col_idx] -= cur_coef * cur_row[col_idx];
+    }
+    dir[row_idx] = cur_coef;
+  }
+  if (!skip_ct) {
+    return 0;
+  }
+  for (uint32_t row_idx = predictor_ct - 1; row_idx; --row_idx) {
+    const double* cur_row = &(gram[row_idx * predictor_ct]);
+    if (cur_row[row_idx] == 0.0) {
+      continue;
+    }
+    const double dxx = dir[row_idx] / cur_row[row_idx];
+    dir[row_idx] = dxx;
+    for (uint32_t col_idx = 1; col_idx != row_idx; ++col_idx) {
+      if (gram[col_idx * (predictor_ct + 1)] != 0.0) {
+        dir[col_idx] -= dxx * cur_row[col_idx];
+      }
+    }
+  }
+
+  // The tolerances only need to cover rounding error, and must be relative to
+  // the individual sample's values: a tiny value in the wrong direction rules
+  // out separation.
+  double mean_tol = 0.0;
+  for (uint32_t pred_idx = 1; pred_idx != predictor_ct; ++pred_idx) {
+    mean_tol += fabs(means[pred_idx] * dir[pred_idx]);
+  }
+  mean_tol *= 16 * k2m52;
+  double max_toward = 0.0;
+  for (uint32_t sample_idx = 0; sample_idx != sample_ct; ++sample_idx) {
+    const uint32_t is_case = SeparationLoadSample(sip, sample_idx, xx_row);
+    double eta_change = 0.0;
+    double tol = 0.0;
+    for (uint32_t pred_idx = 1; pred_idx != predictor_ct; ++pred_idx) {
+      const double term = (xx_row[pred_idx] - means[pred_idx]) * dir[pred_idx];
+      eta_change += term;
+      tol += fabs(term);
+    }
+    const double toward = is_case? eta_change : (-eta_change);
+    if (toward < -(1e-11 * tol + mean_tol)) {
+      return 0;
+    }
+    if (toward > max_toward) {
+      max_toward = toward;
+    }
+  }
+  return (max_toward > 0.5 * kMinToward);
+}
+
+CONSTI32(kSeparationMaxit, 50);
+
+// Determines whether a logistic regression is diverging due to (quasi-)complete
+// separation, or it just hasn't reached the actual estimate yet.
+//
+// We first try to prove separation.  If that fails, we perform additional
+// Newton iterations until the coefficients settle.  If they don't within
+// kSeparationMaxit iterations, or the hessian becomes numerically singular,
+// that's also treated as separation.  (Under separation, or
+// when a sample is extremely close to the boundary, a Newton step changes some
+// samples' log-odds by ~1.)
+//
+// Predictor 0 must be the intercept.  Its row in the Cholesky decomposition is
+// handled separately, by centering the other predictors on their weighted means;
+// otherwise, results would be sensitive to addition of a constant to a
+// covariate.
+//
+// coef[] is updated.  When 0 is returned, ll contains the lower-triangular
+// Cholesky decomposition of the hessian at the final coef[].
+//
+// first_step is the last step performed by the caller.
+// ll must have space for predictor_ct^2 elements, and buf 5 * predictor_ct.
+static uint32_t SeparationResolve(const SeparationInput* sip, const double* first_step, double* coef, double* ll, double* buf) {
+  const uint32_t sample_ct = sip->sample_ct;
+  const uint32_t predictor_ct = sip->predictor_ct;
+  double* proof_buf = buf;
+  double* xx_row = buf;
+  double* means = &(buf[3 * predictor_ct]);
+  double* step = &(buf[4 * predictor_ct]);
+  if (SeparationIsProven(sip, first_step, ll, proof_buf)) {
+    return 1;
+  }
+  uint32_t is_settled = 0;
+  for (uint32_t iteration = 0; iteration != kSeparationMaxit; ++iteration) {
+    // Weighted means.
+    ZeroDArr(predictor_ct, means);
+    double weight_sum = 0.0;
+    double resid_sum = 0.0;
+    for (uint32_t sample_idx = 0; sample_idx != sample_ct; ++sample_idx) {
+      const uint32_t is_case = SeparationLoadSample(sip, sample_idx, xx_row);
+      const double eta = SeparationDotprod(xx_row, coef, predictor_ct);
+      const double pp = 1.0 / (1.0 + exp(-eta));
+      const double one_minus_pp = 1.0 / (1.0 + exp(eta));
+      const double weight = pp * one_minus_pp;
+      weight_sum += weight;
+      // Avoid 1 - p cancellation.
+      resid_sum += is_case? (-one_minus_pp) : pp;
+      for (uint32_t pred_idx = 1; pred_idx != predictor_ct; ++pred_idx) {
+        means[pred_idx] += weight * xx_row[pred_idx];
+      }
+    }
+    if (!(weight_sum > 0.0)) {
+      return 1;
+    }
+    const double weight_sum_recip = 1.0 / weight_sum;
+    for (uint32_t pred_idx = 1; pred_idx != predictor_ct; ++pred_idx) {
+      means[pred_idx] *= weight_sum_recip;
+    }
+
+    // step[] := centered gradient, ll := centered hessian
+    ZeroDArr(predictor_ct, step);
+    ZeroDArr(predictor_ct * predictor_ct, ll);
+    for (uint32_t sample_idx = 0; sample_idx != sample_ct; ++sample_idx) {
+      const uint32_t is_case = SeparationLoadSample(sip, sample_idx, xx_row);
+      const double eta = SeparationDotprod(xx_row, coef, predictor_ct);
+      const double pp = 1.0 / (1.0 + exp(-eta));
+      const double one_minus_pp = 1.0 / (1.0 + exp(eta));
+      const double weight = pp * one_minus_pp;
+      const double resid = is_case? (-one_minus_pp) : pp;
+      for (uint32_t pred_idx = 1; pred_idx != predictor_ct; ++pred_idx) {
+        const double cur_x = xx_row[pred_idx] - means[pred_idx];
+        xx_row[pred_idx] = cur_x;
+        step[pred_idx] += cur_x * resid;
+        const double cur_xw = cur_x * weight;
+        double* ll_row = &(ll[pred_idx * predictor_ct]);
+        for (uint32_t pred_idx2 = 1; pred_idx2 <= pred_idx; ++pred_idx2) {
+          ll_row[pred_idx2] += cur_xw * xx_row[pred_idx2];
+        }
+      }
+    }
+
+    // In-place Cholesky decomposition and forward-substitution.
+    // decrement is the squared length of the step, in standard-error units.
+    double decrement = resid_sum * resid_sum * weight_sum_recip;
+    for (uint32_t row_idx = 1; row_idx != predictor_ct; ++row_idx) {
+      double* cur_row = &(ll[row_idx * predictor_ct]);
+      double diag = cur_row[row_idx];
+      // If a pivot is smaller than this, it's likely to be dominated by
+      // rounding error.
+      const double min_diag = 1e-13 * diag;
+      for (uint32_t col_idx = 1; col_idx != row_idx; ++col_idx) {
+        const double* col_row = &(ll[col_idx * predictor_ct]);
+        const double dxx = (cur_row[col_idx] - SeparationDotprod(&(cur_row[1]), &(col_row[1]), col_idx - 1)) / col_row[col_idx];
+        cur_row[col_idx] = dxx;
+        diag -= dxx * dxx;
+      }
+      if (!(diag > min_diag)) {
+        return 1;
+      }
+      diag = sqrt(diag);
+      cur_row[row_idx] = diag;
+      const double dxx = (step[row_idx] - SeparationDotprod(&(cur_row[1]), &(step[1]), row_idx - 1)) / diag;
+      step[row_idx] = dxx;
+      decrement += dxx * dxx;
+    }
+    if (is_settled) {
+      // Fill in the intercept's column, to get the decomposition of the
+      // uncentered hessian.
+      const double weight_sum_sqrt = sqrt(weight_sum);
+      ll[0] = weight_sum_sqrt;
+      for (uint32_t row_idx = 1; row_idx != predictor_ct; ++row_idx) {
+        ll[row_idx * predictor_ct] = means[row_idx] * weight_sum_sqrt;
+      }
+      return 0;
+    }
+
+    // Back-substitution.
+    for (uint32_t row_idx = predictor_ct - 1; row_idx; --row_idx) {
+      const double* cur_row = &(ll[row_idx * predictor_ct]);
+      const double dxx = step[row_idx] / cur_row[row_idx];
+      step[row_idx] = dxx;
+      for (uint32_t col_idx = 1; col_idx != row_idx; ++col_idx) {
+        step[col_idx] -= dxx * cur_row[col_idx];
+      }
+    }
+    const double mean_step = resid_sum * weight_sum_recip;
+    step[0] = mean_step - SeparationDotprod(&(means[1]), &(step[1]), predictor_ct - 1);
+    for (uint32_t pred_idx = 0; pred_idx != predictor_ct; ++pred_idx) {
+      coef[pred_idx] -= step[pred_idx];
+    }
+
+    // The coefficients have settled when
+    // 1. the last step is tiny relative to the standard errors, and
+    // 2. it changes each sample's log-odds by a tiny amount, relative to the
+    //    log-odds.
+    // Under separation, the first condition can be satisfied, but the second
+    // can't be.  Conversely, when a covariate has an extreme outlier, rounding
+    // error may prevent that sample's log-odds from settling in absolute terms.
+    // (No matter how small the decrement is, it isn't enough to establish
+    // separation: a step which changes an outlier's log-odds by ~1 may have a
+    // negligible effect on all other samples, until the outlier's log-odds are
+    // large enough.)
+    if (decrement < 1e-8) {
+      uint32_t sample_idx = 0;
+      for (; sample_idx != sample_ct; ++sample_idx) {
+        SeparationLoadSample(sip, sample_idx, xx_row);
+        double eta_change = mean_step;
+        for (uint32_t pred_idx = 1; pred_idx != predictor_ct; ++pred_idx) {
+          eta_change += (xx_row[pred_idx] - means[pred_idx]) * step[pred_idx];
+        }
+        const double eta = SeparationDotprod(xx_row, coef, predictor_ct);
+        if (!(fabs(eta_change) <= 1e-4 * MAXV(fabs(eta), 1.0))) {
+          break;
+        }
+      }
+      if (sample_idx == sample_ct) {
+        is_settled = 1;
+        continue;
+      }
+    }
+    if ((iteration % 8 == 7) && SeparationIsProven(sip, step, ll, proof_buf)) {
+      return 1;
+    }
+  }
+  return 1;
+}
+
+// Returns 1 if a logistic regression which didn't report failure is actually
+// diverging due to (quasi-)complete separation.  The log-likelihood approaches
+// a finite limit in that case, so it can satisfy the convergence criterion
+// even though the coefficients are headed to infinity and the standard errors
+// are meaningless.
+//
+// dcoef must be the final Newton step.  Under separation, it satisfies
+// IsSeparatingStepF().  Otherwise, it usually doesn't, but it can when e.g. a
+// covariate has an extreme outlier: a small coefficient change has a large
+// effect on that sample's log-odds, and the regression may have even stopped
+// long before reaching the actual estimate.  See SeparationResolve() for how
+// this is handled.  If the coefficients settle, coef and ll are updated,
+// *is_unfinished_ptr is set to 0, and 0 is returned.
+//
+// Known issue: this is less reliable than the double-precision version, since
+// the regression itself can go wrong when part of the hessian is tiny, making
+// the coefficients appear to settle.  This has been observed with
+//   --glm genotypic single-prec-cc allow-no-covars
+// when there are 100 cases and 100 controls with A1 dosage 0, 1000 cases and
+// 1000 controls with A1 dosage 1, and 1 case with A1 dosage 2.
+//
+// eta_buf must have space for sample_ct elements, rounded up to a vector
+// boundary; dbl_2d_buf predictor_ct^2 elements; and dbl_1d_buf 7 *
+// predictor_ct elements.
+static uint32_t LogisticIsSeparatedF(const float* yy, const float* xx, const float* dcoef, uint32_t sample_ct, uint32_t predictor_ct, float* coef, uint32_t* is_unfinished_ptr, float* ll, float* eta_buf, double* dbl_2d_buf, double* dbl_1d_buf) {
+  // Skip the matrix-vector multiply in the usual case where the coefficients
+  // have settled.
+  uint32_t pred_idx = 0;
+  for (; pred_idx != predictor_ct; ++pred_idx) {
+    if (fabsf(dcoef[pred_idx]) > S_CAST(float, 1e-3) * fabsf(coef[pred_idx])) {
+      break;
+    }
+  }
+  if ((pred_idx == predictor_ct) || (!IsSeparatingStepF(yy, xx, dcoef, sample_ct, predictor_ct, eta_buf))) {
+    return 0;
+  }
+  double* coef_d = dbl_1d_buf;
+  double* first_step = &(dbl_1d_buf[6 * predictor_ct]);
+  for (pred_idx = 0; pred_idx != predictor_ct; ++pred_idx) {
+    coef_d[pred_idx] = S_CAST(double, coef[pred_idx]);
+    first_step[pred_idx] = S_CAST(double, dcoef[pred_idx]);
+  }
+  SeparationInput si;
+  si.yy_f = yy;
+  si.xx_f = xx;
+  si.yy_d = nullptr;
+  si.xx_d = nullptr;
+  si.sample_ctav = RoundUpPow2(sample_ct, kFloatPerFVec);
+  si.sample_ct = sample_ct;
+  si.predictor_ct = predictor_ct;
+  if (SeparationResolve(&si, first_step, coef_d, dbl_2d_buf, &(dbl_1d_buf[predictor_ct]))) {
+    return 1;
+  }
+  const uintptr_t predictor_ctav = RoundUpPow2(predictor_ct, kFloatPerFVec);
+  for (uint32_t row_idx = 0; row_idx != predictor_ct; ++row_idx) {
+    coef[row_idx] = S_CAST(float, coef_d[row_idx]);
+    for (uint32_t col_idx = 0; col_idx <= row_idx; ++col_idx) {
+      ll[row_idx * predictor_ctav + col_idx] = S_CAST(float, dbl_2d_buf[row_idx * predictor_ct + col_idx]);
+    }
+  }
+  *is_unfinished_ptr = 0;
+  return 0;
+}
+
 #ifdef __LP64__
 void CopyAndMeanCenterF(const float* src, uintptr_t ct, float* __restrict dst) {
   const uintptr_t fullvec_ct = ct / kFloatPerFVec;
@@ -2627,6 +3067,10 @@ THREAD_FUNC_DECL GlmLogisticThreadF(void* raw_arg) {
                   is_unfinished = 0;
                   fit_fail = LogisticRegressionCatF(nm_pheno_buf, nm_predictors_pmaj_buf, nullptr, cur_cat, nm_sample_ct, cur_predictor_ct, coef_return, &is_unfinished, cholesky_decomp_return, pp_buf, sample_variance_buf, hh_return, gradient_buf, dcoef_buf);
                 }
+                if ((!fit_fail) && LogisticIsSeparatedF(nm_pheno_buf, nm_predictors_pmaj_buf, dcoef_buf, nm_sample_ct, cur_predictor_ct, coef_return, &is_unfinished, cholesky_decomp_return, pp_buf, inverse_corr_buf, dbl_2d_buf)) {
+                  fit_fail = 1;
+                  is_unfinished = 0;
+                }
                 if (fit_fail) {
                   if (is_sometimes_firth) {
                     ZeroFArr(cur_predictor_ctav, coef_return);
@@ -2746,11 +3190,12 @@ THREAD_FUNC_DECL GlmLogisticThreadF(void* raw_arg) {
             if (!is_residualized) {
               sample_variance_buf[0] = sqrtf(hh_return[0]);
             }
-            for (uint32_t pred_uidx = 1 + is_residualized; pred_uidx != cur_regressed_predictor_stop; ++pred_uidx) {
+            // intercept is exempt, see LinearCoefCorrTooHigh()
+            for (uint32_t pred_uidx = 2; pred_uidx < cur_regressed_predictor_stop; ++pred_uidx) {
               const float cur_hh_inv_diag_sqrt = S_CAST(float, 0.99999) * sample_variance_buf[pred_uidx];
-              const float* hh_inv_row_iter = &(hh_return[pred_uidx * cur_regressed_predictor_ctav + is_residualized]);
-              const float* hh_inv_diag_sqrts_iter = &(sample_variance_buf[is_residualized]);
-              for (uint32_t pred_uidx2 = is_residualized; pred_uidx2 != pred_uidx; ++pred_uidx2) {
+              const float* hh_inv_row_iter = &(hh_return[pred_uidx * cur_regressed_predictor_ctav + 1]);
+              const float* hh_inv_diag_sqrts_iter = &(sample_variance_buf[1]);
+              for (uint32_t pred_uidx2 = 1; pred_uidx2 != pred_uidx; ++pred_uidx2) {
                 if ((*hh_inv_row_iter++) > cur_hh_inv_diag_sqrt * (*hh_inv_diag_sqrts_iter++)) {
                   glm_err = SetGlmErr0(kGlmErrcodeInvalidResult);
                   goto GlmLogisticThreadF_skip_regression;
@@ -4037,6 +4482,59 @@ BoolErr LogisticRegressionCatD(const double* yy, const double* xx, const double*
 
 BoolErr LogisticRegressionD(const double* yy, const double* xx, const double* sample_offsets, uint32_t sample_ct, uint32_t predictor_ct, uint32_t* is_unfinished_ptr, double* __restrict coef, double* __restrict ll, double* __restrict pp, double* __restrict vv, double* __restrict hh, double* __restrict grad, double* __restrict dcoef, MatrixInvertBuf1* __restrict mi_buf, double* __restrict dbl_2d_buf) {
   return LogisticRegressionCatD(yy, xx, sample_offsets, nullptr, sample_ct, predictor_ct, 0, is_unfinished_ptr, coef, ll, pp, vv, hh, grad, dcoef, mi_buf, dbl_2d_buf);
+}
+
+static uint32_t IsSeparatingStepD(const double* yy, const double* xx, const double* dcoef, uint32_t sample_ct, uint32_t predictor_ct, double* eta_buf) {
+  const uintptr_t sample_ctav = RoundUpPow2(sample_ct, kDoublePerDVec);
+  ColMajorMatrixVectorMultiplyStrided(xx, dcoef, sample_ct, sample_ctav, predictor_ct, eta_buf);
+  double max_toward = 0.0;
+  double max_away = 0.0;
+  for (uint32_t sample_idx = 0; sample_idx != sample_ct; ++sample_idx) {
+    const double toward = (yy[sample_idx] != 0.0)? (-eta_buf[sample_idx]) : eta_buf[sample_idx];
+    if (toward > max_toward) {
+      max_toward = toward;
+    } else if (-toward > max_away) {
+      max_away = -toward;
+    }
+  }
+  return (max_toward > 0.5) && (max_away < 0.1 * max_toward);
+}
+
+// See comments on LogisticIsSeparatedF().
+static uint32_t LogisticIsSeparatedD(const double* yy, const double* xx, const double* dcoef, uint32_t sample_ct, uint32_t predictor_ct, double* coef, uint32_t* is_unfinished_ptr, double* ll, double* eta_buf, double* dbl_2d_buf, double* dbl_1d_buf) {
+  // Skip the matrix-vector multiply in the usual case where the coefficients
+  // have settled.
+  uint32_t pred_idx = 0;
+  for (; pred_idx != predictor_ct; ++pred_idx) {
+    if (!(fabs(dcoef[pred_idx]) <= 1e-3 * fabs(coef[pred_idx]))) {
+      if (coef[pred_idx] != coef[pred_idx]) {
+        // LogisticRegressionCatD() doesn't necessarily report failure in this
+        // case.
+        return 1;
+      }
+      break;
+    }
+  }
+  if ((pred_idx == predictor_ct) || (!IsSeparatingStepD(yy, xx, dcoef, sample_ct, predictor_ct, eta_buf))) {
+    return 0;
+  }
+  SeparationInput si;
+  si.yy_f = nullptr;
+  si.xx_f = nullptr;
+  si.yy_d = yy;
+  si.xx_d = xx;
+  si.sample_ctav = RoundUpPow2(sample_ct, kDoublePerDVec);
+  si.sample_ct = sample_ct;
+  si.predictor_ct = predictor_ct;
+  if (SeparationResolve(&si, dcoef, coef, dbl_2d_buf, dbl_1d_buf)) {
+    return 1;
+  }
+  const uintptr_t predictor_ctav = RoundUpPow2(predictor_ct, kDoublePerDVec);
+  for (uint32_t row_idx = 0; row_idx != predictor_ct; ++row_idx) {
+    memcpy(&(ll[row_idx * predictor_ctav]), &(dbl_2d_buf[row_idx * predictor_ct]), (row_idx + 1) * sizeof(double));
+  }
+  *is_unfinished_ptr = 0;
+  return 0;
 }
 
 #ifdef __LP64__
@@ -6248,6 +6746,10 @@ THREAD_FUNC_DECL GlmLogisticThreadD(void* raw_arg) {
                   is_unfinished = 0;
                   fit_fail = LogisticRegressionCatD(nm_pheno_buf, nm_predictors_pmaj_buf, nullptr, cur_cat, nm_sample_ct, cur_predictor_ct, warm_start, &is_unfinished, coef_return, cholesky_decomp_return, pp_buf, sample_variance_buf, hh_return, gradient_buf, dcoef_buf, inv_1d_buf, dbl_2d_buf);
                 }
+                if ((!fit_fail) && LogisticIsSeparatedD(nm_pheno_buf, nm_predictors_pmaj_buf, dcoef_buf, nm_sample_ct, cur_predictor_ct, coef_return, &is_unfinished, cholesky_decomp_return, pp_buf, inverse_corr_buf, dbl_2d_buf)) {
+                  fit_fail = 1;
+                  is_unfinished = 0;
+                }
                 if (fit_fail) {
                   if (is_sometimes_firth) {
                     ZeroDArr(cur_predictor_ctav, coef_return);
@@ -6354,11 +6856,12 @@ THREAD_FUNC_DECL GlmLogisticThreadD(void* raw_arg) {
             if (!is_residualized) {
               sample_variance_buf[0] = sqrt(hh_return[0]);
             }
-            for (uint32_t pred_uidx = 1 + is_residualized; pred_uidx != cur_regressed_predictor_stop; ++pred_uidx) {
+            // intercept is exempt, see LinearCoefCorrTooHigh()
+            for (uint32_t pred_uidx = 2; pred_uidx < cur_regressed_predictor_stop; ++pred_uidx) {
               const double cur_hh_inv_diag_sqrt = 0.99999 * sample_variance_buf[pred_uidx];
-              const double* hh_inv_row_iter = &(hh_return[pred_uidx * cur_regressed_predictor_ctav + is_residualized]);
-              const double* hh_inv_diag_sqrts_iter = &(sample_variance_buf[is_residualized]);
-              for (uint32_t pred_uidx2 = is_residualized; pred_uidx2 != pred_uidx; ++pred_uidx2) {
+              const double* hh_inv_row_iter = &(hh_return[pred_uidx * cur_regressed_predictor_ctav + 1]);
+              const double* hh_inv_diag_sqrts_iter = &(sample_variance_buf[1]);
+              for (uint32_t pred_uidx2 = 1; pred_uidx2 != pred_uidx; ++pred_uidx2) {
                 if ((*hh_inv_row_iter++) > cur_hh_inv_diag_sqrt * (*hh_inv_diag_sqrts_iter++)) {
                   glm_err = SetGlmErr0(kGlmErrcodeInvalidResult);
                   goto GlmLogisticThreadD_skip_regression;

@@ -87,5 +87,6 @@ for key in a:
             else:
                 assert close(x, y), (key, col, x, y)
     nonna += (ra["P"] != "NA")
-assert nonna > len(a) // 2, (nonna, len(a))
+# --glm interaction no-firth reports NA for several variants due to separation.
+assert nonna > len(a) // 3, (nonna, len(a))
 print("ok", len(a), "rows,", nonna, "non-NA")
