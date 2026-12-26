@@ -1,8 +1,8 @@
 #!/bin/bash
 
-# LD pruning and LD Score options with no other test coverage:
-# --indep-pairphase, --indep-order, --indep-preferred, --ld-score-founders,
-# and --ld-score-window-cm.
+# LD pruning, --r2 window, and LD Score options with no other test coverage:
+# --indep-pairphase, --indep-order, --indep-preferred, --ld-window-cm,
+# --ld-score-founders, and --ld-score-window-cm.
 # Requires plink (1.9) to be in the system PATH.
 #
 # Regression check: --ld-score's default 1 cM window was stored as exactly
@@ -77,6 +77,38 @@ test "$(grep -cxE 'v5|v5swap' tmp_ppkb.prune.in)" -eq 2
 if $plink2 --bfile tmp_data --indep-pairphase 10 1 0.5 --out tmp_bad > /dev/null 2>&1; then
     exit 1
 fi
+
+# --- --indep... window size parsing ---
+# Trailing garbage and fractional variant counts used to be ignored.
+for cmd in pairwise pairphase; do
+    for window in 0 0.5 10garbage 10kbx 2.5 2147483647.5 "10x kb"; do
+        if $plink2 --pfile tmp_swap --indep-$cmd $window 1 0.5 --out tmp_bad > /dev/null 2>&1; then
+            exit 1
+        fi
+        grep -q "window size '${window% kb}'" tmp_bad.log
+    done
+    $plink2 --pfile tmp_swap --indep-$cmd 2.5kb 0.5 --out tmp_frac > /dev/null
+    $plink2 --pfile tmp_swap --indep-$cmd 2.5 kb 0.5 --out tmp_frac2 > /dev/null
+    diff -q tmp_frac.prune.in tmp_frac2.prune.in
+    # Oversized integers are clamped.
+    $plink2 --pfile tmp_swap --indep-$cmd 2147483647 1 0.5 --out tmp_max > /dev/null
+    $plink2 --pfile tmp_swap --indep-$cmd 2147483648 1 0.5 --out tmp_max2 > /dev/null
+    diff -q tmp_max.prune.in tmp_max2.prune.in
+done
+
+# --- --ld-window-cm ---
+# A 0-cM window includes variants with the same coordinate, on both sides.
+# (It used to exclude the ones after the first variant.)
+awk 'BEGIN {OFS = "\t"} /^##/ {print; next} /^#CHROM/ {print $1, $2, $3, $4, $5, "CM"; next} {print $1, $2, $3, $4, $5, int(n++ / 4)}' tmp_data.pvar > tmp_tie.pvar
+cp tmp_data.pgen tmp_tie.pgen
+cp tmp_data.psam tmp_tie.psam
+for cm in 0 0.001 0.999; do
+    $plink2 --pfile tmp_tie --r2-unphased --ld-window-cm $cm --ld-window-r2 0 --out tmp_tie > /dev/null
+    # 75 groups of 4 variants
+    test "$(tail -n +2 tmp_tie.vcor | wc -l)" -eq 450
+    $plink2 --pfile tmp_tie --r2-unphased --ld-snp v6 --ld-window-cm $cm --ld-window-r2 0 --out tmp_tie1 > /dev/null
+    test "$(tail -n +2 tmp_tie1.vcor | wc -l)" -eq 3
+done
 
 # --- --ld-score-founders / --ld-score-window-cm ---
 # cM = bp / 10000, so 1 cM = 10 kb; every fifth sample is a nonfounder.

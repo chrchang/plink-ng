@@ -12348,7 +12348,7 @@ void UpdateVcorWindow(const uintptr_t* variant_include, const uint32_t* variant_
     uint32_t uidx_end_ceil = ExpsearchU32(variant_bps, uidx_end, chr_end_uidx, cur_bp + bp_radius + 1);
     if (variant_cms) {
       const double cur_cm = variant_cms[center_uidx];
-      uidx_end_ceil = ExpsearchD(variant_cms, uidx_end, uidx_end_ceil, cur_cm + cm_radius);
+      uidx_end_ceil = ExpsearchUpperD(variant_cms, uidx_end, uidx_end_ceil, cur_cm + cm_radius);
     }
     if (center_uidx + 1 + var_ct_radius < uidx_end_ceil) {
       const uint32_t trailing_var_ct = PopcountBitRange(variant_include, center_uidx + 1, uidx_end_ceil);
@@ -14662,6 +14662,11 @@ uint32_t HaploviewBlocksClassify(uint32_t* counts, uint32_t lowci_max, uint32_t 
           lnsurf_highstrong_thresh = total_prob * 20;
           for (quantile = strong_highci - 1; quantile >= recomb_highci; quantile--) {
             total_prob += exp(BlocksCalcLnlikeQuantile(known11, known12, known21, known22, unknown_dh, freqx1, freq1x, freq2x, freq11_expected, denom, quantile) - lnlike1);
+            // --blocks-recomb-highci can be low enough for this loop to reach
+            // the lowCI thresholds
+            if ((quantile <= lowci_max) && (quantile >= lowci_min)) {
+              right_sum[quantile] = total_prob;
+            }
           }
           lnsurf_highindiff_thresh = total_prob * 20;
           while (1) {
@@ -14671,7 +14676,8 @@ uint32_t HaploviewBlocksClassify(uint32_t* counts, uint32_t lowci_max, uint32_t 
             // still have work to do after resolving whether highCI >= 0.98,
             // but the reasoning is similar.
             if (total_prob >= lnsurf_highstrong_thresh) {
-              if (quantile >= center) {
+              // if quantile == center, the 1.0 has already been added
+              if (quantile > center) {
                 goto haploview_blocks_classify_no_highstrong_1;
               }
               goto haploview_blocks_classify_no_highstrong_2;
@@ -14688,7 +14694,8 @@ uint32_t HaploviewBlocksClassify(uint32_t* counts, uint32_t lowci_max, uint32_t 
               right_sum[quantile] = total_prob;
             }
             dxx *= u31tod(quantile);
-            if (total_prob + dxx < lnsurf_highstrong_thresh) {
+            // this bound is only valid once the likelihoods are declining
+            if ((quantile <= center) && (total_prob + dxx < lnsurf_highstrong_thresh)) {
               while (1) {
                 // Now we want to bound lowCI, optimizing for being able to
                 // quickly establish lowCI >= 0.71.
@@ -14751,10 +14758,15 @@ uint32_t HaploviewBlocksClassify(uint32_t* counts, uint32_t lowci_max, uint32_t 
     // okay, we'll sum the whole right tail.  May as well sum from the outside
     // in here for a bit more numerical stability, instead of adding exp(dxx)
     // first.
-    do {
+    for (; quantile > recomb_highci; quantile--) {
       total_prob += exp(BlocksCalcLnlikeQuantile(known11, known12, known21, known22, unknown_dh, freqx1, freq1x, freq2x, freq11_expected, denom, quantile) - lnlike1);
-    } while (--quantile > recomb_highci);
-    total_prob += exp(dxx);
+    }
+    if (quantile == recomb_highci) {
+      total_prob += exp(dxx);
+    } else {
+      // recomb_highci == strong_highci, already added
+      quantile = recomb_highci;
+    }
     lnsurf_highindiff_thresh = total_prob * 20;
   haploview_blocks_classify_no_highstrong_1:
     quantile--;
@@ -14770,7 +14782,8 @@ uint32_t HaploviewBlocksClassify(uint32_t* counts, uint32_t lowci_max, uint32_t 
         quantile--;
       }
       if (!center) {
-        return 1;
+        // the loop above doesn't check this when it has zero iterations
+        return (total_prob < lnsurf_highstrong_thresh);
       }
       total_prob += 1;
       quantile--;
@@ -14795,6 +14808,9 @@ uint32_t HaploviewBlocksClassify(uint32_t* counts, uint32_t lowci_max, uint32_t 
     total_prob += exp(BlocksCalcLnlikeQuantile(known11, known12, known21, known22, unknown_dh, freqx1, freq1x, freq2x, freq11_expected, denom, quantile) - lnlike1);
     if (quantile == strong_highci) {
       lnsurf_highstrong_thresh = total_prob * 20;
+    }
+    if ((quantile <= lowci_max) && (quantile >= lowci_min)) {
+      right_sum[quantile] = total_prob;
     }
   }
   if (total_prob < (1.0 / 19.0)) {
