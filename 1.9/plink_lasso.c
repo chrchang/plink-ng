@@ -29,6 +29,16 @@
 #define NLAMBDA 100
 #define DELTA_THRESHOLD 0.0001
 
+// Solutions for all but the last lambda are only used as warm starts, so the
+// loose DELTA_THRESHOLD check on the objective is sufficient there.  For the
+// last lambda, iteration continues until a pass over ALL predictors (including
+// the ones which were previously zeroed out) changes no coefficient by more
+// than (this * lambda).  Since a coefficient's update size is equal to the
+// amount by which it violates its optimality condition, this guarantees that
+// the reported solution is optimal up to that tolerance.
+#define FINAL_DELTA_THRESHOLD 1e-7
+#define MAX_FINAL_ITERS 100000
+
 // covar_nm is already subsetted by sample_include
 int32_t transpose_covar(const uintptr_t* sample_exclude, const uintptr_t* pheno_nm, const uintptr_t* covar_nm, const double* readptr, uint32_t sample_ct, uintptr_t sample_valid_ct, uintptr_t covar_ct, double sqrt_n_recip, double sample_valid_ct_recip, double sample_valid_ctm1d, double* writeptr_start) {
   double sum = 0.0;
@@ -91,6 +101,7 @@ int32_t lasso_bigmem(FILE* bedfile, uintptr_t bed_offset, uintptr_t* marker_excl
   double logdelta;
   double lambda;
   double xjold;
+  double max_delta;
   double err_last;
   double dxx;
   double dyy;
@@ -110,6 +121,7 @@ int32_t lasso_bigmem(FILE* bedfile, uintptr_t bed_offset, uintptr_t* marker_excl
   uintptr_t sample_idx_stop;
   uintptr_t marker_idx;
   uint32_t lambi;
+  uint32_t is_full_pass;
   uint32_t marker_uidx;
   uint32_t homrar_ct;
   uint32_t missing_ct;
@@ -307,6 +319,8 @@ int32_t lasso_bigmem(FILE* bedfile, uintptr_t bed_offset, uintptr_t* marker_excl
     fill_all_bits(col_ct, active_set);
     col_nz_ct = col_ct;
     while (1) {
+      is_full_pass = (col_nz_ct == col_ct);
+      max_delta = 0.0;
       col_uidx = 0;
       col_to_z = 0;
       for (marker_idx = 0; marker_idx < col_nz_ct; marker_idx++, col_uidx++) {
@@ -333,6 +347,9 @@ int32_t lasso_bigmem(FILE* bedfile, uintptr_t bed_offset, uintptr_t* marker_excl
         dptr = residuals;
         dptr2 = &(data_arr[col_uidx * sample_valid_ct]);
         dxx -= xjold;
+        if (fabs(dxx) > max_delta) {
+          max_delta = fabs(dxx);
+        }
         for (sample_idx = 0; sample_idx < sample_valid_ct; sample_idx++) {
           *dptr -= (*dptr2++) * dxx;
           dptr++;
@@ -353,9 +370,29 @@ int32_t lasso_bigmem(FILE* bedfile, uintptr_t bed_offset, uintptr_t* marker_excl
         err_cur += dxx * dxx;
       }
       if (iter++) {
-        if (((1.0 - (MINV(err_last, err_cur) / MAXV(err_last, err_cur))) < DELTA_THRESHOLD) || (err_cur != err_cur)) {
+        if (err_cur != err_cur) {
 	  iter_tot += iter;
-          break;
+	  break;
+	}
+	if (lambi + 1 < NLAMBDA) {
+	  if ((1.0 - (MINV(err_last, err_cur) / MAXV(err_last, err_cur))) < DELTA_THRESHOLD) {
+	    iter_tot += iter;
+	    break;
+	  }
+	} else if (max_delta <= FINAL_DELTA_THRESHOLD * lambda) {
+	  if (is_full_pass) {
+	    iter_tot += iter;
+	    break;
+	  }
+	  // converged on the active set; now check all the other predictors,
+	  // and reactivate them if necessary
+	  fill_all_bits(col_ct, active_set);
+	  col_nz_ct = col_ct;
+	} else if (iter >= MAX_FINAL_ITERS) {
+	  iter_tot += iter;
+	  logprint("\n");
+	  logerrprint("Warning: --lasso coordinate descent did not converge; reported effect sizes are\napproximate.\n");
+	  break;
 	}
       }
     }
@@ -670,6 +707,7 @@ int32_t lasso_smallmem(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, 
   double logdelta;
   double lambda;
   double xjold;
+  double max_delta;
   double err_last;
   double dxx;
   double dyy;
@@ -686,6 +724,7 @@ int32_t lasso_smallmem(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, 
   uintptr_t sample_idx;
   uintptr_t marker_idx;
   uint32_t lambi;
+  uint32_t is_full_pass;
   uint32_t marker_uidx;
   uint32_t last_marker_uidx;
   uint32_t uii;
@@ -910,6 +949,8 @@ int32_t lasso_smallmem(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, 
     fill_all_bits(col_ct, active_set);
     col_nz_ct = col_ct;
     while (1) {
+      is_full_pass = (col_nz_ct == col_ct);
+      max_delta = 0.0;
       col_uidx = 0;
       col_to_z = 0;
       for (marker_uidx = 0, last_marker_uidx = 0xfffffffeU, chrom_end = 0, chrom_fo_idx = 0xffffffffU, marker_idx = 0; marker_idx < col_nz_ct; col_uidx++) {
@@ -967,6 +1008,9 @@ int32_t lasso_smallmem(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, 
 	  marker_uidx++;
 	}
         dxx -= xjold;
+        if (fabs(dxx) > max_delta) {
+          max_delta = fabs(dxx);
+        }
         for (sample_idx = 0; sample_idx < sample_valid_ct; sample_idx++) {
           *dptr -= (*dptr2++) * dxx;
           dptr++;
@@ -986,9 +1030,29 @@ int32_t lasso_smallmem(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, 
         err_cur += dxx * dxx;
       }
       if (iter++) {
-        if (((1.0 - (MINV(err_last, err_cur) / MAXV(err_last, err_cur))) < DELTA_THRESHOLD) || (err_cur != err_cur)) {
+        if (err_cur != err_cur) {
 	  iter_tot += iter;
-          break;
+	  break;
+	}
+	if (lambi + 1 < NLAMBDA) {
+	  if ((1.0 - (MINV(err_last, err_cur) / MAXV(err_last, err_cur))) < DELTA_THRESHOLD) {
+	    iter_tot += iter;
+	    break;
+	  }
+	} else if (max_delta <= FINAL_DELTA_THRESHOLD * lambda) {
+	  if (is_full_pass) {
+	    iter_tot += iter;
+	    break;
+	  }
+	  // converged on the active set; now check all the other predictors,
+	  // and reactivate them if necessary
+	  fill_all_bits(col_ct, active_set);
+	  col_nz_ct = col_ct;
+	} else if (iter >= MAX_FINAL_ITERS) {
+	  iter_tot += iter;
+	  logprint("\n");
+	  logerrprint("Warning: --lasso coordinate descent did not converge; reported effect sizes are\napproximate.\n");
+	  break;
 	}
       }
     }
