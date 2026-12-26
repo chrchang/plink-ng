@@ -935,14 +935,14 @@ PglErr ExportOxHapslegend(const uintptr_t* sample_include, const uint32_t* sampl
     // sex_male_collapsed had trailing words zeroed out
     FillInterleavedMaskVec(sex_male_collapsed, sample_ctv, sex_male_collapsed_interleaved);
     // these could also be compile-time constants
-    uint32_t genotext_haploid[32];
+    uint32_t genotext_haploid[32] ALIGNV16;
     // this can be more efficient, but don't worry about it for now
     genotext_haploid[0] = 0x202d2030;  // "0 - "
     genotext_haploid[2] = 0x21475542;  // "BUG!"
     genotext_haploid[4] = 0x202d2031;
     genotext_haploid[6] = 0x21475542;
     InitLookup16x4bx2(genotext_haploid);
-    uint32_t genotext_diploid[112];
+    uint32_t genotext_diploid[112] ALIGNV16;
     genotext_diploid[0] = 0x20302030;
     genotext_diploid[2] = 0x21475542;
     genotext_diploid[4] = 0x20312031;
@@ -950,7 +950,7 @@ PglErr ExportOxHapslegend(const uintptr_t* sample_include, const uint32_t* sampl
     genotext_diploid[34] = 0x20312030;
     genotext_diploid[38] = 0x20302031;
     InitPhaseLookup4b(genotext_diploid);
-    uint32_t genotext_x[128];
+    uint32_t genotext_x[128] ALIGNV16;
     genotext_x[0] = 0x20302030;
     genotext_x[2] = 0x21475542;
     genotext_x[4] = 0x20312031;
@@ -4541,7 +4541,7 @@ PglErr ExportVcf(const uintptr_t* sample_include, const uint32_t* sample_include
     InitLookup256x4bx4(basic_genotext4);
 
     // 2-genotype-at-a-time lookup in basic phased case
-    uint32_t phased_genotext2[492];
+    uint32_t phased_genotext2[492] ALIGNV16;
     phased_genotext2[0] = basic_genotext[0];
     phased_genotext2[2] = basic_genotext[1];
     phased_genotext2[4] = basic_genotext[2];
@@ -4569,7 +4569,7 @@ PglErr ExportVcf(const uintptr_t* sample_include, const uint32_t* sample_include
     // :0 :1 :2 :. :0 !! :1 :.
     // ':' replaced with '\t' if ds_only
     uint16_t ds_inttext[8] = {0x303a, 0x313a, 0x323a, 0x2e3a, 0x303a, 0x2121, 0x313a, 0x2e3a};
-    uint16_t ds_inttext4[1024];
+    uint16_t ds_inttext4[1024] ALIGNV16;
     if (ds_only) {
       ds_inttext[0] = 0x3009;
       ds_inttext[1] = 0x3109;
@@ -7125,12 +7125,18 @@ void FillBcfMultiallelicHdsForce(const PgenVariant* pgvp, const uintptr_t* __res
   const AlleleCode* patch_01_vals_iter = pgvp->patch_01_vals;
   const uintptr_t* patch_10_set = pgvp->patch_10_set;
   const AlleleCode* patch_10_vals_iter = pgvp->patch_10_vals;
-  uint32_t* hds_u32 = S_CAST(uint32_t*, hds_start_orig);
+  // float 0.5 = 0x3f000000  float 1.0 = 0x3f800000
+  const uint32_t half_fbits = 0x3f000000;
+  const uint32_t one_fbits = 0x3f800000;
+  const uint32_t missing_fbits = 0x7f800001;
+  const uint32_t end_of_vector = 0x7f800002;
+  // not necessarily 4-byte aligned
+  unsigned char* hds_start_uc = S_CAST(unsigned char*, hds_start_orig);
   if ((!is_haploid) || is_x || pgvp->phasepresent_ct) {
     const uintptr_t* phasepresent = pgvp->phasepresent;
     const uintptr_t* phaseinfo = pgvp->phaseinfo;
     memset(hds_start_orig, 0, sample_ct * sizeof(int32_t) * 2 * alt_allele_ct);
-    const uint32_t hds_wstride = alt_allele_ct * 2 * kBitsPerWord;
+    const uint32_t hds_wstride = alt_allele_ct * (kBitsPerWord * 8);
     for (uint32_t widx = 0; widx != sample_ctl; ++widx) {
       const uintptr_t geno_lo = genovec[2 * widx];
       const uintptr_t geno_hi = genovec[2 * widx + 1];
@@ -7139,7 +7145,7 @@ void FillBcfMultiallelicHdsForce(const PgenVariant* pgvp, const uintptr_t* __res
       }
       // overflow of uint32 doesn't matter since we'd error out before writing
       // this variant
-      uint32_t* hds_word_u32 = &(hds_u32[widx * hds_wstride]);
+      unsigned char* hds_word_uc = &(hds_start_uc[widx * hds_wstride]);
       const uintptr_t phasepresent_word = phasepresent[widx];
       const uintptr_t phaseinfo_word = phaseinfo[widx];
 
@@ -7154,31 +7160,31 @@ void FillBcfMultiallelicHdsForce(const PgenVariant* pgvp, const uintptr_t* __res
         while (geno_word1) {
           const uint32_t sample_idx_lowbits = ctzw(geno_word1);
           const uintptr_t lowbit = geno_word1 & (-geno_word1);
-          uint32_t* cur_hds = &(hds_word_u32[sample_idx_lowbits * alt_allele_ct * 2]);
+          unsigned char* cur_hds = &(hds_word_uc[sample_idx_lowbits * alt_allele_ct * 2 * 4]);
           if (!(phasepresent_word & lowbit)) {
             // float 0.5
-            cur_hds[0] = 0x3f000000;
-            cur_hds[alt_allele_ct] = 0x3f000000;
+            CopyToUnalignedU32(cur_hds, &half_fbits);
+            CopyToUnalignedOffsetU32(cur_hds, &half_fbits, alt_allele_ct);
           } else {
             // if phaseinfo bit unset, second entry is 1.0; otherwise, first
             // entry.
-            cur_hds[alt_allele_ct * (1 & (~(phaseinfo_word >> sample_idx_lowbits)))] = 0x3f800000;
+            CopyToUnalignedOffsetU32(cur_hds, &one_fbits, alt_allele_ct * (1 & (~(phaseinfo_word >> sample_idx_lowbits))));
           }
           geno_word1 ^= lowbit;
         }
         // 0/x
         if (patch_01_word) {
-          uint32_t* hds_word_u32_sub1 = &(hds_word_u32[-1]);
+          unsigned char* hds_word_uc_sub1 = &(hds_word_uc[-4]);
           do {
             const uint32_t sample_idx_lowbits = ctzw(patch_01_word);
             const uintptr_t lowbit = patch_01_word & (-patch_01_word);
             const uint32_t ac = *patch_01_vals_iter++;
-            uint32_t* cur_hds_ac = &(hds_word_u32_sub1[sample_idx_lowbits * alt_allele_ct * 2 + ac]);
+            unsigned char* cur_hds_ac = &(hds_word_uc_sub1[(sample_idx_lowbits * alt_allele_ct * 2 + ac) * 4]);
             if (!(phasepresent_word & lowbit)) {
-              cur_hds_ac[0] = 0x3f000000;
-              cur_hds_ac[alt_allele_ct] = 0x3f000000;
+              CopyToUnalignedU32(cur_hds_ac, &half_fbits);
+              CopyToUnalignedOffsetU32(cur_hds_ac, &half_fbits, alt_allele_ct);
             } else {
-              cur_hds_ac[alt_allele_ct * (1 & (~(phaseinfo_word >> sample_idx_lowbits)))] = 0x3f800000;
+              CopyToUnalignedOffsetU32(cur_hds_ac, &one_fbits, alt_allele_ct * (1 & (~(phaseinfo_word >> sample_idx_lowbits))));
             }
             patch_01_word ^= lowbit;
           } while (patch_01_word);
@@ -7191,9 +7197,9 @@ void FillBcfMultiallelicHdsForce(const PgenVariant* pgvp, const uintptr_t* __res
         // 1/1
         while (geno_word2) {
           const uint32_t sample_idx_lowbits = ctzw(geno_word2);
-          uint32_t* cur_hds = &(hds_word_u32[sample_idx_lowbits * 2 * alt_allele_ct]);
-          cur_hds[0] = 0x3f800000;
-          cur_hds[alt_allele_ct] = 0x3f800000;
+          unsigned char* cur_hds = &(hds_word_uc[sample_idx_lowbits * 2 * alt_allele_ct * 4]);
+          CopyToUnalignedU32(cur_hds, &one_fbits);
+          CopyToUnalignedOffsetU32(cur_hds, &one_fbits, alt_allele_ct);
           geno_word2 &= geno_word2 - 1;
         }
         // x/y
@@ -7203,22 +7209,22 @@ void FillBcfMultiallelicHdsForce(const PgenVariant* pgvp, const uintptr_t* __res
             const uint32_t ac0 = *patch_10_vals_iter++;
             const uint32_t ac1 = *patch_10_vals_iter++;
             const uint32_t ac0_m1 = ac0 - 1;
-            uint32_t* cur_hds = &(hds_word_u32[sample_idx_lowbits * 2 * alt_allele_ct]);
+            unsigned char* cur_hds = &(hds_word_uc[sample_idx_lowbits * 2 * alt_allele_ct * 4]);
             if (ac0 == ac1) {
-              cur_hds[ac0_m1] = 0x3f800000;
-              cur_hds[ac0_m1 + alt_allele_ct] = 0x3f800000;
+              CopyToUnalignedOffsetU32(cur_hds, &one_fbits, ac0_m1);
+              CopyToUnalignedOffsetU32(cur_hds, &one_fbits, ac0_m1 + alt_allele_ct);
             } else {
               const uintptr_t lowbit = patch_10_word & (-patch_10_word);
               const uint32_t ac1_m1 = ac1 - 1;
               if (!(phasepresent_word & lowbit)) {
-                cur_hds[ac0_m1] = 0x3f000000;
-                cur_hds[ac1_m1] = 0x3f000000;
-                cur_hds[alt_allele_ct + ac0_m1] = 0x3f000000;
-                cur_hds[alt_allele_ct + ac1_m1] = 0x3f000000;
+                CopyToUnalignedOffsetU32(cur_hds, &half_fbits, ac0_m1);
+                CopyToUnalignedOffsetU32(cur_hds, &half_fbits, ac1_m1);
+                CopyToUnalignedOffsetU32(cur_hds, &half_fbits, alt_allele_ct + ac0_m1);
+                CopyToUnalignedOffsetU32(cur_hds, &half_fbits, alt_allele_ct + ac1_m1);
               } else {
                 const uintptr_t phaseinfo_bit = (phaseinfo_word >> sample_idx_lowbits) & 1;
-                cur_hds[ac0_m1 + alt_allele_ct * phaseinfo_bit] = 0x3f800000;
-                cur_hds[ac1_m1 + alt_allele_ct * (1 ^ phaseinfo_bit)] = 0x3f800000;
+                CopyToUnalignedOffsetU32(cur_hds, &one_fbits, ac0_m1 + alt_allele_ct * phaseinfo_bit);
+                CopyToUnalignedOffsetU32(cur_hds, &one_fbits, ac1_m1 + alt_allele_ct * (1 ^ phaseinfo_bit));
               }
             }
             patch_10_word &= patch_10_word - 1;
@@ -7229,14 +7235,14 @@ void FillBcfMultiallelicHdsForce(const PgenVariant* pgvp, const uintptr_t* __res
         if (!is_y) {
           do {
             const uint32_t sample_idx_lowbits = ctzw(geno_missing_word);
-            uint32_t* cur_hds_u32 = &(hds_word_u32[sample_idx_lowbits * 2 * alt_allele_ct]);
+            unsigned char* cur_hds_uc = &(hds_word_uc[sample_idx_lowbits * 2 * alt_allele_ct * 4]);
             // To match VCF-encoding behavior, we only store 1 or 2 missing
             // values (depending on ploidy), instead of a whole bunch of
             // missing values.
-            cur_hds_u32[0] = 0x7f800001;
-            cur_hds_u32[1] = 0x7f800001;
+            CopyToUnalignedU32(cur_hds_uc, &missing_fbits);
+            CopyToUnalignedOffsetU32(cur_hds_uc, &missing_fbits, 1);
             for (uint32_t uii = 2; uii != 2 * alt_allele_ct; ++uii) {
-              cur_hds_u32[uii] = 0x7f800002;
+              CopyToUnalignedOffsetU32(cur_hds_uc, &end_of_vector, uii);
             }
             geno_missing_word &= geno_missing_word - 1;
           } while (geno_missing_word);
@@ -7245,13 +7251,14 @@ void FillBcfMultiallelicHdsForce(const PgenVariant* pgvp, const uintptr_t* __res
           do {
             const uint32_t sample_idx_lowbits = ctzw(geno_missing_word);
             const uint32_t is_female = (female_word >> sample_idx_lowbits) & 1;
-            uint32_t* cur_hds_u32 = &(hds_word_u32[sample_idx_lowbits * 2 * alt_allele_ct]);
+            unsigned char* cur_hds_uc = &(hds_word_uc[sample_idx_lowbits * 2 * alt_allele_ct * 4]);
             // end-of-vector instead of missing if female
-            cur_hds_u32[0] = 0x7f800001 + is_female;
+            const uint32_t cur_u32 = 0x7f800001 + is_female;
+            CopyToUnalignedU32(cur_hds_uc, &cur_u32);
             // Only need to fill first half; second half will be filled with
             // END_OF_VECTOR values later, since this is chrY
             for (uint32_t uii = 1; uii != alt_allele_ct; ++uii) {
-              cur_hds_u32[uii] = 0x7f800002;
+              CopyToUnalignedOffsetU32(cur_hds_uc, &end_of_vector, uii);
             }
             geno_missing_word &= geno_missing_word - 1;
           } while (geno_missing_word);
@@ -7261,7 +7268,7 @@ void FillBcfMultiallelicHdsForce(const PgenVariant* pgvp, const uintptr_t* __res
     if (!is_haploid) {
       return;
     }
-    uint32_t* hds_second = &(hds_u32[alt_allele_ct]);
+    unsigned char* hds_second = &(hds_start_uc[alt_allele_ct * 4]);
     if (!is_x) {
       // Set all ploidies to 1 except when phase present.
       const uint32_t sample_ctl_m1 = sample_ctl - 1;
@@ -7276,16 +7283,19 @@ void FillBcfMultiallelicHdsForce(const PgenVariant* pgvp, const uintptr_t* __res
         if (!unphased_word) {
           continue;
         }
-        uint32_t* hds_word_second_u32 = &(hds_second[widx * hds_wstride]);
+        unsigned char* hds_word_second_uc = &(hds_second[widx * hds_wstride]);
         do {
           const uint32_t sample_idx_lowbits = ctzw(unphased_word);
-          uint32_t* cur_hds_u32 = &(hds_word_second_u32[sample_idx_lowbits * 2 * alt_allele_ct]);
+          unsigned char* cur_hds_uc = &(hds_word_second_uc[sample_idx_lowbits * 2 * alt_allele_ct * 4]);
           for (uint32_t uii = 0; uii != alt_allele_ct; ++uii) {
-            cur_hds_u32[uii] = 0x7f800002;  // END_OF_VECTOR
+            CopyToUnalignedOffsetU32(cur_hds_uc, &end_of_vector, uii);
           }
           // haploid missing call has only one MISSING value
-          if (cur_hds_u32[-S_CAST(int32_t, alt_allele_ct) + 1] == 0x7f800001) {
-            cur_hds_u32[-S_CAST(int32_t, alt_allele_ct) + 1] = 0x7f800002;
+          unsigned char* first_hap_second_val = &(cur_hds_uc[(1 - S_CAST(intptr_t, alt_allele_ct)) * 4]);
+          uint32_t cur_u32;
+          CopyFromUnalignedU32(&cur_u32, first_hap_second_val);
+          if (cur_u32 == missing_fbits) {
+            CopyToUnalignedU32(first_hap_second_val, &end_of_vector);
           }
           unphased_word &= unphased_word - 1;
         } while (unphased_word);
@@ -7297,15 +7307,18 @@ void FillBcfMultiallelicHdsForce(const PgenVariant* pgvp, const uintptr_t* __res
         if (!male_unphased_word) {
           continue;
         }
-        uint32_t* hds_word_second_u32 = &(hds_second[widx * hds_wstride]);
+        unsigned char* hds_word_second_uc = &(hds_second[widx * hds_wstride]);
         do {
           const uint32_t sample_idx_lowbits = ctzw(male_unphased_word);
-          uint32_t* cur_hds_u32 = &(hds_word_second_u32[sample_idx_lowbits * 2 * alt_allele_ct]);
+          unsigned char* cur_hds_uc = &(hds_word_second_uc[sample_idx_lowbits * 2 * alt_allele_ct * 4]);
           for (uint32_t uii = 0; uii != alt_allele_ct; ++uii) {
-            cur_hds_u32[uii] = 0x7f800002;
+            CopyToUnalignedOffsetU32(cur_hds_uc, &end_of_vector, uii);
           }
-          if (cur_hds_u32[-S_CAST(int32_t, alt_allele_ct) + 1] == 0x7f800001) {
-            cur_hds_u32[-S_CAST(int32_t, alt_allele_ct) + 1] = 0x7f800002;
+          unsigned char* first_hap_second_val = &(cur_hds_uc[(1 - S_CAST(intptr_t, alt_allele_ct)) * 4]);
+          uint32_t cur_u32;
+          CopyFromUnalignedU32(&cur_u32, first_hap_second_val);
+          if (cur_u32 == missing_fbits) {
+            CopyToUnalignedU32(first_hap_second_val, &end_of_vector);
           }
           male_unphased_word &= male_unphased_word - 1;
         } while (male_unphased_word);
@@ -7314,14 +7327,14 @@ void FillBcfMultiallelicHdsForce(const PgenVariant* pgvp, const uintptr_t* __res
     return;
   }
   memset(hds_start_orig, 0, sample_ct * sizeof(int32_t) * alt_allele_ct);
-  const uint32_t hds_wstride = alt_allele_ct * kBitsPerWord;
+  const uint32_t hds_wstride = alt_allele_ct * (kBitsPerWord * 4);
   for (uint32_t widx = 0; widx != sample_ctl; ++widx) {
     const uintptr_t geno_lo = genovec[2 * widx];
     const uintptr_t geno_hi = genovec[2 * widx + 1];
     if (!(geno_lo || geno_hi)) {
       continue;
     }
-    uint32_t* hds_word_u32 = &(hds_u32[widx * hds_wstride]);
+    unsigned char* hds_word_uc = &(hds_start_uc[widx * hds_wstride]);
 
     uintptr_t geno_word1 = PackWordToHalfwordMask5555(geno_lo) | (S_CAST(uintptr_t, PackWordToHalfwordMask5555(geno_hi)) << kBitsPerWordD2);
     uintptr_t geno_word2 = PackWordToHalfwordMaskAAAA(geno_lo) | (S_CAST(uintptr_t, PackWordToHalfwordMaskAAAA(geno_hi)) << kBitsPerWordD2);
@@ -7333,16 +7346,16 @@ void FillBcfMultiallelicHdsForce(const PgenVariant* pgvp, const uintptr_t* __res
       geno_word1 ^= patch_01_word;
       while (geno_word1) {
         const uint32_t sample_idx_lowbits = ctzw(geno_word1);
-        hds_word_u32[sample_idx_lowbits * alt_allele_ct] = 0x3f000000;
+        CopyToUnalignedOffsetU32(hds_word_uc, &half_fbits, sample_idx_lowbits * alt_allele_ct);
         geno_word1 &= geno_word1 - 1;
       }
       // 0/x
       if (patch_01_word) {
-        uint32_t* hds_word_u32_sub1 = &(hds_word_u32[-1]);
+        unsigned char* hds_word_uc_sub1 = &(hds_word_uc[-4]);
         do {
           const uint32_t sample_idx_lowbits = ctzw(patch_01_word);
           const uint32_t ac = *patch_01_vals_iter++;
-          hds_word_u32_sub1[sample_idx_lowbits * alt_allele_ct + ac] = 0x3f000000;
+          CopyToUnalignedOffsetU32(hds_word_uc_sub1, &half_fbits, sample_idx_lowbits * alt_allele_ct + ac);
           patch_01_word &= patch_01_word - 1;
         } while (patch_01_word);
       }
@@ -7354,7 +7367,7 @@ void FillBcfMultiallelicHdsForce(const PgenVariant* pgvp, const uintptr_t* __res
       // 1/1
       while (geno_word2) {
         const uint32_t sample_idx_lowbits = ctzw(geno_word2);
-        hds_word_u32[sample_idx_lowbits * alt_allele_ct] = 0x3f800000;
+        CopyToUnalignedOffsetU32(hds_word_uc, &one_fbits, sample_idx_lowbits * alt_allele_ct);
         geno_word2 &= geno_word2 - 1;
       }
       // x/y
@@ -7363,12 +7376,12 @@ void FillBcfMultiallelicHdsForce(const PgenVariant* pgvp, const uintptr_t* __res
           const uint32_t sample_idx_lowbits = ctzw(patch_10_word);
           const uint32_t ac0 = *patch_10_vals_iter++;
           const uint32_t ac1 = *patch_10_vals_iter++;
-          uint32_t* cur_hds = &(hds_word_u32[sample_idx_lowbits * alt_allele_ct]);
+          unsigned char* cur_hds = &(hds_word_uc[sample_idx_lowbits * alt_allele_ct * 4]);
           if (ac0 == ac1) {
-            cur_hds[ac0 - 1] = 0x3f800000;
+            CopyToUnalignedOffsetU32(cur_hds, &one_fbits, ac0 - 1);
           } else {
-            cur_hds[ac0 - 1] = 0x3f000000;
-            cur_hds[ac1 - 1] = 0x3f000000;
+            CopyToUnalignedOffsetU32(cur_hds, &half_fbits, ac0 - 1);
+            CopyToUnalignedOffsetU32(cur_hds, &half_fbits, ac1 - 1);
           }
           patch_10_word &= patch_10_word - 1;
         } while (patch_10_word);
@@ -7378,10 +7391,10 @@ void FillBcfMultiallelicHdsForce(const PgenVariant* pgvp, const uintptr_t* __res
       if (!is_y) {
         do {
           const uint32_t sample_idx_lowbits = ctzw(geno_missing_word);
-          uint32_t* cur_hds_u32 = &(hds_word_u32[sample_idx_lowbits * alt_allele_ct]);
-          cur_hds_u32[0] = 0x7f800001;
+          unsigned char* cur_hds_uc = &(hds_word_uc[sample_idx_lowbits * alt_allele_ct * 4]);
+          CopyToUnalignedU32(cur_hds_uc, &missing_fbits);
           for (uint32_t uii = 1; uii != alt_allele_ct; ++uii) {
-            cur_hds_u32[uii] = 0x7f800002;
+            CopyToUnalignedOffsetU32(cur_hds_uc, &end_of_vector, uii);
           }
           geno_missing_word &= geno_missing_word - 1;
         } while (geno_missing_word);
@@ -7390,10 +7403,11 @@ void FillBcfMultiallelicHdsForce(const PgenVariant* pgvp, const uintptr_t* __res
         do {
           const uint32_t sample_idx_lowbits = ctzw(geno_missing_word);
           const uint32_t is_female = (female_word >> sample_idx_lowbits) & 1;
-          uint32_t* cur_hds_u32 = &(hds_word_u32[sample_idx_lowbits * alt_allele_ct]);
-          cur_hds_u32[0] = 0x7f800001 + is_female;
+          unsigned char* cur_hds_uc = &(hds_word_uc[sample_idx_lowbits * alt_allele_ct * 4]);
+          const uint32_t cur_u32 = 0x7f800001 + is_female;
+          CopyToUnalignedU32(cur_hds_uc, &cur_u32);
           for (uint32_t uii = 1; uii != alt_allele_ct; ++uii) {
-            cur_hds_u32[uii] = 0x7f800002;
+            CopyToUnalignedOffsetU32(cur_hds_uc, &end_of_vector, uii);
           }
           geno_missing_word &= geno_missing_word - 1;
         } while (geno_missing_word);
@@ -8207,7 +8221,7 @@ PglErr ExportBcf(const uintptr_t* sample_include, const uint32_t* sample_include
       }
     }
 
-    uint32_t ds_x_genobytes2[128];
+    uint32_t ds_x_genobytes2[128] ALIGNV16;
     ds_x_genobytes2[0] = 0;
     ds_x_genobytes2[2] = 0x3f800000;
     ds_x_genobytes2[4] = 0x40000000;
@@ -8220,7 +8234,7 @@ PglErr ExportBcf(const uintptr_t* sample_include, const uint32_t* sample_include
     // though phase is not relevant
     InitPhaseXNohhLookup4b(ds_x_genobytes2);
 
-    uint32_t ds_y_genobytes2[128];
+    uint32_t ds_y_genobytes2[128] ALIGNV16;
     ds_y_genobytes2[0] = 0;
     ds_y_genobytes2[2] = 0x3f800000;
     ds_y_genobytes2[4] = 0x3f800000;
@@ -8266,7 +8280,7 @@ PglErr ExportBcf(const uintptr_t* sample_include, const uint32_t* sample_include
     hds_hh_genobytes2[38] = 0x3f800000;             // 1,0
     InitPhaseLookup8b(hds_hh_genobytes2);
 
-    uint32_t hds_y_genobytes2[128];
+    uint32_t hds_y_genobytes2[128] ALIGNV16;
     hds_y_genobytes2[0] = 0;
     hds_y_genobytes2[2] = 0x3f000000;
     hds_y_genobytes2[4] = 0x3f800000;

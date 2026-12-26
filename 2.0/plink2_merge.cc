@@ -6845,8 +6845,9 @@ typedef struct PvarRecordParseCtxStruct {
 } PvarRecordParseCtx;
 
 // Serializes one .pvar line, already split into tokens, as a
-// SamePosPvarRecord at readbuf_iter.  Returns the new buffer position, and
-// sets *recordp to the record just written.
+// SamePosPvarRecord at readbuf_iter, which must be 8-byte aligned.  Returns the
+// new buffer position, rounded up to an 8-byte boundary, and sets *recordp to
+// the record just written.
 char* BuildPvarRecord(const PvarRecordParseCtx* ctxp, char** token_ptrs, const uint32_t* token_slens, uint32_t read_variant_idx, uint32_t file_idx, int32_t cur_bp, char* readbuf_iter, SamePosPvarRecord** recordp) {
   SamePosPvarRecord* cur_record = R_CAST(SamePosPvarRecord*, readbuf_iter);
   uint32_t* other_field_offsets = cur_record->other_field_offsets;
@@ -6926,9 +6927,9 @@ char* BuildPvarRecord(const PvarRecordParseCtx* ctxp, char** token_ptrs, const u
     readbuf_iter = memcpya(readbuf_iter, token_ptrs[7], token_slens[7]);
   }
   *readbuf_iter++ = '\0';
-  // could align up to 8-byte boundary?
   *recordp = cur_record;
-  return readbuf_iter;
+  // Next record must be aligned.
+  return &(readbuf_iter[(-R_CAST(uintptr_t, readbuf_iter)) % sizeof(int64_t)]);
 }
 
 PglErr ConcatPvariantPos(int32_t cur_bp, uintptr_t variant_ct, PvariantPosMergeContext* ppmcp, SamePosPvarRecord** same_pos_records, MergeReader* mrp, MergeWriter* mwp) {

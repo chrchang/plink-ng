@@ -4630,10 +4630,10 @@ BoolErr ScanBcfTypedInt(const unsigned char** vrec_iterp, uint32_t* uint_ptr) {
     ii = *R_CAST(const int8_t*, vrec_iter);
     ++vrec_iter;
   } else if (type_descriptor_byte == 0x12) {
-    ii = *R_CAST(const int16_t*, vrec_iter);
+    ii = CopyFromUnalignedI16ZX(vrec_iter);
     vrec_iter = &(vrec_iter[2]);
   } else if (likely(type_descriptor_byte == 0x13)) {
-    ii = *R_CAST(const int32_t*, vrec_iter);
+    CopyFromUnalignedI32(&ii, vrec_iter);
     vrec_iter = &(vrec_iter[4]);
   } else {
     return 1;
@@ -4890,10 +4890,10 @@ BcfParseErr BcfParseGqDpMain(const unsigned char* qual_main, uint32_t sample_ct,
       }
       const uint32_t remainder = sample_ct % kInt16PerVec;
       if (remainder) {
-        const uint16_t* trailing_start = R_CAST(const uint16_t*, &(qual_main[fullvec_ct * kInt16PerVec * sizeof(int16_t)]));
+        const unsigned char* trailing_start = &(qual_main[fullvec_ct * kInt16PerVec * sizeof(int16_t)]);
         Vec8thUint fail_bits = 0;
         for (uint32_t uii = 0; uii != remainder; ++uii) {
-          const int16_t cur_qual_m1 = S_CAST(int16_t, trailing_start[uii] - 1);
+          const int16_t cur_qual_m1 = S_CAST(int16_t, CopyFromUnalignedOffsetU16ZX(trailing_start, uii) - 1);
           if (effective_qual_min_m1 > cur_qual_m1) {
             fail_bits |= 3U << (2 * uii);
           }
@@ -4901,7 +4901,7 @@ BcfParseErr BcfParseGqDpMain(const unsigned char* qual_main, uint32_t sample_ct,
         genovec_alias[fullvec_ct] |= fail_bits;
       }
 #else
-      const uint16_t* qual_iter = R_CAST(const uint16_t*, qual_main);
+      const unsigned char* qual_iter = qual_main;
       for (uint32_t widx = 0; ; ++widx) {
         if (widx >= word_ct_m1) {
           if (widx > word_ct_m1) {
@@ -4911,12 +4911,12 @@ BcfParseErr BcfParseGqDpMain(const unsigned char* qual_main, uint32_t sample_ct,
         }
         uintptr_t geno_word = genovec[widx];
         for (uint32_t sample_idx_lowbits = 0; sample_idx_lowbits != loop_len; ++sample_idx_lowbits) {
-          const int16_t cur_qual_m1 = S_CAST(int16_t, qual_iter[sample_idx_lowbits] - 1);
+          const int16_t cur_qual_m1 = S_CAST(int16_t, CopyFromUnalignedOffsetU16ZX(qual_iter, sample_idx_lowbits) - 1);
           if (effective_qual_min_m1 > cur_qual_m1) {
             geno_word |= (3 * k1LU) << (2 * sample_idx_lowbits);
           }
         }
-        qual_iter = &(qual_iter[kBitsPerWordD2]);
+        qual_iter = &(qual_iter[kBitsPerWordD2 * 2]);
         genovec[widx] = geno_word;
       }
 #endif
@@ -4938,12 +4938,12 @@ BcfParseErr BcfParseGqDpMain(const unsigned char* qual_main, uint32_t sample_ct,
       }
       const uint32_t remainder = sample_ct % kInt16PerVec;
       if (remainder) {
-        const int16_t* trailing_start = R_CAST(const int16_t*, &(qual_main[fullvec_ct * kInt16PerVec * sizeof(int16_t)]));
+        const unsigned char* trailing_start = &(qual_main[fullvec_ct * kInt16PerVec * sizeof(int16_t)]);
         const int16_t qual_min_i16 = S_CAST(int16_t, qual_min);
         const int16_t qual_max_i16 = S_CAST(int16_t, qual_max);
         Vec8thUint fail_bits = 0;
         for (uint32_t uii = 0; uii != remainder; ++uii) {
-          const int16_t cur_qual = trailing_start[uii];
+          const int32_t cur_qual = CopyFromUnalignedOffsetI16ZX(trailing_start, uii);
           if (((qual_min_i16 > cur_qual) || (qual_max_i16 < cur_qual)) && (cur_qual != -32768)) {
             fail_bits |= 3U << (2 * uii);
           }
@@ -4951,7 +4951,7 @@ BcfParseErr BcfParseGqDpMain(const unsigned char* qual_main, uint32_t sample_ct,
         genovec_alias[fullvec_ct] |= fail_bits;
       }
 #else
-      const int16_t* qual_iter = R_CAST(const int16_t*, qual_main);
+      const unsigned char* qual_iter = qual_main;
       const int16_t qual_min_i16 = S_CAST(int16_t, qual_min);
       const int16_t qual_max_i16 = S_CAST(int16_t, qual_max);
       for (uint32_t widx = 0; ; ++widx) {
@@ -4963,12 +4963,12 @@ BcfParseErr BcfParseGqDpMain(const unsigned char* qual_main, uint32_t sample_ct,
         }
         uintptr_t geno_word = genovec[widx];
         for (uint32_t sample_idx_lowbits = 0; sample_idx_lowbits != loop_len; ++sample_idx_lowbits) {
-          const int16_t cur_qual = qual_iter[sample_idx_lowbits];
+          const int32_t cur_qual = CopyFromUnalignedOffsetI16ZX(qual_iter, sample_idx_lowbits);
           if (((qual_min_i16 > cur_qual) || (qual_max_i16 < cur_qual)) && (cur_qual != -32768)) {
             geno_word |= (3 * k1LU) << (2 * sample_idx_lowbits);
           }
         }
-        qual_iter = &(qual_iter[kBitsPerWordD2]);
+        qual_iter = &(qual_iter[kBitsPerWordD2 * 2]);
         genovec[widx] = geno_word;
       }
 #endif
@@ -5004,10 +5004,12 @@ BcfParseErr BcfParseGqDpMain(const unsigned char* qual_main, uint32_t sample_ct,
       }
       const uint32_t remainder = sample_ct % kInt32PerVec;
       if (remainder) {
-        const uint32_t* trailing_start = R_CAST(const uint32_t*, &(qual_main[fullvec_ct * kInt32PerVec * sizeof(int32_t)]));
+        const unsigned char* trailing_start = &(qual_main[fullvec_ct * kInt32PerVec * sizeof(int32_t)]);
         Vec16thUint fail_bits = 0;
         for (uint32_t uii = 0; uii != remainder; ++uii) {
-          const int32_t cur_qual_m1 = S_CAST(int32_t, trailing_start[uii] - 1);
+          uint32_t cur_qual;
+          CopyFromUnalignedOffsetU32(&cur_qual, trailing_start, uii);
+          const int32_t cur_qual_m1 = S_CAST(int32_t, cur_qual - 1);
           if (qual_min_m1 > cur_qual_m1) {
             fail_bits |= 3U << (2 * uii);
           }
@@ -5015,7 +5017,7 @@ BcfParseErr BcfParseGqDpMain(const unsigned char* qual_main, uint32_t sample_ct,
         genovec_alias[fullvec_ct] |= fail_bits;
       }
 #else
-      const uint32_t* qual_iter = R_CAST(const uint32_t*, qual_main);
+      const unsigned char* qual_iter = qual_main;
       for (uint32_t widx = 0; ; ++widx) {
         if (widx >= word_ct_m1) {
           if (widx > word_ct_m1) {
@@ -5025,12 +5027,14 @@ BcfParseErr BcfParseGqDpMain(const unsigned char* qual_main, uint32_t sample_ct,
         }
         uintptr_t geno_word = genovec[widx];
         for (uint32_t sample_idx_lowbits = 0; sample_idx_lowbits != loop_len; ++sample_idx_lowbits) {
-          const int32_t cur_qual_m1 = S_CAST(int32_t, qual_iter[sample_idx_lowbits] - 1);
+          uint32_t cur_qual;
+          CopyFromUnalignedOffsetU32(&cur_qual, qual_iter, sample_idx_lowbits);
+          const int32_t cur_qual_m1 = S_CAST(int32_t, cur_qual - 1);
           if (qual_min_m1 > cur_qual_m1) {
             geno_word |= (3 * k1LU) << (2 * sample_idx_lowbits);
           }
         }
-        qual_iter = &(qual_iter[kBitsPerWordD2]);
+        qual_iter = &(qual_iter[kBitsPerWordD2 * 4]);
         genovec[widx] = geno_word;
       }
 #endif
@@ -5057,12 +5061,13 @@ BcfParseErr BcfParseGqDpMain(const unsigned char* qual_main, uint32_t sample_ct,
       }
       const uint32_t remainder = sample_ct % kInt32PerVec;
       if (remainder) {
-        const int32_t* trailing_start = R_CAST(const int32_t*, &(qual_main[fullvec_ct * kInt32PerVec * sizeof(int32_t)]));
+        const unsigned char* trailing_start = &(qual_main[fullvec_ct * kInt32PerVec * sizeof(int32_t)]);
         const int32_t qual_min_i32 = S_CAST(int32_t, qual_min);
         const int32_t qual_max_i32 = S_CAST(int32_t, qual_max);
         Vec16thUint fail_bits = 0;
         for (uint32_t uii = 0; uii != remainder; ++uii) {
-          const int32_t cur_qual = trailing_start[uii];
+          int32_t cur_qual;
+          CopyFromUnalignedOffsetI32(&cur_qual, trailing_start, uii);
           // see https://stackoverflow.com/questions/9941261/warning-this-decimal-constant-is-unsigned-only-in-iso-c90
           if (((qual_min_i32 > cur_qual) || (qual_max_i32 < cur_qual)) && (cur_qual != (-2147483647 - 1))) {
             fail_bits |= 3U << (2 * uii);
@@ -5071,7 +5076,7 @@ BcfParseErr BcfParseGqDpMain(const unsigned char* qual_main, uint32_t sample_ct,
         genovec_alias[fullvec_ct] |= fail_bits;
       }
 #else
-      const int32_t* qual_iter = R_CAST(const int32_t*, qual_main);
+      const unsigned char* qual_iter = qual_main;
       const int32_t qual_min_i32 = S_CAST(int32_t, qual_min);
       const int32_t qual_max_i32 = S_CAST(int32_t, qual_max);
       for (uint32_t widx = 0; ; ++widx) {
@@ -5083,12 +5088,13 @@ BcfParseErr BcfParseGqDpMain(const unsigned char* qual_main, uint32_t sample_ct,
         }
         uintptr_t geno_word = genovec[widx];
         for (uint32_t sample_idx_lowbits = 0; sample_idx_lowbits != loop_len; ++sample_idx_lowbits) {
-          const int32_t cur_qual = qual_iter[sample_idx_lowbits];
+          int32_t cur_qual;
+          CopyFromUnalignedOffsetI32(&cur_qual, qual_iter, sample_idx_lowbits);
           if (((qual_min_i32 > cur_qual) || (qual_max_i32 < cur_qual)) && (cur_qual != (-2147483647 - 1))) {
             geno_word |= (3 * k1LU) << (2 * sample_idx_lowbits);
           }
         }
-        qual_iter = &(qual_iter[kBitsPerWordD2]);
+        qual_iter = &(qual_iter[kBitsPerWordD2 * 4]);
         genovec[widx] = geno_word;
       }
 #endif
@@ -5130,18 +5136,20 @@ BcfParseErr BcfParseGqDpMain(const unsigned char* qual_main, uint32_t sample_ct,
     }
     const uint32_t remainder = sample_ct % kInt32PerVec;
     if (remainder) {
-      const int32_t* trailing_start = R_CAST(const int32_t*, &(qual_main[fullvec_ct * kInt32PerVec * sizeof(int32_t)]));
+      const unsigned char* trailing_start = &(qual_main[fullvec_ct * kInt32PerVec * sizeof(int32_t)]);
       const int32_t qual_min_i32 = S_CAST(int32_t, qual_min);
       Vec16thUint fail_bits = 0;
       for (uint32_t uii = 0; uii != remainder; ++uii) {
-        if (qual_min_i32 > trailing_start[uii]) {
+        int32_t cur_qual;
+        CopyFromUnalignedOffsetI32(&cur_qual, trailing_start, uii);
+        if (qual_min_i32 > cur_qual) {
           fail_bits |= 3U << (2 * uii);
         }
       }
       genovec_alias[fullvec_ct] |= fail_bits;
     }
 #else
-    const int32_t* qual_iter = R_CAST(const int32_t*, qual_main);
+    const unsigned char* qual_iter = qual_main;
     const int32_t qual_min_i32 = S_CAST(int32_t, qual_min);
     for (uint32_t widx = 0; ; ++widx) {
       if (widx >= word_ct_m1) {
@@ -5152,11 +5160,13 @@ BcfParseErr BcfParseGqDpMain(const unsigned char* qual_main, uint32_t sample_ct,
       }
       uintptr_t geno_word = genovec[widx];
       for (uint32_t sample_idx_lowbits = 0; sample_idx_lowbits != loop_len; ++sample_idx_lowbits) {
-        if (qual_min_i32 > qual_iter[sample_idx_lowbits]) {
+        int32_t cur_qual;
+        CopyFromUnalignedOffsetI32(&cur_qual, qual_iter, sample_idx_lowbits);
+        if (qual_min_i32 > cur_qual) {
           geno_word |= (3 * k1LU) << (2 * sample_idx_lowbits);
         }
       }
-      qual_iter = &(qual_iter[kBitsPerWordD2]);
+      qual_iter = &(qual_iter[kBitsPerWordD2 * 4]);
       genovec[widx] = geno_word;
     }
 #endif
@@ -5460,12 +5470,12 @@ BcfParseErr BcfScanGt(const BcfImportContext* bicp, const unsigned char* gt_star
     } else {
       // int16
       if (gt_value_ct == 2) {
-        const uint16_t* second_u16_stop = R_CAST(const uint16_t*, &(gt_main[sample_ct * 4 + 2]));
-        for (const uint16_t* second_u16_iter = R_CAST(const uint16_t*, &(gt_main[2])); second_u16_iter != second_u16_stop; second_u16_iter = &(second_u16_iter[2])) {
-          const uint32_t second_u16 = *second_u16_iter;
+        const unsigned char* second_u16_stop = &(gt_main[sample_ct * 4 + 2]);
+        for (const unsigned char* second_u16_iter = &(gt_main[2]); second_u16_iter != second_u16_stop; second_u16_iter = &(second_u16_iter[4])) {
+          const uint32_t second_u16 = CopyFromUnalignedU16ZX(second_u16_iter);
           if ((second_u16 & 0x8001) == 1) {
             // phased
-            const uint32_t first_allele_idx_p1 = second_u16_iter[-1] >> 1;
+            const uint32_t first_allele_idx_p1 = CopyFromUnalignedU16ZX(&(second_u16_iter[-2])) >> 1;
             const uint32_t second_allele_idx_p1 = second_u16 >> 1;
             if (first_allele_idx_p1 != second_allele_idx_p1) {
               // phased het or halfcall
@@ -5486,13 +5496,14 @@ BcfParseErr BcfScanGt(const BcfImportContext* bicp, const unsigned char* gt_star
         }
       } else {
         // ploidy > 2
-        const uint16_t* second_u16_stop = R_CAST(const uint16_t*, &(gt_main[sample_ct * 2 * gt_value_ct + 2]));
-        for (const uint16_t* second_u16_iter = R_CAST(const uint16_t*, &(gt_main[2])); second_u16_iter != second_u16_stop; second_u16_iter = &(second_u16_iter[gt_value_ct])) {
+        const uintptr_t stride = 2 * gt_value_ct;
+        const unsigned char* second_u16_stop = &(gt_main[sample_ct * stride + 2]);
+        for (const unsigned char* second_u16_iter = &(gt_main[2]); second_u16_iter != second_u16_stop; second_u16_iter = &(second_u16_iter[stride])) {
           uint32_t second_and_third_u16s;
-          memcpy(&second_and_third_u16s, second_u16_iter, 4);
+          CopyFromUnalignedU32(&second_and_third_u16s, second_u16_iter);
           if ((second_and_third_u16s & 0x80018001U) == 0x80010001U) {
             // phased diploid
-            const uint32_t first_allele_idx_p1 = second_u16_iter[-1] >> 1;
+            const uint32_t first_allele_idx_p1 = CopyFromUnalignedU16ZX(&(second_u16_iter[-2])) >> 1;
             const uint32_t second_allele_idx_p1 = (second_and_third_u16s & 0xffff) >> 1;
             if (first_allele_idx_p1 != second_allele_idx_p1) {
               // phased het or halfcall
@@ -5569,12 +5580,11 @@ BcfParseErr BcfScanGt(const BcfImportContext* bicp, const unsigned char* gt_star
   } else {
     // int16
     if (gt_value_ct == 2) {
-      const uint16_t* gt_u16 = R_CAST(const uint16_t*, gt_main);
       for (uint32_t sample_idx = 0; sample_idx != sample_ct; ++sample_idx) {
-        const uint32_t second_u16 = gt_u16[sample_idx * 2 + 1];
+        const uint32_t second_u16 = CopyFromUnalignedOffsetU16ZX(gt_main, sample_idx * 2 + 1);
         if ((second_u16 & 0x8001) == 1) {
           // phased
-          const uint32_t first_allele_idx_p1 = gt_u16[sample_idx * 2] >> 1;
+          const uint32_t first_allele_idx_p1 = CopyFromUnalignedOffsetU16ZX(gt_main, sample_idx * 2) >> 1;
           const uint32_t second_allele_idx_p1 = second_u16 >> 1;
           if (first_allele_idx_p1 != second_allele_idx_p1) {
             // phased het or halfcall
@@ -5592,13 +5602,14 @@ BcfParseErr BcfScanGt(const BcfImportContext* bicp, const unsigned char* gt_star
       }
     } else {
       // ploidy > 2
-      const uint16_t* second_u16_iter = R_CAST(const uint16_t*, &(gt_main[2]));
-      for (uint32_t sample_idx = 0; sample_idx != sample_ct; ++sample_idx, second_u16_iter = &(second_u16_iter[gt_value_ct])) {
+      const uintptr_t stride = 2 * gt_value_ct;
+      const unsigned char* second_u16_iter = &(gt_main[2]);
+      for (uint32_t sample_idx = 0; sample_idx != sample_ct; ++sample_idx, second_u16_iter = &(second_u16_iter[stride])) {
         uint32_t second_and_third_u16s;
-        memcpy(&second_and_third_u16s, second_u16_iter, 4);
+        CopyFromUnalignedU32(&second_and_third_u16s, second_u16_iter);
         if ((second_and_third_u16s & 0x80018001U) == 0x80010001U) {
           // phased diploid
-          const uint32_t first_allele_idx_p1 = second_u16_iter[-1] >> 1;
+          const uint32_t first_allele_idx_p1 = CopyFromUnalignedU16ZX(&(second_u16_iter[-2])) >> 1;
           const uint32_t second_allele_idx_p1 = (second_and_third_u16s & 0xffff) >> 1;
           if (first_allele_idx_p1 != second_allele_idx_p1) {
             // phased het or halfcall
@@ -8832,9 +8843,8 @@ PglErr BcfToPgen(const char* bcfname, const char* preexisting_psamname, const ch
             }
           }
         } else if (value_type_m1 == 1) {
-          const uint16_t* filter_vec_alias = R_CAST(const uint16_t*, parse_iter);
           for (uint32_t filter_idx = 0; filter_idx != value_ct; ++filter_idx) {
-            const uint32_t cur_val = filter_vec_alias[filter_idx];
+            const uint32_t cur_val = CopyFromUnalignedOffsetU16ZX(parse_iter, filter_idx);
             if (cur_val == 0x8000) {
               // missing
               ++cur_filter_slen;
@@ -8848,9 +8858,9 @@ PglErr BcfToPgen(const char* bcfname, const char* preexisting_psamname, const ch
             }
           }
         } else {
-          const uint32_t* filter_vec_alias = R_CAST(const uint32_t*, parse_iter);
           for (uint32_t filter_idx = 0; filter_idx != value_ct; ++filter_idx) {
-            const uint32_t cur_val = filter_vec_alias[filter_idx];
+            uint32_t cur_val;
+            CopyFromUnalignedOffsetU32(&cur_val, parse_iter, filter_idx);
             if (cur_val == 0x80000000U) {
               // missing
               ++cur_filter_slen;

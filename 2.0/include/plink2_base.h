@@ -1922,6 +1922,10 @@ HEADER_INLINE void CopyFromUnalignedU32(uint32_t* dst, const unsigned char* src)
   memcpy(dst, src, sizeof(int32_t));
 }
 
+HEADER_INLINE void CopyFromUnalignedI32(int32_t* dst, const unsigned char* src) {
+  memcpy(dst, src, sizeof(int32_t));
+}
+
 HEADER_INLINE void CopyFromUnalignedU16(uint16_t* dst, const unsigned char* src) {
   memcpy_k2(dst, src);
 }
@@ -2216,10 +2220,11 @@ HEADER_INLINE uint32_t BytesToRepresentNzU32(uint32_t uii) {
 }
 
 // todo: make sure these are efficient for small ct
+// dst does not need to be aligned.
 HEADER_INLINE void u16set(void* dst, uint16_t usii, uintptr_t ct) {
-  uint16_t* dst_u16 = S_CAST(uint16_t*, dst);
+  unsigned char* dst_uc = S_CAST(unsigned char*, dst);
   for (uintptr_t ulii = 0; ulii != ct; ++ulii) {
-    dst_u16[ulii] = usii;
+    CopyToUnalignedOffsetU16(dst_uc, &usii, ulii);
   }
 }
 

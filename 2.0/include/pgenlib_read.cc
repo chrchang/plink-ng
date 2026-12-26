@@ -8114,7 +8114,7 @@ static const uint16_t kGenoToDosage16[4] = {0, 16384, 32768, 65535};
 
 // These tables should be renamed in a way that distinguishes them from the
 // likes of kGenoToDosage16.
-const uint16_t kHcToDosage16[1024] = QUAD_TABLE256(0, 16384, 32768, 65535);
+const uint16_t kHcToDosage16[1024] ALIGNV16 = QUAD_TABLE256(0, 16384, 32768, 65535);
 
 PglErr IMPLPgrGetDMaybeSparse(const uintptr_t* __restrict sample_include, const uint32_t* __restrict sample_include_cumulative_popcounts, uint32_t sample_ct, uint32_t vidx, uint32_t max_sparse_dosage_ct, PgenReaderMain* pgrp, uintptr_t* __restrict genovec, uintptr_t* __restrict dosage_present, uint16_t* dosage_main, uint32_t* dosage_ct_ptr, uint16_t* difflist_common_dosage_ptr, uint32_t* difflist_sample_ids) {
   assert(vidx < pgrp->fi.raw_variant_ct);
