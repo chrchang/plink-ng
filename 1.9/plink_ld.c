@@ -654,6 +654,35 @@ uint32_t ld_prune_next_valid_chrom_start(uintptr_t* marker_exclude, uint32_t cur
   return cur_uidx;
 }
 
+int32_t ld_prune_check_ids(const uintptr_t* marker_exclude, uintptr_t unfiltered_marker_ct, const char* marker_ids, uintptr_t max_marker_id_len, const Chrom_info* chrom_info_ptr, uint32_t chrom_code_end, const char* flag_suffix) {
+  // .prune.in/.prune.out are only usable with --extract/--exclude when the
+  // variant IDs are unique.  Unplaced variants are not written to either file,
+  // so they're exempt.
+  unsigned char* bigstack_mark = g_bigstack_base;
+  uintptr_t unfiltered_marker_ctl = BITCT_TO_WORDCT(unfiltered_marker_ct);
+  int32_t retval = 0;
+  uintptr_t* cur_exclude;
+  uint32_t* id_htable;
+  uint32_t id_htable_size;
+  if (bigstack_alloc_ul(unfiltered_marker_ctl, &cur_exclude)) {
+    return RET_NOMEM;
+  }
+  memcpy(cur_exclude, marker_exclude, unfiltered_marker_ctl * sizeof(intptr_t));
+  for (uint32_t chrom_fo_idx = 0; chrom_fo_idx < chrom_info_ptr->chrom_ct; chrom_fo_idx++) {
+    const uint32_t chrom_idx = chrom_info_ptr->chrom_file_order[chrom_fo_idx];
+    if ((!chrom_idx) || (chrom_idx >= chrom_code_end)) {
+      const uint32_t chrom_start = chrom_info_ptr->chrom_fo_vidx_start[chrom_fo_idx];
+      fill_bits(chrom_start, chrom_info_ptr->chrom_fo_vidx_start[chrom_fo_idx + 1] - chrom_start, cur_exclude);
+    }
+  }
+  retval = alloc_and_populate_id_htable(unfiltered_marker_ct, cur_exclude, unfiltered_marker_ct - popcount_longs(cur_exclude, unfiltered_marker_ctl), marker_ids, max_marker_id_len, 0, &id_htable_size, &id_htable);
+  if (retval == RET_INVALID_FORMAT) {
+    LOGERRPRINTFWW("--indep%s requires unique variant IDs, since its output files identify variants by ID alone. (--set-missing-var-ids may help.)\n", flag_suffix);
+  }
+  bigstack_reset(bigstack_mark);
+  return retval;
+}
+
 void ld_prune_start_chrom(uint32_t ld_window_kb, uint32_t* cur_chrom_ptr, uint32_t* chrom_end_ptr, uint32_t window_unfiltered_start, uint32_t* live_indices, uint32_t* start_arr, uint32_t* window_unfiltered_end_ptr, uint32_t ld_window_size, uint32_t* cur_window_size_ptr, uintptr_t unfiltered_marker_ct, uintptr_t* marker_exclude, Chrom_info* chrom_info_ptr, uint32_t* marker_pos, uint32_t* is_haploid_ptr, uint32_t* is_x_ptr, uint32_t* is_y_ptr) {
   uint32_t cur_chrom = get_variant_chrom(chrom_info_ptr, window_unfiltered_start);
   uint32_t window_unfiltered_end = window_unfiltered_start + 1;
@@ -665,7 +694,7 @@ void ld_prune_start_chrom(uint32_t ld_window_kb, uint32_t* cur_chrom_ptr, uint32
   if (ld_window_kb) {
     window_size = 1;
     uii = window_unfiltered_end;
-    while ((uii < chrom_end) && (marker_pos[uii] <= marker_pos[window_unfiltered_start] + (1000 * ld_window_size))) {
+    while ((uii < chrom_end) && (marker_pos[uii] <= marker_pos[window_unfiltered_start] + ld_window_size)) {
       window_size++;
       uii++;
       next_unset_ck(marker_exclude, chrom_end, &uii);
@@ -872,6 +901,10 @@ int32_t ld_prune(Ld_info* ldip, FILE* bedfile, uintptr_t bed_offset, uintptr_t m
     LOGERRPRINTF("Error: Too few valid variants for --indep%s.\n", pairwise? "-pairwise" : "");
     goto ld_prune_ret_INVALID_FORMAT;
   }
+  retval = ld_prune_check_ids(marker_exclude, unfiltered_marker_ct, marker_ids, max_marker_id_len, chrom_info_ptr, chrom_code_end, pairwise? "-pairwise" : "");
+  if (retval) {
+    goto ld_prune_ret_1;
+  }
 
   // force founder_male_include2 allocation
   if (alloc_collapsed_haploid_filters(founder_info, sex_male, unfiltered_sample_ct, founder_ct, XMHH_EXISTS | hh_exists, 1, &founder_include2, &founder_male_include2)) {
@@ -891,7 +924,7 @@ int32_t ld_prune(Ld_info* ldip, FILE* bedfile, uintptr_t bed_offset, uintptr_t m
     // determine maximum number of markers that may need to be loaded at once
     for (cur_chrom = 1; cur_chrom < chrom_code_end; cur_chrom++) {
       if (is_set(chrom_info_ptr->chrom_mask, cur_chrom)) {
-	window_max = chrom_window_max(marker_pos, marker_exclude, chrom_info_ptr, cur_chrom, 0x7fffffff, ld_window_size * 1000, window_max);
+	window_max = chrom_window_max(marker_pos, marker_exclude, chrom_info_ptr, cur_chrom, 0x7fffffff, ld_window_size, window_max);
       }
     }
   }
@@ -979,22 +1012,22 @@ int32_t ld_prune(Ld_info* ldip, FILE* bedfile, uintptr_t bed_offset, uintptr_t m
     }
     old_window_size = 0;
     cur_exclude_ct = 0;
-    if (cur_window_size > 1) {
-      for (ulii = 0; ulii < (uintptr_t)cur_window_size; ulii++) {
-	uii = live_indices[ulii];
-	if (fseeko(bedfile, bed_offset + (uii * ((uint64_t)unfiltered_sample_ct4)), SEEK_SET)) {
-	  goto ld_prune_ret_READ_FAIL;
-	}
-	if (load_and_collapse_incl(unfiltered_sample_ct, founder_ct, founder_info, final_mask, IS_SET(marker_reverse, uii), bedfile, loadbuf, &(geno[ulii * founder_ct_192_long]))) {
-	  goto ld_prune_ret_READ_FAIL;
-	}
-	if (is_haploid && hh_exists) {
-	  haploid_fix(hh_exists, founder_include2, founder_male_include2, founder_ct, is_x, is_y, (unsigned char*)(&(geno[ulii * founder_ct_192_long])));
-	}
-        if (!ld_process_load(&(geno[ulii * founder_ct_192_long]), &(geno_masks[ulii * founder_ct_192_long]), &(geno_mmasks[ulii * founder_ctaw]), &(missing_cts[ulii]), &(sums[ulii]), &(variance_recips[ulii]), founder_ct, is_x && (!ignore_x), weighted_x, nonmale_founder_ct, founder_male_include2, nonmale_geno, nonmale_masks, ulii * founder_ct_192_long)) {
-	  SET_BIT(uii, pruned_arr);
-          cur_exclude_ct++;
-	}
+    // Even a lone variant must be loaded, so that constant sites are removed
+    // regardless of position.
+    for (ulii = 0; ulii < (uintptr_t)cur_window_size; ulii++) {
+      uii = live_indices[ulii];
+      if (fseeko(bedfile, bed_offset + (uii * ((uint64_t)unfiltered_sample_ct4)), SEEK_SET)) {
+	goto ld_prune_ret_READ_FAIL;
+      }
+      if (load_and_collapse_incl(unfiltered_sample_ct, founder_ct, founder_info, final_mask, IS_SET(marker_reverse, uii), bedfile, loadbuf, &(geno[ulii * founder_ct_192_long]))) {
+	goto ld_prune_ret_READ_FAIL;
+      }
+      if (is_haploid && hh_exists) {
+	haploid_fix(hh_exists, founder_include2, founder_male_include2, founder_ct, is_x, is_y, (unsigned char*)(&(geno[ulii * founder_ct_192_long])));
+      }
+      if (!ld_process_load(&(geno[ulii * founder_ct_192_long]), &(geno_masks[ulii * founder_ct_192_long]), &(geno_mmasks[ulii * founder_ctaw]), &(missing_cts[ulii]), &(sums[ulii]), &(variance_recips[ulii]), founder_ct, is_x && (!ignore_x), weighted_x, nonmale_founder_ct, founder_male_include2, nonmale_geno, nonmale_masks, ulii * founder_ct_192_long)) {
+	SET_BIT(uii, pruned_arr);
+	cur_exclude_ct++;
       }
     }
     pct = 1;
@@ -1280,7 +1313,7 @@ int32_t ld_prune(Ld_info* ldip, FILE* bedfile, uintptr_t bed_offset, uintptr_t m
       if (window_is_kb) {
 	ujj = 0;
 	ukk = window_unfiltered_end;
-	while ((ukk < chrom_end) && (marker_pos[ukk] <= marker_pos[window_unfiltered_start] + (1000 * ld_window_size))) {
+	while ((ukk < chrom_end) && (marker_pos[ukk] <= marker_pos[window_unfiltered_start] + ld_window_size)) {
 	  ujj++;
 	  ukk++;
 	  next_unset_ck(marker_exclude, chrom_end, &ukk);
@@ -2052,10 +2085,6 @@ THREAD_RET_TYPE ld_block_thread(void* arg) {
   double cov12;
   double dxx;
   double dyy;
-  float non_missing_ctf;
-  float cov12_f;
-  float fxx;
-  float fyy;
   uint32_t fixed_missing_ct;
   uint32_t fixed_non_missing_ct;
   uint32_t non_missing_ct;
@@ -2107,34 +2136,24 @@ THREAD_RET_TYPE ld_block_thread(void* arg) {
 	dp_result[3] = dp_result[1];
 	dp_result[4] = dp_result[2];
 	ld_dot_prod(geno_var_vec_ptr, geno_fixed_vec_ptr, mask_var_vec_ptr, mask_fixed_vec_ptr, dp_result, founder_ct_mld_m1, founder_ct_mld_rem);
+	// The products can exceed 2^24, so this must be double-precision even
+	// when the output is not.
+	non_missing_ctd = (double)((int32_t)non_missing_ct);
+	dxx = dp_result[1];
+	dyy = dp_result[2];
+	cov12 = dp_result[0] * non_missing_ctd - dxx * dyy;
+	dxx = (dp_result[3] * non_missing_ctd + dxx * dxx) * (dp_result[4] * non_missing_ctd + dyy * dyy);
+	if (!is_r2) {
+	  dxx = cov12 / sqrt(dxx);
+	} else if (!keep_sign) {
+	  dxx = (cov12 * cov12) / dxx;
+	} else {
+	  dxx = (fabs(cov12) * cov12) / dxx;
+	}
 	if (results) {
-	  non_missing_ctd = (double)((int32_t)non_missing_ct);
-	  dxx = dp_result[1];
-	  dyy = dp_result[2];
-	  cov12 = dp_result[0] * non_missing_ctd - dxx * dyy;
-	  dxx = (dp_result[3] * non_missing_ctd + dxx * dxx) * (dp_result[4] * non_missing_ctd + dyy * dyy);
-	  if (!is_r2) {
-	    dxx = cov12 / sqrt(dxx);
-	  } else if (!keep_sign) {
-	    dxx = (cov12 * cov12) / dxx;
-	  } else {
-	    dxx = (fabs(cov12) * cov12) / dxx;
-	  }
 	  *rptr++ = dxx;
 	} else {
-	  non_missing_ctf = (float)((int32_t)non_missing_ct);
-	  fxx = dp_result[1];
-	  fyy = dp_result[2];
-	  cov12_f = dp_result[0] * non_missing_ctf - fxx * fyy;
-	  fxx = (dp_result[3] * non_missing_ctf + fxx * fxx) * (dp_result[4] * non_missing_ctf + fyy * fyy);
-	  if (!is_r2) {
-	    fxx = cov12_f / sqrt(fxx);
-	  } else if (!keep_sign) {
-	    fxx = (cov12_f * cov12_f) / fxx;
-	  } else {
-	    fxx = (fabs(cov12_f) * cov12_f) / fxx;
-	  }
-	  *rptr_f++ = fxx;
+	  *rptr_f++ = (float)dxx;
 	}
       }
     }
@@ -2562,7 +2581,10 @@ int32_t ld_report_matrix(pthread_t* threads, Ld_info* ldip, FILE* bedfile, uintp
       if (output_gz) {
         parallel_compress(outname, overflow_buf, not_first_write, ld_matrix_emitn);
       } else {
-        write_uncompressed(outname, overflow_buf, not_first_write, ld_matrix_emitn);
+        retval = write_uncompressed(outname, overflow_buf, not_first_write, ld_matrix_emitn);
+        if (retval) {
+          goto ld_report_matrix_ret_1;
+        }
       }
       not_first_write = 1;
     }
@@ -2612,6 +2634,7 @@ int32_t ld_report_matrix(pthread_t* threads, Ld_info* ldip, FILE* bedfile, uintp
     retval = RET_THREAD_CREATE_FAIL;
     break;
   }
+ ld_report_matrix_ret_1:
   fclose_cond(outfile);
   // trust parent to free memory
   return retval;
@@ -5360,12 +5383,15 @@ int32_t ld_report_dprime(pthread_t* threads, Ld_info* ldip, FILE* bedfile, uintp
     chrom_end = get_chrom_end_vidx(chrom_info_ptr, (uint32_t)x_code);
     chrom_end = chrom_end - uii - popcount_bit_idx(marker_exclude, uii, chrom_end);
     if (chrom_end) {
-      if (bigstack_alloc_ul(round_up_pow2(founder_ctsplit, CACHELINE_WORD) * thread_ct, &g_ld_thread_wkspace)) {
+      if (bigstack_alloc_ul(round_up_pow2(founder_ctsplit, CACHELINE_WORD) * thread_ct, &g_ld_thread_wkspace) ||
+          bigstack_alloc_ul(founder_ctaw3, &g_ld_sex_male)) {
 	goto ld_report_dprime_ret_NOMEM;
       }
       xstart = uii - popcount_bit_idx(marker_exclude, 0, uii);
       xend = xstart + chrom_end;
-      g_ld_sex_male = sex_male;
+      // must be in the same sample order as the split genotype data
+      fill_ulong_zero(founder_ctaw3, g_ld_sex_male);
+      copy_bitarr_subset(sex_male, founder_info, unfiltered_sample_ct, founder_ct, g_ld_sex_male);
     }
   }
   cur_bigstack_left = bigstack_left();
@@ -5459,6 +5485,14 @@ int32_t ld_report_dprime(pthread_t* threads, Ld_info* ldip, FILE* bedfile, uintp
     } else {
       marker_idx2_base = marker_uidx1 + 1 - popcount_bit_idx(marker_exclude, 0, marker_uidx1);
       if (marker_idx2_base == marker_ct) {
+	if (!not_first_write) {
+	  // only one variant; write a header-only report instead of possibly
+	  // leaving an old one in place
+	  g_ld_interval1[0] = 0;
+	  g_ld_interval1[1] = 0;
+	  marker_uidx2_base = marker_uidx1;
+	  goto ld_report_dprime_write;
+	}
 	goto ld_report_dprime_done;
       }
       marker_idx2 = marker_idx2_base - 1;
@@ -5669,6 +5703,7 @@ int32_t ld_report_dprime(pthread_t* threads, Ld_info* ldip, FILE* bedfile, uintp
       join_threads2(threads, thread_ct, is_last_block);
     } while (!is_last_block);
 
+  ld_report_dprime_write:
     fputs("\b\b\b\b\b\b\b\b\b\b\bwriting]   \b\b\b", stdout);
     fflush(stdout);
     g_ld_marker_uidx1 = marker_uidx1;
@@ -5679,7 +5714,10 @@ int32_t ld_report_dprime(pthread_t* threads, Ld_info* ldip, FILE* bedfile, uintp
     if (output_gz) {
       parallel_compress(outname, overflow_buf, not_first_write, ld_regular_emitn);
     } else {
-      write_uncompressed(outname, overflow_buf, not_first_write, ld_regular_emitn);
+      retval = write_uncompressed(outname, overflow_buf, not_first_write, ld_regular_emitn);
+      if (retval) {
+	goto ld_report_dprime_ret_1;
+      }
     }
     not_first_write = 1;
     g_ld_is_first_block = 0;
@@ -5717,6 +5755,7 @@ int32_t ld_report_dprime(pthread_t* threads, Ld_info* ldip, FILE* bedfile, uintp
     retval = RET_THREAD_CREATE_FAIL;
     break;
   }
+ ld_report_dprime_ret_1:
   return retval;
 }
 
@@ -6033,6 +6072,14 @@ int32_t ld_report_regular(pthread_t* threads, Ld_info* ldip, FILE* bedfile, uint
     } else {
       marker_idx2_base = marker_uidx1 + 1 - popcount_bit_idx(marker_exclude, 0, marker_uidx1);
       if (marker_idx2_base == marker_ct) {
+	if (!not_first_write) {
+	  // only one variant; write a header-only report instead of possibly
+	  // leaving an old one in place
+	  g_ld_interval1[0] = 0;
+	  g_ld_interval1[1] = 0;
+	  marker_uidx2_base = marker_uidx1;
+	  goto ld_report_regular_write;
+	}
 	goto ld_report_regular_done;
       }
       marker_idx2 = marker_idx2_base - 1;
@@ -6219,6 +6266,7 @@ int32_t ld_report_regular(pthread_t* threads, Ld_info* ldip, FILE* bedfile, uint
       join_threads2(threads, thread_ct, is_last_block);
     } while (!is_last_block);
 
+  ld_report_regular_write:
     fputs("\b\b\b\b\b\b\b\b\b\b\bwriting]   \b\b\b", stdout);
     fflush(stdout);
     g_ld_marker_uidx1 = marker_uidx1;
@@ -6229,7 +6277,10 @@ int32_t ld_report_regular(pthread_t* threads, Ld_info* ldip, FILE* bedfile, uint
     if (output_gz) {
       parallel_compress(outname, overflow_buf, not_first_write, ld_regular_emitn);
     } else {
-      write_uncompressed(outname, overflow_buf, not_first_write, ld_regular_emitn);
+      retval = write_uncompressed(outname, overflow_buf, not_first_write, ld_regular_emitn);
+      if (retval) {
+	goto ld_report_regular_ret_1;
+      }
     }
     not_first_write = 1;
     g_ld_is_first_block = 0;
@@ -6975,6 +7026,11 @@ uint32_t haploview_blocks_classify(uint32_t* counts, uint32_t lowci_max, uint32_
 	  lnsurf_highstrong_thresh = total_prob * 20;
 	  for (quantile = strong_highci - 1; quantile >= recomb_highci; quantile--) {
 	    total_prob += exp(calc_lnlike_quantile(known11, known12, known21, known22, unknown_dh, freqx1, freq1x, freq2x, freq11_expected, denom, quantile) - lnlike1);
+	    // --blocks-recomb-highci can be low enough for this loop to reach
+	    // the lowCI thresholds
+	    if ((quantile <= lowci_max) && (quantile >= lowci_min)) {
+	      right_sum[quantile] = total_prob;
+	    }
 	  }
 	  lnsurf_highindiff_thresh = total_prob * 20;
 	  while (1) {
@@ -6984,7 +7040,8 @@ uint32_t haploview_blocks_classify(uint32_t* counts, uint32_t lowci_max, uint32_
 	    // still have work to do after resolving whether highCI >= 0.98,
 	    // but the reasoning is similar.
 	    if (total_prob >= lnsurf_highstrong_thresh) {
-	      if (quantile >= center) {
+	      // if quantile == center, the 1.0 has already been added
+	      if (quantile > center) {
 	        goto haploview_blocks_classify_no_highstrong_1;
 	      }
 	      goto haploview_blocks_classify_no_highstrong_2;
@@ -7001,7 +7058,8 @@ uint32_t haploview_blocks_classify(uint32_t* counts, uint32_t lowci_max, uint32_
 	      right_sum[quantile] = total_prob;
 	    }
 	    dxx *= ((int32_t)quantile);
-	    if (total_prob + dxx < lnsurf_highstrong_thresh) {
+	    // this bound is only valid once the likelihoods are declining
+	    if ((quantile <= center) && (total_prob + dxx < lnsurf_highstrong_thresh)) {
 	      while (1) {
 		// Now we want to bound lowCI, optimizing for being able to
 		// quickly establish lowCI >= 0.71.
@@ -7064,10 +7122,15 @@ uint32_t haploview_blocks_classify(uint32_t* counts, uint32_t lowci_max, uint32_
     // okay, we'll sum the whole right tail.  May as well sum from the outside
     // in here for a bit more numerical stability, instead of adding exp(dxx)
     // first.
-    do {
+    for (; quantile > recomb_highci; quantile--) {
       total_prob += exp(calc_lnlike_quantile(known11, known12, known21, known22, unknown_dh, freqx1, freq1x, freq2x, freq11_expected, denom, quantile) - lnlike1);
-    } while (--quantile > recomb_highci);
-    total_prob += exp(dxx);
+    }
+    if (quantile == recomb_highci) {
+      total_prob += exp(dxx);
+    } else {
+      // recomb_highci == strong_highci, already added
+      quantile = recomb_highci;
+    }
     lnsurf_highindiff_thresh = total_prob * 20;
   haploview_blocks_classify_no_highstrong_1:
     quantile--;
@@ -7083,7 +7146,8 @@ uint32_t haploview_blocks_classify(uint32_t* counts, uint32_t lowci_max, uint32_
 	quantile--;
       }
       if (!center) {
-	return 1;
+	// the loop above doesn't check this when it has zero iterations
+	return (total_prob < lnsurf_highstrong_thresh);
       }
       total_prob += 1;
       quantile--;
@@ -7108,6 +7172,9 @@ uint32_t haploview_blocks_classify(uint32_t* counts, uint32_t lowci_max, uint32_
     total_prob += exp(calc_lnlike_quantile(known11, known12, known21, known22, unknown_dh, freqx1, freq1x, freq2x, freq11_expected, denom, quantile) - lnlike1);
     if (quantile == strong_highci) {
       lnsurf_highstrong_thresh = total_prob * 20;
+    }
+    if ((quantile <= lowci_max) && (quantile >= lowci_min)) {
+      right_sum[quantile] = total_prob;
     }
   }
   if (total_prob < (1.0 / 19.0)) {
@@ -7303,7 +7370,7 @@ int32_t haploview_blocks(Ld_info* ldip, FILE* bedfile, uintptr_t bed_offset, uin
     marker_ct = unfiltered_marker_ct - popcount_longs(marker_exclude, unfiltered_marker_ctl);
   }
   if (marker_ct < 2) {
-    logerrprint("Warning: Skipping --blocks since there are too few variants with MAF >= 0.05.\n");
+    LOGERRPRINTFWW("Warning: Skipping --blocks since there are too few variants with MAF >= %g. (Founders with missing phenotypes are included in this MAF calculation. --blocks-min-maf changes the threshold.)\n", ldip->blocks_min_maf);
     goto haploview_blocks_ret_1;
   }
   pct_thresh = marker_ct / 100;
@@ -10577,6 +10644,10 @@ int32_t indep_pairphase(Ld_info* ldip, FILE* bedfile, uintptr_t bed_offset, uint
     logerrprint("Error: Too few variants for --indep-pairphase.\n");
     goto indep_pairphase_ret_INVALID_FORMAT;
   }
+  retval = ld_prune_check_ids(marker_exclude, unfiltered_marker_ct, marker_ids, max_marker_id_len, chrom_info_ptr, chrom_code_end, "-pairphase");
+  if (retval) {
+    goto indep_pairphase_ret_1;
+  }
 
   // no need to force founder_male_include2 initialization here
   if (alloc_collapsed_haploid_filters(founder_info, sex_male, unfiltered_sample_ct, founder_ct, hh_exists, 1, &founder_include2, &founder_male_include2)) {
@@ -10587,7 +10658,7 @@ int32_t indep_pairphase(Ld_info* ldip, FILE* bedfile, uintptr_t bed_offset, uint
     // determine maximum number of markers that may need to be loaded at once
     for (cur_chrom = 1; cur_chrom < chrom_code_end; cur_chrom++) {
       if (is_set(chrom_info_ptr->chrom_mask, cur_chrom)) {
-	window_max = chrom_window_max(marker_pos, marker_exclude, chrom_info_ptr, cur_chrom, 0x7fffffff, ld_window_size * 1000, window_max);
+	window_max = chrom_window_max(marker_pos, marker_exclude, chrom_info_ptr, cur_chrom, 0x7fffffff, ld_window_size, window_max);
       }
     }
   }
@@ -10635,29 +10706,29 @@ int32_t indep_pairphase(Ld_info* ldip, FILE* bedfile, uintptr_t bed_offset, uint
     ld_prune_start_chrom(window_is_kb, &cur_chrom, &chrom_end, window_unfiltered_start, live_indices, start_arr, &window_unfiltered_end, ld_window_size, &cur_window_size, unfiltered_marker_ct, pruned_arr, chrom_info_ptr, marker_pos, &is_haploid, &is_x, &is_y);
     cur_exclude_ct = 0;
     fill_ulong_zero(window_maxl, zmiss);
-    if (cur_window_size > 1) {
-      for (ulii = 0; ulii < (uintptr_t)cur_window_size; ulii++) {
-	uljj = live_indices[ulii];
-	if (fseeko(bedfile, bed_offset + (uljj * ((uint64_t)unfiltered_sample_ct4)), SEEK_SET)) {
-	  goto indep_pairphase_ret_READ_FAIL;
-	}
-	if (load_and_collapse_incl(unfiltered_sample_ct, founder_ct, founder_info, final_mask, IS_SET(marker_reverse, uljj), bedfile, loadbuf_raw, loadbuf)) {
-	  goto indep_pairphase_ret_READ_FAIL;
-	}
-	if (is_haploid && hh_exists) {
-	  haploid_fix(hh_exists, founder_include2, founder_male_include2, founder_ct, is_x, is_y, (unsigned char*)loadbuf);
-	}
-	cur_geno1 = &(geno[ulii * founder_ctsplit]);
-	load_and_split3(nullptr, loadbuf, founder_ct, cur_geno1, dummy_nm, dummy_nm, founder_ctaw3, 0, 0, 1, &ulkk);
-	cur_tots[ulii * 3] = popcount_longs(cur_geno1, founder_ctaw3);
-	cur_tots[ulii * 3 + 1] = popcount_longs(&(cur_geno1[founder_ctaw3]), founder_ctaw3);
-	cur_tots[ulii * 3 + 2] = popcount_longs(&(cur_geno1[2 * founder_ctaw3]), founder_ctaw3);
-	if ((!cur_tots[ulii * 3 + 1]) && ((!cur_tots[ulii * 3]) || (!cur_tots[ulii * 3 + 2]))) {
-	  SET_BIT(uljj, pruned_arr);
-	  cur_exclude_ct++;
-	} else if (ulkk == 3) {
-	  SET_BIT(ulii, zmiss);
-	}
+    // Even a lone variant must be loaded, so that constant sites are removed
+    // regardless of position.
+    for (ulii = 0; ulii < (uintptr_t)cur_window_size; ulii++) {
+      uljj = live_indices[ulii];
+      if (fseeko(bedfile, bed_offset + (uljj * ((uint64_t)unfiltered_sample_ct4)), SEEK_SET)) {
+	goto indep_pairphase_ret_READ_FAIL;
+      }
+      if (load_and_collapse_incl(unfiltered_sample_ct, founder_ct, founder_info, final_mask, IS_SET(marker_reverse, uljj), bedfile, loadbuf_raw, loadbuf)) {
+	goto indep_pairphase_ret_READ_FAIL;
+      }
+      if (is_haploid && hh_exists) {
+	haploid_fix(hh_exists, founder_include2, founder_male_include2, founder_ct, is_x, is_y, (unsigned char*)loadbuf);
+      }
+      cur_geno1 = &(geno[ulii * founder_ctsplit]);
+      load_and_split3(nullptr, loadbuf, founder_ct, cur_geno1, dummy_nm, dummy_nm, founder_ctaw3, 0, 0, 1, &ulkk);
+      cur_tots[ulii * 3] = popcount_longs(cur_geno1, founder_ctaw3);
+      cur_tots[ulii * 3 + 1] = popcount_longs(&(cur_geno1[founder_ctaw3]), founder_ctaw3);
+      cur_tots[ulii * 3 + 2] = popcount_longs(&(cur_geno1[2 * founder_ctaw3]), founder_ctaw3);
+      if ((!cur_tots[ulii * 3 + 1]) && ((!cur_tots[ulii * 3]) || (!cur_tots[ulii * 3 + 2]))) {
+	SET_BIT(uljj, pruned_arr);
+	cur_exclude_ct++;
+      } else if (ulkk == 3) {
+	SET_BIT(ulii, zmiss);
       }
     }
     pct = 1;
@@ -10807,7 +10878,7 @@ int32_t indep_pairphase(Ld_info* ldip, FILE* bedfile, uintptr_t bed_offset, uint
       if (window_is_kb) {
 	uljj = 0;
 	ulkk = window_unfiltered_end;
-	while ((window_unfiltered_end < chrom_end) && (marker_pos[window_unfiltered_end] <= marker_pos[window_unfiltered_start] + (1000 * ld_window_size))) {
+	while ((window_unfiltered_end < chrom_end) && (marker_pos[window_unfiltered_end] <= marker_pos[window_unfiltered_start] + ld_window_size)) {
 	  uljj++;
 	  window_unfiltered_end++;
 	  next_unset_ck(marker_exclude, chrom_end, &window_unfiltered_end);

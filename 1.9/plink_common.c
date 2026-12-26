@@ -6685,7 +6685,8 @@ uint32_t window_forward(const uint32_t* __restrict marker_pos, const double* __r
   }
   ujj = uint32arr_greater_than(&(marker_pos[marker_uwidx_prev]), marker_uwidx_cur - marker_uwidx_prev, max_pos + 1);
   if (marker_cms) {
-    ukk = doublearr_greater_than(&(marker_cms[marker_uwidx_prev]), marker_uwidx_cur - marker_uwidx_prev, max_cm * (1 + SMALL_EPSILON));
+    // inclusive, so marker_uidx_start is always counted
+    ukk = doublearr_leq_ct(&(marker_cms[marker_uwidx_prev]), marker_uwidx_cur - marker_uwidx_prev, max_cm);
     if (ujj > ukk) {
       ujj = ukk;
     }

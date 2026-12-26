@@ -65,9 +65,9 @@ do
     compare plink19_opt.blocks plink2_opt.blocks plink19_opt.blocks.det plink2_opt.blocks.det
 done
 
-# 2b. A threshold strict enough to reject everything: both should find nothing.
-plink --bfile tmp_data --blocks no-pheno-req --blocks-recomb-highci 0.7 --out plink19_none
-$1/plink2 $2 $3 --bfile tmp_data --blocks --blocks-max-kb 200 --blocks-recomb-highci 0.7 --out plink2_none
+# 2b. A window too narrow for any pair: both should find nothing.
+plink --bfile tmp_data --blocks no-pheno-req --blocks-max-kb 0.5 --out plink19_none
+$1/plink2 $2 $3 --bfile tmp_data --blocks --blocks-max-kb 0.5 --out plink2_none
 test "$(grep -vc '^#' plink19_none.blocks)" -eq 0
 test "$(grep -vc '^#' plink2_none.blocks)" -eq 0
 

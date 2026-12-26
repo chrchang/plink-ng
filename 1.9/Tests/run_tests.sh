@@ -197,4 +197,9 @@ cd TEST_19_SUMMARY_FIXES
 cd ..
 echo "TEST_19_SUMMARY_FIXES passed."
 
+cd TEST_19_LD_FIXES
+./run_tests.sh "$p19" > TEST_19_LD_FIXES.log
+cd ..
+echo "TEST_19_LD_FIXES passed."
+
 echo "All tests passed."
