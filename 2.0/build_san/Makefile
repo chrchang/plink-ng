@@ -209,7 +209,10 @@ endif
 # than plink2's worker threads have.
 ifneq ($(UNAME), Darwin)
   ifeq ($(NO_LAPACK)$(DYNAMIC_MKL)$(STATIC_AOCL),)
-    BASEFLAGS += -DUSE_OPENBLAS
+    # -lopenblas..., or a path to libopenblas...
+    ifneq ($(filter -lopenblas% -l:libopenblas%,$(BLASFLAGS))$(filter libopenblas%,$(notdir $(filter-out -%,$(BLASFLAGS)))),)
+      BASEFLAGS += -DUSE_OPENBLAS
+    endif
   endif
 endif
 
