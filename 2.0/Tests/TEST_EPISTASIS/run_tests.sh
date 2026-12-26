@@ -24,8 +24,17 @@ summary_compare() {
     awk -f summary.awk "$1" "$2"
 }
 
-# 1. The two-stage test of Wan et al., where --epi1 is a screening threshold
-#    deciding which pairs are fit at all rather than only which are printed.
+# Applies a p-value threshold to a PLINK 1.9 .epi.cc report.  The P column only
+# has 4 significant digits, so p-values are recomputed from STAT when there's a
+# simple formula (4 or 2 degrees of freedom).
+filter19() {
+    awk -v e="$1" 'NR == 1 { print; next }
+        { p = $7
+          if ($6 == 4) { p = exp(-$5 / 2) * (1 + $5 / 2) } else if ($6 == 2) { p = exp(-$5 / 2) } }
+        p <= e + 0' "$2"
+}
+
+# 1. The two-stage test of Wan et al.
 #    An empty genotype row or column costs two degrees of freedom instead of
 #    dropping the pair, so the report has a DF column.  --epi1 1 reports every
 #    pair.
@@ -34,20 +43,37 @@ $1/plink2 $2 $3 --bfile tmp_data --epistasis-boost --epi1 1 --out plink2
 compare plink19.epi.cc plink2.PHENO1.epi.cc
 head -n 1 plink2.PHENO1.epi.cc | grep -qx '#CHROM1	ID1	CHROM2	ID2	STAT	DF	P'
 
-# 2. Stricter screening thresholds, with --epi2 set apart from --epi1 so that
-#    the summary's N_SIG is counted on its own threshold.
+# 2. Stricter thresholds, with --epi2 set apart from --epi1 so that the
+#    summary's N_SIG is counted on its own threshold.
+#    PLINK 1.9 only applies --epi1 to the screening statistic, so its report can
+#    contain pairs whose final p-value is larger, and it raises those pairs'
+#    BEST_CHISQ contributions to the threshold.  plink2 drops the pairs, and
+#    keeps the final statistic.
 for e in 0.01 0.001 0.0001
 do
     plink --bfile tmp_data --fast-epistasis boost --epi1 $e --epi2 0.005 --out plink19_bp
     $1/plink2 $2 $3 --bfile tmp_data --epistasis-boost --epi1 $e --epi2 0.005 --out plink2_bp
-    compare plink19_bp.epi.cc plink2_bp.PHENO1.epi.cc
-    summary_compare plink19_bp.epi.cc.summary plink2_bp.PHENO1.epi.cc.summary
+    filter19 $e plink19_bp.epi.cc > tmp_bp_filtered.epi.cc
+    compare tmp_bp_filtered.epi.cc plink2_bp.PHENO1.epi.cc
+    awk -v epi1=$e -f summary.awk plink19_bp.epi.cc.summary plink2_bp.PHENO1.epi.cc.summary
+    # Same pairs and statistics as filtering an unscreened report on P.
+    awk -v e=$e '/^#/ || $NF <= e' plink2.PHENO1.epi.cc > tmp_bp_expected.epi.cc
+    diff -q tmp_bp_expected.epi.cc plink2_bp.PHENO1.epi.cc
 done
+# Make sure at least one pair passes the screen but not the final test.
+$1/plink2 $2 $3 --bfile tmp_data --epistasis-boost --epi1 0.05 --epi2 0.05 --out plink2_bf
+plink --bfile tmp_data --fast-epistasis boost --epi1 0.05 --epi2 0.05 --out plink19_bf
+filter19 0.05 plink19_bf.epi.cc > tmp_bf_filtered.epi.cc
+test "$(wc -l < tmp_bf_filtered.epi.cc)" -lt "$(wc -l < plink19_bf.epi.cc)"
+compare tmp_bf_filtered.epi.cc plink2_bf.PHENO1.epi.cc
+# With --epi1 = --epi2, N_SIG is the number of reported pairs.
+awk 'FNR == NR { if (FNR > 1) { ++ct[$2]; ++ct[$4] } next }
+     FNR > 1 && $3 != ct[$2] + 0 { print "N_SIG mismatch on " $2; exit 1 }' plink2_bf.PHENO1.epi.cc plink2_bf.PHENO1.epi.cc.summary
 
 # 3. The --epi1 default is 5e-6, which only a run with no --epi1 at all checks.
 plink --bfile tmp_data --fast-epistasis boost --epi2 0.005 --out plink19_bd
 $1/plink2 $2 $3 --bfile tmp_data --epistasis-boost --epi2 0.005 --out plink2_bd
-summary_compare plink19_bd.epi.cc.summary plink2_bd.PHENO1.epi.cc.summary
+awk -v epi1=5e-6 -f summary.awk plink19_bd.epi.cc.summary plink2_bd.PHENO1.epi.cc.summary
 plink --bfile tmp_data --fast-epistasis boost --epi1 5e-6 --epi2 0.005 --out plink19_be
 diff -q <(tail -n +2 plink19_bd.epi.cc) <(tail -n +2 plink19_be.epi.cc)
 
