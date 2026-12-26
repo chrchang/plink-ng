@@ -4343,22 +4343,20 @@ uint32_t calc_genome_emitn(uint32_t overflow_ct, unsigned char* readbuf) {
 	// HS = half-sibling
 	// PO = parent-offspring
 	// OT = other
-	while (1) {
-	  if (!(is_founder_fixed || IS_SET(founder_info, sample2uidx))) {
-	    if ((!strcmp(pat1, pat2)) && (!strcmp(mat1, mat2))) {
-	      sptr_cur = memcpyl3a(sptr_cur, "FS ");
-	      break;
-	    } else if ((!strcmp(pat1, pat2)) || (!strcmp(mat1, mat2))) {
-	      sptr_cur = memcpyl3a(sptr_cur, "HS ");
-	      break;
-	    }
+	if ((!strcmp(pat1, sample2)) || (!strcmp(mat1, sample2)) || (!strcmp(pat2, sample1)) || (!strcmp(mat2, sample1))) {
+	  sptr_cur = memcpyl3a(sptr_cur, "PO ");
+	} else {
+	  // two unknown ('0') parents don't count as a match
+	  ukk = !(is_founder_fixed || IS_SET(founder_info, sample2uidx));
+	  uii = ukk && (!strcmp(pat1, pat2)) && strcmp(pat1, "0");
+	  ujj = ukk && (!strcmp(mat1, mat2)) && strcmp(mat1, "0");
+	  if (uii && ujj) {
+	    sptr_cur = memcpyl3a(sptr_cur, "FS ");
+	  } else if (uii || ujj) {
+	    sptr_cur = memcpyl3a(sptr_cur, "HS ");
+	  } else {
+	    sptr_cur = memcpyl3a(sptr_cur, "OT ");
 	  }
-	  if ((!strcmp(pat1, sample2)) || (!strcmp(mat1, sample2)) || (!strcmp(pat2, sample1)) || (!strcmp(mat2, sample1))) {
-	    sptr_cur = memcpyl3a(sptr_cur, "PO ");
-	    break;
-	  }
-	  sptr_cur = memcpyl3a(sptr_cur, "OT ");
-	  break;
 	}
 
 	// insert relationship
@@ -4419,7 +4417,8 @@ uint32_t calc_genome_emitn(uint32_t overflow_ct, unsigned char* readbuf) {
 	}
       }
       dxx2 = dyy * 0.5 + dxx1; // PI_HAT
-      if (filter_pi_hat && ((dxx2 < g_cg_min_pi_hat) || (dxx2 > g_cg_max_pi_hat))) {
+      if (filter_pi_hat && (!((dxx2 >= g_cg_min_pi_hat) && (dxx2 <= g_cg_max_pi_hat)))) {
+	// this also excludes undefined PI_HAT
 	sptr_cur = sptr_cur_start;
         goto calc_genome_emitn_skip_line;
       }
@@ -4900,6 +4899,9 @@ int32_t calc_genome(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, uin
   if (skip_write) {
     goto calc_genome_ret_1;
   }
+  if (!ibd_prect) {
+    logerrprint("Warning: No variants are informative for --genome's IBD estimates, so Z0, Z1, Z2,\nand PI_HAT are undefined.\n");
+  }
   dxx = 1.0 / ((double)ibd_prect);
   g_cg_e00 = e00 * dxx;
   g_cg_e01 = e01 * dxx;
@@ -5157,7 +5159,8 @@ int32_t do_rel_cutoff(uint64_t calculation_type, double rel_cutoff, double* rel_
 	do {
 	  mm++;
 	  dist_ptr = &(rel_dists[tri_coord_no_diag((uint32_t)kk, (uint32_t)mm)]);
-	} while (*dist_ptr <= rel_cutoff);
+	  // could be NaN
+	} while (!(*dist_ptr > rel_cutoff));
 	*dist_ptr = 0.0;
       }
       rel_ct_arr[kk] = 0;
@@ -5282,6 +5285,14 @@ FILE* g_rcb_in_bin_nfile;
 gzFile g_rcb_cur_gzfile;
 int32_t* g_rcb_rel_ct_arr;
 
+void rel_cutoff_batch_emitn_read_fail() {
+  // can't use return code in emitn functions
+  putc_unlocked('\n', stdout);
+  fflush(stdout);
+  fputs("Error: File read failure.\n", stderr);
+  exit(RET_READ_FAIL);
+}
+
 uint32_t rel_cutoff_batch_emitn(uint32_t overflow_ct, unsigned char* readbuf) {
   char* sptr_cur = (char*)(&(readbuf[overflow_ct]));
   char* readbuf_end = (char*)(&(readbuf[PIGZ_BLOCK_SIZE]));
@@ -5302,15 +5313,22 @@ uint32_t rel_cutoff_batch_emitn(uint32_t overflow_ct, unsigned char* readbuf) {
   while (row < sample_ct) {
     if (rel_ct_arr[row] == -1) {
       for (uii = 0; uii <= row; uii++) {
-	gzgets(cur_gzfile, g_textbuf, MAXLINELEN);
+	if (!gzgets(cur_gzfile, g_textbuf, MAXLINELEN)) {
+	  rel_cutoff_batch_emitn_read_fail();
+	}
       }
     } else {
       cptr = uint32toa_x(new_row, '\t', wbuf);
       wbuf_ct = (uintptr_t)(cptr - wbuf);
       while (col <= row) {
-        gzgets(cur_gzfile, g_textbuf, MAXLINELEN);
+        if (!gzgets(cur_gzfile, g_textbuf, MAXLINELEN)) {
+	  rel_cutoff_batch_emitn_read_fail();
+	}
 	if (rel_ct_arr[col++] != -1) {
-	  cptr = next_token_mult(g_textbuf, 2);
+	  cptr = next_token_mult(skip_initial_spaces(g_textbuf), 2);
+	  if (!cptr) {
+	    rel_cutoff_batch_emitn_read_fail();
+	  }
           uii = strlen(cptr);
 	  sptr_cur = memcpya(sptr_cur, wbuf, wbuf_ct);
 	  sptr_cur = uint32toa_x(++new_col, '\t', sptr_cur);
@@ -5367,8 +5385,9 @@ uint32_t rel_cutoff_batch_rbin_emitn(uint32_t overflow_ct, unsigned char* readbu
   float fyy;
   while (row < sample_ct) {
     if (rel_ct_arr[row] == -1) {
-      fseeko(in_binfile, (row + 1) * sizeof(float), SEEK_CUR);
-      fseeko(in_bin_nfile, (row + 1) * sizeof(float), SEEK_CUR);
+      if (fseeko(in_binfile, (row + 1) * sizeof(float), SEEK_CUR) || fseeko(in_bin_nfile, (row + 1) * sizeof(float), SEEK_CUR)) {
+	rel_cutoff_batch_emitn_read_fail();
+      }
     } else {
       cptr = uint32toa_x(new_row, '\t', wbuf);
       wbuf_ct = (uintptr_t)(cptr - wbuf);
@@ -5380,8 +5399,9 @@ uint32_t rel_cutoff_batch_rbin_emitn(uint32_t overflow_ct, unsigned char* readbu
 	      break;
 	    }
 	  }
-	  fseeko(in_binfile, (col - uii) * sizeof(float), SEEK_CUR);
-	  fseeko(in_bin_nfile, (col - uii) * sizeof(float), SEEK_CUR);
+	  if (fseeko(in_binfile, (col - uii) * sizeof(float), SEEK_CUR) || fseeko(in_bin_nfile, (col - uii) * sizeof(float), SEEK_CUR)) {
+	    rel_cutoff_batch_emitn_read_fail();
+	  }
 	  if (col > row) {
 	    break;
 	  }
@@ -5389,11 +5409,7 @@ uint32_t rel_cutoff_batch_rbin_emitn(uint32_t overflow_ct, unsigned char* readbu
 	sptr_cur = memcpya(sptr_cur, wbuf, wbuf_ct);
 	sptr_cur = uint32toa_x(++new_col, '\t', sptr_cur);
 	if ((fread(&fxx, sizeof(float), 1, in_bin_nfile) != 1) || (fread(&fyy, sizeof(float), 1, in_binfile) != 1)) {
-	  // can't use return code here
-	  putc_unlocked('\n', stdout);
-	  fflush(stdout);
-	  fputs("Error: File read failure.\n", stderr);
-	  exit(RET_READ_FAIL);
+	  rel_cutoff_batch_emitn_read_fail();
 	}
 	sptr_cur = uint32toa_x((int32_t)fxx, '\t', sptr_cur);
 	sptr_cur = ftoa_ex(fyy, '\n', sptr_cur);
@@ -5425,6 +5441,114 @@ uint32_t rel_cutoff_batch_rbin_emitn(uint32_t overflow_ct, unsigned char* readbu
   g_rcb_progress = progress;
   g_pct = pct;
   return (uintptr_t)(((unsigned char*)sptr_cur) - readbuf);
+}
+
+int32_t open_grm_bin_checked(const char* fname, uintptr_t sample_ct, FILE** infile_ptr) {
+  // Opens a .grm.bin or .grm.N.bin file, and verifies that it has exactly the
+  // expected number of entries.
+  const uint64_t expected_size = ((((uint64_t)sample_ct) * (sample_ct + 1)) / 2) * sizeof(float);
+  if (fopen_checked(fname, FOPEN_RB, infile_ptr)) {
+    return RET_OPEN_FAIL;
+  }
+  if (fseeko(*infile_ptr, 0, SEEK_END)) {
+    return RET_READ_FAIL;
+  }
+  if (((uint64_t)ftello(*infile_ptr)) != expected_size) {
+    LOGPREPRINTFWW("Error: Invalid %s file size (expected %" PRIu64 " bytes for %" PRIuPTR " sample%s).\n", fname, expected_size, sample_ct, (sample_ct == 1)? "" : "s");
+    logerrprintb();
+    return RET_INVALID_FORMAT;
+  }
+  rewind(*infile_ptr);
+  return 0;
+}
+
+uint32_t scan_grm_gz_idx(char** bufptr_ptr, uint32_t expected_idx) {
+  // Verifies that the current token is the expected 1-based sample index, and
+  // advances to the next token.  Returns 1 on failure.
+  // (scan_posint_defcapx() is slower since it uses strtod().)
+  char* bufptr = *bufptr_ptr;
+  uint32_t uii;
+  if (scan_posint_defcap(bufptr, &uii) || (uii != expected_idx)) {
+    return 1;
+  }
+  bufptr++; // possible leading '+'
+  while (is_digit(*bufptr)) {
+    bufptr++;
+  }
+  if (!is_space_or_eoln(*bufptr)) {
+    return 1;
+  }
+  *bufptr_ptr = skip_initial_spaces(bufptr);
+  return 0;
+}
+
+int32_t read_grm_gz_line(gzFile gz_infile, uint32_t row, uint32_t col, double* rel_ptr) {
+  // Reads the next .grm.gz line, and verifies that it's for the given 0-based
+  // sample pair and has valid observation-count and relationship fields.
+  char* bufptr;
+  char* bufptr2;
+  double dxx;
+  if (!gzgets(gz_infile, g_textbuf, MAXLINELEN)) {
+    return RET_READ_FAIL;
+  }
+  bufptr = skip_initial_spaces(g_textbuf);
+  if (scan_grm_gz_idx(&bufptr, row + 1) || scan_grm_gz_idx(&bufptr, col + 1) || no_more_tokens_kns(bufptr)) {
+    return RET_INVALID_FORMAT;
+  }
+  // Observation count must be nonnegative, and representable as a finite
+  // float.  It's almost always a short integer; only fall back on strtod()
+  // when it isn't.
+  bufptr2 = bufptr;
+  while (is_digit(*bufptr2)) {
+    bufptr2++;
+  }
+  if ((!is_space_or_eoln(*bufptr2)) || (bufptr2 - bufptr > 38)) {
+    if (scan_doublex(bufptr, &dxx) || (!((dxx >= 0.0) && (dxx <= FLT_MAX)))) {
+      return RET_INVALID_FORMAT;
+    }
+    bufptr2 = token_endnn(bufptr);
+  }
+  bufptr = skip_initial_spaces(bufptr2);
+  if (no_more_tokens_kns(bufptr) || scan_doublex(bufptr, rel_ptr)) {
+    return RET_INVALID_FORMAT;
+  }
+  return 0;
+}
+
+uint32_t rel_cutoff_batch_overwrites_input(uint32_t load_grm_bin, uint32_t rel_calc_type, char* grmname, char* grmname_end, char* outname, char* outname_end) {
+  // Checks whether any output file is the same as any input file, possibly
+  // under a different name.
+  const char* in_exts[3];
+  const char* out_exts[3];
+  uint32_t in_ct = 1;
+  uint32_t out_ct = 1;
+  uint32_t is_match = 0;
+  in_exts[0] = ".grm.id";
+  out_exts[0] = ".grm.id";
+  if (load_grm_bin) {
+    in_exts[in_ct++] = ".grm.bin";
+    in_exts[in_ct++] = ".grm.N.bin";
+  } else {
+    in_exts[in_ct++] = ".grm.gz";
+  }
+  if (rel_calc_type & REL_CALC_GRM) {
+    out_exts[out_ct++] = (rel_calc_type & REL_CALC_GZ)? ".grm.gz" : ".grm";
+  } else if (rel_calc_type & REL_CALC_GRM_BIN) {
+    out_exts[out_ct++] = ".grm.bin";
+    out_exts[out_ct++] = ".grm.N.bin";
+  }
+  for (uint32_t in_idx = 0; in_idx < in_ct; in_idx++) {
+    strcpy(grmname_end, in_exts[in_idx]);
+    for (uint32_t out_idx = 0; out_idx < out_ct; out_idx++) {
+      strcpy(outname_end, out_exts[out_idx]);
+      if ((!strcmp(grmname, outname)) || same_existing_file(grmname, outname)) {
+	is_match = 1;
+      }
+    }
+  }
+  *grmname_end = '\0';
+  *outname_end = '\0';
+  return is_match;
 }
 
 int32_t rel_cutoff_batch(uint32_t load_grm_bin, char* grmname, char* outname, char* outname_end, Rel_info* relip) {
@@ -5474,9 +5598,8 @@ int32_t rel_cutoff_batch(uint32_t load_grm_bin, char* grmname, char* outname, ch
   int32_t kk;
   int32_t mm;
   int32_t cur_prune;
-  ulii = (uintptr_t)(grmname_end - grmname);
-  if ((ulii == (uintptr_t)(outname_end - outname)) && (!memcmp(grmname, outname, ulii))) {
-    LOGERRPRINTF("Error: --rel-cutoff input and output ID filenames cannot match.%s\n", strcmp(outname, PROG_NAME_STR)? "" : "  (Use --out.)");
+  if (rel_cutoff_batch_overwrites_input(load_grm_bin, rel_calc_type, grmname, grmname_end, outname, outname_end)) {
+    LOGERRPRINTF("Error: --rel-cutoff input and output files cannot match.%s\n", strcmp(outname, PROG_NAME_STR)? "" : "  (Use --out.)");
     goto rel_cutoff_batch_ret_INVALID_CMDLINE;
   }
   memcpy(grmname_end, ".grm.id", 8);
@@ -5513,6 +5636,22 @@ int32_t rel_cutoff_batch(uint32_t load_grm_bin, char* grmname, char* outname, ch
     goto rel_cutoff_batch_ret_NOMEM;
   }
 
+  if (load_grm_bin) {
+    if (rel_calc_type & (REL_CALC_GRM | REL_CALC_GRM_BIN)) {
+      // catch problems with this file before writing anything
+      memcpy(grmname_end, ".grm.N.bin", 11);
+      retval = open_grm_bin_checked(grmname, sample_ct, &in_bin_nfile);
+      if (retval) {
+	goto rel_cutoff_batch_ret_1;
+      }
+      fclose_null(&in_bin_nfile);
+    }
+    memcpy(grmname_end, ".grm.bin", 9);
+    retval = open_grm_bin_checked(grmname, sample_ct, &in_binfile);
+    if (retval) {
+      goto rel_cutoff_batch_ret_1;
+    }
+  }
   fputs("Reading... 0%", stdout);
   fflush(stdout);
   words_left = tot_words;
@@ -5520,10 +5659,6 @@ int32_t rel_cutoff_batch(uint32_t load_grm_bin, char* grmname, char* outname, ch
   row = 0;
   col = 0;
   if (load_grm_bin) {
-    memcpy(grmname_end, ".grm.bin", 9);
-    if (fopen_checked(grmname, FOPEN_RB, &in_binfile)) {
-      goto rel_cutoff_batch_ret_OPEN_FAIL;
-    }
     rel_cutoff_f = (float)rel_cutoff;
     for (pct = 1; pct <= 100; pct++) {
       wl_floor = (((uint64_t)tot_words) * (100 - pct)) / 100;
@@ -5589,22 +5724,17 @@ int32_t rel_cutoff_batch(uint32_t load_grm_bin, char* grmname, char* outname, ch
 	  }
 	}
 	for (inword_idx = 0; inword_idx < inword_bound; inword_idx++) {
-	  if (!gzgets(cur_gzfile, g_textbuf, MAXLINELEN)) {
-	    goto rel_cutoff_batch_ret_READ_FAIL;
-	  }
 	  if (row == col) {
+	    retval = read_grm_gz_line(cur_gzfile, row, col, &dxx);
+	    if (retval) {
+	      goto rel_cutoff_batch_ret_GRM_GZ_LINE;
+	    }
 	    row++;
 	    col = 0;
-	    if (!gzgets(cur_gzfile, g_textbuf, MAXLINELEN)) {
-	      goto rel_cutoff_batch_ret_READ_FAIL;
-	    }
 	  }
-	  bufptr = next_token_mult(g_textbuf, 3);
-	  if (no_more_tokens_kns(bufptr)) {
-	    goto rel_cutoff_batch_ret_INVALID_FORMAT_GENERIC;
-	  }
-	  if (scan_double(bufptr, &dxx)) {
-	    goto rel_cutoff_batch_ret_INVALID_FORMAT_GENERIC;
+	  retval = read_grm_gz_line(cur_gzfile, row, col, &dxx);
+	  if (retval) {
+	    goto rel_cutoff_batch_ret_GRM_GZ_LINE;
 	  }
 	  if (dxx > rel_cutoff) {
 	    rel_ct_arr[row] += 1;
@@ -5623,8 +5753,9 @@ int32_t rel_cutoff_batch(uint32_t load_grm_bin, char* grmname, char* outname, ch
 	fflush(stdout);
       }
     }
-    if (!gzgets(cur_gzfile, g_textbuf, MAXLINELEN)) {
-      goto rel_cutoff_batch_ret_READ_FAIL;
+    retval = read_grm_gz_line(cur_gzfile, row, col, &dxx);
+    if (retval) {
+      goto rel_cutoff_batch_ret_GRM_GZ_LINE;
     }
     if (gzgets(cur_gzfile, g_textbuf, MAXLINELEN)) {
       goto rel_cutoff_batch_ret_INVALID_FORMAT_GENERIC;
@@ -5819,7 +5950,9 @@ int32_t rel_cutoff_batch(uint32_t load_grm_bin, char* grmname, char* outname, ch
   }
 
   fclose_null(&idfile);
-  fclose_null(&outfile);
+  if (fclose_null(&outfile)) {
+    goto rel_cutoff_batch_ret_WRITE_FAIL;
+  }
 
   LOGPRINTF("%u %s excluded by --rel-cutoff.\n", samples_excluded, species_str(samples_excluded));
   LOGPRINTFWW("Remaining sample IDs written to %s .\n", outname);
@@ -5895,11 +6028,14 @@ int32_t rel_cutoff_batch(uint32_t load_grm_bin, char* grmname, char* outname, ch
       while (row < sample_ct) {
 	if (rel_ct_arr[row] == -1) {
 	  if (load_grm_bin) {
-	    fseeko(in_binfile, (row + 1) * sizeof(float), SEEK_CUR);
-	    fseeko(in_bin_nfile, (row + 1) * sizeof(float), SEEK_CUR);
+	    if (fseeko(in_binfile, (row + 1) * sizeof(float), SEEK_CUR) || fseeko(in_bin_nfile, (row + 1) * sizeof(float), SEEK_CUR)) {
+	      goto rel_cutoff_batch_ret_READ_FAIL;
+	    }
 	  } else {
 	    for (uii = 0; uii <= row; uii++) {
-	      gzgets(cur_gzfile, g_textbuf, MAXLINELEN);
+	      if (!gzgets(cur_gzfile, g_textbuf, MAXLINELEN)) {
+		goto rel_cutoff_batch_ret_READ_FAIL;
+	      }
 	    }
 	  }
 	} else {
@@ -5912,8 +6048,9 @@ int32_t rel_cutoff_batch(uint32_t load_grm_bin, char* grmname, char* outname, ch
 		    break;
 		  }
 		}
-		fseeko(in_binfile, (col - uii) * sizeof(float), SEEK_CUR);
-		fseeko(in_bin_nfile, (col - uii) * sizeof(float), SEEK_CUR);
+		if (fseeko(in_binfile, (col - uii) * sizeof(float), SEEK_CUR) || fseeko(in_bin_nfile, (col - uii) * sizeof(float), SEEK_CUR)) {
+		  goto rel_cutoff_batch_ret_READ_FAIL;
+		}
 		if (col > row) {
 		  break;
 		}
@@ -5921,24 +6058,28 @@ int32_t rel_cutoff_batch(uint32_t load_grm_bin, char* grmname, char* outname, ch
 	      if ((fread(&fxx, sizeof(float), 1, in_bin_nfile) != 1) || (fread(&fyy, sizeof(float), 1, in_binfile) != 1)) {
 		goto rel_cutoff_batch_ret_READ_FAIL;
 	      }
-	      fwrite(&fxx, 4, 1, out_bin_nfile);
-	      fwrite(&fyy, 4, 1, outfile);
+	      if ((fwrite(&fxx, 4, 1, out_bin_nfile) != 1) || (fwrite(&fyy, 4, 1, outfile) != 1)) {
+		goto rel_cutoff_batch_ret_WRITE_FAIL;
+	      }
 	      col++;
 	    }
 	  } else {
 	    while (col <= row) {
-	      gzgets(cur_gzfile, g_textbuf, MAXLINELEN);
+	      if (!gzgets(cur_gzfile, g_textbuf, MAXLINELEN)) {
+		goto rel_cutoff_batch_ret_READ_FAIL;
+	      }
 	      if (rel_ct_arr[col++] != -1) {
-		bufptr = next_token_mult(g_textbuf, 2);
-		if (scan_float(bufptr, &fxx)) {
+		bufptr = next_token_mult(skip_initial_spaces(g_textbuf), 2);
+		if (no_more_tokens_kns(bufptr) || scan_float(bufptr, &fxx)) {
 		  goto rel_cutoff_batch_ret_INVALID_FORMAT_GENERIC;
 		}
 		bufptr = next_token(bufptr);
-		if (scan_float(bufptr, &fyy)) {
+		if (no_more_tokens_kns(bufptr) || scan_float(bufptr, &fyy)) {
 		  goto rel_cutoff_batch_ret_INVALID_FORMAT_GENERIC;
 		}
-		fwrite(&fxx, 4, 1, out_bin_nfile);
-		fwrite(&fyy, 4, 1, outfile);
+		if ((fwrite(&fxx, 4, 1, out_bin_nfile) != 1) || (fwrite(&fyy, 4, 1, outfile) != 1)) {
+		  goto rel_cutoff_batch_ret_WRITE_FAIL;
+		}
 	      }
 	    }
 	  }
@@ -5954,6 +6095,9 @@ int32_t rel_cutoff_batch(uint32_t load_grm_bin, char* grmname, char* outname, ch
 	  fflush(stdout);
 	}
 	col = 0;
+      }
+      if (fclose_null(&outfile) || fclose_null(&out_bin_nfile)) {
+	goto rel_cutoff_batch_ret_WRITE_FAIL;
       }
     }
     putc_unlocked('\r', stdout);
@@ -5973,6 +6117,10 @@ int32_t rel_cutoff_batch(uint32_t load_grm_bin, char* grmname, char* outname, ch
   rel_cutoff_batch_ret_WRITE_FAIL:
     retval = RET_WRITE_FAIL;
     break;
+  rel_cutoff_batch_ret_GRM_GZ_LINE:
+    if (retval != RET_INVALID_FORMAT) {
+      break;
+    }
   rel_cutoff_batch_ret_INVALID_FORMAT_GENERIC:
     logprint("\n");
     logerrprint("Error: Improperly formatted .grm.gz file.\n");
@@ -6454,6 +6602,7 @@ int32_t calc_rel(pthread_t* threads, uint32_t parallel_idx, uint32_t parallel_to
   uintptr_t* glptr2;
   if (distance_wts_fname) {
     logerrprint("Error: --make-{rel,grm-gz,grm-bin} + --distance-wts is currently under\ndevelopment.\n");
+    retval = RET_CALC_NOT_YET_SUPPORTED;
     goto calc_rel_ret_1;
   }
 
@@ -7187,8 +7336,24 @@ int32_t calc_pca(FILE* bedfile, uintptr_t bed_offset, char* outname, char* outna
 	pc_sums[pc_idx] += *dptr++;
       }
     }
+    // out_w[] is in increasing order.  The first values can be nonpositive (up
+    // to rounding error), since the GRM may be singular, or even indefinite
+    // when genotypes are missing.  Variant weights and projections are
+    // undefined for those PCs.
+    dxx = out_w[pc_ct - 1] * EPSILON;
+    uii = 0; // number of undefined PCs
     for (pc_idx = 0; pc_idx < pc_ct; pc_idx++) {
-      eigval_inv_sqrts[pc_idx] = sqrt(1 / out_w[pc_idx]);
+      if (out_w[pc_idx] > dxx) {
+	eigval_inv_sqrts[pc_idx] = sqrt(1 / out_w[pc_idx]);
+      } else {
+	eigval_inv_sqrts[pc_idx] = NAN;
+	uii++;
+      }
+    }
+    if (uii) {
+      logprint("\n");
+      LOGPREPRINTFWW("Warning: Only %u of the top %u eigenvalues %s positive. %s are undefined for the other PCs, and will be reported as 'nan'.\n", pc_ct - uii, pc_ct, (pc_ct - uii == 1)? "is" : "are", var_wts? (proj_sample_ct? "Variant weights and projections" : "Variant weights") : "Projections");
+      logerrprintb();
     }
     if (proj_sample_ct) {
       if (bigstack_alloc_ul(unfiltered_sample_ctl, &sample_exclude_proj) ||
@@ -8066,7 +8231,7 @@ int32_t calc_distance(pthread_t* threads, uint32_t parallel_idx, uint32_t parall
   } while (!is_last_block);
   putc_unlocked('\r', stdout);
   logprint("Distance matrix calculation complete.\n");
-  if (calculation_type & (CALC_DISTANCE | CALC_IBS_TEST)) {
+  if (calculation_type & (CALC_DISTANCE | CALC_IBS_TEST | CALC_CLUSTER | CALC_NEIGHBOR)) {
     // Calculate g_half_marker_ct_recip here since main_weights may be
     // overwritten below.
     if (main_weights) {
@@ -8213,7 +8378,9 @@ int32_t calc_distance(pthread_t* threads, uint32_t parallel_idx, uint32_t parall
 	}
       }
     }
-  } else if (dist_calc_type & DISTANCE_FLAT_MISSING) {
+  } else if (unwt_needed) {
+    // this includes --ibs-matrix/--distance-matrix, since --ibs-test, --cluster,
+    // etc. may use g_dists afterward
     dptr2 = g_dists;
     giptr = g_missing_dbl_excluded;
     if (!main_weights) {
@@ -8367,7 +8534,6 @@ int32_t calc_cluster_neighbor(pthread_t* threads, FILE* bedfile, uintptr_t bed_o
   uint32_t ibm_constraint = (min_ibm != 0.0);
   uintptr_t unfiltered_sample_ctl = BITCT_TO_WORDCT(unfiltered_sample_ct);
   uintptr_t sample_ctl = BITCT_TO_WORDCT(sample_ct);
-  double sample_ct_recip = 1.0 / ((double)((intptr_t)sample_ct));
   uint32_t do_neighbor = (calculation_type / CALC_NEIGHBOR) & 1;
   uint32_t is_group_avg = (cp->modifier / CLUSTER_GROUP_AVG) & 1;
   uint32_t is_mds_cluster = cp->modifier & CLUSTER_MDS;
@@ -8375,6 +8541,10 @@ int32_t calc_cluster_neighbor(pthread_t* threads, FILE* bedfile, uintptr_t bed_o
   uint32_t mds_fill_nonclust = (!is_mds_cluster) && mds_plot_dmatrix_copy;
   uint32_t cluster_missing = cp->modifier & CLUSTER_MISSING;
   uint32_t use_genome_dists = (!g_dists) && (!read_dists_fname) && (!cluster_missing);
+  uint32_t use_genome_neighbors = (!g_dists) && (!read_dists_fname) && (calculation_type & CALC_NEIGHBOR);
+  // calc_genome(), calc_distance(), and calc_ibm() all exclude these variants
+  uint32_t autosomal_marker_ct = marker_ct - count_non_autosomal_markers(chrom_info_ptr, marker_exclude, 1, 1);
+  uintptr_t undefined_ct = 0;
   uint32_t cur_cluster_ct = sample_ct;
   uintptr_t neighbor_row_ct = neighbor_n2 - neighbor_n1 + 1;
   uint32_t mc_warning = 0;
@@ -8443,6 +8613,13 @@ int32_t calc_cluster_neighbor(pthread_t* threads, FILE* bedfile, uintptr_t bed_o
       goto calc_cluster_neighbor_ret_1;
     }
   }
+  if (g_dists) {
+    // convert --distance/--ibs-matrix's distances to similarities
+    uljj = (sample_ct * (sample_ct - 1)) / 2;
+    for (ulii = 0; ulii < uljj; ulii++) {
+      g_dists[ulii] = 1.0 - g_dists[ulii] * g_half_marker_ct_recip;
+    }
+  }
   initial_triangle_size = (((uintptr_t)cur_cluster_ct) * (cur_cluster_ct - 1)) >> 1;
   heap_size = initial_triangle_size;
   if (!cluster_sorted_ibs) {
@@ -8478,12 +8655,12 @@ int32_t calc_cluster_neighbor(pthread_t* threads, FILE* bedfile, uintptr_t bed_o
     if (!neighbor_quantile_stdev_recips) {
       goto calc_cluster_neighbor_ret_NOMEM;
     }
-    fill_double_zero(ulii, neighbor_quantiles);
-    // The index array has to be cleared too.  update_neighbor() only writes an
-    // entry when a distance beats the current quantile, so a sample that never
-    // accumulates neighbor_n2 neighbors leaves entries at whatever malloc
-    // returned, and the report loop then uses them as sample indices.
-    fill_uint_zero(ulii, neighbor_qindices);
+    // A sample may have fewer than neighbor_n2 neighbors with defined IBS, so
+    // unfilled entries must be distinguishable.
+    for (uljj = 0; uljj < ulii; uljj++) {
+      neighbor_quantiles[uljj] = -DBL_MAX;
+    }
+    fill_uint_one(ulii, neighbor_qindices);
   }
   fill_ulong_zero(BITCT_TO_WORDCT(initial_triangle_size), cluster_merge_prevented);
   if ((min_ppc != 0.0) || genome_main || read_genome_fname) {
@@ -8495,7 +8672,7 @@ int32_t calc_cluster_neighbor(pthread_t* threads, FILE* bedfile, uintptr_t bed_o
       fill_uint_zero(sample_ct, ppc_fail_counts);
     }
     if (read_genome_fname) {
-      retval = read_genome(read_genome_fname, unfiltered_sample_ct, sample_exclude, sample_ct, sample_ids, max_sample_id_len, cluster_merge_prevented, use_genome_dists? cluster_sorted_ibs : nullptr, neighbor_n2, neighbor_quantiles, neighbor_qindices, ppc_fail_counts, min_ppc, cluster_ct && (!is_group_avg), cluster_ct, cluster_starts, sample_to_cluster);
+      retval = read_genome(read_genome_fname, unfiltered_sample_ct, sample_exclude, sample_ct, sample_ids, max_sample_id_len, cluster_merge_prevented, use_genome_dists? cluster_sorted_ibs : nullptr, neighbor_n2, use_genome_neighbors? neighbor_quantiles : nullptr, neighbor_qindices, ppc_fail_counts, min_ppc, cluster_ct && (!is_group_avg), cluster_ct, cluster_starts, sample_to_cluster);
       if (retval) {
 	goto calc_cluster_neighbor_ret_1;
       }
@@ -8513,7 +8690,7 @@ int32_t calc_cluster_neighbor(pthread_t* threads, FILE* bedfile, uintptr_t bed_o
       sample_missing_unwt = g_sample_missing_unwt;
       for (sample_idx1 = 0; sample_idx1 < sample_ct; sample_idx1++) {
         sample_missing_ptr = &(sample_missing_unwt[sample_idx1]);
-	uii = marker_ct - (*sample_missing_ptr++);
+	uii = autosomal_marker_ct - (*sample_missing_ptr++);
 	for (sample_idx2 = sample_idx1 + 1; sample_idx2 < sample_ct; sample_idx2++) {
 	  if (cluster_ct) {
             clidx1 = sample_to_cluster[sample_idx1];
@@ -8524,11 +8701,17 @@ int32_t calc_cluster_neighbor(pthread_t* threads, FILE* bedfile, uintptr_t bed_o
               tcoord = tri_coord_no_diag(clidx2, clidx1);
 	    }
 	  }
-          if (use_genome_dists) {
+          if (use_genome_dists || use_genome_neighbors) {
 	    dxx = 1.0 - (((double)(genome_main[ulii] + 2 * genome_main[ulii + 1])) / ((double)(2 * (uii - (*sample_missing_ptr++) + (*dbl_exclude_ptr++)))));
 	    if (do_neighbor) {
 	      update_neighbor(sample_ct, neighbor_n2, sample_idx1, sample_idx2, dxx, neighbor_quantiles, neighbor_qindices);
 	    }
+	    if (dxx != dxx) {
+	      dxx = 0.0;
+	      undefined_ct++;
+	    }
+	  }
+	  if (use_genome_dists) {
 	    if (cluster_ct) {
 	      if (clidx1 != clidx2) {
 		if (!is_group_avg) {
@@ -8571,7 +8754,8 @@ int32_t calc_cluster_neighbor(pthread_t* threads, FILE* bedfile, uintptr_t bed_o
       }
       bigstack_reset(genome_main);
     }
-  } else if (((!cluster_missing) || do_neighbor) && (!read_dists_fname)) {
+  }
+  if (((!cluster_missing) || do_neighbor) && (!read_dists_fname) && (g_dists || (!((min_ppc != 0.0) || genome_main || read_genome_fname)))) {
     // calculate entire distance matrix, or use already-calculated matrix in
     // memory
     if (!g_dists) {
@@ -8589,6 +8773,13 @@ int32_t calc_cluster_neighbor(pthread_t* threads, FILE* bedfile, uintptr_t bed_o
 	for (sample_idx2 = 0; sample_idx2 < sample_idx1; sample_idx2++) {
 	  update_neighbor(sample_ct, neighbor_n2, sample_idx1, sample_idx2, *dptr++, neighbor_quantiles, neighbor_qindices);
 	}
+      }
+    }
+    uljj = (sample_ct * (sample_ct - 1)) / 2;
+    for (ulii = 0; ulii < uljj; ulii++) {
+      if (g_dists[ulii] != g_dists[ulii]) {
+	g_dists[ulii] = 0.0;
+	undefined_ct++;
       }
     }
     if (mds_fill_nonclust) {
@@ -8634,8 +8825,9 @@ int32_t calc_cluster_neighbor(pthread_t* threads, FILE* bedfile, uintptr_t bed_o
       bigstack_reset(g_dists);
     }
   }
+  undefined_ibs_warning(undefined_ct);
   if (read_dists_fname) {
-    retval = read_dists(read_dists_fname, read_dists_id_fname, unfiltered_sample_ct, sample_exclude, sample_ct, sample_ids, max_sample_id_len, cluster_ct, cluster_starts, sample_to_cluster, (calculation_type & (CALC_IBS_TEST | CALC_GROUPDIST | CALC_REGRESS_DISTANCE))? 1 : 0, cluster_ct && (!is_group_avg), 0.5 / ((double)((int32_t)marker_ct)), cluster_sorted_ibs, neighbor_n2, neighbor_quantiles, neighbor_qindices);
+    retval = read_dists(read_dists_fname, read_dists_id_fname, unfiltered_sample_ct, sample_exclude, sample_ct, sample_ids, max_sample_id_len, cluster_ct, cluster_starts, sample_to_cluster, (calculation_type & (CALC_IBS_TEST | CALC_GROUPDIST | CALC_REGRESS_DISTANCE))? 1 : 0, cluster_ct && (!is_group_avg), 0.5 / ((double)((int32_t)autosomal_marker_ct)), cluster_sorted_ibs, neighbor_n2, neighbor_quantiles, neighbor_qindices);
     if (retval) {
       goto calc_cluster_neighbor_ret_1;
     }
@@ -8657,14 +8849,18 @@ int32_t calc_cluster_neighbor(pthread_t* threads, FILE* bedfile, uintptr_t bed_o
     for (sample_idx1 = neighbor_n1 - 1; sample_idx1 < neighbor_n2; sample_idx1++) {
       dxx = 0.0; // sum
       dxx1 = 0.0; // ssq
+      ulii = 0; // number of samples with a neighbor of this rank
       for (sample_idx2 = 0; sample_idx2 < sample_ct; sample_idx2++) {
         dyy = *dptr++;
-        dxx += dyy;
-        dxx1 += dyy * dyy;
+        if (dyy != -DBL_MAX) {
+          dxx += dyy;
+          dxx1 += dyy * dyy;
+          ulii++;
+        }
       }
-      dyy = dxx * sample_ct_recip;
+      dyy = dxx / ((double)((intptr_t)ulii));
       neighbor_quantile_means[sample_idx1 + 1 - neighbor_n1] = dyy;
-      neighbor_quantile_stdev_recips[sample_idx1 + 1 - neighbor_n1] = sqrt(((double)((intptr_t)(sample_ct - 1))) / (dxx1 - dxx * dyy));
+      neighbor_quantile_stdev_recips[sample_idx1 + 1 - neighbor_n1] = sqrt(((double)(((intptr_t)ulii) - 1)) / (dxx1 - dxx * dyy));
     }
     if (min_ppc != 0.0) {
       fputs("   PROP_DIFF ", outfile);
@@ -8687,16 +8883,20 @@ int32_t calc_cluster_neighbor(pthread_t* threads, FILE* bedfile, uintptr_t bed_o
 	// rank (neighbor_n1 + ulii) is at that rank's offset, not at ulii.
 	// The mean/stdev loop above already indexes it that way.
 	sample_idx2 = sample_idx1 + (neighbor_n1 - 1 + ulii) * sample_ct;
-        dxx = neighbor_quantiles[sample_idx2];
-	wptr = dtoa_g_wxp4x(dxx, 12, ' ', wptr);
-        wptr = dtoa_g_wxp4x((dxx - neighbor_quantile_means[ulii]) * neighbor_quantile_stdev_recips[ulii], 12, ' ', wptr);
-	sample_idx2 = neighbor_qindices[sample_idx2];
-        fam_id = &(sample_ids[sample_idx_to_uidx[sample_idx2] * max_sample_id_len]);
-        sample_id = (char*)memchr(fam_id, '\t', max_sample_id_len);
-        wptr = fw_strcpyn(12, (uint32_t)(sample_id - fam_id), fam_id, wptr);
-        *wptr++ = ' ';
-        wptr = fw_strcpy(12, &(sample_id[1]), wptr);
-        *wptr++ = ' ';
+	ujj = neighbor_qindices[sample_idx2];
+	if (ujj == 0xffffffffU) {
+	  wptr = memcpya(wptr, "          NA           NA           NA           NA ", 52);
+	} else {
+	  dxx = neighbor_quantiles[sample_idx2];
+	  wptr = dtoa_g_wxp4x(dxx, 12, ' ', wptr);
+	  wptr = dtoa_g_wxp4x((dxx - neighbor_quantile_means[ulii]) * neighbor_quantile_stdev_recips[ulii], 12, ' ', wptr);
+	  fam_id = &(sample_ids[sample_idx_to_uidx[ujj] * max_sample_id_len]);
+	  sample_id = (char*)memchr(fam_id, '\t', max_sample_id_len);
+	  wptr = fw_strcpyn(12, (uint32_t)(sample_id - fam_id), fam_id, wptr);
+	  *wptr++ = ' ';
+	  wptr = fw_strcpy(12, &(sample_id[1]), wptr);
+	  *wptr++ = ' ';
+	}
 	if (min_ppc != 0.0) {
           wptr = dtoa_g_wxp4x(dyy, 12, ' ', wptr);
 	}
@@ -8728,7 +8928,7 @@ int32_t calc_cluster_neighbor(pthread_t* threads, FILE* bedfile, uintptr_t bed_o
       // N.B. this is still used until the end of the block
       bigstack_reset(g_missing_dbl_excluded);
     }
-    dxx1 = 1.0 / ((double)((int32_t)marker_ct));
+    dxx1 = 1.0 / ((double)((int32_t)autosomal_marker_ct));
     if (cluster_missing) {
       memcpy(outname_end, ".mdist.missing", 15);
       if (fopen_checked(outname, "w", &outfile)) {
@@ -9273,7 +9473,7 @@ int32_t calc_cluster_neighbor(pthread_t* threads, FILE* bedfile, uintptr_t bed_o
 	fill_double_zero((ulii * (ulii - 1)) / 2, mds_plot_dmatrix_copy);
       }
       if (read_dists_fname) {
-	retval = read_dists(read_dists_fname, read_dists_id_fname, unfiltered_sample_ct, sample_exclude, sample_ct, sample_ids, max_sample_id_len, is_mds_cluster? cluster_ct : 0, is_mds_cluster? cluster_starts : nullptr, is_mds_cluster? sample_to_cluster : nullptr, 2, 0, 0.5 / ((double)((int32_t)marker_ct)), mds_plot_dmatrix_copy, 0, nullptr, nullptr);
+	retval = read_dists(read_dists_fname, read_dists_id_fname, unfiltered_sample_ct, sample_exclude, sample_ct, sample_ids, max_sample_id_len, is_mds_cluster? cluster_ct : 0, is_mds_cluster? cluster_starts : nullptr, is_mds_cluster? sample_to_cluster : nullptr, 2, 0, 0.5 / ((double)((int32_t)autosomal_marker_ct)), mds_plot_dmatrix_copy, 0, nullptr, nullptr);
       } else {
 	retval = read_genome(read_genome_fname, unfiltered_sample_ct, sample_exclude, sample_ct, sample_ids, max_sample_id_len, nullptr, mds_plot_dmatrix_copy, 0, nullptr, nullptr, nullptr, 0.0, 0, is_mds_cluster? cluster_ct : 0, is_mds_cluster? cluster_starts : nullptr, is_mds_cluster? sample_to_cluster : nullptr);
       }

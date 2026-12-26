@@ -15,9 +15,12 @@
 # coordinate descent over 100 log-spaced lambdas from the largest |x_j . y|
 # down to minlambda.  Coefficients start at x_j . y and are carried over
 # between lambdas; within a lambda, a coefficient that reaches 0 drops out
-# until the next lambda; a lambda ends when the objective changes by a
-# relative 1e-4 or less between sweeps.  The arithmetic below follows PLINK's
-# operation order, so the results agree to rounding error.
+# until the next lambda; every lambda but the last ends when the objective
+# changes by a relative 1e-4 or less between sweeps.  At the last lambda, once
+# no coefficient changes by more than 1e-7 * lambda in a sweep, all columns are
+# reactivated, and it ends when that's also true of a sweep over every column.
+# The arithmetic below follows PLINK's operation order, so the results agree to
+# rounding error.
 
 FILENAME == ARGV[1] {
     if (FNR == 1) {
@@ -115,8 +118,13 @@ END {
         for (c = 1; c <= col_ct; ++c) active[c] = 1
         iter = 0
         while (1) {
+            is_full = 1
+            max_delta = 0
             for (c = 1; c <= col_ct; ++c) {
-                if (!active[c]) continue
+                if (!active[c]) {
+                    is_full = 0
+                    continue
+                }
                 old = xhat[c]
                 d = old
                 for (i = 1; i <= n; ++i) d += X[c, i] * r[i]
@@ -130,6 +138,8 @@ END {
                 xhat[c] = d
                 if (d == 0.0) active[c] = 0
                 d -= old
+                if (d > max_delta) max_delta = d
+                if (-d > max_delta) max_delta = -d
                 for (i = 1; i <= n; ++i) r[i] -= X[c, i] * d
             }
             err_last = err_cur
@@ -139,7 +149,12 @@ END {
             }
             err_cur *= lambda
             for (i = 1; i <= n; ++i) err_cur += r[i] * r[i]
-            if (iter++) {
+            if (iter++ && lambi == 99) {
+                if (max_delta <= 1e-7 * lambda) {
+                    if (is_full) break
+                    for (c = 1; c <= col_ct; ++c) active[c] = 1
+                }
+            } else if (iter > 1) {
                 lo = (err_last < err_cur)? err_last : err_cur
                 hi = (err_last < err_cur)? err_cur : err_last
                 if (1.0 - lo / hi < 0.0001) break

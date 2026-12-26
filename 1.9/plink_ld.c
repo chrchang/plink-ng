@@ -3674,6 +3674,10 @@ double fepi_counts_to_boost_chisq(uint32_t* counts, double* p_bc, double* p_ca, 
   // interaction_measure = (interaction_measure + log(tau)) * sum * 2;
   sum_recip = recip_cache[sum];
   interaction_measure = 2 * (interaction_measure + ((int32_t)sum) * log(tau * sum_recip));
+  if (interaction_measure < 0.0) {
+    // rounding error
+    interaction_measure = 0.0;
+  }
   // > instead of >= for maximum compatibility, I guess
   if (interaction_measure > alpha1sq_ptr[df_adj]) {
     for (uii = 0; uii < 18; uii++) {
@@ -9791,7 +9795,7 @@ int32_t epistasis_report(pthread_t* threads, Epi_info* epi_ip, FILE* bedfile, ui
   if (max_thread_ct > job_size) {
     max_thread_ct = job_size;
   }
-  if (bigstack_calloc_d(marker_ct1, &best_chisq) ||
+  if (bigstack_alloc_d(marker_ct1, &best_chisq) ||
       bigstack_calloc_ui(marker_ct1, &best_ids) ||
       bigstack_calloc_ui(marker_ct1, &n_sig_cts) ||
       bigstack_calloc_ui(marker_ct1, &fail_cts) ||
@@ -9803,6 +9807,11 @@ int32_t epistasis_report(pthread_t* threads, Epi_info* epi_ip, FILE* bedfile, ui
     if (bigstack_calloc_ui(marker_ct1, &gap_cts)) {
       goto epistasis_report_ret_NOMEM;
     }
+  }
+  // Statistics can be zero, so this must be lower for the first valid partner to
+  // be recorded.
+  for (ulii = 0; ulii < marker_ct1; ulii++) {
+    best_chisq[ulii] = -1;
   }
   bigstack_mark3 = g_bigstack_base;
 
@@ -10494,6 +10503,9 @@ int32_t epistasis_report(pthread_t* threads, Epi_info* epi_ip, FILE* bedfile, ui
   if (is_triangular) {
     tests_thrown_out /= 2; // all fails double-counted in triangle case
   }
+  if (fclose_null(&outfile)) {
+    goto epistasis_report_ret_WRITE_FAIL;
+  }
   fputs("\b\b", stdout);
   LOGPRINTF("done.\n");
   LOGPRINTFWW("%" PRIu64 " valid test%s performed, summary written to %s .\n", tests_expected - tests_thrown_out, (tests_expected - tests_thrown_out == 1)? "" : "s", outname);
@@ -11152,7 +11164,8 @@ int32_t epi_summary_merge(Epi_info* epi_ip, char* outname, char* outname_end) {
 	goto epi_summary_merge_ret_INVALID_CHISQ;
       }
     } else {
-      cur_chisq = 0;
+      // must be less than any valid statistic
+      cur_chisq = -1;
     }
     *lle_pp = lle_alloc(bufptr, chrom_len, id_ptr, id_len, nsig, ntot, cur_chisq);
     if (!(*lle_pp)) {
@@ -11321,7 +11334,11 @@ int32_t epi_summary_merge(Epi_info* epi_ip, char* outname, char* outname_end) {
     bufptr = memseta(bufptr, 32, 3);
     bufptr = uint32toa_w10x(ntot, ' ', bufptr);
     bufptr = dtoa_g_wxp4x(((double)((int32_t)nsig)) / ((double)((int32_t)ntot)), 12, ' ', bufptr);
-    bufptr = dtoa_g_wxp4x(lle_ptr->best_chisq, 12, ' ', bufptr);
+    if (ntot) {
+      bufptr = dtoa_g_wxp4x(lle_ptr->best_chisq, 12, ' ', bufptr);
+    } else {
+      bufptr = memcpya(bufptr, "          NA ", 13);
+    }
     // no need to special-case ntot == 0, this code correctly copies 'NA'
     bufptr2 = lle_ptr->best_chr_and_snp;
     bufptr3 = (char*)memchr(bufptr2, '\t', MAXLINELEN);

@@ -164,7 +164,8 @@ static uint32_t FepiBoost(const uint32_t* counts, const double* recip_cache, con
   }
   screen_stat = 2 * (screen_stat + u31tod(obs_ct) * log(tau * obs_ct_recip));
   if (screen_stat < alpha1sq[df_adj]) {
-    *screen_ptr = screen_stat;
+    // may be slightly negative due to rounding error
+    *screen_ptr = MAXV(screen_stat, 0.0);
     *do_report_ptr = 0;
     return 0;
   }

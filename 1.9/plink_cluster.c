@@ -593,6 +593,33 @@ int32_t load_clusters(char* fname, uintptr_t unfiltered_sample_ct, uintptr_t* sa
   return retval;
 }
 
+void clusters_drop_excluded(const uintptr_t* sample_exclude, uintptr_t* cluster_ct_ptr, uint32_t* cluster_map, uint32_t* cluster_starts, char* cluster_ids, uintptr_t max_cluster_id_len) {
+  // Removes newly-excluded samples, and then empty clusters, in-place.
+  const uintptr_t orig_cluster_ct = *cluster_ct_ptr;
+  uintptr_t new_cluster_ct = 0;
+  uint32_t map_read_idx = 0;
+  uint32_t map_write_idx = 0;
+  for (uintptr_t cluster_idx = 0; cluster_idx < orig_cluster_ct; cluster_idx++) {
+    const uint32_t map_read_end = cluster_starts[cluster_idx + 1];
+    const uint32_t new_start = map_write_idx;
+    for (; map_read_idx < map_read_end; map_read_idx++) {
+      const uint32_t sample_uidx = cluster_map[map_read_idx];
+      if (!IS_SET(sample_exclude, sample_uidx)) {
+	cluster_map[map_write_idx++] = sample_uidx;
+      }
+    }
+    if (map_write_idx != new_start) {
+      cluster_starts[new_cluster_ct] = new_start;
+      if (new_cluster_ct != cluster_idx) {
+	memcpy(&(cluster_ids[new_cluster_ct * max_cluster_id_len]), &(cluster_ids[cluster_idx * max_cluster_id_len]), max_cluster_id_len);
+      }
+      new_cluster_ct++;
+    }
+  }
+  cluster_starts[new_cluster_ct] = map_write_idx;
+  *cluster_ct_ptr = new_cluster_ct;
+}
+
 void fill_unfiltered_sample_to_cluster(uintptr_t unfiltered_sample_ct, uintptr_t cluster_ct, uint32_t* cluster_map, uint32_t* cluster_starts, uint32_t* sample_to_cluster) {
   uint32_t* cluster_map_pos = cluster_map;
   uint32_t* cluster_end_ptr;
@@ -1061,6 +1088,7 @@ int32_t read_dists(char* dist_fname, char* id_fname, uintptr_t unfiltered_sample
   uintptr_t id_entry_ct = sample_ct;
   uintptr_t matching_entry_ct = sample_ct;
   uintptr_t line_idx = 0;
+  uintptr_t undefined_ct = 0;
   char* id_buf = &(g_textbuf[MAXLINELEN]);
   uint64_t* fidx_to_memidx = nullptr; // high 32 bits = fidx, low 32 = memidx
   uint32_t is_presorted = cluster_ct? 0 : 1;
@@ -1199,6 +1227,14 @@ int32_t read_dists(char* dist_fname, char* id_fname, uintptr_t unfiltered_sample
 	}
       }
     }
+    if (ibs_scale != 0.0) {
+      for (ulii = 0; ulii < (sample_ct * (sample_ct - 1)) / 2; ulii++) {
+        if (dists[ulii] != dists[ulii]) {
+          dists[ulii] = 0.0;
+          undefined_ct++;
+        }
+      }
+    }
   } else {
     fpos = 0;
     if ((!cluster_ct) || (!neighbor_n2)) {
@@ -1225,13 +1261,17 @@ int32_t read_dists(char* dist_fname, char* id_fname, uintptr_t unfiltered_sample
 	  if (ibs_scale != 0.0) {
 	    cur_ibs = 1.0 - cur_ibs * ibs_scale;
 	  }
+	  if (neighbor_n2) {
+	    update_neighbor(sample_ct, neighbor_n2, memidx1, memidx2, cur_ibs, neighbor_quantiles, neighbor_qindices);
+	  }
+	  if ((ibs_scale != 0.0) && (cur_ibs != cur_ibs)) {
+	    cur_ibs = 0.0;
+	    undefined_ct++;
+	  }
 	  if (memidx2 < memidx1) {
 	    dists[trimem + memidx2] += cur_ibs;
 	  } else if (memidx2 > memidx1) {
 	    dists[((memidx2 * (memidx2 - 1)) / 2) + memidx1] += cur_ibs;
-	  }
-	  if (neighbor_n2) {
-	    update_neighbor(sample_ct, neighbor_n2, memidx1, memidx2, cur_ibs, neighbor_quantiles, neighbor_qindices);
 	  }
 	  fpos += sizeof(double);
 	}
@@ -1262,6 +1302,13 @@ int32_t read_dists(char* dist_fname, char* id_fname, uintptr_t unfiltered_sample
 	  if (ibs_scale != 0.0) {
 	    cur_ibs = 1.0 - cur_ibs * ibs_scale;
 	  }
+	  if (neighbor_n2) {
+	    update_neighbor(sample_ct, neighbor_n2, memidx1, memidx2, cur_ibs, neighbor_quantiles, neighbor_qindices);
+	  }
+	  if ((ibs_scale != 0.0) && (cur_ibs != cur_ibs)) {
+	    cur_ibs = 0.0;
+	    undefined_ct++;
+	  }
 	  if (!is_max_dist) {
 	    if (clidx2 < clidx1) {
 	      dists[trimem + clidx2] += cur_ibs;
@@ -1280,9 +1327,6 @@ int32_t read_dists(char* dist_fname, char* id_fname, uintptr_t unfiltered_sample
 	      }
 	    }
 	  }
-	  if (neighbor_n2) {
-	    update_neighbor(sample_ct, neighbor_n2, memidx1, memidx2, cur_ibs, neighbor_quantiles, neighbor_qindices);
-	  }
 	  fpos += sizeof(double);
 	}
       }
@@ -1290,6 +1334,7 @@ int32_t read_dists(char* dist_fname, char* id_fname, uintptr_t unfiltered_sample
   }
   if (for_cluster_flag != 2) {
     LOGPRINTF("--read-dists: %" PRIuPTR " values loaded%s.\n", (sample_ct * (sample_ct - 1)) / 2, for_cluster_flag? " for --cluster/--neighbor" : "");
+    undefined_ibs_warning(undefined_ct);
   }
   while (0) {
   read_dists_ret_NOMEM:
@@ -1314,9 +1359,22 @@ int32_t read_dists(char* dist_fname, char* id_fname, uintptr_t unfiltered_sample
   return retval;
 }
 
+void undefined_ibs_warning(uintptr_t undefined_ct) {
+  if (undefined_ct) {
+    LOGPREPRINTFWW("Warning: %" PRIuPTR " sample pair%s undefined IBS (no jointly-called variants with nonzero weight). --cluster treats their IBS as zero, and --neighbour ignores them.\n", undefined_ct, (undefined_ct == 1)? " has" : "s have");
+    logerrprintb();
+  }
+}
+
 void update_neighbor(uintptr_t sample_ct, uint32_t neighbor_n2, uintptr_t sample_idx1, uintptr_t sample_idx2, double cur_ibs, double* neighbor_quantiles, uint32_t* neighbor_qindices) {
+  // Unfilled slots contain -DBL_MAX in neighbor_quantiles, and UINT32_MAX in
+  // neighbor_qindices.
   uintptr_t exceed_ct;
   uintptr_t cur_write;
+  if (cur_ibs != cur_ibs) {
+    // undefined IBS
+    return;
+  }
   exceed_ct = nonincr_doublearr_leq_stride(&(neighbor_quantiles[sample_idx1]), neighbor_n2, sample_ct, cur_ibs);
   if (exceed_ct < neighbor_n2) {
     for (cur_write = neighbor_n2 - 1; cur_write > exceed_ct; cur_write--) {
@@ -1340,12 +1398,13 @@ void update_neighbor(uintptr_t sample_ct, uint32_t neighbor_n2, uintptr_t sample
 int32_t read_genome(char* read_genome_fname, uintptr_t unfiltered_sample_ct, uintptr_t* sample_exclude, uintptr_t sample_ct, char* sample_ids, uintptr_t max_sample_id_len, uintptr_t* cluster_merge_prevented, double* cluster_sorted_ibs, uint32_t neighbor_n2, double* neighbor_quantiles, uint32_t* neighbor_qindices, uint32_t* ppc_fail_counts, double min_ppc, uint32_t is_max_dist, uintptr_t cluster_ct, uint32_t* cluster_starts, uint32_t* sample_to_cluster) {
   unsigned char* bigstack_mark = g_bigstack_base;
   gzFile gz_infile = nullptr;
-  uint32_t neighbor_load_quantiles = neighbor_quantiles && cluster_sorted_ibs;
   uint32_t ppc_warning = cluster_merge_prevented? 0 : 1;
   uintptr_t loaded_entry_ct = 0;
+  uintptr_t undefined_ct = 0;
   uintptr_t line_idx = 1;
   uint32_t ppc_fail = 0;
   char* idbuf = &(g_textbuf[MAXLINELEN]);
+  uintptr_t* pairs_seen;
   char* sorted_ids;
   uint32_t* id_map;
   char* bufptr;
@@ -1358,9 +1417,20 @@ int32_t read_genome(char* read_genome_fname, uintptr_t unfiltered_sample_ct, uin
   uint32_t uii;
   int32_t ii;
   int32_t retval;
+#ifndef __LP64__
+  // sample_ct * (sample_ct - 1) must not overflow
+  if (sample_ct > 65536) {
+    logerrprint("Error: 32-bit " PROG_NAME_CAPS " --read-genome cannot handle >65536 samples.\n");
+    retval = RET_CALC_NOT_YET_SUPPORTED;
+    goto read_genome_ret_1;
+  }
+#endif
   retval = sort_item_ids(unfiltered_sample_ct, sample_exclude, unfiltered_sample_ct - sample_ct, sample_ids, max_sample_id_len, 0, 1, strcmp_deref, &sorted_ids, &id_map);
   if (retval) {
     goto read_genome_ret_1;
+  }
+  if (bigstack_calloc_ul(BITCT_TO_WORDCT((((uintptr_t)sample_ct) * (sample_ct - 1)) / 2), &pairs_seen)) {
+    goto read_genome_ret_NOMEM;
   }
   retval = gzopen_read_checked(read_genome_fname, &gz_infile);
   if (retval) {
@@ -1409,6 +1479,16 @@ int32_t read_genome(char* read_genome_fname, uintptr_t unfiltered_sample_ct, uin
       snprintf(g_logbuf, LOGBUFLEN, "Error: FID1/IID1 matches FID2/IID2 on line %" PRIuPTR " of --read-genome file.\n", line_idx);
       goto read_genome_ret_INVALID_FORMAT_2;
     }
+    if (sample_idx1 < sample_idx2) {
+      tcoord = tri_coord_no_diag(sample_idx1, sample_idx2);
+    } else {
+      tcoord = tri_coord_no_diag(sample_idx2, sample_idx1);
+    }
+    if (is_set_ul(pairs_seen, tcoord)) {
+      snprintf(g_logbuf, LOGBUFLEN, "Error: Duplicate sample pair on line %" PRIuPTR " of --read-genome file.\n", line_idx);
+      goto read_genome_ret_INVALID_FORMAT_2;
+    }
+    set_bit_ul(tcoord, pairs_seen);
     bufptr = next_token_mult(bufptr, 7); // distance
     fam_id = next_token(bufptr); // repurposed to PPC test value
     if (no_more_tokens_kns(fam_id)) {
@@ -1429,8 +1509,12 @@ int32_t read_genome(char* read_genome_fname, uintptr_t unfiltered_sample_ct, uin
       snprintf(g_logbuf, LOGBUFLEN, "Error: Invalid IBS value on line %" PRIuPTR " of --read-genome file.\n", line_idx);
       goto read_genome_ret_INVALID_FORMAT_2;
     }
-    if (neighbor_load_quantiles) {
+    if (neighbor_quantiles) {
       update_neighbor(sample_ct, neighbor_n2, sample_idx1, sample_idx2, cur_ibs, neighbor_quantiles, neighbor_qindices);
+    }
+    if (cur_ibs != cur_ibs) {
+      cur_ibs = 0.0;
+      undefined_ct++;
     }
     loaded_entry_ct++;
     if (cluster_ct) {
@@ -1470,7 +1554,14 @@ int32_t read_genome(char* read_genome_fname, uintptr_t unfiltered_sample_ct, uin
     LOGPREPRINTFWW("Error: %s does not include all sample pairs.\n", read_genome_fname);
     goto read_genome_ret_INVALID_FORMAT_2;
   }
+  if (cluster_merge_prevented) {
+    // otherwise, this is the second pass, for --mds-plot
+    undefined_ibs_warning(undefined_ct);
+  }
   while (0) {
+  read_genome_ret_NOMEM:
+    retval = RET_NOMEM;
+    break;
   read_genome_ret_READ_FAIL:
     retval = RET_READ_FAIL;
     break;
