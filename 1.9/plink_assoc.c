@@ -236,9 +236,33 @@ static inline void adjust_print_log10(double pval, double output_min_p, const ch
   }
 }
 
+static double pval_to_chisq_1df(double pval) {
+  // inverse_chiprob(pval, 1) loses accuracy, and then fails, when pval is
+  // tiny.  Solve log(pval) = log(erfc(sqrt(chisq / 2))) with the asymptotic
+  // expansion of erfc() there.
+  // P-values which underflowed to zero are treated as the smallest positive
+  // double.
+  double neg_log_pval;
+  double half_chisq;
+  double recip;
+  uint32_t uii;
+  if (pval > 1e-100) {
+    return inverse_chiprob(pval, 1);
+  }
+  neg_log_pval = -log(MAXV(pval, 4.9406564584124654e-324));
+  half_chisq = neg_log_pval;
+  for (uii = 0; uii < 10; uii++) {
+    recip = 0.5 / half_chisq;
+    half_chisq = neg_log_pval - 0.5 * log(PI * half_chisq) + log1p(-recip * (1 - 3 * recip));
+  }
+  return 2 * half_chisq;
+}
+
 int32_t multcomp(char* outname, char* outname_end, uint32_t* marker_uidxs, uintptr_t chi_ct, char* marker_ids, uintptr_t max_marker_id_len, uint32_t plink_maxsnp, Chrom_info* chrom_info_ptr, double* chi, double pfilter, double output_min_p, uint32_t mtest_adjust, uint32_t skip_gc, double adjust_lambda, uint32_t* tcnt, double* pvals) {
   // Association statistics can be provided in three ways:
-  // 1. Just p-values (pvals[]).
+  // 1. P-values (pvals[]), optionally with the corresponding 1df chi-square
+  //    stats (in chi[]) for genomic control.  Negative and nan p-values are
+  //    invalid; zero is valid.
   // 2. T statistics (in chi[]) and dfs (in tcnt[]).
   // 3. 1df chi-square stats (in chi[]).
   unsigned char* bigstack_mark = g_bigstack_base;
@@ -285,11 +309,14 @@ int32_t multcomp(char* outname, char* outname_end, uint32_t* marker_uidxs, uintp
   if (pvals) {
     for (cur_idx = 0; cur_idx < chi_ct; cur_idx++) {
       dxx = pvals[cur_idx];
-      dyy = inverse_chiprob(dxx, 1);
-      if (dyy >= 0) {
+      if (dxx >= 0) {
 	sp[uii] = dxx;
 	new_order[uii] = marker_uidxs[cur_idx];
-	schi[uii] = dyy;
+	if (skip_gc) {
+	  schi[uii] = 0.0;
+	} else {
+	  schi[uii] = chi? chi[cur_idx] : pval_to_chisq_1df(dxx);
+	}
 	uii++;
       }
     }
@@ -458,7 +485,7 @@ int32_t multcomp(char* outname, char* outname_end, uint32_t* marker_uidxs, uintp
   cur_idx = 0;
   if (!is_log10) {
     if (output_min_p == 0.0) {
-      memcpy(output_min_p_str, "       INF ", 11);
+      memcpy(output_min_p_str, "         0 ", 11);
     } else {
       bufptr = dtoa_g_wxp4x(output_min_p, 10, ' ', output_min_p_str);
       output_min_p_strlen = (uintptr_t)(bufptr - output_min_p_str);
@@ -568,6 +595,9 @@ int32_t multcomp(char* outname, char* outname_end, uint32_t* marker_uidxs, uintp
       printf("\b\b%u%%", pct);
       fflush(stdout);
     }
+  }
+  if (fclose_null(&outfile)) {
+    goto multcomp_ret_WRITE_FAIL;
   }
   fputs("\b\b\b", stdout);
   LOGPRINTFWW("--adjust values (%" PRIuPTR " %s%s) written to %s .\n", chi_ct, is_set_test? "nonempty set" : "variant", (chi_ct == 1)? "" : "s", outname);
@@ -7684,6 +7714,9 @@ int32_t model_assoc(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, cha
 	}
       }
     }
+    if (outfile_msa && fclose_null(&outfile_msa)) {
+      goto model_assoc_ret_WRITE_FAIL;
+    }
     putc_unlocked('\r', stdout);
     LOGPRINTF("%u %s permutation%s complete.\n", perms_done, model_maxt_nst? "max(T)" : "(adaptive)", (perms_done != 1)? "s" : "");
     if (model_fisher && (model_modifier & MODEL_PTREND)) {
@@ -9048,6 +9081,9 @@ int32_t qassoc(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, char* ou
 	  }
 	}
       }
+    }
+    if (outfile_msa && fclose_null(&outfile_msa)) {
+      goto qassoc_ret_WRITE_FAIL;
     }
     putc_unlocked('\r', stdout);
     LOGPRINTF("%u %s permutation%s complete.\n", g_perms_done, perm_maxt_nst? "max(T)" : "(adaptive)", (g_perms_done != 1)? "s" : "");
@@ -10655,7 +10691,8 @@ int32_t testmiss(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, char* 
 	if (umm > max_thread_ct) {
 	  umm = max_thread_ct;
 	}
-	for (uii = 0; uii < max_thread_ct; uii++) {
+	// idle threads don't initialize their results
+	for (uii = 0; uii < umm; uii++) {
 	  dptr = &(g_maxt_thread_results[uii * ulii]);
 	  ujj = g_perms_done;
 	  ukk = ujj + g_perm_vec_ct;
@@ -10729,6 +10766,9 @@ int32_t testmiss(pthread_t* threads, FILE* bedfile, uintptr_t bed_offset, char* 
 	  }
 	}
       }
+    }
+    if (outfile_msa && fclose_null(&outfile_msa)) {
+      goto testmiss_ret_WRITE_FAIL;
     }
     putc_unlocked('\r', stdout);
     LOGPRINTF("%u %s permutation%s complete.\n", g_perms_done, perm_maxt? "max(T)" : "(adaptive)", (g_perms_done != 1)? "s" : "");

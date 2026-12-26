@@ -3674,8 +3674,11 @@ double fepi_counts_to_boost_chisq(uint32_t* counts, double* p_bc, double* p_ca, 
   // interaction_measure = (interaction_measure + log(tau)) * sum * 2;
   sum_recip = recip_cache[sum];
   interaction_measure = 2 * (interaction_measure + ((int32_t)sum) * log(tau * sum_recip));
-  // > instead of >= for maximum compatibility, I guess
-  if (interaction_measure > alpha1sq_ptr[df_adj]) {
+  // This is just a screen (the approximation is an upper bound); the reporting
+  // threshold is applied to the refined statistic below.
+  // Rounding error can make this slightly negative, so alpha1sq == 0
+  // ('--epi1 1') must be special-cased.
+  if ((interaction_measure >= alpha1sq_ptr[df_adj]) || ((alpha1sq_ptr[df_adj] == 0.0) && (interaction_measure == interaction_measure))) {
     for (uii = 0; uii < 18; uii++) {
       mu_tmp[uii] = 1.0;
     }
@@ -3759,13 +3762,12 @@ double fepi_counts_to_boost_chisq(uint32_t* counts, double* p_bc, double* p_ca, 
       // statistic would otherwise be reported with P = 0
       interaction_measure = 0.0;
     }
-    memcpy(ularr, &interaction_measure, sizeof(double));
-    // save df_adj in low two bits
-    ularr[0] &= ~(3 * ONELU);
-    ularr[0] |= df_adj;
-    memcpy(chisq_ptr, ularr, sizeof(double));
-    if (interaction_measure < alpha1sq_ptr[df_adj]) {
-      interaction_measure = alpha1sq_ptr[df_adj];
+    if (interaction_measure >= alpha1sq_ptr[df_adj]) {
+      memcpy(ularr, &interaction_measure, sizeof(double));
+      // save df_adj in low two bits
+      ularr[0] &= ~(3 * ONELU);
+      ularr[0] |= df_adj;
+      memcpy(chisq_ptr, ularr, sizeof(double));
     }
   }
   if (interaction_measure >= alpha2sq_ptr[df_adj]) {
@@ -4034,7 +4036,8 @@ THREAD_RET_TYPE fast_epi_thread(void* arg) {
 	  }
 
 	  // if approximate zsq >= epi1 threshold but more accurate value is
-	  // not, we still want to save the more accurate value
+	  // not, the pair isn't reported, but the more accurate value is still
+	  // used for epi2 counting and best_chisq
 	  // also, we want epi2 counting to be df-sensitive
 	  // (punt on df/best_chisq for now)
 	  zsq = fepi_counts_to_boost_chisq(counts, p_bc_ptr, p_ca_ptr, alpha1sq_ptr, alpha2sq_ptr, df_adj, &(all_chisq_write[block_idx2]), &n_sig_ct_fixed, &(n_sig_ct2[block_idx2]));
@@ -9791,7 +9794,7 @@ int32_t epistasis_report(pthread_t* threads, Epi_info* epi_ip, FILE* bedfile, ui
   if (max_thread_ct > job_size) {
     max_thread_ct = job_size;
   }
-  if (bigstack_calloc_d(marker_ct1, &best_chisq) ||
+  if (bigstack_alloc_d(marker_ct1, &best_chisq) ||
       bigstack_calloc_ui(marker_ct1, &best_ids) ||
       bigstack_calloc_ui(marker_ct1, &n_sig_cts) ||
       bigstack_calloc_ui(marker_ct1, &fail_cts) ||
@@ -9803,6 +9806,11 @@ int32_t epistasis_report(pthread_t* threads, Epi_info* epi_ip, FILE* bedfile, ui
     if (bigstack_calloc_ui(marker_ct1, &gap_cts)) {
       goto epistasis_report_ret_NOMEM;
     }
+  }
+  // Statistics can be zero, so this must be lower for the first valid partner to
+  // be recorded.
+  for (ulii = 0; ulii < marker_ct1; ulii++) {
+    best_chisq[ulii] = -1;
   }
   bigstack_mark3 = g_bigstack_base;
 
@@ -9822,15 +9830,8 @@ int32_t epistasis_report(pthread_t* threads, Epi_info* epi_ip, FILE* bedfile, ui
     g_epi_alpha1sq[1] = inverse_chiprob(dxx, 2);
     g_epi_alpha1sq[2] = inverse_chiprob(dxx, 1);
     g_epi_alpha2sq[0] = inverse_chiprob(epi_ip->epi2, 4);
-    if (g_epi_alpha1sq[0] == g_epi_alpha2sq[0]) {
-      // count final instead of screening p-value hits
-      g_epi_alpha2sq[0] *= 1 + SMALL_EPSILON;
-      g_epi_alpha2sq[1] = g_epi_alpha1sq[1] * (1 + SMALL_EPSILON);
-      g_epi_alpha2sq[2] = g_epi_alpha1sq[2] * (1 + SMALL_EPSILON);
-    } else {
-      g_epi_alpha2sq[1] = inverse_chiprob(epi_ip->epi2, 2);
-      g_epi_alpha2sq[2] = inverse_chiprob(epi_ip->epi2, 1);
-    }
+    g_epi_alpha2sq[1] = inverse_chiprob(epi_ip->epi2, 2);
+    g_epi_alpha2sq[2] = inverse_chiprob(epi_ip->epi2, 1);
     if (bigstack_alloc_d(pheno_nm_ct + 1, &g_epi_recip_cache)) {
       goto epistasis_report_ret_NOMEM;
     }
@@ -10494,6 +10495,9 @@ int32_t epistasis_report(pthread_t* threads, Epi_info* epi_ip, FILE* bedfile, ui
   if (is_triangular) {
     tests_thrown_out /= 2; // all fails double-counted in triangle case
   }
+  if (fclose_null(&outfile)) {
+    goto epistasis_report_ret_WRITE_FAIL;
+  }
   fputs("\b\b", stdout);
   LOGPRINTF("done.\n");
   LOGPRINTFWW("%" PRIu64 " valid test%s performed, summary written to %s .\n", tests_expected - tests_thrown_out, (tests_expected - tests_thrown_out == 1)? "" : "s", outname);
@@ -11152,7 +11156,8 @@ int32_t epi_summary_merge(Epi_info* epi_ip, char* outname, char* outname_end) {
 	goto epi_summary_merge_ret_INVALID_CHISQ;
       }
     } else {
-      cur_chisq = 0;
+      // must be less than any valid statistic
+      cur_chisq = -1;
     }
     *lle_pp = lle_alloc(bufptr, chrom_len, id_ptr, id_len, nsig, ntot, cur_chisq);
     if (!(*lle_pp)) {
@@ -11321,7 +11326,11 @@ int32_t epi_summary_merge(Epi_info* epi_ip, char* outname, char* outname_end) {
     bufptr = memseta(bufptr, 32, 3);
     bufptr = uint32toa_w10x(ntot, ' ', bufptr);
     bufptr = dtoa_g_wxp4x(((double)((int32_t)nsig)) / ((double)((int32_t)ntot)), 12, ' ', bufptr);
-    bufptr = dtoa_g_wxp4x(lle_ptr->best_chisq, 12, ' ', bufptr);
+    if (ntot) {
+      bufptr = dtoa_g_wxp4x(lle_ptr->best_chisq, 12, ' ', bufptr);
+    } else {
+      bufptr = memcpya(bufptr, "          NA ", 13);
+    }
     // no need to special-case ntot == 0, this code correctly copies 'NA'
     bufptr2 = lle_ptr->best_chr_and_snp;
     bufptr3 = (char*)memchr(bufptr2, '\t', MAXLINELEN);

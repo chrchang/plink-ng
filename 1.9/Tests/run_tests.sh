@@ -207,4 +207,9 @@ cd TEST_19_RELATEDNESS_FIXES
 cd ..
 echo "TEST_19_RELATEDNESS_FIXES passed."
 
+cd TEST_19_ASSOC_FIXES
+./run_tests.sh "$p19" > TEST_19_ASSOC_FIXES.log
+cd ..
+echo "TEST_19_ASSOC_FIXES passed."
+
 echo "All tests passed."
