@@ -722,6 +722,47 @@ BoolErr LogisticRegressionF(const float* yy, const float* xx, const float* sampl
   }
 }
 
+// Returns 1 if a logistic regression which didn't report failure is actually
+// diverging due to (quasi-)complete separation.  The log-likelihood approaches
+// a finite limit in that case, so it can satisfy the convergence criterion
+// even though the coefficients are headed to infinity and the standard errors
+// are meaningless.
+//
+// dcoef must be the final Newton step (which was *subtracted* from the
+// previous coefficients to get coef).  Under separation, it keeps increasing
+// some samples' log-odds in the direction of their phenotype by ~1 or more per
+// iteration, without moving any sample in the wrong direction.  Otherwise, it
+// is either tiny, or it moves samples both ways.
+//
+// eta_buf must have space for sample_ct elements, rounded up to a vector
+// boundary.
+static uint32_t LogisticIsSeparatedF(const float* yy, const float* xx, const float* coef, const float* dcoef, uint32_t sample_ct, uint32_t predictor_ct, float* eta_buf) {
+  // Skip the matrix-vector multiply in the usual case where the coefficients
+  // have settled.
+  uint32_t pred_idx = 0;
+  for (; pred_idx != predictor_ct; ++pred_idx) {
+    if (fabsf(dcoef[pred_idx]) > S_CAST(float, 1e-3) * fabsf(coef[pred_idx])) {
+      break;
+    }
+  }
+  if (pred_idx == predictor_ct) {
+    return 0;
+  }
+  const uintptr_t sample_ctav = RoundUpPow2(sample_ct, kFloatPerFVec);
+  ColMajorFmatrixVectorMultiplyStrided(xx, dcoef, sample_ct, sample_ctav, predictor_ct, eta_buf);
+  float max_toward = S_CAST(float, 0.0);
+  float max_away = S_CAST(float, 0.0);
+  for (uint32_t sample_idx = 0; sample_idx != sample_ct; ++sample_idx) {
+    const float toward = (yy[sample_idx] != S_CAST(float, 0.0))? (-eta_buf[sample_idx]) : eta_buf[sample_idx];
+    if (toward > max_toward) {
+      max_toward = toward;
+    } else if (-toward > max_away) {
+      max_away = -toward;
+    }
+  }
+  return (max_toward > S_CAST(float, 0.5)) && (max_away < S_CAST(float, 0.1) * max_toward);
+}
+
 #ifdef __LP64__
 void CopyAndMeanCenterF(const float* src, uintptr_t ct, float* __restrict dst) {
   const uintptr_t fullvec_ct = ct / kFloatPerFVec;
@@ -2256,7 +2297,12 @@ THREAD_FUNC_DECL GlmLogisticThreadF(void* raw_arg) {
                 }
               }
               if (!cur_cc_residualize) {
-                if (LogisticRegressionF(nm_pheno_buf, nm_predictors_pmaj_buf, nullptr, nm_sample_ct, cur_predictor_ct, coef_return, &is_unfinished, cholesky_decomp_return, pp_buf, sample_variance_buf, hh_return, gradient_buf, dcoef_buf)) {
+                BoolErr logistic_fail = LogisticRegressionF(nm_pheno_buf, nm_predictors_pmaj_buf, nullptr, nm_sample_ct, cur_predictor_ct, coef_return, &is_unfinished, cholesky_decomp_return, pp_buf, sample_variance_buf, hh_return, gradient_buf, dcoef_buf);
+                if ((!logistic_fail) && LogisticIsSeparatedF(nm_pheno_buf, nm_predictors_pmaj_buf, coef_return, dcoef_buf, nm_sample_ct, cur_predictor_ct, pp_buf)) {
+                  logistic_fail = 1;
+                  is_unfinished = 0;
+                }
+                if (logistic_fail) {
                   if (is_sometimes_firth) {
                     ZeroFArr(cur_predictor_ctav, coef_return);
                     goto GlmLogisticThreadF_firth_fallback;
@@ -2944,6 +2990,33 @@ BoolErr LogisticRegressionD(const double* yy, const double* xx, const double* sa
   ComputeHessianD(xx, vv, sample_ct, predictor_ct, hh);
   CholeskyDecompositionD(hh, predictor_ct, ll);
   return 0;
+}
+
+static uint32_t LogisticIsSeparatedD(const double* yy, const double* xx, const double* coef, const double* dcoef, uint32_t sample_ct, uint32_t predictor_ct, double* eta_buf) {
+  // Skip the matrix-vector multiply in the usual case where the coefficients
+  // have settled.
+  uint32_t pred_idx = 0;
+  for (; pred_idx != predictor_ct; ++pred_idx) {
+    if (fabs(dcoef[pred_idx]) > 1e-3 * fabs(coef[pred_idx])) {
+      break;
+    }
+  }
+  if (pred_idx == predictor_ct) {
+    return 0;
+  }
+  const uintptr_t sample_ctav = RoundUpPow2(sample_ct, kDoublePerDVec);
+  ColMajorMatrixVectorMultiplyStrided(xx, dcoef, sample_ct, sample_ctav, predictor_ct, eta_buf);
+  double max_toward = 0.0;
+  double max_away = 0.0;
+  for (uint32_t sample_idx = 0; sample_idx != sample_ct; ++sample_idx) {
+    const double toward = (yy[sample_idx] != 0.0)? (-eta_buf[sample_idx]) : eta_buf[sample_idx];
+    if (toward > max_toward) {
+      max_toward = toward;
+    } else if (-toward > max_away) {
+      max_away = -toward;
+    }
+  }
+  return (max_toward > 0.5) && (max_away < 0.1 * max_toward);
 }
 
 #ifdef __LP64__
@@ -4927,7 +5000,12 @@ THREAD_FUNC_DECL GlmLogisticThreadD(void* raw_arg) {
                 }
               }
               if (!cur_cc_residualize) {
-                if (LogisticRegressionD(nm_pheno_buf, nm_predictors_pmaj_buf, nullptr, nm_sample_ct, cur_predictor_ct, &is_unfinished, coef_return, cholesky_decomp_return, pp_buf, sample_variance_buf, hh_return, gradient_buf, dcoef_buf, inv_1d_buf, dbl_2d_buf)) {
+                BoolErr logistic_fail = LogisticRegressionD(nm_pheno_buf, nm_predictors_pmaj_buf, nullptr, nm_sample_ct, cur_predictor_ct, &is_unfinished, coef_return, cholesky_decomp_return, pp_buf, sample_variance_buf, hh_return, gradient_buf, dcoef_buf, inv_1d_buf, dbl_2d_buf);
+                if ((!logistic_fail) && LogisticIsSeparatedD(nm_pheno_buf, nm_predictors_pmaj_buf, coef_return, dcoef_buf, nm_sample_ct, cur_predictor_ct, pp_buf)) {
+                  logistic_fail = 1;
+                  is_unfinished = 0;
+                }
+                if (logistic_fail) {
                   if (is_sometimes_firth) {
                     ZeroDArr(cur_predictor_ctav, coef_return);
                     goto GlmLogisticThreadD_firth_fallback;
@@ -6988,6 +7066,11 @@ PglErr GlmFirthPerm(const char* cur_pheno_name, const uintptr_t* orig_pheno_cc, 
     logputs("\n");
     if (converge_fail_ct) {
       logerrprintfww("Warning: %" PRIuPTR " permutation%s skipped due to residual convergence failure.\n", converge_fail_ct, (converge_fail_ct == 1)? "" : "s");
+    }
+    if (mperm_best_file) {
+      if (unlikely(fclose_null(&mperm_best_file))) {
+        goto GlmFirthPerm_ret_WRITE_FAIL;
+      }
     }
     if (mperm_all_stats) {
       if (unlikely(CswriteCloseNull(&mperm_all_css, mperm_all_cswritep))) {

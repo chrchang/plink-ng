@@ -1,0 +1,102 @@
+"""When cases and controls are (quasi-)completely separated by the predictors,
+the logistic regression maximum-likelihood estimate doesn't exist, but the
+log-likelihood still converges.  firth-fallback must use Firth regression, and
+no-firth must report an error, instead of printing a huge standard error and a
+p-value near 1.
+
+Usage: python3 check_separation.py {plink2} [up to 2 extra plink2 args]
+"""
+
+import os
+import subprocess
+import sys
+
+plink2 = sys.argv[1:]
+failed = 0
+
+
+def check(name, ok, detail=""):
+    global failed
+    print(("ok: " if ok else "FAILED: ") + name, "" if ok else detail)
+    if not ok:
+        failed = 1
+
+
+def fixture(cells):
+    """cells: {A1 count: (control count, case count)}"""
+    geno = []
+    pheno = []
+    for g in sorted(cells):
+        for status, ct in enumerate(cells[g]):
+            geno += [g] * ct
+            pheno += [status + 1] * ct
+    n = len(geno)
+    with open("tmp_s.fam", "w") as f:
+        f.write("".join("F i%d 0 0 %d %d\n" % (i, 1 + i % 2, pheno[i]) for i in range(n)))
+    with open("tmp_s.bim", "w") as f:
+        f.write("1 s0 0 1 A G\n")
+    buf = bytearray(b"\x6c\x1b\x01")
+    for j in range(0, n, 4):
+        buf.append(sum((3, 2, 0)[g] << (2 * k) for k, g in enumerate(geno[j : j + 4])))
+    with open("tmp_s.bed", "wb") as f:
+        f.write(buf)
+    with open("tmp_cov.txt", "w") as f:
+        f.write("#FID IID C0\n" + "".join("F i%d %g\n" % (i, (i * 7) % 11 - 5) for i in range(n)))
+
+
+def glm(flags):
+    """Returns the rows of the --glm report, as dicts."""
+    for fname in os.listdir("."):
+        if fname.startswith("plink2_out."):
+            os.remove(fname)
+    subprocess.check_call(
+        plink2 + ["--bfile", "tmp_s", "--out", "plink2_out", "--glm"] + flags.split(),
+        stdout=subprocess.DEVNULL,
+    )
+    fname = [f for f in os.listdir(".") if f.startswith("plink2_out.PHENO1.glm")][0]
+    with open(fname) as f:
+        rows = [line.split() for line in f]
+    return [dict(zip(rows[0], row)) for row in rows[1:]]
+
+
+SEPARATED = (
+    # no cases among A1 homozygotes, everything else mixed
+    ("genotypic", {0: (40, 20), 1: (30, 30), 2: (12, 0)}),
+    ("hethom", {0: (40, 20), 1: (30, 30), 2: (12, 0)}),
+    ("recessive", {0: (40, 20), 1: (30, 30), 2: (12, 0)}),
+    # no controls among A1 homozygotes
+    ("recessive", {0: (40, 20), 1: (30, 30), 2: (0, 12)}),
+    # additive model: only heterozygotes are mixed
+    ("", {0: (30, 0), 1: (30, 30), 2: (0, 30)}),
+)
+STAT_COLS = ("OR", "LOG(OR)_SE", "Z_OR_F_STAT", "Z_STAT", "P", "ERRCODE")
+
+for model, cells in SEPARATED:
+    fixture(cells)
+    for prec in ("", "single-prec-cc"):
+        for cov in ("allow-no-covars", "hide-covar --covar tmp_cov.txt"):
+            desc = "%s %s, %s" % (model or "additive", prec, cov.split()[0])
+            args = " ".join((model, prec, "%s", "cols=+firth", cov))
+            rows = glm(args % "firth-fallback")
+            firth_rows = glm(args.replace(" cols=+firth", "") % "firth")
+            check("firth-fallback uses Firth regression: " + desc, all(r["FIRTH?"] == "Y" and r["ERRCODE"] == "." for r in rows), rows)
+            check(
+                "firth-fallback matches firth: " + desc,
+                [[r.get(c) for c in STAT_COLS] for r in rows] == [[r.get(c) for c in STAT_COLS] for r in firth_rows],
+                (rows, firth_rows),
+            )
+            rows = glm(args.replace(" cols=+firth", "") % "no-firth")
+            check("no-firth reports an error: " + desc, all(r["P"] == "NA" and r["ERRCODE"] != "." for r in rows), rows)
+
+# One sample away from separation: the regular estimate exists.
+for model, cells in (("genotypic", {0: (40, 20), 1: (30, 30), 2: (12, 1)}), ("", {0: (30, 1), 1: (30, 30), 2: (0, 30)})):
+    fixture(cells)
+    for prec in ("", "single-prec-cc"):
+        rows = glm("%s %s firth-fallback cols=+firth allow-no-covars" % (model, prec))
+        check(
+            "logistic regression is still used without separation: %s %s" % (model or "additive", prec),
+            all(r["FIRTH?"] == "N" and r["ERRCODE"] == "." for r in rows),
+            rows,
+        )
+
+sys.exit(failed)
