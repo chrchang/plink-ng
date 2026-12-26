@@ -1022,9 +1022,9 @@ CONSTI32(kSeparationMaxit, 50);
 // separation, or it just hasn't reached the actual estimate yet.
 //
 // We first try to prove separation.  If that fails, we perform additional
-// Newton iterations until either the coefficients settle, or we're clearly
-// limited by double-precision accuracy; in the latter case, any estimate would
-// be meaningless, so it's also treated as separation.  (Under separation, or
+// Newton iterations until the coefficients settle.  If they don't within
+// kSeparationMaxit iterations, or the hessian becomes numerically singular,
+// that's also treated as separation.  (Under separation, or
 // when a sample is extremely close to the boundary, a Newton step changes some
 // samples' log-odds by ~1.)
 //
@@ -1154,6 +1154,10 @@ static uint32_t SeparationResolve(const SeparationInput* sip, const double* firs
     // Under separation, the first condition can be satisfied, but the second
     // can't be.  Conversely, when a covariate has an extreme outlier, rounding
     // error may prevent that sample's log-odds from settling in absolute terms.
+    // (No matter how small the decrement is, it isn't enough to establish
+    // separation: a step which changes an outlier's log-odds by ~1 may have a
+    // negligible effect on all other samples, until the outlier's log-odds are
+    // large enough.)
     if (decrement < 1e-8) {
       uint32_t sample_idx = 0;
       for (; sample_idx != sample_ct; ++sample_idx) {
@@ -1170,11 +1174,6 @@ static uint32_t SeparationResolve(const SeparationInput* sip, const double* firs
       if (sample_idx == sample_ct) {
         is_settled = 1;
         continue;
-      }
-      if (decrement < 1e-16) {
-        // Some samples' log-odds are still changing by a nontrivial amount,
-        // but the data contains practically no information about them.
-        return 1;
       }
     }
     if ((iteration % 8 == 7) && SeparationIsProven(sip, step, ll, proof_buf)) {

@@ -169,4 +169,24 @@ for tiny in (1e-8, 0, -1e-8):
         else:
             check("separation, control at %g: %s" % (tiny, flags), row["ERRCODE"] == "LOGISTIC_CONVERGE_FAIL", row)
 
+# Both outcomes are present at covariate values 0 and 1, so there's no
+# separation.  But the outlier is so extreme that the coefficient change needed
+# to move its log-odds by 1 is negligible for all other samples.
+geno = []
+pheno = []
+cov = []
+for g in (0, 1):
+    for c, ctrl_ct, case_ct in ((0, 100, 100), (1, 1, 1), (2000000, 0, 1)):
+        geno += [g] * (ctrl_ct + case_ct)
+        pheno += [1] * ctrl_ct + [2] * case_ct
+        cov += [c] * (ctrl_ct + case_ct)
+write_fileset(geno, pheno, cov)
+for flags in ("no-firth", "intercept no-firth", "firth-fallback cols=+firth"):
+    row = [r for r in glm(flags + " --covar tmp_cov.txt") if r["TEST"] == "C0"][0]
+    check(
+        "very extreme covariate outlier isn't mistaken for separation: %s" % flags,
+        row.get("FIRTH?", "N") == "N" and row["ERRCODE"] == "." and abs(float(row["P"]) - 0.999945) < 0.00001,
+        row,
+    )
+
 sys.exit(failed)
