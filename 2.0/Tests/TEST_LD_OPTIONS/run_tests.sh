@@ -62,6 +62,54 @@ for cmd in pairwise pairphase; do
     done
 done
 
+# --- --indep with --indep-preferred ---
+# a, b, c, d are independent, and x is a noisy sum of them.  VIFs are 10 for x,
+# and 3.25 for the others.
+awk 'BEGIN {
+    OFS = "\t"
+    print "##fileformat=VCFv4.2"
+    print "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">"
+    line = "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT"
+    for (i = 0; i < 64; ++i) { line = line "\tS" i }
+    print line
+    split("a b x c d", ids, " ")
+    split("1 2 0 4 8", bits, " ")
+    for (v = 1; v <= 5; ++v) {
+        line = "1\t" (1000 * v) "\t" ids[v] "\tA\tC\t.\t.\t.\tGT"
+        for (i = 0; i < 64; ++i) {
+            if (bits[v]) {
+                dosage = 2 * (int(i / bits[v]) % 2)
+            } else {
+                dosage = (i % 2) + (int(i / 2) % 2) + (int(i / 4) % 2) + (int(i / 8) % 2) - 1
+                if (dosage < 0) { dosage = 0 }
+                if (dosage > 2) { dosage = 2 }
+            }
+            line = line "\t" ((dosage == 0)? "0/0" : ((dosage == 1)? "0/1" : "1/1"))
+        }
+        print line
+    }
+}' > tmp_vif.vcf
+$plink2 --vcf tmp_vif.vcf --make-pgen --out tmp_vif > /dev/null
+$plink2 --pfile tmp_vif --indep 5 1 5 --out tmp_vif0 > /dev/null
+test "$(tr '\n' ' ' < tmp_vif0.prune.in)" = "a b c d "
+# Only x exceeds the threshold, but removing any other variant is enough to fix
+# that.
+echo x > tmp_vif_pref1.txt
+$plink2 --pfile tmp_vif --indep 5 1 5 --indep-preferred tmp_vif_pref1.txt --out tmp_vif1 > /dev/null
+grep -qx x tmp_vif1.prune.in
+test "$(wc -l < tmp_vif1.prune.in)" -eq 4
+# If everything is preferred, the result is the same as without the flag.
+printf 'a\nb\nx\nc\nd\n' > tmp_vif_pref2.txt
+$plink2 --pfile tmp_vif --indep 5 1 5 --indep-preferred tmp_vif_pref2.txt --out tmp_vif2 > /dev/null
+diff -q tmp_vif0.prune.in tmp_vif2.prune.in
+# Preferred variants are pruned as if the others were absent.
+awk '!/^#/ && NR % 3 == 0 {print $3}' tmp_data.pvar > tmp_vif_pref3.txt
+$plink2 --pfile tmp_data --indep 1000kb 1.5 --indep-preferred tmp_vif_pref3.txt --out tmp_vif3 > /dev/null
+$plink2 --pfile tmp_data --extract tmp_vif_pref3.txt --indep 1000kb 1.5 --out tmp_vif4 > /dev/null
+grep -Fxf tmp_vif_pref3.txt tmp_vif3.prune.in | diff -q - tmp_vif4.prune.in
+test "$(wc -l < tmp_vif4.prune.in)" -gt 1
+test "$(wc -l < tmp_vif4.prune.out)" -gt 1
+
 # --- constant variants ---
 # These are treated as MAF=0 variants in LD with every other variant in the
 # window: removed when there's a non-constant variant in the window, and
@@ -100,7 +148,7 @@ done
 # are only displaced by other preferred variants.
 printf 'v5\nv8\nv11\n' > tmp_const_pref1.txt
 printf 'v4\nv5\nv8\nv9\nv11\nv12\n' > tmp_const_pref2.txt
-for args in "--indep-pairwise 1kb 0.5" "--indep-pairwise 1kb 0.5 --indep-order 1" "--indep-pairphase 1kb 0.5" "--indep-pairphase 1kb 0.5 --indep-order 1"; do
+for args in "--indep 1kb 2" "--indep-pairwise 1kb 0.5" "--indep-pairwise 1kb 0.5 --indep-order 1" "--indep-pairphase 1kb 0.5" "--indep-pairphase 1kb 0.5 --indep-order 1"; do
     $plink2 --pfile tmp_const $args --indep-preferred tmp_const_pref1.txt --out tmp_const2 > /dev/null
     test "$(tr '\n' ' ' < tmp_const2.prune.in)" = "v1 v2 v3 v4 v5 v6 v8 v11 v12 "
     $plink2 --pfile tmp_const $args --indep-preferred tmp_const_pref2.txt --out tmp_const3 > /dev/null
@@ -135,6 +183,9 @@ awk 'BEGIN {
 $plink2 --vcf tmp_singular.vcf --make-pgen --out tmp_singular > /dev/null
 $plink2 --pfile tmp_singular --indep 50 5 2 --out tmp_singular > /dev/null
 test "$(tr '\n' ' ' < tmp_singular.prune.in)" = "x1 x2 x4 x5 "
+echo x3 > tmp_singular_pref.txt
+$plink2 --pfile tmp_singular --indep 50 5 2 --indep-preferred tmp_singular_pref.txt --out tmp_singular_pref > /dev/null
+test "$(tr '\n' ' ' < tmp_singular_pref.prune.in)" = "x1 x3 x4 x5 "
 # With missing genotypes, the correlation matrix can be indefinite.  Here,
 # r(y,b) = 0.5, r(b,c) = -1, r(x,x_neg) = -1, and all other pairs, including
 # (y,c), are uncorrelated.  c is redundant given b, even though the only linear
@@ -166,6 +217,50 @@ awk 'BEGIN {
 $plink2 --vcf tmp_indef.vcf --make-pgen --out tmp_indef > /dev/null
 $plink2 --pfile tmp_indef --indep 5 5 2 --out tmp_indef > /dev/null
 test "$(tr '\n' ' ' < tmp_indef.prune.in)" = "b x y "
+echo c > tmp_indef_pref.txt
+$plink2 --pfile tmp_indef --indep 5 5 2 --indep-preferred tmp_indef_pref.txt --out tmp_indef_pref > /dev/null
+test "$(tr '\n' ' ' < tmp_indef_pref.prune.in)" = "c x y "
+# Here, each pair of variants is only observed together in its own block of 8
+# samples, and only v0 is preferred.  v0's VIF is 2, and those of v1-v4 are 0,
+# 1.5, 1.5, and -0.5.  Removing v2 or v3 is enough to get v0 under the
+# threshold, while removing v1 would make the matrix singular.  chr2 is the same
+# as chr1, except that v3 and v4 are swapped.
+awk 'BEGIN {
+    OFS = "\t"
+    print "##fileformat=VCFv4.2"
+    print "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">"
+    line = "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT"
+    for (i = 0; i < 80; ++i) { line = line "\tS" i }
+    print line
+    # 4 * correlation, for pairs 01 02 03 04 12 13 14 23 24 34
+    split("-2 2 0 2 -2 2 -4 -2 -2 2", r4, " ")
+    split("0 1 2 3 4 0 1 2 4 3", order, " ")
+    for (v = 1; v <= 10; ++v) {
+        chr = (v <= 5)? 1 : 2
+        line = chr "\t" v "\t" chr "v" order[v] "\tA\tC\t.\t.\t.\tGT"
+        pair = 0
+        for (j = 0; j < 4; ++j) {
+            for (k = j + 1; k < 5; ++k) {
+                ++pair
+                for (t = 0; t < 8; ++t) {
+                    a = t % 2
+                    if ((order[v] == k) && (t < 4 - r4[pair])) { a = 1 - a }
+                    if ((order[v] != j) && (order[v] != k)) { a = "." }
+                    line = line "\t" a "/" a
+                }
+            }
+        }
+        print line
+    }
+}' > tmp_zerodiag.vcf
+printf '1v0\n2v0\n' > tmp_zerodiag_pref.txt
+$plink2 --vcf tmp_zerodiag.vcf --make-pgen --out tmp_zerodiag > /dev/null
+$plink2 --pfile tmp_zerodiag --indep 5 5 1.6 --indep-preferred tmp_zerodiag_pref.txt --out tmp_zerodiag > /dev/null
+for chr in 1 2; do
+    # v2 and v3 are tied
+    grep "^$chr" tmp_zerodiag.prune.out | grep -qx "${chr}v[23]"
+    test "$(grep -c "^$chr" tmp_zerodiag.prune.out)" -eq 1
+done
 
 # --- --indep-pairphase ---
 # v5swap has the same genotypes as v5 (genotype r^2 = 1), but opposite phase

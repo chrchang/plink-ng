@@ -3867,9 +3867,12 @@ PglErr DispHelp(const char* const* argvk, uint32_t param_ct) {
 "    Compare against a second fileset instead of cases vs. controls, as if it\n"
 "    were merged in as the controls.\n"
                );
-    HelpPrint("indep-preferred\0indep-pairwise\0", &help_ctrl, 0,
+    HelpPrint("indep-preferred\0indep\0indep-pairwise\0indep-pairphase\0", &help_ctrl, 0,
 "  --indep-preferred <filename>   : Make LD-pruning commands try to keep the\n"
-"                                   variants listed in a file.\n"
+"                                   variants listed in a file.  (With --indep,\n"
+"                                   each window's listed variants are pruned\n"
+"                                   first, ignoring the unlisted variants; then\n"
+"                                   only unlisted variants can be removed.)\n"
               );
     HelpPrint("indep-order\0indep-pairwise\0", &help_ctrl, 0,
 "  --indep-order <mode> : Set LD-pruning order.\n"
