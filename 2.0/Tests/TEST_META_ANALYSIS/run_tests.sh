@@ -167,3 +167,13 @@ for files in "tmp_prec1.txt tmp_prec2.txt" "tmp_prec2.txt tmp_prec1.txt"; do
     $BUILD/plink2 $EXTRA1 $EXTRA2 --meta-analysis $files + qt no-map --out plink2_prec
     awk 'NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } { b = $col["BETA_R"]; p = $col["P_R"]; if ((b < 0.74999) || (b > 0.75001) || (p < 0.43857) || (p > 0.43859)) exit 1; ++n } END { exit ((NR != 2) || (n != 1)) }' plink2_prec.meta
 done
+# Rounding error in the pooled effect must not be mistaken for heterogeneity
+# when an SE is smaller than it (rs1, rs2; rs2 also covers re2), and pairwise
+# weight products must not overflow (rs3: tau^2 = 1, mean 1, SE sqrt(1/3)).
+printf 'SNP BETA SE\nrs1 0.9 3e-18\nrs2 0.1 7e-18\nrs3 0 1e-77\n' > tmp_round1.txt
+printf 'SNP BETA SE\nrs1 0 1\nrs2 0.1 1e-18\nrs3 1 1e-77\n' > tmp_round2.txt
+printf 'SNP BETA SE\nrs2 0.1 6e-18\nrs3 2 1e-77\n' > tmp_round3.txt
+for files in "tmp_round1.txt tmp_round2.txt tmp_round3.txt" "tmp_round3.txt tmp_round2.txt tmp_round1.txt"; do
+    $BUILD/plink2 $EXTRA1 $EXTRA2 --meta-analysis $files + qt no-map re2 --out plink2_round
+    awk 'NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } { b = $col["BETA_R"]; p = $col["P_R"]; i2 = $col["I2"]; if ($1 == "rs1") { if ((b != 0.9) || (p != 0) || (i2 != 0)) exit 1 } else if ($1 == "rs2") { if ((b != 0.1) || (p != 0) || (i2 != 0) || ($col["TAU2"] != 0)) exit 1 } else if ((b < 0.99999) || (b > 1.00001) || (p < 0.083264) || (p > 0.083265)) exit 1; ++n } END { exit ((NR != 4) || (n != 3)) }' plink2_round.meta
+done

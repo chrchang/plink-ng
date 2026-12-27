@@ -860,13 +860,21 @@ static PglErr MetaSetupCols(const MetaInfo* mip, const char* header_start, const
 // and tau^2, and returns the maximized log-likelihood.  tau^2 is truncated at
 // zero, which is what puts it on the boundary of its parameter space.
 double MetaRandomEffectsMl(const double* betas, const double* vars, uint32_t study_ct, double* mu_ptr, double* tau2_ptr) {
+  // Weights are multiplied by (min_var + tau2), so that their squares can't
+  // overflow.
+  double min_var = vars[0];
+  for (uint32_t sidx = 1; sidx != study_ct; ++sidx) {
+    if (vars[sidx] < min_var) {
+      min_var = vars[sidx];
+    }
+  }
   double tau2 = 0.0;
   double mu = 0.0;
   for (uint32_t iter = 0; iter != 200; ++iter) {
     double sum_w = 0.0;
     double sum_wbeta = 0.0;
     for (uint32_t sidx = 0; sidx != study_ct; ++sidx) {
-      const double ww = 1.0 / (vars[sidx] + tau2);
+      const double ww = (min_var + tau2) / (vars[sidx] + tau2);
       sum_w += ww;
       sum_wbeta += ww * betas[sidx];
     }
@@ -874,7 +882,7 @@ double MetaRandomEffectsMl(const double* betas, const double* vars, uint32_t stu
     double num = 0.0;
     double den = 0.0;
     for (uint32_t sidx = 0; sidx != study_ct; ++sidx) {
-      const double ww = 1.0 / (vars[sidx] + tau2);
+      const double ww = (min_var + tau2) / (vars[sidx] + tau2);
       const double w2 = ww * ww;
       const double dxx = betas[sidx] - mu;
       num += w2 * (dxx * dxx - vars[sidx]);
@@ -893,7 +901,7 @@ double MetaRandomEffectsMl(const double* betas, const double* vars, uint32_t stu
   double sum_w = 0.0;
   double sum_wbeta = 0.0;
   for (uint32_t sidx = 0; sidx != study_ct; ++sidx) {
-    const double ww = 1.0 / (vars[sidx] + tau2);
+    const double ww = (min_var + tau2) / (vars[sidx] + tau2);
     sum_w += ww;
     sum_wbeta += ww * betas[sidx];
   }
@@ -1269,12 +1277,13 @@ PglErr MetaAnalysis(const MetaInfo* mip, uint32_t max_thread_ct, char* outname, 
           ++used_ct;
         }
       }
-      double sum_w = 0.0;
-      double sum_wbeta = 0.0;
-      // Sum of w_i * w_j over all i < j.  2 * sum_ww / sum_w is equal to the
-      // usual sum_w - (sum of squared weights) / sum_w, without the
-      // catastrophic cancellation when one weight dominates.
-      double sum_ww = 0.0;
+      // To avoid catastrophic cancellation and overflow when standard errors
+      // are tiny and/or very different, effects are measured relative to the
+      // most precise study's ("reference"), and the other studies' weights are
+      // scaled by the square of the second-smallest SE.
+      uint32_t ref_rec_idx = 0;
+      double min_se = DBL_MAX;
+      double min_se2 = DBL_MAX;
       // METAL's weighted Z: each study's signed Z, weighted by the square root
       // of its effective sample size.
       double sum_wz = 0.0;
@@ -1287,10 +1296,14 @@ PglErr MetaAnalysis(const MetaInfo* mip, uint32_t max_thread_ct, char* outname, 
       for (uint32_t rec_idx = 0; rec_idx != used_ct; ++rec_idx) {
         const MetaRecord* cur_rec = &(group_recs[rec_idx]);
         const double cur_beta = cur_rec->beta;
-        const double cur_w = 1.0 / (cur_rec->se * cur_rec->se);
-        sum_ww += cur_w * sum_w;
-        sum_w += cur_w;
-        sum_wbeta += cur_w * cur_beta;
+        const double cur_se = cur_rec->se;
+        if (cur_se < min_se) {
+          min_se2 = min_se;
+          min_se = cur_se;
+          ref_rec_idx = rec_idx;
+        } else if (cur_se < min_se2) {
+          min_se2 = cur_se;
+        }
         if (weighted_z) {
           const double abs_z = sqrt(LnPToChisq(cur_rec->ln_pval, 1));
           const double cur_z = (cur_beta > 0.0)? abs_z : (-abs_z);
@@ -1308,26 +1321,53 @@ PglErr MetaAnalysis(const MetaInfo* mip, uint32_t max_thread_ct, char* outname, 
       if ((used_ct == 1) && (!report_all)) {
         continue;
       }
-      const double beta_fe = sum_wbeta / sum_w;
-      const double se_fe = sqrt(1.0 / sum_w);
+      const double ref_beta = group_recs[ref_rec_idx].beta;
+      const double se_ratio = min_se / min_se2;
+      // These exclude the reference study.
+      double sum_w = 0.0;
+      double sum_wbeta = 0.0;
+      double sum_ww = 0.0;  // w_i * w_j over all i < j
+      for (uint32_t rec_idx = 0; rec_idx != used_ct; ++rec_idx) {
+        if (rec_idx == ref_rec_idx) {
+          continue;
+        }
+        const MetaRecord* cur_rec = &(group_recs[rec_idx]);
+        const double sqrt_w = min_se2 / cur_rec->se;
+        const double cur_w = sqrt_w * sqrt_w;
+        sum_ww += cur_w * sum_w;
+        sum_w += cur_w;
+        sum_wbeta += cur_w * (cur_rec->beta - ref_beta);
+      }
+      // Total weight, multiplied by min_se^2.
+      const double total_w = 1.0 + se_ratio * se_ratio * sum_w;
+      // Pooled effect, minus ref_beta.
+      const double beta_fe_delta = se_ratio * se_ratio * sum_wbeta / total_w;
+      const double beta_fe = ref_beta + beta_fe_delta;
+      const double se_fe = min_se / sqrt(total_w);
       const double z_fe = beta_fe / se_fe;
       const double ln_p_fe = ZscoreToLnP(z_fe);
       // Cochran's Q, and the DerSimonian-Laird random-effects estimate built
       // from it.
       double qq = 0.0;
+      double scaled_qq = 0.0;  // qq * min_se2^2
       uint32_t re2_ct = 0;
       for (uint32_t rec_idx = 0; rec_idx != used_ct; ++rec_idx) {
         const MetaRecord* cur_rec = &(group_recs[rec_idx]);
         const double cur_beta = cur_rec->beta;
-        const double cur_var = cur_rec->se * cur_rec->se;
         if (re2) {
           re2_betas[re2_ct] = cur_beta;
-          re2_vars[re2_ct] = cur_var;
+          re2_vars[re2_ct] = cur_rec->se * cur_rec->se;
           ++re2_ct;
         }
-        const double cur_w = 1.0 / cur_var;
-        const double dxx = cur_beta - beta_fe;
-        qq += cur_w * dxx * dxx;
+        double dxx;
+        if (rec_idx == ref_rec_idx) {
+          dxx = se_ratio * sum_wbeta / total_w;
+        } else {
+          dxx = ((cur_beta - ref_beta) - beta_fe_delta) * (min_se2 / cur_rec->se);
+        }
+        scaled_qq += dxx * dxx;
+        dxx /= min_se2;
+        qq += dxx * dxx;
       }
       double beta_re = beta_fe;
       double se_re = se_fe;
@@ -1336,9 +1376,10 @@ PglErr MetaAnalysis(const MetaInfo* mip, uint32_t max_thread_ct, char* outname, 
         const double df = u31tod(used_ct - 1);
         if (qq > df) {
           i2 = 100.0 * (qq - df) / qq;
-          const double denom = 2 * (sum_ww / sum_w);
-          if (denom > 0.0) {
-            const double tau2 = (qq - df) / denom;
+          // The usual denominator, W - (sum of squared weights) / W, is equal
+          // to 2 * (sum of pairwise weight products) / W.
+          const double tau2 = (scaled_qq - df * min_se2 * min_se2) * total_w / (2 * (sum_w + se_ratio * se_ratio * sum_ww));
+          if (tau2 > 0.0) {
             double sum_wr = 0.0;
             double sum_wrbeta = 0.0;
             for (uint32_t rec_idx = 0; rec_idx != used_ct; ++rec_idx) {
@@ -1391,14 +1432,19 @@ PglErr MetaAnalysis(const MetaInfo* mip, uint32_t max_thread_ct, char* outname, 
       if (re2) {
         *cswritep++ = '\t';
         if (re2_ct > 1) {
-          double mu;
-          double tau2;
-          const double loglik_alt = MetaRandomEffectsMl(re2_betas, re2_vars, re2_ct, &mu, &tau2);
           double loglik_null = 0.0;
           for (uint32_t sidx = 0; sidx != re2_ct; ++sidx) {
             const double vv = re2_vars[sidx];
             loglik_null -= 0.5 * log(2 * kPi * vv) + re2_betas[sidx] * re2_betas[sidx] / (2 * vv);
           }
+          // The maximized likelihood doesn't depend on the effects' origin;
+          // centering prevents rounding error in mu from exceeding tiny SEs.
+          for (uint32_t sidx = 0; sidx != re2_ct; ++sidx) {
+            re2_betas[sidx] -= ref_beta;
+          }
+          double mu;
+          double tau2;
+          const double loglik_alt = MetaRandomEffectsMl(re2_betas, re2_vars, re2_ct, &mu, &tau2);
           double stat = 2 * (loglik_alt - loglik_null);
           if (stat < 0.0) {
             // Only reachable through roundoff; the alternative contains the
