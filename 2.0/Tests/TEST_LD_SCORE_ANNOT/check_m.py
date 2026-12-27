@@ -22,12 +22,11 @@ def main():
         if not present:
             continue
         # --export A counts one allele, so its mean over 2 is that allele's
-        # frequency.
-        freq = sum(present) / (2.0 * len(present))
-        maf = min(freq, 1.0 - freq)
+        # frequency.  Use integers, since 1.0 - 0.95 > 0.05.
+        minor_ct = min(sum(present), 2 * len(present) - sum(present))
         for c in range(n_annot):
             m[c] += annots[vid][c]
-            if maf > 0.05:
+            if minor_ct * 20 > 2 * len(present):
                 m_common[c] += annots[vid][c]
     for path, want in ((m_path, m), (m_5_50_path, m_common)):
         got = [float(x) for x in open(path).read().split()]

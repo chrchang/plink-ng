@@ -66,7 +66,8 @@ awk 'function abs(x) { return (x < 0)? -x : x }
 
 # With 5 biallelic variants, the GRM has rank 5, so weights are undefined for
 # PC6-PC8.
-$plink2 --dummy 60 5 acgt --seed 1 --make-pgen --out tmp_lowrank > /dev/null
+# (--dummy output depends on the thread count.)
+$plink2 --dummy 60 5 acgt --seed 1 --threads 2 --make-pgen --out tmp_lowrank > /dev/null
 for mode in allele-wts biallelic-var-wts; do
     suffix=allele
     [[ $mode == biallelic-var-wts ]] && suffix=var
