@@ -5540,6 +5540,12 @@ static double meta_pooled_effect(const double* cur_data, uint32_t study_ct, uint
   for (uint32_t study_idx1 = 1; study_idx1 <= study_ct; study_idx1++) {
     const double* cur_study = &(cur_data[-2 * ((int32_t)(study_idx1 + weighted_z))]);
     const double scaled_se = cur_study[1] / scale;
+    if (scaled_se > 1e150) {
+      // Square may overflow, but a huge effect can still matter.  scaled_tau is
+      // negligible here, as is this study's contribution to denom.
+      numer += (cur_study[0] / scaled_se) / scaled_se;
+      continue;
+    }
     const double weight = 1.0 / (scaled_se * scaled_se + scaled_tau * scaled_tau);
     numer += weight * cur_study[0];
     denom += weight;

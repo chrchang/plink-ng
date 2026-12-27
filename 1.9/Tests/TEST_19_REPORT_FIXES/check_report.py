@@ -247,6 +247,15 @@ for betas, ses in cases:
     ok = all(abs(g - e) <= tol for g, e, tol in zip(got, expected, (6e-5, 6e-5, 6e-5, 6e-5, 6e-5, 6e-3)))
     check("--meta-analysis BETA=%s SE=%s" % (betas, ses), ok, (row, expected))
 
+# A study with a relatively tiny weight can still determine the p-value.
+for betas, ses in ((("0", "144"), ("1e-307", "1.2e-153")), (("0", "1e8"), ("1e-307", "1e-150"))):
+    expected = meta_expected(betas, ses)
+    for order in ((0, 1), (1, 0)):
+        for fname, idx in zip(("tmp_a", "tmp_b"), order):
+            write(fname, "SNP BETA SE\nx %s %s\n" % (betas[idx], ses[idx]))
+        row = meta("+ qt no-map")[0]
+        check("--meta-analysis tiny weight SE=%s %s" % (ses, order), abs(float(row["P"]) - expected[1]) < 6e-4 * expected[1], (row, expected))
+
 # Tiny pooled effects must not be treated as zero.
 expected = meta_expected((1.0, -1 + 2.0**-50), (2.0**-54,) * 2)
 write("tmp_a", "SNP BETA SE\nx 1 %r\n" % 2.0**-54)
