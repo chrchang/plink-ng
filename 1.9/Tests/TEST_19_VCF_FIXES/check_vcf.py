@@ -158,6 +158,8 @@ ST = ["S", "T"]
 
 rejects("empty sample ID in the header", "Empty sample ID", "vcf", vcf_bytes([row("0/1 1/1 0/0")], ["S", "", "T"]))
 rejects("--vcf row with an extra genotype", "more tokens than expected", "vcf", vcf_bytes([row("0/1 1/1")], ["S"]))
+rejects("trailing empty sample ID", "Empty sample ID", "vcf", vcf_bytes([row("0/1")], ["S", ""]))
+rejects("--bcf trailing empty sample ID", "Empty sample ID", "bcf", bcf_bytes([row("0/1 1/1")], ["S", ""]))
 many = ",".join(["C" * i for i in range(1, 12)])
 rejects("same, 10+ ALT alleles", "more tokens than expected", "vcf", vcf_bytes([row("0/1 1/1", many)], ["S"]))
 rejects(
@@ -224,6 +226,18 @@ for gt in ["0/2", "2/0", "2", "10/10", "0/10", "10", "1x", "0/1x", "x", "0/x", "
         rejects("--vcf invalid GT %s %s" % (gt, flags[1:]), "GT", "vcf", vcf_bytes([row(gt)], ["S"]), flags)
 for gt in ["0/12", "12", "0/1x", "1x", "4294967297", "0/4294967297"]:
     rejects("--vcf invalid GT %s, 11 ALT alleles" % gt, "invalid GT", "vcf", vcf_bytes([row(gt, many)], ["S"]))
+# The entire GT must be checked, even if the call would be treated as missing.
+for alts, bad in [("C", "2"), ("C,G", "3"), (many, "12")]:
+    for tmpl_gt in ["./%s", "%s/.", ".|%s", ".x", "./.x", "./x", "./", "0/1/", "././", "0/1/%s", "./1/%s", "./%s/1", "0/1/1x", "0//1"]:
+        gt = tmpl_gt % bad if "%" in tmpl_gt else tmpl_gt
+        for flags in [[], ["--vcf-half-call", "missing"], ["--vcf-half-call", "missing", "--biallelic-only"]]:
+            rejects(
+                "--vcf invalid GT %s, ALT %s %s" % (gt, alts[:5], flags),
+                "invalid GT",
+                "vcf",
+                vcf_bytes([row("0/0 " + gt, alts)], ST),
+                flags,
+            )
 for gt in ["0/3", "3/0", "0/10", "10"]:
     rejects(
         "--vcf --biallelic-only invalid GT " + gt,
@@ -247,6 +261,18 @@ for fmt, flag, fail in [("GT:GQ", "--vcf-min-gq", ":1"), ("GT:GP", "--vcf-min-gp
             ids=["v"],
             geno=[[1, None]],
         )
+
+# The GQ filter precedes the half-call check.
+for alts in ["C", "C,G", many]:
+    a = str(alts.count(",") + 1)
+    for gt in [a + "/.", "./" + a]:
+        for flags in [[], ["--biallelic-only"]]:
+            flags = flags + ["--vcf-min-gq", "10"]
+            name = "%s, %s ALT, %s" % (gt, a, flags)
+            data = vcf_bytes([row("0/1:30 %s:1" % gt, alts, fmt="GT:GQ")], ST)
+            accepts("low-GQ half-call " + name, "vcf", data, flags, geno=[[1, None]])
+            data = vcf_bytes([row("0/0:30 %s:30" % gt, alts, fmt="GT:GQ")], ST)
+            rejects("high-GQ half-call " + name, "GT half-call", "vcf", data, flags)
 
 # --- Generated variant IDs ---
 
@@ -291,10 +317,9 @@ def model(vals, alt_ct, mode, biallelic):
     calls = []
     for val in vals:
         toks = re.split(r"[/|]", val)
-        if len(toks) > 2 and toks[2] != ".":
+        if len(toks) > 2:
             calls.append(None)
             continue
-        toks = toks[:2]
         if len(toks) == 2 and toks.count(".") == 1:
             if mode == "missing":
                 toks = ["."]
@@ -367,7 +392,13 @@ for mode in ("missing", "haploid", "reference"):
                 text if rc else "%d vs %d variants, first difference: %s" % (len(expected), len(got), bad[:1]),
             )
 
-for gt in ("1/.", "./1", "1|.", ".|0", "1/./.", "./1/."):
+for gt in ("0/1/.", "0/./1", "./0/1", "1/./.", "./1/.", "././1", "././.", "0/1/1"):
+    for alts in ("C", "C,G", many):
+        for kind, data in both([row("0/1 " + gt, alts)], ST):
+            for flags in ([], ["--biallelic-only"]):
+                accepts("--%s %s is missing %s" % (kind, gt, flags), kind, data, flags, geno=[[1, None]])
+
+for gt in ("1/.", "./1", "1|.", ".|0"):
     for alts in ("C", "C,G", many):
         for kind, data in both([row("0/0 " + gt, alts)], ST):
             for flags in ([], ["--vcf-half-call", "error"], ["--biallelic-only"]):

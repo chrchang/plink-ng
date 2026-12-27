@@ -7920,7 +7920,8 @@ int32_t vcf_sample_line(char* outname, char* outname_end, int32_t missing_pheno,
   sample_ids_iter = sample_ids;
   while (1) {
     if (((unsigned char)bufptr[0]) < ' ') {
-      if (*bufptr == '\t') {
+      // sample_ct is only nonzero here if there was a trailing tab
+      if ((*bufptr == '\t') || sample_ct) {
 	logerrprint("Error: Empty sample ID in VCF/BCF2 header line.\n");
 	goto vcf_sample_line_ret_INVALID_FORMAT;
       }
@@ -8088,6 +8089,155 @@ HEADER_INLINE uint32_t is_gt_sep(char cc) {
 // than this)
 #define MAX_VCF_ALT 65534
 
+// Return values of vcf_parse_gt() and vcf_load_call().
+#define VCF_CALL_DIPLOID 0
+#define VCF_CALL_HAPLOID 1
+#define VCF_CALL_MISSING 2
+#define VCF_CALL_HALF 3
+#define VCF_CALL_INVALID_GT 4
+#define VCF_CALL_INVALID_GP 5
+
+// Validates the entire GT value.  As with --bcf, triploid, etc. calls are
+// treated as missing.
+// *allele1_ptr is set to the only nonmissing allele index in the haploid and
+// half-call cases.
+static uint32_t vcf_parse_gt(const char* gt_iter, uint32_t alt_ct, uint32_t* allele1_ptr, uint32_t* allele2_ptr) {
+  uint32_t alleles[2];
+  uint32_t ploidy = 0;
+  uint32_t allele_idx;
+  uint32_t uii;
+  while (1) {
+    if (*gt_iter == '.') {
+      allele_idx = 0xffffffffU;
+      gt_iter++;
+    } else {
+      allele_idx = ((unsigned char)(*gt_iter)) - '0';
+      if ((allele_idx > 9) || (allele_idx > alt_ct)) {
+	return VCF_CALL_INVALID_GT;
+      }
+      while (1) {
+	uii = ((unsigned char)(*(++gt_iter))) - '0';
+	if (uii > 9) {
+	  break;
+	}
+	allele_idx = allele_idx * 10 + uii;
+	if ((allele_idx > alt_ct) || (alt_ct < 10)) {
+	  return VCF_CALL_INVALID_GT;
+	}
+      }
+    }
+    if (ploidy < 2) {
+      alleles[ploidy] = allele_idx;
+    }
+    ploidy++;
+    if (!is_gt_sep(*gt_iter)) {
+      break;
+    }
+    gt_iter++;
+  }
+  if (is_invalid_gt_end(*gt_iter)) {
+    return VCF_CALL_INVALID_GT;
+  }
+  if (ploidy > 2) {
+    return VCF_CALL_MISSING;
+  }
+  *allele1_ptr = alleles[0];
+  if (ploidy == 1) {
+    return (alleles[0] == 0xffffffffU)? VCF_CALL_MISSING : VCF_CALL_HAPLOID;
+  }
+  *allele2_ptr = alleles[1];
+  if ((alleles[0] != 0xffffffffU) && (alleles[1] != 0xffffffffU)) {
+    return VCF_CALL_DIPLOID;
+  }
+  if (alleles[0] == alleles[1]) {
+    return VCF_CALL_MISSING;
+  }
+  if (alleles[0] == 0xffffffffU) {
+    *allele1_ptr = alleles[1];
+  }
+  return VCF_CALL_HALF;
+}
+
+// Second half of vcf_load_call(): --vcf-half-call and --vcf-min-gp.
+static uint32_t vcf_resolve_call(char* bufptr, char* bufptr2, uint32_t call_type, uint32_t vcf_half_call, uint32_t gp_field_pos, double vcf_min_gp, uint32_t* allele1_ptr, uint32_t* allele2_ptr) {
+  uint32_t is_error;
+  if (call_type == VCF_CALL_HALF) {
+    if (!vcf_half_call) {
+      return VCF_CALL_HALF;
+    } else if (vcf_half_call == VCF_HALF_CALL_MISSING) {
+      return VCF_CALL_MISSING;
+    } else if (vcf_half_call == VCF_HALF_CALL_HAPLOID) {
+      call_type = VCF_CALL_HAPLOID;
+    } else {
+      // VCF_HALF_CALL_REFERENCE
+      *allele2_ptr = 0;
+      call_type = VCF_CALL_DIPLOID;
+    }
+  }
+  if (gp_field_pos) {
+    if (call_type == VCF_CALL_HAPLOID) {
+      if (vcf_gp_invalid(bufptr, bufptr2, vcf_min_gp, gp_field_pos, *allele1_ptr, &is_error)) {
+	return is_error? VCF_CALL_INVALID_GP : VCF_CALL_MISSING;
+      }
+    } else if (vcf_gp_diploid_invalid(bufptr, bufptr2, vcf_min_gp, gp_field_pos, *allele1_ptr, *allele2_ptr, &is_error)) {
+      return is_error? VCF_CALL_INVALID_GP : VCF_CALL_MISSING;
+    }
+  }
+  return call_type;
+}
+
+// bufptr can point to any part of the GT value, or its terminator.
+HEADER_INLINE uint32_t vcf_gq_too_low(char* bufptr, char* bufptr2, uint32_t gq_field_pos, double vcf_min_gq) {
+  double dxx;
+  do {
+    if (*bufptr != ':') {
+      bufptr = (char*)memchr(bufptr, ':', (uintptr_t)(bufptr2 - bufptr));
+      if (!bufptr) {
+	// non-GT fields are allowed to be missing
+	return 0;
+      }
+    }
+    bufptr++;
+  } while (--gq_field_pos);
+  return (!scan_double(bufptr, &dxx)) && (dxx < vcf_min_gq);
+}
+
+// Interprets the sample entry in [bufptr, bufptr2), and applies the
+// --vcf-min-gq, --vcf-half-call, and --vcf-min-gp settings, in that order.
+// This is the only place where that happens, so that the result can't depend
+// on e.g. whether the missing allele in a half-call comes first.
+// Only returns VCF_CALL_HALF when half-calls are errors.
+HEADER_INLINE uint32_t vcf_load_call(char* bufptr, char* bufptr2, uint32_t alt_ct, uint32_t gq_field_pos, double vcf_min_gq, uint32_t vcf_half_call, uint32_t gp_field_pos, double vcf_min_gp, uint32_t* allele1_ptr, uint32_t* allele2_ptr) {
+  const uint32_t max_digit = (alt_ct < 10)? alt_ct : 9;
+  const uint32_t digit1 = ((unsigned char)bufptr[0]) - '0';
+  const uint32_t digit2 = ((unsigned char)bufptr[2]) - '0';
+  char* gt_end = bufptr;
+  uint32_t call_type;
+  // slightly faster parsing for the usual cases
+  if ((digit1 <= max_digit) && is_gt_sep(bufptr[1]) && (digit2 <= max_digit) && (!is_invalid_gt_end(bufptr[3]))) {
+    *allele1_ptr = digit1;
+    *allele2_ptr = digit2;
+    gt_end = &(bufptr[3]);
+    call_type = VCF_CALL_DIPLOID;
+  } else if ((digit1 <= max_digit) && (!is_invalid_gt_end(bufptr[1]))) {
+    *allele1_ptr = digit1;
+    gt_end = &(bufptr[1]);
+    call_type = VCF_CALL_HAPLOID;
+  } else {
+    call_type = vcf_parse_gt(bufptr, alt_ct, allele1_ptr, allele2_ptr);
+    if ((call_type == VCF_CALL_MISSING) || (call_type == VCF_CALL_INVALID_GT)) {
+      return call_type;
+    }
+  }
+  if (gq_field_pos && vcf_gq_too_low(gt_end, bufptr2, gq_field_pos, vcf_min_gq)) {
+    return VCF_CALL_MISSING;
+  }
+  if (gp_field_pos || (call_type == VCF_CALL_HALF)) {
+    call_type = vcf_resolve_call(bufptr, bufptr2, call_type, vcf_half_call, gp_field_pos, vcf_min_gp, allele1_ptr, allele2_ptr);
+  }
+  return call_type;
+}
+
 int32_t vcf_to_bed(char* vcfname, char* outname, char* outname_end, int32_t missing_pheno, uint64_t misc_flags, char* const_fid, char id_delim, char vcf_idspace_to, double vcf_min_qual, char* vcf_filter_exceptions_flattened, double vcf_min_gq, double vcf_min_gp, uint32_t vcf_half_call, Chrom_info* chrom_info_ptr) {
   unsigned char* bigstack_mark = g_bigstack_base;
   gzFile gz_infile = nullptr;
@@ -8113,6 +8263,7 @@ int32_t vcf_to_bed(char* vcfname, char* outname, char* outname_end, int32_t miss
   uint32_t marker_ct = 0;
   uint32_t gq_field_pos = 0;
   uint32_t gp_field_pos = 0;
+  uint32_t call_type = VCF_CALL_DIPLOID;
   uint32_t vcf_half_call_explicit_error = (vcf_half_call == VCF_HALF_CALL_ERROR);
   int32_t retval = 0;
   char missing_geno = *g_missing_geno_ptr;
@@ -8150,7 +8301,6 @@ int32_t vcf_to_bed(char* vcfname, char* outname, char* outname_end, int32_t miss
   uint32_t ref_allele_len;
   uint32_t uii;
   uint32_t ujj;
-  uint32_t ukk;
   char cc;
   {
     if (vcf_half_call_explicit_error) {
@@ -8491,117 +8641,14 @@ int32_t vcf_to_bed(char* vcfname, char* outname, char* outname_end, int32_t miss
 	      }
 	      bufptr2 = &(bufptr[strlen_se(bufptr)]);
 	    }
-	    uii = (unsigned char)(*bufptr) - '0';
-	    // time to provide proper support for VCF import; that means, among
-	    // other things, providing a useful error message instead of
-	    // segfaulting on an invalid GT field, to help other tool
-	    // developers.
-
-	    // alt_ct <= 9, so this also catches non-digits
-	    if (uii <= alt_ct) {
-	      // no GQ field with ./. calls, so this check cannot occur earlier
-	      if (gq_field_pos) {
-		// to test: does splitting this off in an entirely separate
-		// loop noticeably speed up common case parsing?  I hope
-		// not--this is a predictable branch--but one can never be too
-		// paranoid about this sort of performance leak when hundreds
-		// of GB are involved...
-		gq_scan_ptr = bufptr;
-		for (ujj = 0; ujj < gq_field_pos; ujj++) {
-		  gq_scan_ptr = (char*)memchr(gq_scan_ptr, ':', (uintptr_t)(bufptr2 - gq_scan_ptr));
-		  if (!gq_scan_ptr) {
-		    // non-GT fields are allowed to be missing
-		    goto vcf_to_bed_missing_gq_1;
-		  }
-		  gq_scan_ptr++;
-		}
-		if ((!scan_double(gq_scan_ptr, &dxx)) && (dxx < vcf_min_gq)) {
-		  continue;
-		}
-	      }
-
-	    vcf_to_bed_missing_gq_1:
-	      cc = bufptr[1];
-	      if ((cc != '/') && (cc != '|')) {
-		// haploid
-		if (is_invalid_gt_end(cc)) {
-		  goto vcf_to_bed_ret_INVALID_GT;
-		}
-	      vcf_to_bed_haploid_1:
-		if (gp_field_pos) {
-		  if (vcf_gp_invalid(bufptr, bufptr2, vcf_min_gp, gp_field_pos, uii, &ukk)) {
-		    if (ukk) {
-		      goto vcf_to_bed_ret_INVALID_GP;
-		    }
-		    continue;
-		  }
-		}
-		set_bit_ul(sample_idx * 2 + 1, &(base_bitfields[uii * sample_ctv2]));
-	      } else {
-		cc = bufptr[3];
-		if ((!is_invalid_gt_end(cc)) || (is_gt_sep(cc) && (bufptr[4] == '.'))) {
-		  // code triploids, etc. as missing
-		  // might want to subject handling of 0/0/. to --vcf-half-call
-		  // control
-		  ujj = ((unsigned char)bufptr[2]) - '0';
-		  if (ujj > alt_ct) {
-		    if (ujj != (uint32_t)(((unsigned char)'.') - '0')) {
-		      goto vcf_to_bed_ret_INVALID_GT;
-		    }
-		    if (!vcf_half_call) {
-		      goto vcf_to_bed_ret_HALF_CALL_ERROR;
-		    } else if (vcf_half_call == VCF_HALF_CALL_HAPLOID) {
-		      goto vcf_to_bed_haploid_1;
-		    } else if (vcf_half_call == VCF_HALF_CALL_REFERENCE) {
-		      ujj = 0;
-		      goto vcf_to_bed_reference_1;
-		    }
-		    // fall through on VCF_HALF_CALL_MISSING
-		  } else {
-		  vcf_to_bed_reference_1:
-		    if (gp_field_pos) {
-		      if (vcf_gp_diploid_invalid(bufptr, bufptr2, vcf_min_gp, gp_field_pos, uii, ujj, &ukk)) {
-			if (ukk) {
-			  goto vcf_to_bed_ret_INVALID_GP;
-			}
-			continue;
-		      }
-		    }
-		    set_bit_ul(sample_idx * 2, &(base_bitfields[uii * sample_ctv2]));
-		    base_bitfields[ujj * sample_ctv2 + sample_idx / BITCT2] += ONELU << (2 * (sample_idx % BITCT2));
-		  }
-		} else if (!is_gt_sep(cc)) {
-		  goto vcf_to_bed_ret_INVALID_GT;
-		}
-	      }
-	    } else if (uii != (uint32_t)(((unsigned char)'.') - '0')) {
-	      goto vcf_to_bed_ret_INVALID_GT;
-	    } else if (vcf_half_call != VCF_HALF_CALL_MISSING) {
-	      cc = bufptr[2];
-	      if ((cc != '.') && ((bufptr[1] == '/') || (bufptr[1] == '|'))) {
-		uii = ((unsigned char)cc) - '0';
-		if (uii > alt_ct) {
-		  goto vcf_to_bed_ret_INVALID_GT;
-		}
-		cc = bufptr[3];
-		if (is_gt_sep(cc)) {
-		  if (bufptr[4] != '.') {
-		    // triploid, etc.
-		    continue;
-		  }
-		} else if (is_invalid_gt_end(cc)) {
-		  goto vcf_to_bed_ret_INVALID_GT;
-		}
-		if (vcf_half_call == VCF_HALF_CALL_HAPLOID) {
-		  goto vcf_to_bed_haploid_1;
-		} else if (!vcf_half_call) {
-		  goto vcf_to_bed_ret_HALF_CALL_ERROR;
-		} else {
-		  // VCF_HALF_CALL_REFERENCE
-		  ujj = 0;
-		  goto vcf_to_bed_reference_1;
-		}
-	      }
+	    call_type = vcf_load_call(bufptr, bufptr2, alt_ct, gq_field_pos, vcf_min_gq, vcf_half_call, gp_field_pos, vcf_min_gp, &uii, &ujj);
+	    if (call_type == VCF_CALL_DIPLOID) {
+	      set_bit_ul(sample_idx * 2, &(base_bitfields[uii * sample_ctv2]));
+	      base_bitfields[ujj * sample_ctv2 + sample_idx / BITCT2] += ONELU << (2 * (sample_idx % BITCT2));
+	    } else if (call_type == VCF_CALL_HAPLOID) {
+	      set_bit_ul(sample_idx * 2 + 1, &(base_bitfields[uii * sample_ctv2]));
+	    } else if (call_type != VCF_CALL_MISSING) {
+	      goto vcf_to_bed_ret_INVALID_CALL;
 	    }
 	  }
 	  alt_allele_idx = 1;
@@ -8629,119 +8676,30 @@ int32_t vcf_to_bed(char* vcfname, char* outname, char* outname_end, int32_t miss
 	    // A call must be fully resolved (half-call mode, GQ, GP) before its
 	    // ALT alleles are counted, so that the result doesn't depend on
 	    // allele order.
-	    uii = (unsigned char)(*bufptr) - '0';
-	    if (uii > alt_ct) {
-	      if (uii != (uint32_t)(((unsigned char)'.') - '0')) {
-		goto vcf_to_bed_ret_INVALID_GT;
+	    call_type = vcf_load_call(bufptr, bufptr2, alt_ct, gq_field_pos, vcf_min_gq, vcf_half_call, gp_field_pos, vcf_min_gp, &uii, &ujj);
+	    if (call_type > VCF_CALL_HAPLOID) {
+	      if (call_type != VCF_CALL_MISSING) {
+		goto vcf_to_bed_ret_INVALID_CALL;
 	      }
-	      if (vcf_half_call == VCF_HALF_CALL_MISSING) {
-		continue;
-	      }
-	      cc = bufptr[2];
-	      if ((cc == '.') || (!is_gt_sep(bufptr[1]))) {
-		continue;
-	      }
-	      uii = ((unsigned char)cc) - '0';
-	      if (uii > alt_ct) {
-		goto vcf_to_bed_ret_INVALID_GT;
-	      }
-	      cc = bufptr[3];
-	      if (is_gt_sep(cc)) {
-		if (bufptr[4] != '.') {
-		  // triploid, etc.
-		  continue;
-		}
-	      } else if (is_invalid_gt_end(cc)) {
-		goto vcf_to_bed_ret_INVALID_GT;
-	      }
-	      if (vcf_half_call == VCF_HALF_CALL_HAPLOID) {
-		goto vcf_to_bed_haploid_2;
-	      } else if (!vcf_half_call) {
-		goto vcf_to_bed_ret_HALF_CALL_ERROR;
-	      }
-	      // VCF_HALF_CALL_REFERENCE
-	      ujj = 0;
-	      goto vcf_to_bed_reference_2;
+	      continue;
 	    }
-	    if (gq_field_pos) {
-	      gq_scan_ptr = bufptr;
-	      for (ujj = 0; ujj < gq_field_pos; ujj++) {
-		gq_scan_ptr = (char*)memchr(gq_scan_ptr, ':', (uintptr_t)(bufptr2 - gq_scan_ptr));
-		if (!gq_scan_ptr) {
-		  goto vcf_to_bed_missing_gq_2;
-		}
-		gq_scan_ptr++;
+	    if (uii && (uii != alt_allele_idx)) {
+	      if (alt_allele_idx) {
+		goto vcf_to_bed_skip3;
 	      }
-	      if ((!scan_double(gq_scan_ptr, &dxx)) && (dxx < vcf_min_gq)) {
-		continue;
-	      }
+	      alt_allele_idx = uii;
 	    }
-	  vcf_to_bed_missing_gq_2:
-	    cc = bufptr[1];
-	    if (!is_gt_sep(cc)) {
-	      if (is_invalid_gt_end(cc)) {
-		goto vcf_to_bed_ret_INVALID_GT;
-	      }
-	    vcf_to_bed_haploid_2:
-	      if (gp_field_pos) {
-		if (vcf_gp_invalid(bufptr, bufptr2, vcf_min_gp, gp_field_pos, uii, &ukk)) {
-		  if (ukk) {
-		    goto vcf_to_bed_ret_INVALID_GP;
-		  }
-		  continue;
-		}
-	      }
-	      if (uii && (uii != alt_allele_idx)) {
+	    if (call_type == VCF_CALL_HAPLOID) {
+	      set_bit_ul(sample_idx * 2 + 1, &(base_bitfields[uii * sample_ctv2]));
+	    } else {
+	      if (ujj && (ujj != alt_allele_idx)) {
 		if (alt_allele_idx) {
 		  goto vcf_to_bed_skip3;
 		}
-		alt_allele_idx = uii;
+		alt_allele_idx = ujj;
 	      }
-	      set_bit_ul(sample_idx * 2 + 1, &(base_bitfields[uii * sample_ctv2]));
-	    } else {
-	      cc = bufptr[3];
-	      if ((!is_invalid_gt_end(cc)) || (is_gt_sep(cc) && (bufptr[4] == '.'))) {
-		ujj = ((unsigned char)bufptr[2]) - '0';
-		if (ujj > alt_ct) {
-		  if (ujj != (uint32_t)(((unsigned char)'.') - '0')) {
-		    goto vcf_to_bed_ret_INVALID_GT;
-		  }
-		  if (!vcf_half_call) {
-		    goto vcf_to_bed_ret_HALF_CALL_ERROR;
-		  } else if (vcf_half_call == VCF_HALF_CALL_HAPLOID) {
-		    goto vcf_to_bed_haploid_2;
-		  } else if (vcf_half_call == VCF_HALF_CALL_MISSING) {
-		    continue;
-		  }
-		  // VCF_HALF_CALL_REFERENCE
-		  ujj = 0;
-		}
-	      vcf_to_bed_reference_2:
-		if (gp_field_pos) {
-		  if (vcf_gp_diploid_invalid(bufptr, bufptr2, vcf_min_gp, gp_field_pos, uii, ujj, &ukk)) {
-		    if (ukk) {
-		      goto vcf_to_bed_ret_INVALID_GP;
-		    }
-		    continue;
-		  }
-		}
-		if (uii && (uii != alt_allele_idx)) {
-		  if (alt_allele_idx) {
-		    goto vcf_to_bed_skip3;
-		  }
-		  alt_allele_idx = uii;
-		}
-		if (ujj && (ujj != alt_allele_idx)) {
-		  if (alt_allele_idx) {
-		    goto vcf_to_bed_skip3;
-		  }
-		  alt_allele_idx = ujj;
-		}
-		set_bit_ul(sample_idx * 2, &(base_bitfields[uii * sample_ctv2]));
-		base_bitfields[ujj * sample_ctv2 + sample_idx / BITCT2] += ONELU << (2 * (sample_idx % BITCT2));
-	      } else if (!is_gt_sep(cc)) {
-		goto vcf_to_bed_ret_INVALID_GT;
-	      }
+	      set_bit_ul(sample_idx * 2, &(base_bitfields[uii * sample_ctv2]));
+	      base_bitfields[ujj * sample_ctv2 + sample_idx / BITCT2] += ONELU << (2 * (sample_idx % BITCT2));
 	    }
 	  }
 	  if (!alt_allele_idx) {
@@ -8765,153 +8723,30 @@ int32_t vcf_to_bed(char* vcfname, char* outname, char* outname_end, int32_t miss
 	    }
 	    bufptr2 = &(bufptr[strlen_se(bufptr)]);
 	  }
-	  uii = (unsigned char)(*bufptr) - '0';
-	  if (uii <= 9) {
-	    if (gq_field_pos) {
-	      gq_scan_ptr = bufptr;
-	      for (ujj = 0; ujj < gq_field_pos; ujj++) {
-		gq_scan_ptr = (char*)memchr(gq_scan_ptr, ':', (uintptr_t)(bufptr2 - gq_scan_ptr));
-		if (!gq_scan_ptr) {
-		  goto vcf_to_bed_missing_gq_3;
-		}
-		gq_scan_ptr++;
-	      }
-	      if ((!scan_double(gq_scan_ptr, &dxx)) && (dxx < vcf_min_gq)) {
-		continue;
-	      }
+	  call_type = vcf_load_call(bufptr, bufptr2, alt_ct, gq_field_pos, vcf_min_gq, vcf_half_call, gp_field_pos, vcf_min_gp, &uii, &ujj);
+	  if (call_type > VCF_CALL_HAPLOID) {
+	    if (call_type != VCF_CALL_MISSING) {
+	      goto vcf_to_bed_ret_INVALID_CALL;
 	    }
-	  vcf_to_bed_missing_gq_3:
-	    while (1) {
-	      ujj = ((unsigned char)(*(++bufptr))) - 48;
-	      if (ujj > 9) {
-		break;
-	      }
-	      uii = uii * 10 + ujj;
-	      if (uii > alt_ct) {
-		goto vcf_to_bed_ret_INVALID_GT;
-	      }
-	    }
-	    // '/' = ascii 47, '|' = ascii 124
-	    if ((ujj != 0xffffffffU) && (ujj != 76)) {
-	      // haploid, count 2x
-	      if (is_invalid_gt_end(*bufptr)) {
-		goto vcf_to_bed_ret_INVALID_GT;
-	      }
-	    vcf_to_bed_haploid_3:
-	      if (uii > alt_ct) {
-		goto vcf_to_bed_ret_INVALID_GT;
-	      }
-	      if (gp_field_pos) {
-		if (vcf_gp_invalid(bufptr, bufptr2, vcf_min_gp, gp_field_pos, uii, &ukk)) {
-		  if (ukk) {
-		    goto vcf_to_bed_ret_INVALID_GP;
-		  }
-		  continue;
-		}
-	      }
-	      if (!uii) {
-		set_bit_ul(sample_idx * 2 + 1, base_bitfields);
-	      } else {
-		vcf_alt_cts[uii - 1] += 2;
-	      }
+	    continue;
+	  }
+	  if (call_type == VCF_CALL_HAPLOID) {
+	    // haploid, count 2x
+	    if (!uii) {
+	      set_bit_ul(sample_idx * 2 + 1, base_bitfields);
 	    } else {
-	      ujj = (unsigned char)(*(++bufptr)) - '0';
-	      if (ujj > 9) {
-		if (ujj == (uint32_t)(((unsigned char)'.') - '0')) {
-		  cc = bufptr[1];
-		  if (is_gt_sep(cc)) {
-		    if (bufptr[2] != '.') {
-		      // triploid, etc.
-		      continue;
-		    }
-		  } else if (is_invalid_gt_end(cc)) {
-		    goto vcf_to_bed_ret_INVALID_GT;
-		  }
-		  if (!vcf_half_call) {
-		    goto vcf_to_bed_ret_HALF_CALL_ERROR;
-		  } else if (vcf_half_call == VCF_HALF_CALL_HAPLOID) {
-		    goto vcf_to_bed_haploid_3;
-		  } else if (vcf_half_call == VCF_HALF_CALL_REFERENCE) {
-		    ujj = 0;
-		    goto vcf_to_bed_reference_3;
-		  } else {
-		    continue;
-		  }
-		}
-		goto vcf_to_bed_ret_INVALID_GT;
-	      }
-	      while (1) {
-		ukk = ((unsigned char)(*(++bufptr))) - 48;
-		if (ukk > 9) {
-		  break;
-		}
-		ujj = ujj * 10 + ukk;
-		if (ujj > alt_ct) {
-		  goto vcf_to_bed_ret_INVALID_GT;
-		}
-	      }
-	      if (((ukk != 0xffffffffU) && (ukk != 76)) || (bufptr[1] == '.')) {
-		// diploid; triploid+ skipped
-		if ((!is_gt_sep(*bufptr)) && is_invalid_gt_end(*bufptr)) {
-		  goto vcf_to_bed_ret_INVALID_GT;
-		}
-	      vcf_to_bed_reference_3:
-		if ((uii > alt_ct) || (ujj > alt_ct)) {
-		  goto vcf_to_bed_ret_INVALID_GT;
-		}
-		if (gp_field_pos) {
-		  if (vcf_gp_diploid_invalid(bufptr, bufptr2, vcf_min_gp, gp_field_pos, uii, ujj, &ukk)) {
-		    if (ukk) {
-		      goto vcf_to_bed_ret_INVALID_GP;
-		    }
-		    continue;
-		  }
-		}
-		if (!uii) {
-		  set_bit_ul(sample_idx * 2, base_bitfields);
-		} else {
-		  vcf_alt_cts[uii - 1] += 1;
-		}
-		if (!ujj) {
-		  base_bitfields[sample_idx / BITCT2] += ONELU << (2 * (sample_idx % BITCT2));
-		} else {
-		  vcf_alt_cts[ujj - 1] += 1;
-		}
-	      }
+	      vcf_alt_cts[uii - 1] += 2;
 	    }
-	  } else if (uii != (uint32_t)(((unsigned char)'.') - '0')) {
-	    goto vcf_to_bed_ret_INVALID_GT;
-	  } else if ((vcf_half_call != VCF_HALF_CALL_MISSING) && (bufptr[2] != '.') && ((bufptr[1] == '/') || (bufptr[1] == '|'))) {
-	    bufptr = &(bufptr[2]);
-	    uii = ((unsigned char)(*bufptr)) - '0';
-	    if (uii > 9) {
-	      goto vcf_to_bed_ret_INVALID_GT;
-	    }
-	    while (1) {
-	      ujj = ((unsigned char)(*(++bufptr))) - 48;
-	      if (ujj > 9) {
-		break;
-	      }
-	      uii = uii * 10 + ujj;
-	      if (uii > alt_ct) {
-		goto vcf_to_bed_ret_INVALID_GT;
-	      }
-	    }
-	    if (is_gt_sep(*bufptr)) {
-	      if (bufptr[1] != '.') {
-		// triploid, etc.
-		continue;
-	      }
-	    } else if (is_invalid_gt_end(*bufptr)) {
-	      goto vcf_to_bed_ret_INVALID_GT;
-	    }
-	    if (vcf_half_call == VCF_HALF_CALL_HAPLOID) {
-	      goto vcf_to_bed_haploid_3;
-	    } else if (!vcf_half_call) {
-	      goto vcf_to_bed_ret_HALF_CALL_ERROR;
+	  } else {
+	    if (!uii) {
+	      set_bit_ul(sample_idx * 2, base_bitfields);
 	    } else {
-	      ujj = 0;
-	      goto vcf_to_bed_reference_3;
+	      vcf_alt_cts[uii - 1] += 1;
+	    }
+	    if (!ujj) {
+	      base_bitfields[sample_idx / BITCT2] += ONELU << (2 * (sample_idx % BITCT2));
+	    } else {
+	      vcf_alt_cts[ujj - 1] += 1;
 	    }
 	  }
 	}
@@ -8934,100 +8769,18 @@ int32_t vcf_to_bed(char* vcfname, char* outname, char* outname_end, int32_t miss
 	  if (!bufptr2) {
 	    bufptr2 = &(bufptr[strlen_se(bufptr)]);
 	  }
-	  if (*bufptr == '.') {
-	    // validated on first pass
-	    if ((vcf_half_call != VCF_HALF_CALL_MISSING) && (bufptr[2] != '.') && ((bufptr[1] == '/') || (bufptr[1] == '|'))) {
-	      bufptr = &(bufptr[2]);
-	      uii = ((unsigned char)(*bufptr)) - '0';
-	      while (1) {
-		ujj = ((unsigned char)(*(++bufptr))) - 48;
-		if (ujj > 9) {
-		  break;
-		}
-		uii = uii * 10 + ujj;
-	      }
-	      if (is_gt_sep(*bufptr) && (bufptr[1] != '.')) {
-		continue;
-	      }
-	      if (vcf_half_call == VCF_HALF_CALL_HAPLOID) {
-		if (uii == alt_allele_idx) {
-		  goto vcf_to_bed_haploid_4;
-		}
-	      } else if (!vcf_half_call) {
-		goto vcf_to_bed_ret_HALF_CALL_ERROR;
-	      } else {
-		ujj = 0;
-		goto vcf_to_bed_reference_4;
-	      }
-	    }
-	    continue;
-	  }
-	  if (gq_field_pos) {
-	    gq_scan_ptr = bufptr;
-	    for (ujj = 0; ujj < gq_field_pos; ujj++) {
-	      gq_scan_ptr = (char*)memchr(gq_scan_ptr, ':', (uintptr_t)(bufptr2 - gq_scan_ptr));
-	      if (!gq_scan_ptr) {
-		goto vcf_to_bed_missing_gq_4;
-	      }
-	      gq_scan_ptr++;
-	    }
-	    if ((!scan_double(gq_scan_ptr, &dxx)) && (dxx < vcf_min_gq)) {
-	      continue;
-	    }
-	  }
-	vcf_to_bed_missing_gq_4:
-	  uii = (unsigned char)(*bufptr) - '0';
-	  while (1) {
-	    ujj = ((unsigned char)(*(++bufptr))) - 48;
-	    if (ujj > 9) {
-	      break;
-	    }
-	    uii = uii * 10 + ujj;
-	  }
-	  if ((ujj != 0xffffffffU) && (ujj != 76)) {
+	  // validated on first pass
+	  call_type = vcf_load_call(bufptr, bufptr2, alt_ct, gq_field_pos, vcf_min_gq, vcf_half_call, gp_field_pos, vcf_min_gp, &uii, &ujj);
+	  if (call_type == VCF_CALL_HAPLOID) {
 	    if (uii == alt_allele_idx) {
-	    vcf_to_bed_haploid_4:
-	      if (gp_field_pos) {
-		if (vcf_gp_invalid(bufptr, bufptr2, vcf_min_gp, gp_field_pos, uii, &ukk)) {
-		  // no need for ukk check since already validated
-		  continue;
-		}
-	      }
 	      set_bit_ul(sample_idx * 2 + 1, alt_bitfield);
 	    }
-	  } else if (*(++bufptr) == '.') {
-	    if ((uii == alt_allele_idx) && ((!is_gt_sep(bufptr[1])) || (bufptr[2] == '.'))) {
-	      if (vcf_half_call == VCF_HALF_CALL_HAPLOID) {
-	        goto vcf_to_bed_haploid_4;
-	      } else if (!vcf_half_call) {
-		goto vcf_to_bed_ret_HALF_CALL_ERROR;
-	      } else if (vcf_half_call == VCF_HALF_CALL_REFERENCE) {
-		ujj = 0;
-		goto vcf_to_bed_reference_4;
-	      }
+	  } else if (call_type == VCF_CALL_DIPLOID) {
+	    if (uii == alt_allele_idx) {
+	      set_bit_ul(sample_idx * 2, alt_bitfield);
 	    }
-	  } else {
-	    ujj = (unsigned char)(*bufptr) - '0';
-	    while (1) {
-	      ukk = ((unsigned char)(*(++bufptr))) - 48;
-	      if (ukk > 9) {
-		break;
-	      }
-	      ujj = ujj * 10 + ukk;
-	    }
-	    if (((ukk != 0xffffffffU) && (ukk != 76)) || (bufptr[1] == '.')) {
-	    vcf_to_bed_reference_4:
-	      if (gp_field_pos) {
-		if (vcf_gp_diploid_invalid(bufptr, bufptr2, vcf_min_gp, gp_field_pos, uii, ujj, &ukk)) {
-		  continue;
-		}
-	      }
-	      if (uii == alt_allele_idx) {
-		set_bit_ul(sample_idx * 2, alt_bitfield);
-	      }
-	      if (ujj == alt_allele_idx) {
-		alt_bitfield[sample_idx / BITCT2] += ONELU << (2 * (sample_idx % BITCT2));
-	      }
+	    if (ujj == alt_allele_idx) {
+	      alt_bitfield[sample_idx / BITCT2] += ONELU << (2 * (sample_idx % BITCT2));
 	    }
 	  }
 	}
@@ -9153,22 +8906,18 @@ int32_t vcf_to_bed(char* vcfname, char* outname, char* outname_end, int32_t miss
   vcf_to_bed_ret_WRITE_FAIL:
     retval = RET_WRITE_FAIL;
     break;
-  vcf_to_bed_ret_HALF_CALL_ERROR:
+  vcf_to_bed_ret_INVALID_CALL:
     logprint("\n");
-    LOGERRPRINTF("Error: Line %" PRIuPTR " of .vcf file has a GT half-call.\n", line_idx);
-    if (!vcf_half_call_explicit_error) {
-      logerrprint("Use --vcf-half-call to specify how these should be processed.\n");
+    if (call_type == VCF_CALL_HALF) {
+      LOGERRPRINTF("Error: Line %" PRIuPTR " of .vcf file has a GT half-call.\n", line_idx);
+      if (!vcf_half_call_explicit_error) {
+	logerrprint("Use --vcf-half-call to specify how these should be processed.\n");
+      }
+    } else if (call_type == VCF_CALL_INVALID_GP) {
+      LOGERRPRINTF("Error: Line %" PRIuPTR " of .vcf file has an improperly formatted GP field.\n", line_idx);
+    } else {
+      LOGERRPRINTF("Error: Line %" PRIuPTR " of .vcf file has an invalid GT field.\n", line_idx);
     }
-    retval = RET_INVALID_FORMAT;
-    break;
-  vcf_to_bed_ret_INVALID_GP:
-    logprint("\n");
-    LOGERRPRINTF("Error: Line %" PRIuPTR " of .vcf file has an improperly formatted GP field.\n", line_idx);
-    retval = RET_INVALID_FORMAT;
-    break;
-  vcf_to_bed_ret_INVALID_GT:
-    logprint("\n");
-    LOGERRPRINTF("Error: Line %" PRIuPTR " of .vcf file has an invalid GT field.\n", line_idx);
     retval = RET_INVALID_FORMAT;
     break;
   vcf_to_bed_ret_MISSING_TOKENS:
@@ -9391,9 +9140,8 @@ template <typename T> static uint32_t bcf_load_gts(const T* gts, uint32_t ploidy
   for (uint32_t sample_idx = 0; sample_idx < sample_ct; sample_idx++, gts = &(gts[ploidy])) {
     uint32_t allele1 = gts[0] & mask;
     if (ploidy > 1) {
-      // As with --vcf, triploid, etc. calls are treated as missing, unless the
-      // third allele is '.'.
-      if ((ploidy > 2) && (gts[2] & mask)) {
+      // As with --vcf, triploid, etc. calls are treated as missing.
+      if ((ploidy > 2) && (!(gts[2] & high_bit))) {
 	continue;
       }
       uint32_t allele2 = gts[1] & mask;
