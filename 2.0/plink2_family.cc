@@ -1411,22 +1411,29 @@ PglErr MendelErrorScan(const PedigreeIdInfo* piip, const uintptr_t* founder_info
     ctx.sample_include_cumulative_popcounts = trio_sample_include_cumulative_popcounts;
     const uintptr_t sample_ctl = BitCtToWordCt(sample_ct);
     {
-      const uint32_t sample_ctv2 = NypCtToVecCt(sample_ct);
+      const uint32_t sample_ctv = BitCtToVecCt(sample_ct);
       uintptr_t* sex_male_collapsed;
       uintptr_t* sex_male_collapsed_interleaved;
       uintptr_t* sex_female_collapsed;
       uintptr_t* sex_female_collapsed_interleaved;
-      if (unlikely(bigstack_alloc_w(sample_ctl, &sex_male_collapsed) ||
-                   bigstack_alloc_w(sample_ctv2 * kWordsPerVec, &sex_male_collapsed_interleaved) ||
-                   bigstack_alloc_w(sample_ctl, &sex_female_collapsed) ||
-                   bigstack_alloc_w(sample_ctv2 * kWordsPerVec, &sex_female_collapsed_interleaved))) {
+      if (unlikely(bigstack_alloc_w(sample_ctv * kWordsPerVec, &sex_male_collapsed) ||
+                   bigstack_alloc_w(sample_ctv * kWordsPerVec, &sex_male_collapsed_interleaved) ||
+                   bigstack_alloc_w(sample_ctv * kWordsPerVec, &sex_female_collapsed) ||
+                   bigstack_alloc_w(sample_ctv * kWordsPerVec, &sex_female_collapsed_interleaved))) {
         goto MendelErrorScan_ret_NOMEM;
       }
       CopyBitarrSubset(sex_male, trio_sample_include, sample_ct, sex_male_collapsed);
-      FillInterleavedMaskVec(sex_male_collapsed, sample_ctv2, sex_male_collapsed_interleaved);
+      // bugfix (27 Dec 2026): FillInterleavedMaskVec() interleaves the two
+      // halves of each vector, and InterleavedSetMissing() assumes the second
+      // half of the last vector is zero when it isn't needed.  So trailing
+      // words must be initialized.  (This only affected chrY, since
+      // SetMaleHetMissing() doesn't make that assumption.)
+      ZeroTrailingWords(sample_ctl, sex_male_collapsed);
+      FillInterleavedMaskVec(sex_male_collapsed, sample_ctv, sex_male_collapsed_interleaved);
       CopyBitarrSubset(sex_nm, trio_sample_include, sample_ct, sex_female_collapsed);
       BitvecInvmask(sex_male_collapsed, sample_ctl, sex_female_collapsed);
-      FillInterleavedMaskVec(sex_female_collapsed, sample_ctv2, sex_female_collapsed_interleaved);
+      ZeroTrailingWords(sample_ctl, sex_female_collapsed);
+      FillInterleavedMaskVec(sex_female_collapsed, sample_ctv, sex_female_collapsed_interleaved);
       ctx.sex_male_collapsed = sex_male_collapsed;
       ctx.sex_male_collapsed_interleaved = sex_male_collapsed_interleaved;
       ctx.sex_female_collapsed = sex_female_collapsed;

@@ -84,3 +84,24 @@ $plink2 --pfile tmp_me_data --me 1 0.3 --write-snplist --out tmp_me0 > /dev/null
 [[ "$(tr '\n' ' ' < tmp_me0.snplist)" == "v2 " ]] || exit 1
 $plink2 --pfile tmp_me_data --me 1 0.3 --mendel-missing-in-denom --write-snplist --out tmp_me1 > /dev/null
 [[ "$(tr '\n' ' ' < tmp_me1.snplist)" == "v1 v2 " ]] || exit 1
+
+# 5. The interleaved female mask used to depend on uninitialized memory, so
+#    chrY errors could be missed.  --randmem makes that likely to be visible.
+#    (chrX wasn't affected, but its male mask is built in the same way.  On x1,
+#    daughter D is het while both parents are hom-REF.)
+#    $2 is not used in the loop, since it may contain the same flags.
+printf '#IID\tPAT\tMAT\tSEX\nP\t0\t0\t1\nM\t0\t0\t2\nK\tP\tM\t1\nD\tP\tM\t2\n' > tmp_xy.psam
+cat > tmp_xy.vcf <<'VCF'
+##fileformat=VCFv4.2
+##contig=<ID=X,length=150000000>
+##contig=<ID=Y,length=50000000>
+##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">
+#CHROM	POS	ID	REF	ALT	QUAL	FILTER	INFO	FORMAT	P	M	K	D
+X	50000000	x1	A	G	.	.	.	GT	0	0/0	0	0/1
+Y	5000000	y1	A	G	.	.	.	GT	0	.	1	.
+VCF
+$plink2 --vcf tmp_xy.vcf --psam tmp_xy.psam --make-pgen --out tmp_xyp > /dev/null
+for seed in 1 2 3 4 5 6 7 8; do
+    "$1/plink2" --pfile tmp_xyp --mendel --seed $seed --randmem --memory 640 --threads 1 --out tmp_xy > /dev/null
+    [[ "$(grep -v '^#' tmp_xy.lmendel | awk '{ printf "%s:%s ", $2, $3 }')" == "x1:1 y1:1 " ]] || exit 1
+done
