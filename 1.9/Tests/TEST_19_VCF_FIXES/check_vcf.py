@@ -175,6 +175,30 @@ for kind, data in both([row("0/0 0/1")], ["S", "S_S"]):
     accepts("--%s same IDs, --double-id" % kind, kind, data, ["--double-id"], fam=[["S", "S"], ["S_S", "S_S"]])
     rejects("--%s --const-fid with a space" % kind, "--const-fid", kind, data, ["--const-fid", "A B"])
 
+# The last ID used to be cut off at the first space.
+sp = ["--id-delim", " "]
+for ids, extra in ((["F A", "F B"], []), (["F A", "F B"], ["--double-id"]), (["F F", "F B"], ["--double-id"]), (["F A"], [])):
+    for kind, data in both([row(" ".join(["0/1"] * len(ids)))], ids):
+        accepts("--%s --id-delim ' ' %s %s" % (kind, ids, extra), kind, data, sp + extra, fam=[x.split() for x in ids])
+        if kind == "vcf":
+            crlf = data.replace(b"\n", b"\r\n")
+            accepts("same, CRLF", kind, crlf, sp + extra, fam=[x.split() for x in ids])
+for kind, data in both([row("0/0 0/1")], ["F A", "F A"]):
+    for extra in ([], ["--double-id"]):
+        rejects("--%s --id-delim ' ', duplicate last ID %s" % (kind, extra), "FID/IID 'F A'", kind, data, sp + extra)
+for kind, data in both([row("0/0 0/1")], ["F A", "F B C"]):
+    rejects("--%s --id-delim ' ', two spaces in the last ID" % kind, "Multiple instances", kind, data, sp)
+
+# Sample counts must also be checked when there's no GT field.
+for fmt in ["DP", "GTR"]:
+    for n in [1, 2, 3, 4]:
+        data = vcf_bytes([row("0/1 1/1", pos=1), (2, "w", "A", ["C"], fmt, ["1"] * n)], ST)
+        name = "--vcf FORMAT=%s, %d samples instead of 2" % (fmt, n)
+        if n == 2:
+            accepts(name, "vcf", data, geno=[[1, 2], [None, None]])
+        else:
+            rejects(name, "fewer tokens" if n < 2 else "more tokens than expected", "vcf", data)
+
 # --- Truncated files ---
 
 two = [row("0/1", vid="v1"), row("0/1", vid="v2", pos=2)]
@@ -211,10 +235,28 @@ rows = [row("0/1", vid="base"), row("1", vid="other", fmt="GTR")]
 for kind, data in both(rows, ["S"]):
     accepts("--%s FORMAT key starting with GT" % kind, kind, data, geno=[[1], [None]])
     accepts("--%s same, --vcf-require-gt" % kind, kind, data, ["--vcf-require-gt"], ids=["base"])
-rows = [row("0/1", ".A"), row("0/2", ".A,G"), row("0/1", "."), row("0/2", "G,.A")]
+rows = [row("0/1", ".A"), row("0/2", ".A,G"), row("0/0", "."), row("0/2", "G,.A")]
 for kind, data in both(rows[:2] + rows[3:], ["S"]):
     accepts("--%s single breakend ALT" % kind, kind, data, alleles=[[".A", "A"], ["G", "A"], [".A", "A"]])
-accepts("--vcf missing ALT", "vcf", vcf_bytes(rows[2:3], ["S"]), alleles=[["0", "A"]])
+accepts("--vcf missing ALT", "vcf", vcf_bytes(rows[2:3], ["S"]), alleles=[["0", "A"]], geno=[[0]])
+for ref_only in (("A", "."), ("A", "A")):
+    # BCF has no ALT entry at all in the first case.
+    kinds = ["vcf", "bcf"] if ref_only[1] == "." else ["vcf"]
+    for kind in kinds:
+        to_data = {"vcf": vcf_bytes, "bcf": bcf_bytes}[kind]
+        for flags in ([], ["--biallelic-only"]):
+            hflags = flags + ["--vcf-half-call", "missing"]
+
+            def ref_only_data(gt):
+                r = row("0/0 " + gt, ref_only[1])
+                return to_data([r if kind == "vcf" else r[:3] + ([],) + r[4:]], ST)
+
+            for gt in ["0/1", "1/0", "1|1", "1", "1/.", "./1", "0/0/1"]:
+                name = "--%s GT %s, ALT=%s %s" % (kind, gt, ref_only[1], flags)
+                rejects(name, "GT", kind, ref_only_data(gt), hflags)
+            for gt, geno in [("0/0", 0), ("0", 0), ("./.", None), ("0/.", None)]:
+                name = "--%s GT %s, ALT=%s %s" % (kind, gt, ref_only[1], flags)
+                accepts(name, kind, ref_only_data(gt), hflags, alleles=[["0", "A"]], geno=[[0, geno]])
 accepts(
     "--vcf ALT identical to REF",
     "vcf",
@@ -246,6 +288,19 @@ for gt in ["0/3", "3/0", "0/10", "10"]:
         vcf_bytes([row(gt, "C,G")], ["S"]),
         ["--biallelic-only"],
     )
+
+# Spaces, etc. don't end a GT value.  (row() splits on them.)
+for alts in ["C", "C,G", many]:
+    for gt in ["0 /1", "1 /0", "0/1 x", "0/1 ", "1 ", "0/ 1", ". /1", "./. ", "0/1\x0b", "0/1/1 "]:
+        for vals in ([gt, "0/0"], ["0/0", gt]):
+            for flags in [[], ["--vcf-half-call", "missing", "--biallelic-only"]]:
+                rejects(
+                    "--vcf GT %r in %s, ALT %s %s" % (gt, vals, alts[:5], flags),
+                    "invalid GT",
+                    "vcf",
+                    vcf_bytes([(1, "v", "A", alts.split(","), "GT", vals)], ST),
+                    flags,
+                )
 
 # --- Filters are applied before --biallelic-only counts ALT alleles ---
 

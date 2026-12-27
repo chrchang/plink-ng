@@ -7931,7 +7931,8 @@ int32_t vcf_sample_line(char* outname, char* outname_end, int32_t missing_pheno,
     if (bufptr2) {
       slen = (uintptr_t)(bufptr2 - bufptr);
     } else {
-      slen = strlen_se(bufptr);
+      // don't stop at spaces, since --id-delim ' ' is supported
+      slen = strcspn(bufptr, "\r\n");
       bufptr2 = &(bufptr[slen]);
     }
     if (slen > MAX_ID_SLEN) {
@@ -8077,8 +8078,8 @@ uint32_t vcf_gp_diploid_invalid(char* bufptr, char* bufptr2, double vcf_min_gp, 
 }
 
 // Returns 1 if a GT value can't end at this character.
-HEADER_INLINE uint32_t is_invalid_gt_end(unsigned char ucc) {
-  return (ucc > ' ') && (ucc != ':');
+HEADER_INLINE uint32_t is_invalid_gt_end(char cc) {
+  return (cc != ':') && (cc != '\t') && (cc != '\n') && (cc != '\r') && cc;
 }
 
 HEADER_INLINE uint32_t is_gt_sep(char cc) {
@@ -8101,7 +8102,7 @@ HEADER_INLINE uint32_t is_gt_sep(char cc) {
 // treated as missing.
 // *allele1_ptr is set to the only nonmissing allele index in the haploid and
 // half-call cases.
-static uint32_t vcf_parse_gt(const char* gt_iter, uint32_t alt_ct, uint32_t* allele1_ptr, uint32_t* allele2_ptr) {
+static uint32_t vcf_parse_gt(const char* gt_iter, uint32_t max_gt_idx, uint32_t* allele1_ptr, uint32_t* allele2_ptr) {
   uint32_t alleles[2];
   uint32_t ploidy = 0;
   uint32_t allele_idx;
@@ -8112,7 +8113,7 @@ static uint32_t vcf_parse_gt(const char* gt_iter, uint32_t alt_ct, uint32_t* all
       gt_iter++;
     } else {
       allele_idx = ((unsigned char)(*gt_iter)) - '0';
-      if ((allele_idx > 9) || (allele_idx > alt_ct)) {
+      if ((allele_idx > 9) || (allele_idx > max_gt_idx)) {
 	return VCF_CALL_INVALID_GT;
       }
       while (1) {
@@ -8121,7 +8122,7 @@ static uint32_t vcf_parse_gt(const char* gt_iter, uint32_t alt_ct, uint32_t* all
 	  break;
 	}
 	allele_idx = allele_idx * 10 + uii;
-	if ((allele_idx > alt_ct) || (alt_ct < 10)) {
+	if ((allele_idx > max_gt_idx) || (max_gt_idx < 10)) {
 	  return VCF_CALL_INVALID_GT;
 	}
       }
@@ -8207,24 +8208,25 @@ HEADER_INLINE uint32_t vcf_gq_too_low(char* bufptr, char* bufptr2, uint32_t gq_f
 // This is the only place where that happens, so that the result can't depend
 // on e.g. whether the missing allele in a half-call comes first.
 // Only returns VCF_CALL_HALF when half-calls are errors.
-HEADER_INLINE uint32_t vcf_load_call(char* bufptr, char* bufptr2, uint32_t alt_ct, uint32_t gq_field_pos, double vcf_min_gq, uint32_t vcf_half_call, uint32_t gp_field_pos, double vcf_min_gp, uint32_t* allele1_ptr, uint32_t* allele2_ptr) {
-  const uint32_t max_digit = (alt_ct < 10)? alt_ct : 9;
+HEADER_INLINE uint32_t vcf_load_call(char* bufptr, char* bufptr2, uint32_t max_gt_idx, uint32_t gq_field_pos, double vcf_min_gq, uint32_t vcf_half_call, uint32_t gp_field_pos, double vcf_min_gp, uint32_t* allele1_ptr, uint32_t* allele2_ptr) {
+  const uint32_t max_digit = (max_gt_idx < 10)? max_gt_idx : 9;
   const uint32_t digit1 = ((unsigned char)bufptr[0]) - '0';
   const uint32_t digit2 = ((unsigned char)bufptr[2]) - '0';
   char* gt_end = bufptr;
   uint32_t call_type;
-  // slightly faster parsing for the usual cases
-  if ((digit1 <= max_digit) && is_gt_sep(bufptr[1]) && (digit2 <= max_digit) && (!is_invalid_gt_end(bufptr[3]))) {
+  // Slightly faster parsing for the usual cases.  Other valid terminators only
+  // appear at the end of the line, so they're left to vcf_parse_gt().
+  if ((digit1 <= max_digit) && is_gt_sep(bufptr[1]) && (digit2 <= max_digit) && ((bufptr[3] == '\t') || (bufptr[3] == ':'))) {
     *allele1_ptr = digit1;
     *allele2_ptr = digit2;
     gt_end = &(bufptr[3]);
     call_type = VCF_CALL_DIPLOID;
-  } else if ((digit1 <= max_digit) && (!is_invalid_gt_end(bufptr[1]))) {
+  } else if ((digit1 <= max_digit) && ((bufptr[1] == '\t') || (bufptr[1] == ':'))) {
     *allele1_ptr = digit1;
     gt_end = &(bufptr[1]);
     call_type = VCF_CALL_HAPLOID;
   } else {
-    call_type = vcf_parse_gt(bufptr, alt_ct, allele1_ptr, allele2_ptr);
+    call_type = vcf_parse_gt(bufptr, max_gt_idx, allele1_ptr, allele2_ptr);
     if ((call_type == VCF_CALL_MISSING) || (call_type == VCF_CALL_INVALID_GT)) {
       return call_type;
     }
@@ -8236,6 +8238,15 @@ HEADER_INLINE uint32_t vcf_load_call(char* bufptr, char* bufptr2, uint32_t alt_c
     call_type = vcf_resolve_call(bufptr, bufptr2, call_type, vcf_half_call, gp_field_pos, vcf_min_gp, allele1_ptr, allele2_ptr);
   }
   return call_type;
+}
+
+// Much faster than repeated strchr() when entries are short.
+static uintptr_t count_tabs(const char* ss) {
+  uintptr_t tab_ct = 0;
+  for (; *ss; ss++) {
+    tab_ct += (*ss == '\t');
+  }
+  return tab_ct;
 }
 
 int32_t vcf_to_bed(char* vcfname, char* outname, char* outname_end, int32_t missing_pheno, uint64_t misc_flags, char* const_fid, char id_delim, char vcf_idspace_to, double vcf_min_qual, char* vcf_filter_exceptions_flattened, double vcf_min_gq, double vcf_min_gp, uint32_t vcf_half_call, Chrom_info* chrom_info_ptr) {
@@ -8298,6 +8309,7 @@ int32_t vcf_to_bed(char* vcfname, char* outname, char* outname_end, int32_t miss
   uint32_t marker_id_len;
   uint32_t alt_idx;
   uint32_t alt_ct;
+  uint32_t max_gt_idx;
   uint32_t ref_allele_len;
   uint32_t uii;
   uint32_t ujj;
@@ -8524,6 +8536,8 @@ int32_t vcf_to_bed(char* vcfname, char* outname, char* outname_end, int32_t miss
 	snprintf(g_logbuf, LOGBUFLEN, "Error: Malformed ALT field on line %" PRIuPTR " of .vcf file.\n", line_idx);
 	goto vcf_to_bed_ret_INVALID_FORMAT_2N;
       }
+      // alt_ct is 1 when ALT is '.', but only allele index 0 is valid then
+      max_gt_idx = ((alt_alleles[0] == '.') && (alt_alleles[1] == '\t'))? 0 : alt_ct;
       if (biallelic_strict && (alt_ct > 1)) {
 	goto vcf_to_bed_skip3;
       }
@@ -8594,6 +8608,14 @@ int32_t vcf_to_bed(char* vcfname, char* outname, char* outname_end, int32_t miss
 	  marker_skip_ct++;
 	  continue;
 	}
+	// still need to verify the number of samples
+	ulii = count_tabs(bufptr2);
+	if (ulii < sample_ct) {
+	  goto vcf_to_bed_ret_MISSING_TOKENS;
+	}
+	if (ulii > sample_ct) {
+	  goto vcf_to_bed_ret_EXTRA_TOKENS;
+	}
 	fill_quatervec_55(sample_ct, base_bitfields);
 	missing_gt_ct++;
 	alt_allele_idx = 1;
@@ -8641,7 +8663,7 @@ int32_t vcf_to_bed(char* vcfname, char* outname, char* outname_end, int32_t miss
 	      }
 	      bufptr2 = &(bufptr[strlen_se(bufptr)]);
 	    }
-	    call_type = vcf_load_call(bufptr, bufptr2, alt_ct, gq_field_pos, vcf_min_gq, vcf_half_call, gp_field_pos, vcf_min_gp, &uii, &ujj);
+	    call_type = vcf_load_call(bufptr, bufptr2, max_gt_idx, gq_field_pos, vcf_min_gq, vcf_half_call, gp_field_pos, vcf_min_gp, &uii, &ujj);
 	    if (call_type == VCF_CALL_DIPLOID) {
 	      set_bit_ul(sample_idx * 2, &(base_bitfields[uii * sample_ctv2]));
 	      base_bitfields[ujj * sample_ctv2 + sample_idx / BITCT2] += ONELU << (2 * (sample_idx % BITCT2));
@@ -8676,7 +8698,7 @@ int32_t vcf_to_bed(char* vcfname, char* outname, char* outname_end, int32_t miss
 	    // A call must be fully resolved (half-call mode, GQ, GP) before its
 	    // ALT alleles are counted, so that the result doesn't depend on
 	    // allele order.
-	    call_type = vcf_load_call(bufptr, bufptr2, alt_ct, gq_field_pos, vcf_min_gq, vcf_half_call, gp_field_pos, vcf_min_gp, &uii, &ujj);
+	    call_type = vcf_load_call(bufptr, bufptr2, max_gt_idx, gq_field_pos, vcf_min_gq, vcf_half_call, gp_field_pos, vcf_min_gp, &uii, &ujj);
 	    if (call_type > VCF_CALL_HAPLOID) {
 	      if (call_type != VCF_CALL_MISSING) {
 		goto vcf_to_bed_ret_INVALID_CALL;
@@ -8723,7 +8745,7 @@ int32_t vcf_to_bed(char* vcfname, char* outname, char* outname_end, int32_t miss
 	    }
 	    bufptr2 = &(bufptr[strlen_se(bufptr)]);
 	  }
-	  call_type = vcf_load_call(bufptr, bufptr2, alt_ct, gq_field_pos, vcf_min_gq, vcf_half_call, gp_field_pos, vcf_min_gp, &uii, &ujj);
+	  call_type = vcf_load_call(bufptr, bufptr2, max_gt_idx, gq_field_pos, vcf_min_gq, vcf_half_call, gp_field_pos, vcf_min_gp, &uii, &ujj);
 	  if (call_type > VCF_CALL_HAPLOID) {
 	    if (call_type != VCF_CALL_MISSING) {
 	      goto vcf_to_bed_ret_INVALID_CALL;
@@ -8770,7 +8792,7 @@ int32_t vcf_to_bed(char* vcfname, char* outname, char* outname_end, int32_t miss
 	    bufptr2 = &(bufptr[strlen_se(bufptr)]);
 	  }
 	  // validated on first pass
-	  call_type = vcf_load_call(bufptr, bufptr2, alt_ct, gq_field_pos, vcf_min_gq, vcf_half_call, gp_field_pos, vcf_min_gp, &uii, &ujj);
+	  call_type = vcf_load_call(bufptr, bufptr2, max_gt_idx, gq_field_pos, vcf_min_gq, vcf_half_call, gp_field_pos, vcf_min_gp, &uii, &ujj);
 	  if (call_type == VCF_CALL_HAPLOID) {
 	    if (uii == alt_allele_idx) {
 	      set_bit_ul(sample_idx * 2 + 1, alt_bitfield);
@@ -9908,7 +9930,7 @@ int32_t bcf_to_bed(char* bcfname, char* outname, char* outname_end, int32_t miss
       if ((uint32_t)((uint64_t)gzread(gz_infile, loadbuf, ujj * umm * sample_ct)) < ujj * umm * sample_ct) {
 	goto bcf_to_bed_ret_READ_OR_FORMAT_FAIL;
       }
-      if (bcf_gt_index_out_of_range(loadbuf, ujj * sample_ct, ukk, (n_allele < 2)? 2 : n_allele)) {
+      if (bcf_gt_index_out_of_range(loadbuf, ujj * sample_ct, ukk, n_allele? n_allele : 1)) {
 	logerrprint("Error: GT allele index in .bcf file is out of range.\n");
 	goto bcf_to_bed_ret_INVALID_FORMAT;
       }
