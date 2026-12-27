@@ -1284,7 +1284,7 @@ PglErr MetaAnalysis(const MetaInfo* mip, uint32_t max_thread_ct, char* outname, 
       }
       double sum_w = 0.0;
       double sum_wbeta = 0.0;
-      double sum_w2 = 0.0;
+      uint32_t ref_rec_idx = 0;  // most precise study
       // METAL's weighted Z: each study's signed Z, weighted by the square root
       // of its effective sample size.
       double sum_wz = 0.0;
@@ -1299,8 +1299,10 @@ PglErr MetaAnalysis(const MetaInfo* mip, uint32_t max_thread_ct, char* outname, 
         const double cur_beta = cur_rec->beta;
         const double cur_w = 1.0 / (cur_rec->se * cur_rec->se);
         sum_w += cur_w;
-        sum_w2 += cur_w * cur_w;
         sum_wbeta += cur_w * cur_beta;
+        if (cur_rec->se < group_recs[ref_rec_idx].se) {
+          ref_rec_idx = rec_idx;
+        }
         if (weighted_z) {
           const double cur_ln_pval = cur_rec->ln_pval;
           // For ln(p) this extreme, chisq (~ -2 ln p) could overflow, and
@@ -1329,8 +1331,23 @@ PglErr MetaAnalysis(const MetaInfo* mip, uint32_t max_thread_ct, char* outname, 
       const double z_fe = beta_fe / se_fe;
       const double ln_p_fe = ZscoreToLnP(z_fe);
       // Cochran's Q, and the DerSimonian-Laird random-effects estimate built
-      // from it.
+      // from it.  Effects are measured relative to the most precise study's, so
+      // that rounding error in beta_fe isn't mistaken for heterogeneity when
+      // that study's SE is tiny.
+      const double ref_beta = group_recs[ref_rec_idx].beta;
+      double beta_fe_delta = 0.0;  // beta_fe - ref_beta
+      for (uint32_t rec_idx = 0; rec_idx != used_ct; ++rec_idx) {
+        const MetaRecord* cur_rec = &(group_recs[rec_idx]);
+        beta_fe_delta += (cur_rec->beta - ref_beta) / (cur_rec->se * cur_rec->se);
+      }
+      beta_fe_delta /= sum_w;
       double qq = 0.0;
+      // Sum of weights, minus (sum of squared weights) / (sum of weights).
+      // This is equal to 2 * (sum of pairwise weight products) / (sum of
+      // weights), which isn't subject to catastrophic cancellation when one
+      // study's weight dominates.
+      double tau2_denom = 0.0;
+      double partial_sum_w = 0.0;
       uint32_t re2_ct = 0;
       for (uint32_t rec_idx = 0; rec_idx != used_ct; ++rec_idx) {
         const MetaRecord* cur_rec = &(group_recs[rec_idx]);
@@ -1342,8 +1359,11 @@ PglErr MetaAnalysis(const MetaInfo* mip, uint32_t max_thread_ct, char* outname, 
           ++re2_ct;
         }
         const double cur_w = 1.0 / cur_var;
-        const double dxx = cur_beta - beta_fe;
+        const double dxx = (cur_beta - ref_beta) - beta_fe_delta;
         qq += cur_w * dxx * dxx;
+        // Larger factor is divided by sum_w, to avoid underflow.
+        tau2_denom += 2 * MINV(cur_w, partial_sum_w) * (MAXV(cur_w, partial_sum_w) / sum_w);
+        partial_sum_w += cur_w;
       }
       double beta_re = beta_fe;
       double se_re = se_fe;
@@ -1352,9 +1372,8 @@ PglErr MetaAnalysis(const MetaInfo* mip, uint32_t max_thread_ct, char* outname, 
         const double df = u31tod(used_ct - 1);
         if (qq > df) {
           i2 = 100.0 * (qq - df) / qq;
-          const double denom = sum_w - (sum_w2 / sum_w);
-          if (denom > 0.0) {
-            const double tau2 = (qq - df) / denom;
+          if (tau2_denom > 0.0) {
+            const double tau2 = (qq - df) / tau2_denom;
             double sum_wr = 0.0;
             double sum_wrbeta = 0.0;
             for (uint32_t rec_idx = 0; rec_idx != used_ct; ++rec_idx) {
