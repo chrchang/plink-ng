@@ -3114,7 +3114,20 @@ uint32_t species_flag(uint32_t* species_code_ptr, uint32_t new_code) {
   return 0;
 }
 
+uint32_t contains_space(const char* str_iter) {
+  for (; *str_iter; str_iter++) {
+    if (is_space_or_eoln(*str_iter)) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
 uint32_t valid_varid_template_string(char* varid_str, const char* flag_name) {
+  if (contains_space(varid_str)) {
+    LOGERRPRINTFWW("Error: The %s template string cannot contain spaces.\n", flag_name);
+    return 0;
+  }
   char* sptr = strchr(varid_str, '@');
   char* sptr2 = strchr(varid_str, '#');
   if ((!sptr) || (!sptr2) || strchr(&(sptr[1]), '@') || strchr(&(sptr2[1]), '#')) {
@@ -5888,6 +5901,13 @@ int32_t main(int32_t argc, char** argv) {
       } else if (!memcmp(argptr2, "onst-fid", 9)) {
         if (enforce_param_ct_range(param_ct, argv[cur_arg], 0, 1)) {
 	  goto main_ret_INVALID_CMDLINE_2A;
+	}
+	if (param_ct) {
+	  uii = strlen(argv[cur_arg + 1]);
+	  if ((!uii) || (uii > MAX_ID_SLEN) || contains_space(argv[cur_arg + 1])) {
+	    logerrprint("Error: --const-fid parameter must be a nonempty string without spaces, and no\nlonger than " MAX_ID_SLEN_STR " characters.\n");
+	    goto main_ret_INVALID_CMDLINE_A;
+	  }
 	}
         if (alloc_string(&const_fid, param_ct? argv[cur_arg + 1] : "0")) {
 	  goto main_ret_NOMEM;
@@ -12696,8 +12716,8 @@ int32_t main(int32_t argc, char** argv) {
 	  goto main_ret_INVALID_CMDLINE;
 	}
       } else if (!memcmp(argptr2, "cf-half-call", 13)) {
-        if (!(load_rare & LOAD_RARE_VCF)) {
-	  logerrprint("Error: --vcf-half-call must be used with --vcf.\n");
+        if (!(load_rare & (LOAD_RARE_VCF | LOAD_RARE_BCF))) {
+	  logerrprint("Error: --vcf-half-call must be used with --vcf/--bcf.\n");
 	  goto main_ret_INVALID_CMDLINE;
 	}
         if (enforce_param_ct_range(param_ct, argv[cur_arg], 1, 1)) {
@@ -13802,7 +13822,7 @@ int32_t main(int32_t argc, char** argv) {
       } else if (load_rare & LOAD_RARE_VCF) {
 	retval = vcf_to_bed(pedname, outname, sptr, missing_pheno, misc_flags, const_fid, id_delim, vcf_idspace_to, vcf_min_qual, vcf_filter_exceptions_flattened, vcf_min_gq, vcf_min_gp, (uint32_t)vcf_half_call, &chrom_info);
       } else if (load_rare & LOAD_RARE_BCF) {
-	retval = bcf_to_bed(pedname, outname, sptr, missing_pheno, misc_flags, const_fid, id_delim, vcf_idspace_to, vcf_min_qual, vcf_filter_exceptions_flattened, &chrom_info);
+	retval = bcf_to_bed(pedname, outname, sptr, missing_pheno, misc_flags, const_fid, id_delim, vcf_idspace_to, vcf_min_qual, vcf_filter_exceptions_flattened, (uint32_t)vcf_half_call, &chrom_info);
       } else if (load_rare == LOAD_RARE_23) {
         retval = bed_from_23(pedname, outname, sptr, modifier_23, fid_23, iid_23, (pheno_23 == DBL_MAX)? ((double)missing_pheno) : pheno_23, misc_flags, paternal_id_23, maternal_id_23, &chrom_info);
       } else if (load_rare & LOAD_RARE_DUMMY) {
