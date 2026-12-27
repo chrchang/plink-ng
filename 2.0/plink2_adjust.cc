@@ -25,6 +25,7 @@
 #include "plink2_compress_stream.h"
 #include "plink2_decompress.h"
 #include "include/plink2_float.h"
+#include "include/plink2_highprec.h"
 #include "include/plink2_simd.h"
 #include "include/plink2_stats.h"
 #include "include/plink2_string.h"
@@ -863,73 +864,483 @@ static PglErr MetaSetupCols(const MetaInfo* mip, const char* header_start, const
   return kPglRetSuccess;
 }
 
-// Han & Eskin (2011) RE2, the random-effects test their paper proposes for
-// genome-wide meta-analysis.  DerSimonian-Laird, which is what PLINK 1.x
-// reports, assumes heterogeneity under the null and is badly underpowered
-// here; RE2 instead tests (mu = 0, tau^2 = 0) jointly against both free, so a
-// variant with a real effect in only some studies still registers.
-//
-// Fits the random-effects model by maximum likelihood, iterating between mu
-// and tau^2, and returns the maximized log-likelihood.  tau^2 is truncated at
-// zero, which is what puts it on the boundary of its parameter space.
-double MetaRandomEffectsMl(const double* betas, const double* vars, uint32_t study_ct, double* mu_ptr, double* tau2_ptr) {
-  double tau2 = 0.0;
-  double mu = 0.0;
-  for (uint32_t iter = 0; iter != 200; ++iter) {
-    double sum_w = 0.0;
-    double sum_wbeta = 0.0;
-    for (uint32_t sidx = 0; sidx != study_ct; ++sidx) {
-      const double ww = 1.0 / (vars[sidx] + tau2);
-      sum_w += ww;
-      sum_wbeta += ww * betas[sidx];
-    }
-    mu = sum_wbeta / sum_w;
-    double num = 0.0;
-    double den = 0.0;
-    for (uint32_t sidx = 0; sidx != study_ct; ++sidx) {
-      const double ww = 1.0 / (vars[sidx] + tau2);
-      const double w2 = ww * ww;
-      const double dxx = betas[sidx] - mu;
-      num += w2 * (dxx * dxx - vars[sidx]);
-      den += w2;
-    }
-    double new_tau2 = num / den;
-    if (new_tau2 < 0.0) {
-      new_tau2 = 0.0;
-    }
-    const double delta = fabs(new_tau2 - tau2);
-    tau2 = new_tau2;
-    if (delta < 1e-12) {
-      break;
-    }
-  }
+// Returns log-likelihood for the given tau^2, maximized over the mean effect.
+static double MetaMlLoglik(const double* betas, const double* vars, uint32_t study_ct, double min_var, double tau2) {
   double sum_w = 0.0;
   double sum_wbeta = 0.0;
   for (uint32_t sidx = 0; sidx != study_ct; ++sidx) {
-    const double ww = 1.0 / (vars[sidx] + tau2);
+    const double ww = (min_var + tau2) / (vars[sidx] + tau2);
     sum_w += ww;
     sum_wbeta += ww * betas[sidx];
   }
-  mu = sum_wbeta / sum_w;
+  const double mu = sum_wbeta / sum_w;
   double loglik = 0.0;
   for (uint32_t sidx = 0; sidx != study_ct; ++sidx) {
     const double ss = vars[sidx] + tau2;
     const double dxx = betas[sidx] - mu;
     loglik -= 0.5 * log(2 * kPi * ss) + dxx * dxx / (2 * ss);
   }
-  *mu_ptr = mu;
-  *tau2_ptr = tau2;
   return loglik;
+}
+
+// The log-likelihood is analyzed as a function of
+//   x := log(min_var + tau^2)
+// because the weights w_i := 1 / (var_i + tau^2) are well-behaved then.  Let
+//   r_i := w_i / max(w), so 0 < r_i <= 1
+//   mu := weighted mean of the effects
+//   z_i := (beta_i - mu) * sqrt(max(w))
+//   R_k := sum_i r_i^k, B_k := sum_i r_i^k * z_i^2, S := sum_i r_i^2 * z_i
+// The log-likelihood's derivative with respect to x is g / 2, where
+//   g = B_2 - R_1
+// Using dr_i/dx = r_i * (1 - r_i) and dz_i/dx = S / R_1 - z_i / 2, we have
+//   g' = B_2 - 2 * B_3 + 2 * S^2 / R_1 - R_1 + R_2
+// and the following bounds:
+//   |B_2'| <= B_2, since B_2' = B_2 - 2 * B_3 + 2 * S^2 / R_1, and
+//     S^2 <= R_1 * B_3 (Cauchy-Schwarz).
+//   |g''| <= B_2 + 0.0963 * (study_ct - 1).  Defining a_i := r_i * z_i and
+//     c := S / R_1, g'' is the sum of
+//       B_2 - 6 * sum_i r_i * (1 - r_i) * (a_i - c)^2
+//     which is in [-B_2 / 2, B_2], and
+//       -sum_i r_i * (1 - r_i) * (1 - 2 * r_i)
+//     where each term's absolute value is at most sqrt(3) / 18, and the most
+//     precise study's term is zero.
+//   R_1 is nondecreasing, and is never larger than study_ct.
+//   B_1 (Cochran's Q) is nonincreasing, and is never smaller than B_2.
+typedef struct MetaMlStateStruct {
+  double g;
+  double g_deriv;
+  double b1;
+  double b2;
+  double r1;
+} MetaMlState;
+
+static void MetaMlEval(const double* betas, const double* vars, uint32_t study_ct, double min_var, double tau2, MetaMlState* statep) {
+  const double hh = min_var + tau2;
+  const double sqrt_h = sqrt(hh);
+  double r1 = 0.0;
+  double r_beta_sum = 0.0;
+  for (uint32_t sidx = 0; sidx != study_ct; ++sidx) {
+    const double rr = hh / (vars[sidx] + tau2);
+    r1 += rr;
+    r_beta_sum += rr * betas[sidx];
+  }
+  const double mu = r_beta_sum / r1;
+  double r2 = 0.0;
+  double b1 = 0.0;
+  double b2 = 0.0;
+  double b3 = 0.0;
+  double ss = 0.0;
+  for (uint32_t sidx = 0; sidx != study_ct; ++sidx) {
+    const double cur_w = 1.0 / (vars[sidx] + tau2);
+    const double rr = hh * cur_w;
+    const double dxx = betas[sidx] - mu;
+    // r_i * z_i, computed in a way that doesn't lose the contribution of a
+    // study with a huge effect when r_i underflows.
+    const double rz = (dxx * sqrt_h) * cur_w;
+    const double r2z2 = rz * rz;
+    r2 += rr * rr;
+    b1 += dxx * dxx * cur_w;
+    b2 += r2z2;
+    b3 += rr * r2z2;
+    ss += rr * rz;
+  }
+  // B_2 <= B_1, but this may not be true after rounding.  Enforce it here, so
+  // that g is never positive when B_1 <= R_1; otherwise, a maximum at the point
+  // where the scan ends could be missed.
+  statep->g = MINV(b1, b2) - r1;
+  statep->g_deriv = b2 - 2 * b3 + 2 * ss * ss / r1 - r1 + r2;
+  statep->b1 = b1;
+  statep->b2 = b2;
+  statep->r1 = r1;
+}
+
+// Returns exp(distance from x to the next point to check) - 1: either g has the same
+// sign on the entire interval, g is monotonic on it, or it's so short that a
+// skipped maximum can't matter.
+static double MetaMlStep(const MetaMlState* statep, uint32_t study_ct) {
+  const double b2 = statep->b2;
+  const double study_ct_d = u31tod(study_ct);
+  // 1. Use the bound on |B_2'|.
+  if (!(b2 < 1e280)) {
+    return 1e280 / study_ct_d - 1.0;
+  }
+  const double b2_ratio = (statep->g > 0.0)? (b2 / study_ct_d) : (statep->r1 / MAXV(b2, 1e-280));
+  if (b2_ratio >= 1.6488) {
+    return b2_ratio - 1.0;
+  }
+  // 2. Use the bound on |g''|.  B_2 can't increase by more than a factor of
+  //    exp(0.5) if the step size is limited to 0.5; and it can never exceed the
+  //    current B_1.
+  double max_step = 0.5;
+  double max_b2 = 1.6488 * b2;
+  if (statep->b1 <= max_b2) {
+    max_step = DBL_MAX;
+    max_b2 = statep->b1;
+  }
+  const double g2_bound = max_b2 + 0.0963 * (study_ct_d - 1);
+  const double abs_g = fabs(statep->g);
+  const double abs_g_deriv = fabs(statep->g_deriv);
+  const double root_term = sqrt(abs_g_deriv * abs_g_deriv + 2 * g2_bound * abs_g);
+  double step;
+  if ((statep->g > 0.0) == (statep->g_deriv > 0.0)) {
+    // g is moving away from zero, and can't return to it before this.
+    step = (root_term + abs_g_deriv) / g2_bound;
+  } else {
+    // g can't reach zero before the first value, and is monotonic up to the
+    // second.
+    step = MAXV(root_term - abs_g_deriv, abs_g_deriv) / g2_bound;
+  }
+  step = MINV(step, max_step);
+  // If this minimum is reached, |g| is O(g2_bound * 10^-6) on the interval, and
+  // the log-likelihood can't vary by more than O(g2_bound * 10^-9).
+  step = MAXV(step, 0.001);
+  // This is smaller than exp(step) - 1.
+  return step * (1.0 + 0.5 * step);
+}
+
+// Han & Eskin (2011) RE2, the random-effects test their paper proposes for
+// genome-wide meta-analysis.  DerSimonian-Laird, which is what PLINK 1.x
+// reports, assumes heterogeneity under the null and is badly underpowered
+// here; RE2 instead tests (mu = 0, tau^2 = 0) jointly against both free, so a
+// variant with a real effect in only some studies still registers.
+//
+// Fits the random-effects model by maximum likelihood, and returns the maximized
+// log-likelihood.  tau^2 is truncated at zero, which is what puts it on the
+// boundary of its parameter space.
+//
+// The likelihood may have multiple local maxima (including tau^2 = 0) when
+// variances differ, so we scan for all of them, instead of using the usual
+// fixed-point iteration.  Each step is small enough that no maximum can be
+// skipped, except possibly for one which is higher than an endpoint by a
+// negligible amount.
+double MetaRandomEffectsMl(const double* betas, const double* vars, uint32_t study_ct, double* tau2_ptr) {
+  double min_var = vars[0];
+  for (uint32_t sidx = 1; sidx != study_ct; ++sidx) {
+    min_var = MINV(min_var, vars[sidx]);
+  }
+  double best_tau2 = 0.0;
+  double best_loglik = MetaMlLoglik(betas, vars, study_ct, min_var, 0.0);
+  double prev_tau2 = 0.0;
+  MetaMlState state;
+  MetaMlEval(betas, vars, study_ct, min_var, 0.0, &state);
+  // Since B_2 <= B_1, and B_1 - R_1 is nonincreasing, g can't be positive
+  // anymore once B_1 <= R_1.
+  while (state.b1 > state.r1) {
+    const double prev_g = state.g;
+    const double cur_tau2 = prev_tau2 + (min_var + prev_tau2) * MetaMlStep(&state, study_ct);
+    if (cur_tau2 > DBL_MAX) {
+      break;
+    }
+    MetaMlEval(betas, vars, study_ct, min_var, cur_tau2, &state);
+    if ((prev_g > 0.0) && (state.g <= 0.0)) {
+      // Local maximum in (prev_tau2, cur_tau2].  Use the Illinois variant of
+      // regula falsi to locate it.
+      double lo = prev_tau2;
+      double lo_g = prev_g;
+      double hi = cur_tau2;
+      double hi_g = state.g;
+      double root = hi;
+      int32_t last_side = 0;
+      for (uint32_t iter = 0; iter != 100; ++iter) {
+        const double prev_root = root;
+        root = lo + (hi - lo) * (lo_g / (lo_g - hi_g));
+        if (fabs(root - prev_root) < 1e-10 * (min_var + root)) {
+          break;
+        }
+        MetaMlState root_state;
+        MetaMlEval(betas, vars, study_ct, min_var, root, &root_state);
+        if (root_state.g > 0.0) {
+          lo = root;
+          lo_g = root_state.g;
+          if (last_side == 1) {
+            hi_g *= 0.5;
+          }
+          last_side = 1;
+        } else {
+          hi = root;
+          hi_g = root_state.g;
+          if (last_side == -1) {
+            lo_g *= 0.5;
+          }
+          last_side = -1;
+        }
+      }
+      const double cur_loglik = MetaMlLoglik(betas, vars, study_ct, min_var, root);
+      if (cur_loglik > best_loglik) {
+        best_loglik = cur_loglik;
+        best_tau2 = root;
+      }
+    }
+    prev_tau2 = cur_tau2;
+  }
+  *tau2_ptr = best_tau2;
+  return best_loglik;
 }
 
 // Returns ln(p) for the RE2 statistic.  Its asymptotic null is a 50:50 mixture
 // of chi-square with 1 and 2 degrees of freedom, so the two tails are combined
 // in log space to stay accurate far out.
 double MetaRe2LnP(double stat) {
+  // ChisqToLnP() returns -inf when stat > ~1e154, and the subtractions below
+  // would then yield NaN.  The p-value is reported as 0 far before this cap.
+  if (!(stat < 1e150)) {
+    stat = 1e150;
+  }
   const double ln_p1 = ChisqToLnP(stat, 1);
   const double ln_p2 = ChisqToLnP(stat, 2);
   const double ln_max = MAXV(ln_p1, ln_p2);
   return ln_max + log(0.5) + log(exp(ln_p1 - ln_max) + exp(ln_p2 - ln_max));
+}
+
+// Adds xx to an exact sum, represented as nonoverlapping doubles in increasing
+// order of magnitude (Shewchuk's algorithm).  These can't occupy more than ~40
+// array elements.
+static void MetaExactAdd(double xx, double* partials, uint32_t* partial_ctp) {
+  const uint32_t partial_ct = *partial_ctp;
+  uint32_t new_ct = 0;
+  for (uint32_t uii = 0; uii != partial_ct; ++uii) {
+    double err;
+    xx = qd_two_sum(xx, partials[uii], &err);
+    if (err != 0.0) {
+      partials[new_ct++] = err;
+    }
+  }
+  partials[new_ct++] = xx;
+  *partial_ctp = new_ct;
+}
+
+static void MetaExactAddProduct(double xx, double yy, double* partials, uint32_t* partial_ctp) {
+  double err;
+  const double prod = qd_two_prod(xx, yy, &err);
+  MetaExactAdd(err, partials, partial_ctp);
+  MetaExactAdd(prod, partials, partial_ctp);
+}
+
+// Returns sum of (min_se / se)^2 * beta.
+// min_se / se is represented as a sum of up to term_ct doubles, where each term
+// is ~2^-53 times as large as the previous one.  term_ct is increased until
+// rounding error is known to be negligible.  It's sufficient unless effects
+// cancel to within a factor of ~2^-800; then 0 is returned.
+static double MetaPreciseNumer(const MetaRecord* recs, uint32_t study_ct, double min_se) {
+  int32_t min_se_exp;
+  const double min_se_frac = frexp(min_se, &min_se_exp);
+  for (uint32_t term_ct = 2; term_ct <= 16; term_ct *= 2) {
+    double partials[64];
+    uint32_t partial_ct = 0;
+    double err_bound = 0.0;
+    for (uint32_t sidx = 0; sidx != study_ct; ++sidx) {
+      int32_t se_exp;
+      const double se_frac = frexp(recs[sidx].se, &se_exp);
+      // Long division.  Each remainder is exactly representable.
+      double quotients[16];
+      double remainder = min_se_frac;
+      uint32_t quotient_ct = 0;
+      do {
+        const double cur_quotient = remainder / se_frac;
+        double prod_lo;
+        const double prod = qd_two_prod(cur_quotient, se_frac, &prod_lo);
+        remainder = (remainder - prod) - prod_lo;
+        quotients[quotient_ct++] = cur_quotient;
+      } while ((remainder != 0.0) && (quotient_ct != term_ct));
+      // Square it, and multiply by beta.
+      const double scaled_beta = ldexp(recs[sidx].beta, 2 * (min_se_exp - se_exp));
+      for (uint32_t uii = 0; uii != quotient_ct; ++uii) {
+        double prod_lo;
+        const double prod = qd_two_prod(quotients[uii], scaled_beta, &prod_lo);
+        const uint32_t ujj_stop = MINV(quotient_ct, term_ct - uii);
+        for (uint32_t ujj = 0; ujj != ujj_stop; ++ujj) {
+          MetaExactAddProduct(prod_lo, quotients[ujj], partials, &partial_ct);
+          MetaExactAddProduct(prod, quotients[ujj], partials, &partial_ct);
+        }
+      }
+      if ((remainder != 0.0) || (2 * quotient_ct > term_ct + 1)) {
+        // Omitted terms are smaller than this.
+        err_bound += ldexp(fabs(scaled_beta), 10 - 53 * S_CAST(int32_t, term_ct));
+      }
+    }
+    double numer = 0.0;
+    for (uint32_t uii = 0; uii != partial_ct; ++uii) {
+      numer += partials[uii];
+    }
+    // 2^20
+    if (fabs(numer) >= err_bound * 1048576) {
+      return numer;
+    }
+  }
+  return 0.0;
+}
+
+// Same as ScantokDouble(), except that *valp is correctly rounded.
+// (ScantokDouble() may be off in the last few bits, which matters when effects
+// cancel.)
+static BoolErr MetaScanDouble(const char* token, double* valp) {
+  static const double kPow10[] = {1, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
+  const char* str_iter = token;
+  const uint32_t is_negative = (*str_iter == '-');
+  if (is_negative || (*str_iter == '+')) {
+    ++str_iter;
+  }
+  // Fast path: when the digits and the power of 10 are exactly representable,
+  // there's a single rounding step.
+  const char* digits_start = str_iter;
+  uint64_t digits = 0;  // may wrap around in slow case
+  int32_t e10 = 0;
+  uint32_t cur_digit = ctou32(*str_iter) - 48;
+  while (cur_digit < 10) {
+    digits = digits * 10 + cur_digit;
+    cur_digit = ctou32(*(++str_iter)) - 48;
+  }
+  uintptr_t digit_ct = str_iter - digits_start;
+  if (*str_iter == '.') {
+    const char* decimals_start = &(str_iter[1]);
+    cur_digit = ctou32(*(++str_iter)) - 48;
+    while (cur_digit < 10) {
+      digits = digits * 10 + cur_digit;
+      cur_digit = ctou32(*(++str_iter)) - 48;
+    }
+    e10 = -S_CAST(int32_t, str_iter - decimals_start);
+    digit_ct += str_iter - decimals_start;
+  }
+  if ((!digit_ct) || (digit_ct > 15)) {
+    goto MetaScanDouble_slow;
+  }
+  if ((*str_iter == 'e') || (*str_iter == 'E')) {
+    ++str_iter;
+    const uint32_t exp_is_negative = (*str_iter == '-');
+    if (exp_is_negative || (*str_iter == '+')) {
+      ++str_iter;
+    }
+    // 1-2 digits
+    int32_t cur_exp = ctou32(*str_iter) - 48;
+    if (S_CAST(uint32_t, cur_exp) >= 10) {
+      goto MetaScanDouble_slow;
+    }
+    cur_digit = ctou32(*(++str_iter)) - 48;
+    if (cur_digit < 10) {
+      cur_exp = cur_exp * 10 + cur_digit;
+      ++str_iter;
+    }
+    e10 += exp_is_negative? (-cur_exp) : cur_exp;
+  }
+  if (IsSpaceOrEoln(*str_iter) && (e10 >= -22) && (e10 <= 22)) {
+    double dxx = S_CAST(double, S_CAST(int64_t, digits));
+    if (e10 < 0) {
+      dxx /= kPow10[-e10];
+    } else {
+      dxx *= kPow10[e10];
+    }
+    *valp = is_negative? (-dxx) : dxx;
+    return 0;
+  }
+ MetaScanDouble_slow:
+  if (!ScantokDouble(token, valp)) {
+    return 1;
+  }
+  *valp = strtod(token, nullptr);
+  return 0;
+}
+
+// Returns inverse-variance-weighted mean effect when between-study variance is
+// tau^2, and sets *zz_ptr to its z-score.
+double MetaPooledEffect(const MetaRecord* recs, uint32_t study_ct, double min_se, double tau, double* zz_ptr) {
+  // Largest weight is 0.5..1.
+  const double scale = MAXV(min_se, tau);
+  const double scaled_tau = tau / scale;
+  const double scaled_tau2 = scaled_tau * scaled_tau;
+  double sum_w = 0.0;
+  double sum_wbeta = 0.0;
+  double sum_abs_wbeta = 0.0;
+  double max_se = 0.0;
+  for (uint32_t sidx = 0; sidx != study_ct; ++sidx) {
+    const double cur_beta = recs[sidx].beta;
+    max_se = MAXV(max_se, recs[sidx].se);
+    const double scaled_se = recs[sidx].se / scale;
+    double wbeta;
+    if (scaled_se < 1e150) {
+      const double ww = 1.0 / (scaled_se * scaled_se + scaled_tau2);
+      wbeta = ww * cur_beta;
+      sum_w += ww;
+    } else {
+      // Square may overflow, but a huge effect can still matter.  scaled_tau2
+      // is negligible here, as is this study's contribution to sum_w.
+      wbeta = (cur_beta / scaled_se) / scaled_se;
+    }
+    sum_wbeta += wbeta;
+    sum_abs_wbeta += fabs(wbeta);
+  }
+  // When effects cancel, rounding error in sum_wbeta may be many times larger
+  // than a tiny SE.
+  if (fabs(sum_wbeta) < sum_abs_wbeta * 1e-6) {
+    if ((tau == 0.0) || (max_se == min_se)) {
+      sum_wbeta = MetaPreciseNumer(recs, study_ct, min_se);
+      if (tau != 0.0) {
+        // All weights are equal.
+        sum_wbeta *= sum_w / u31tod(study_ct);
+      }
+    } else if (fabs(sum_wbeta) <= sum_abs_wbeta * u31tod(study_ct + 8) * k2m52) {
+      // Rounding error in tau has a comparable effect, so a precise sum
+      // wouldn't help.  This is tiny compared to tau, so the p-value isn't
+      // affected; just avoid reporting rounding error as a nonzero effect.
+      sum_wbeta = 0.0;
+    }
+  }
+  const double pooled_beta = sum_wbeta / sum_w;
+  *zz_ptr = (pooled_beta / scale) * sqrt(sum_w);
+  return pooled_beta;
+}
+
+static double MetaZscoreToLnP(double zz) {
+  // Square must not overflow.  P-value is reported as 0 far before this cap.
+  return ZscoreToLnP(MINV(fabs(zz), 1e75));
+}
+
+// Returns ln(p) for the RE2 test, and sets *tau2_ptr to the maximum-likelihood
+// between-study variance.  betas and vars are workspaces.
+static double MetaRe2(const MetaRecord* recs, uint32_t study_ct, uint32_t ref_rec_idx, double* betas, double* vars, double* tau2_ptr) {
+  // Change the effects' unit so that squares can't overflow or underflow.
+  // Since the unit is a power of 2, this doesn't add rounding error.
+  double max_val = 0.0;
+  for (uint32_t sidx = 0; sidx != study_ct; ++sidx) {
+    const double cur_max = MAXV(fabs(recs[sidx].beta), recs[sidx].se);
+    max_val = MAXV(max_val, cur_max);
+  }
+  int32_t min_exp;
+  int32_t max_exp;
+  frexp(recs[ref_rec_idx].se, &min_exp);
+  frexp(max_val, &max_exp);
+  // Scaled SEs are at least 2^-480, so that squares are far from the denormal
+  // range (denormals are flushed to zero).
+  const double unit = ldexp(1.0, MINV((min_exp + max_exp) / 2, min_exp + 480));
+  const double min_se = recs[ref_rec_idx].se / unit;
+  double loglik_null = 0.0;
+  for (uint32_t sidx = 0; sidx != study_ct; ++sidx) {
+    double cur_beta = recs[sidx].beta / unit;
+    double cur_se = recs[sidx].se / unit;
+    const double cur_max = MAXV(fabs(cur_beta), cur_se);
+    if (cur_max > 1e152) {
+      // More than ~290 orders of magnitude between this and the smallest SE.
+      // Preserve this study's z-score, unless it's astronomically large.
+      cur_beta *= 1e152 / cur_max;
+      cur_se = MAXV(cur_se * (1e152 / cur_max), min_se);
+    }
+    const double cur_var = cur_se * cur_se;
+    betas[sidx] = cur_beta;
+    vars[sidx] = cur_var;
+    loglik_null -= 0.5 * log(2 * kPi * cur_var) + cur_beta * cur_beta / (2 * cur_var);
+  }
+  // The maximized likelihood doesn't depend on the effects' origin; centering
+  // prevents rounding error in mu from exceeding tiny SEs.
+  const double ref_beta = betas[ref_rec_idx];
+  for (uint32_t sidx = 0; sidx != study_ct; ++sidx) {
+    betas[sidx] -= ref_beta;
+  }
+  double tau2;
+  const double loglik_alt = MetaRandomEffectsMl(betas, vars, study_ct, &tau2);
+  *tau2_ptr = tau2 * unit * unit;
+  // Difference can only be negative through roundoff; the alternative contains
+  // the null.
+  const double stat = 2 * (loglik_alt - loglik_null);
+  return MetaRe2LnP((stat < 0.0)? 0.0 : stat);
 }
 
 PglErr MetaAnalysis(const MetaInfo* mip, uint32_t max_thread_ct, char* outname, char* outname_end) {
@@ -1037,11 +1448,11 @@ PglErr MetaAnalysis(const MetaInfo* mip, uint32_t max_thread_ct, char* outname, 
             goto MetaAnalysis_ret_MISSING_TOKENS;
           }
           double effect;
-          if (!ScantokDouble(token_ptrs[5], &effect)) {
+          if (MetaScanDouble(token_ptrs[5], &effect)) {
             continue;  // NA rows are skipped, as in PLINK 1.x
           }
           double se;
-          if ((!ScantokDouble(token_ptrs[6], &se)) || (se <= 0.0)) {
+          if (MetaScanDouble(token_ptrs[6], &se) || (se <= 0.0)) {
             continue;
           }
           {
@@ -1227,9 +1638,8 @@ PglErr MetaAnalysis(const MetaInfo* mip, uint32_t max_thread_ct, char* outname, 
         goto MetaAnalysis_ret_NOMEM;
       }
     }
-    // RE2 needs the per-study effects and variances together; they are
-    // gathered during the Cochran's Q pass.  At most one record per file is
-    // used for each variant.
+    // Workspaces for MetaRe2().  At most one record per file is used for each
+    // variant.
     double* re2_betas = nullptr;
     double* re2_vars = nullptr;
     if (re2) {
@@ -1282,9 +1692,13 @@ PglErr MetaAnalysis(const MetaInfo* mip, uint32_t max_thread_ct, char* outname, 
           ++used_ct;
         }
       }
-      double sum_w = 0.0;
-      double sum_wbeta = 0.0;
-      double sum_w2 = 0.0;
+      // To avoid catastrophic cancellation and overflow when standard errors
+      // are tiny and/or very different, effects are measured relative to the
+      // most precise study's ("reference"), and the other studies' weights are
+      // scaled by the square of the second-smallest SE.
+      uint32_t ref_rec_idx = 0;
+      double min_se = DBL_MAX;
+      double min_se2 = DBL_MAX;
       // METAL's weighted Z: each study's signed Z, weighted by the square root
       // of its effective sample size.
       double sum_wz = 0.0;
@@ -1297,10 +1711,14 @@ PglErr MetaAnalysis(const MetaInfo* mip, uint32_t max_thread_ct, char* outname, 
       for (uint32_t rec_idx = 0; rec_idx != used_ct; ++rec_idx) {
         const MetaRecord* cur_rec = &(group_recs[rec_idx]);
         const double cur_beta = cur_rec->beta;
-        const double cur_w = 1.0 / (cur_rec->se * cur_rec->se);
-        sum_w += cur_w;
-        sum_w2 += cur_w * cur_w;
-        sum_wbeta += cur_w * cur_beta;
+        const double cur_se = cur_rec->se;
+        if (cur_se < min_se) {
+          min_se2 = min_se;
+          min_se = cur_se;
+          ref_rec_idx = rec_idx;
+        } else if (cur_se < min_se2) {
+          min_se2 = cur_se;
+        }
         if (weighted_z) {
           const double cur_ln_pval = cur_rec->ln_pval;
           // For ln(p) this extreme, chisq (~ -2 ln p) could overflow, and
@@ -1324,51 +1742,98 @@ PglErr MetaAnalysis(const MetaInfo* mip, uint32_t max_thread_ct, char* outname, 
       if ((used_ct == 1) && (!report_all)) {
         continue;
       }
-      const double beta_fe = sum_wbeta / sum_w;
-      const double se_fe = sqrt(1.0 / sum_w);
-      const double z_fe = beta_fe / se_fe;
-      const double ln_p_fe = ZscoreToLnP(z_fe);
+      // Prevent sums of effects from overflowing.  (SEs are never tiny enough
+      // for this to cause underflow.)
+      const double unit = 4294967296.0;
+      for (uint32_t rec_idx = 0; rec_idx != used_ct; ++rec_idx) {
+        group_recs[rec_idx].beta *= 1.0 / unit;
+        group_recs[rec_idx].se *= 1.0 / unit;
+      }
+      min_se *= 1.0 / unit;
+      min_se2 *= 1.0 / unit;
+      const double ref_beta = group_recs[ref_rec_idx].beta;
+      const double se_ratio = min_se / min_se2;
+      // These exclude the reference study.
+      double sum_w = 0.0;
+      double sum_wbeta = 0.0;
+      double sum_ww = 0.0;  // w_i * w_j over all i < j
+      for (uint32_t rec_idx = 0; rec_idx != used_ct; ++rec_idx) {
+        if (rec_idx == ref_rec_idx) {
+          continue;
+        }
+        const MetaRecord* cur_rec = &(group_recs[rec_idx]);
+        const double sqrt_w = min_se2 / cur_rec->se;
+        const double cur_w = sqrt_w * sqrt_w;
+        sum_ww += cur_w * sum_w;
+        sum_w += cur_w;
+        sum_wbeta += sqrt_w * (sqrt_w * (cur_rec->beta - ref_beta));
+      }
+      // Total weight, multiplied by min_se^2.
+      const double total_w = 1.0 + se_ratio * se_ratio * sum_w;
+      // Pooled effect, minus ref_beta.
+      const double beta_fe_delta = se_ratio * (se_ratio * sum_wbeta) / total_w;
+      double z_fe;
+      const double beta_fe = MetaPooledEffect(group_recs, used_ct, min_se, 0.0, &z_fe);
+      const double ln_p_fe = MetaZscoreToLnP(z_fe);
       // Cochran's Q, and the DerSimonian-Laird random-effects estimate built
       // from it.
+      const double ref_dev = se_ratio * sum_wbeta / total_w;
       double qq = 0.0;
-      uint32_t re2_ct = 0;
       for (uint32_t rec_idx = 0; rec_idx != used_ct; ++rec_idx) {
         const MetaRecord* cur_rec = &(group_recs[rec_idx]);
-        const double cur_beta = cur_rec->beta;
-        const double cur_var = cur_rec->se * cur_rec->se;
-        if (re2) {
-          re2_betas[re2_ct] = cur_beta;
-          re2_vars[re2_ct] = cur_var;
-          ++re2_ct;
+        // Deviation from pooled effect, divided by SE.
+        double dxx;
+        if (rec_idx == ref_rec_idx) {
+          dxx = ref_dev / min_se2;
+        } else {
+          dxx = ((cur_rec->beta - ref_beta) - beta_fe_delta) / cur_rec->se;
         }
-        const double cur_w = 1.0 / cur_var;
-        const double dxx = cur_beta - beta_fe;
-        qq += cur_w * dxx * dxx;
+        qq += dxx * dxx;
       }
       double beta_re = beta_fe;
-      double se_re = se_fe;
+      double z_re = z_fe;
       double i2 = 0.0;
       if (used_ct > 1) {
         const double df = u31tod(used_ct - 1);
         if (qq > df) {
-          i2 = 100.0 * (qq - df) / qq;
-          const double denom = sum_w - (sum_w2 / sum_w);
-          if (denom > 0.0) {
-            const double tau2 = (qq - df) / denom;
-            double sum_wr = 0.0;
-            double sum_wrbeta = 0.0;
-            for (uint32_t rec_idx = 0; rec_idx != used_ct; ++rec_idx) {
-              const MetaRecord* cur_rec = &(group_recs[rec_idx]);
-              const double cur_wr = 1.0 / (cur_rec->se * cur_rec->se + tau2);
-              sum_wr += cur_wr;
-              sum_wrbeta += cur_wr * cur_rec->beta;
+          // The usual denominator, W - (sum of squared weights) / W, is equal
+          // to 2 * (sum of pairwise weight products) / W.
+          const double tau2_mult = total_w / (2 * (sum_w + se_ratio * se_ratio * sum_ww));
+          double tau = 0.0;
+          if (qq < 1e150) {
+            tau = min_se2 * sqrt((qq - df) * tau2_mult);
+          } else {
+            // Recalculate without overflow; df is negligible.
+            double max_dev = 0.0;
+            for (uint32_t pass_idx = 0; pass_idx != 2; ++pass_idx) {
+              double sum_sq = 0.0;
+              for (uint32_t rec_idx = 0; rec_idx != used_ct; ++rec_idx) {
+                const MetaRecord* cur_rec = &(group_recs[rec_idx]);
+                double dxx;
+                if (rec_idx == ref_rec_idx) {
+                  dxx = (ref_dev * 1e-100) / min_se2;
+                } else {
+                  dxx = (((cur_rec->beta - ref_beta) - beta_fe_delta) * 1e-100) / cur_rec->se;
+                }
+                if (!pass_idx) {
+                  max_dev = MAXV(max_dev, fabs(dxx));
+                } else {
+                  dxx /= max_dev;
+                  sum_sq += dxx * dxx;
+                }
+              }
+              tau = min_se2 * max_dev * 1e100 * sqrt(sum_sq * tau2_mult);
             }
-            beta_re = sum_wrbeta / sum_wr;
-            se_re = sqrt(1.0 / sum_wr);
+            // P-value is reported as 0 far before this cap.
+            qq = 1e150;
+          }
+          i2 = 100.0 * (qq - df) / qq;
+          if (tau > 0.0) {
+            beta_re = MetaPooledEffect(group_recs, used_ct, min_se, tau, &z_re);
           }
         }
       }
-      const double ln_p_re = ZscoreToLnP(beta_re / se_re);
+      const double ln_p_re = MetaZscoreToLnP(z_re);
 
       if (!no_map) {
         cswritep = strcpyax(cswritep, cur_group->chr, '\t');
@@ -1391,9 +1856,9 @@ PglErr MetaAnalysis(const MetaInfo* mip, uint32_t max_thread_ct, char* outname, 
       *cswritep++ = '\t';
       cswritep = lntoa_g(ln_p_re, cswritep);
       *cswritep++ = '\t';
-      cswritep = dtoa_g(qt_mode? beta_fe : exp(beta_fe), cswritep);
+      cswritep = dtoa_g(qt_mode? (beta_fe * unit) : exp(beta_fe * unit), cswritep);
       *cswritep++ = '\t';
-      cswritep = dtoa_g(qt_mode? beta_re : exp(beta_re), cswritep);
+      cswritep = dtoa_g(qt_mode? (beta_re * unit) : exp(beta_re * unit), cswritep);
       *cswritep++ = '\t';
       if (used_ct > 1) {
         // PLINK 1.x's Q column is the heterogeneity test's p-value, not the
@@ -1406,24 +1871,12 @@ PglErr MetaAnalysis(const MetaInfo* mip, uint32_t max_thread_ct, char* outname, 
       }
       if (re2) {
         *cswritep++ = '\t';
-        if (re2_ct > 1) {
-          double mu;
+        if (used_ct > 1) {
           double tau2;
-          const double loglik_alt = MetaRandomEffectsMl(re2_betas, re2_vars, re2_ct, &mu, &tau2);
-          double loglik_null = 0.0;
-          for (uint32_t sidx = 0; sidx != re2_ct; ++sidx) {
-            const double vv = re2_vars[sidx];
-            loglik_null -= 0.5 * log(2 * kPi * vv) + re2_betas[sidx] * re2_betas[sidx] / (2 * vv);
-          }
-          double stat = 2 * (loglik_alt - loglik_null);
-          if (stat < 0.0) {
-            // Only reachable through roundoff; the alternative contains the
-            // null, so the true statistic cannot be negative.
-            stat = 0.0;
-          }
-          cswritep = dtoa_g(tau2, cswritep);
+          const double ln_p_re2 = MetaRe2(group_recs, used_ct, ref_rec_idx, re2_betas, re2_vars, &tau2);
+          cswritep = dtoa_g(tau2 * unit * unit, cswritep);
           *cswritep++ = '\t';
-          cswritep = lntoa_g(MetaRe2LnP(stat), cswritep);
+          cswritep = lntoa_g(ln_p_re2, cswritep);
         } else {
           cswritep = strcpya_k(cswritep, "NA\tNA");
         }

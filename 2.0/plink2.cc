@@ -6404,7 +6404,9 @@ int main(int argc, char** argv) {
           if (dxx > 2147483647.0) {
             pc.clump_info.bp_radius = 0x7ffffffe;
           } else {
-            pc.clump_info.bp_radius = S_CAST(int32_t, dxx * (1.0 + kSmallEpsilon) - 1);
+            // Variants strictly less than <radius> bp away are included, so
+            // this is the largest integer smaller than the radius.
+            pc.clump_info.bp_radius = S_CAST(int32_t, ceil(dxx * (1.0 - kSmallEpsilon))) - 1;
           }
         } else if (strequal_k_unsafe(flagname_p2, "lump-log10-p1")) {
           if (unlikely(!(pc.command_flags1 & kfCommand1Clump))) {

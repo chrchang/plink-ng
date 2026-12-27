@@ -178,3 +178,104 @@ if grep -q "underflowed" plink2_hugez2.log; then
     exit 1
 fi
 awk 'NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } { z = $col["WEIGHTED_Z"] + 0; if ((z < 6.785e153) || (z > 6.787e153)) exit 1; ++n } END { exit ((NR != 2) || (n != 1)) }' plink2_hugez2.meta
+# Random-effects estimate when one study's weight dominates: the variance
+# denominator used to round to zero, and the fixed-effects result was then
+# reported.  Q = 4, so tau^2 = 1.5 and the weights are 1/1.5 and 1/2.5, for a
+# pooled effect of 0.75 with SE sqrt(1.5 * 2.5 / 4) and P = 0.438578.
+# rs2's variance denominator used to underflow in one file order (same expected
+# results), and rounding error in rs3's pooled effect must not be mistaken for
+# heterogeneity.
+printf 'SNP BETA SE\nrs1 0 1e-9\nrs2 0 1e-70\nrs3 0.9 3e-18\n' > tmp_prec1.txt
+printf 'SNP BETA SE\nrs1 2 1\nrs2 2e100 1e100\nrs3 0 1\n' > tmp_prec2.txt
+for files in "tmp_prec1.txt tmp_prec2.txt" "tmp_prec2.txt tmp_prec1.txt"; do
+    $BUILD/plink2 $EXTRA1 $EXTRA2 --meta-analysis $files + qt no-map --out plink2_prec
+    awk 'NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } { b = $col["BETA_R"]; p = $col["P_R"]; if ($1 == "rs3") { if ((b != 0.9) || (p != 0) || ($col["I2"] != 0)) exit 1 } else { if ($1 == "rs2") b /= 1e100; if ((b < 0.74999) || (b > 0.75001) || (p < 0.43857) || (p > 0.43859)) exit 1 } ++n } END { exit ((NR != 4) || (n != 3)) }' plink2_prec.meta
+done
+# Rounding error in the pooled effect must not be mistaken for heterogeneity
+# when an SE is smaller than it (rs1, rs2; rs2 also covers re2), and pairwise
+# weight products must not overflow (rs3: tau^2 = 1, mean 1, SE sqrt(1/3)).
+# rs3's RE2 statistic is also large enough for ChisqToLnP() to return -inf;
+# P_RE2 must be exactly "0", since NaN is printed as "0e+00" on ARM, and aborts
+# on x86.
+printf 'SNP BETA SE\nrs1 0.9 3e-18\nrs2 0.1 7e-18\nrs3 0 1e-77\n' > tmp_round1.txt
+printf 'SNP BETA SE\nrs1 0 1\nrs2 0.1 1e-18\nrs3 1 1e-77\n' > tmp_round2.txt
+printf 'SNP BETA SE\nrs2 0.1 6e-18\nrs3 2 1e-77\n' > tmp_round3.txt
+for files in "tmp_round1.txt tmp_round2.txt tmp_round3.txt" "tmp_round3.txt tmp_round2.txt tmp_round1.txt"; do
+    $BUILD/plink2 $EXTRA1 $EXTRA2 --meta-analysis $files + qt no-map re2 --out plink2_round
+    awk 'NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } { b = $col["BETA_R"]; p = $col["P_R"]; i2 = $col["I2"]; if ($1 == "rs1") { if ((b != 0.9) || (p != 0) || (i2 != 0)) exit 1 } else if ($1 == "rs2") { if ((b != 0.1) || (p != 0) || (i2 != 0) || ($col["TAU2"] != 0)) exit 1 } else if ((b < 0.99999) || (b > 1.00001) || (p < 0.083264) || (p > 0.083265) || ($col["P_RE2"] "" != "0")) exit 1; ++n } END { exit ((NR != 4) || (n != 3)) }' plink2_round.meta
+done
+# re2 must use the global likelihood maximum.  In rs1 and rs2, tau^2 = 0 is only
+# a local maximum, while it is the global maximum in rs3.  Expected values are
+# from a brute-force scan.
+printf 'SNP BETA SE\nrs1 3.20867 0.639182\nrs2 0.1 0.1\nrs3 1 0.2\n' > tmp_ml1.txt
+printf 'SNP BETA SE\nrs1 -0.975573 1.78114\nrs2 3 1\nrs3 1.1 0.3\n' > tmp_ml2.txt
+printf 'SNP BETA SE\nrs2 -2.5 0.9\nrs3 -3 1.2\n' > tmp_ml3.txt
+$BUILD/plink2 $EXTRA1 $EXTRA2 --meta-analysis tmp_ml1.txt tmp_ml2.txt tmp_ml3.txt + qt no-map re2 --out plink2_ml
+awk 'function near(x, y) { return (x >= y * 0.9999) && (x <= y * 1.0001) } NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } { t = ($1 == "rs1")? 2.0067 : (($1 == "rs2")? 3.7662 : 0); p = ($1 == "rs1")? 1.66607e-05 : (($1 == "rs2")? 0.0472019 : 2.94295e-08); if ((!near($col["TAU2"], t)) || (!near($col["P_RE2"], p))) exit 1; ++n } END { exit ((NR != 4) || (n != 3)) }' plink2_ml.meta
+# Effects that cancel exactly must give P = 1 in every file order, even when
+# the SEs (2^-58) are smaller than the individual effects' rounding error.
+for i in 1 2 3; do
+    awk -v i=$i 'BEGIN { split("0.1 -0.1 0", b, " "); print "SNP BETA SE"; for (k = 0; k < 3; ++k) print "rs" (k + 1), b[(i + k - 1) % 3 + 1], "3.469446951953614e-18" }' > tmp_cancel$i.txt
+done
+$BUILD/plink2 $EXTRA1 $EXTRA2 --meta-analysis tmp_cancel1.txt tmp_cancel2.txt tmp_cancel3.txt + qt no-map --out plink2_cancel
+awk 'NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } { if (($col["BETA"] != 0) || ($col["P"] != 1) || ($col["P_R"] != 1)) exit 1; ++n } END { exit ((NR != 4) || (n != 3)) }' plink2_cancel.meta
+# Squares of effects and standard errors must not overflow, or cause NaN, and a
+# huge effect must not affect other studies' SEs.
+printf 'SNP BETA SE\nrs1 1 1e200\nrs2 1e160 1\nrs3 1 1e-77\nrs4 1e78 1e-77\nrs5 10 1\nrs6 10 1\nrs7 0 1e-77\nrs8 1.7e308 1e300\n' > tmp_huge1.txt
+printf 'SNP BETA SE\nrs1 2 1e200\nrs2 2e160 1\nrs3 1 1e200\nrs4 -1e78 1e-77\nrs5 1e160 1e161\nrs6 1e307 1e308\nrs7 1e76 0.1\nrs8 -1.7e308 1e300\n' > tmp_huge2.txt
+printf 'rs1 1 1 1.5 1.5 1 0 1\nrs2 0 0.0026998 1.5e+160 1.5e+160 0 100 0\nrs3 0 0 1 1 1 0 0\nrs4 1 1 0 0 0 100 0\nrs5 1.52397e-23 1.52397e-23 10 10 0.920344 0 1.04057e-22\nrs6 1.52397e-23 1.52397e-23 10 10 0.920344 0 1.04057e-22\nrs7 1.52397e-23 0.317311 1e-76 5e+75 0 100 0\nrs8 1 1 0 0 0 100 0\n' > tmp_huge_expected.txt
+for files in "tmp_huge1.txt tmp_huge2.txt" "tmp_huge2.txt tmp_huge1.txt"; do
+    $BUILD/plink2 $EXTRA1 $EXTRA2 --meta-analysis $files + qt no-map re2 --out plink2_huge
+    awk 'NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } { print $1, $col["P"], $col["P_R"], $col["BETA"], $col["BETA_R"], $col["Q"], $col["I2"], $col["P_RE2"] }' plink2_huge.meta > tmp_huge_out.txt
+    diff -q tmp_huge_expected.txt tmp_huge_out.txt
+done
+
+# re2 results must not depend on the effects' units: rs1-rs3 are the same
+# variant, with effects and SEs multiplied by 1, 1e-4, and 1e-8.  (An absolute
+# convergence threshold used to stop the fit early for small units.)
+printf 'SNP BETA SE\nrs1 0 1\nrs2 0 1e-4\nrs3 0 1e-8\n' > tmp_unit1.txt
+printf 'SNP BETA SE\nrs1 10 2\nrs2 1e-3 2e-4\nrs3 1e-7 2e-8\n' > tmp_unit2.txt
+$BUILD/plink2 $EXTRA1 $EXTRA2 --meta-analysis tmp_unit1.txt tmp_unit2.txt + qt no-map re2 --out plink2_unit
+awk 'function near(x, y) { return (x > y * 0.99999) && (x < y * 1.00001) } NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } { u = ($1 == "rs1")? 1 : (($1 == "rs2")? 1e-8 : 1e-16); if ((!near($col["TAU2"], 22.4093 * u)) || (!near($col["P_RE2"], 7.4525e-05))) exit 1; ++n } END { exit ((NR != 4) || (n != 3)) }' plink2_unit.meta
+# Same for studies with different weights, and effects with 17 digits (these
+# must be parsed exactly): study 1 has effect j^2 * m / 1024 and SE j * 2^-65,
+# and study 2 has effect -k^2 * m / 1024 and SE k * 2^-65.
+for i in 1 2; do
+    awk -v i=$i 'BEGIN { print "SNP BETA SE"; for (j = 1; j < 20; ++j) for (k = 1; k < 20; ++k) for (m = 1; m < 8; m += 3) { x = (i == 1)? j : k; printf "rs%d_%d_%d %.17g %.17g\n", j, k, m, ((i == 1)? 1 : -1) * x * x * m / 1024, x / 36893488147419103232 } }' > tmp_wcancel$i.txt
+done
+$BUILD/plink2 $EXTRA1 $EXTRA2 --meta-analysis tmp_wcancel1.txt tmp_wcancel2.txt + qt no-map --out plink2_wcancel
+awk 'NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } { if (($col["BETA"] != 0) || ($col["P"] != 1)) exit 1; ++n } END { exit (n != 1083) }' plink2_wcancel.meta
+# Nonzero sums must not be mistaken for rounding error, in any file order.
+# Effects are (1, -1 + 2^-50) with SE 2^-54, (1, 22.25 * 2^-52, -1) with SE
+# 2^-51, (1, 1e-17, -1) with SE 1e-17, (1, -9, 2^-116) with SEs (1, 3, 1) *
+# 2^-120, and (2^50, -(2^50 - 1)) with SE 2^-4.  Studies have the same weights in
+# rs5's random-effects model, so BETA_R must be equal to BETA.
+printf 'SNP BETA SE\nrs1 1 5.551115123125783e-17\nrs2 1 4.440892098500626e-16\nrs3 1 1e-17\nrs4 1 7.5231638452626401e-37\nrs5 1125899906842624 0.0625\n' > tmp_near1.txt
+printf 'SNP BETA SE\nrs1 -0.9999999999999991 5.551115123125783e-17\nrs2 4.9404924595819466e-15 4.440892098500626e-16\nrs3 1e-17 1e-17\nrs4 -9 2.2569491535787920e-36\nrs5 -1125899906842623 0.0625\n' > tmp_near2.txt
+printf 'SNP BETA SE\nrs2 -1 4.440892098500626e-16\nrs3 -1 1e-17\nrs4 1.2037062152420224e-35 7.5231638452626401e-37\n' > tmp_near3.txt
+for order in "1 2 3" "1 3 2" "2 1 3" "2 3 1" "3 1 2" "3 2 1"; do
+    set -- $order
+    $BUILD/plink2 $EXTRA1 $EXTRA2 --meta-analysis tmp_near$1.txt tmp_near$2.txt tmp_near$3.txt + qt no-map --out plink2_near
+    awk 'function near(x, y) { return (x > y * 0.9999) && (x < y * 1.0001) } NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } { if (!near($col["P"], ($1 == "rs1")? 1.12243e-29 : (($1 == "rs2")? 1.33595e-10 : (($1 == "rs3")? 0.563703 : (($1 == "rs4")? 3.34661e-28 : 1.12243e-29))))) exit 1; if (($1 == "rs4") && (!near($col["BETA"], 5.70177e-36))) exit 1; if (($1 == "rs5") && (($col["BETA"] != 0.5) || ($col["BETA_R"] != 0.5))) exit 1; ++n } END { exit ((NR != 6) || (n != 5)) }' plink2_near.meta
+done
+# rs1's global maximum (tau^2 = 0.11) is close to another local maximum at zero.
+# rs2's second study used to be lost to underflow.
+printf 'SNP BETA SE\nrs1 -0.7929729890967779 1\nrs2 0 1e-70\n' > tmp_scan1.txt
+printf 'SNP BETA SE\nrs1 3.0774488733856855 1.97\nrs2 1e100 1e98\n' > tmp_scan2.txt
+for files in "tmp_scan1.txt tmp_scan2.txt" "tmp_scan2.txt tmp_scan1.txt"; do
+    $BUILD/plink2 $EXTRA1 $EXTRA2 --meta-analysis $files + qt no-map re2 --out plink2_scan
+    awk 'function near(x, y) { return (x > y * 0.9999) && (x < y * 1.0001) } NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } { if ($1 == "rs1") { if ((!near($col["TAU2"], 0.11)) || (!near($col["P_RE2"], 0.996863))) exit 1 } else if ((!near($col["TAU2"], 2.4995e199)) || ($col["P_RE2"] + 0 > 1e-300)) exit 1; ++n } END { exit ((NR != 3) || (n != 2)) }' plink2_scan.meta
+done
+# Maximum exactly at the point where the scan starts (rs1: tau^2 = 0) or ends
+# (rs2-rs9: SEs are equal, so tau^2 = <mean squared deviation> - SE^2, which is
+# 2.25 * k^2 - SE^2 here).  These could be missed due to rounding error.
+i=0
+for dev in -7 -1 1 7; do
+    i=$((i+1))
+    awk -v dev=$dev 'BEGIN { print "SNP BETA SE"; print "rs1", 15 + dev, 5; for (k = 2; k < 10; ++k) print "rs" k, (15 + dev) * k * 0.3, k * 0.7 }' > tmp_edge$i.txt
+done
+for order in "1 2 3 4" "4 3 2 1" "2 4 1 3" "3 1 4 2"; do
+    set -- $order
+    $BUILD/plink2 $EXTRA1 $EXTRA2 --meta-analysis tmp_edge$1.txt tmp_edge$2.txt tmp_edge$3.txt tmp_edge$4.txt + qt no-map re2 --out plink2_edge
+    awk 'function near(x, y) { return (x > y * 0.9999) && (x < y * 1.0001) } NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } { k = substr($1, 3) + 0; if (k == 1) { if (($col["TAU2"] + 0 > 1e-9) || (!near($col["P_RE2"], 8.60158e-09))) exit 1 } else if ((!near($col["TAU2"], 1.76 * k * k)) || (!near($col["P_RE2"], 1.0783e-38))) exit 1; ++n } END { exit ((NR != 10) || (n != 9)) }' plink2_edge.meta
+done
