@@ -184,3 +184,10 @@ for i in 1 2 3; do
 done
 $BUILD/plink2 $EXTRA1 $EXTRA2 --meta-analysis tmp_cancel1.txt tmp_cancel2.txt tmp_cancel3.txt + qt no-map --out plink2_cancel
 awk 'NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } { if (($col["BETA"] != 0) || ($col["P"] != 1) || ($col["P_R"] != 1)) exit 1; ++n } END { exit ((NR != 4) || (n != 3)) }' plink2_cancel.meta
+# re2 results must not depend on the effects' units: rs1-rs3 are the same
+# variant, with effects and SEs multiplied by 1, 1e-4, and 1e-8.  (An absolute
+# convergence threshold used to stop the fit early for small units.)
+printf 'SNP BETA SE\nrs1 0 1\nrs2 0 1e-4\nrs3 0 1e-8\n' > tmp_unit1.txt
+printf 'SNP BETA SE\nrs1 10 2\nrs2 1e-3 2e-4\nrs3 1e-7 2e-8\n' > tmp_unit2.txt
+$BUILD/plink2 $EXTRA1 $EXTRA2 --meta-analysis tmp_unit1.txt tmp_unit2.txt + qt no-map re2 --out plink2_unit
+awk 'function near(x, y) { return (x > y * 0.99999) && (x < y * 1.00001) } NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } { u = ($1 == "rs1")? 1 : (($1 == "rs2")? 1e-8 : 1e-16); if ((!near($col["TAU2"], 22.4093 * u)) || (!near($col["P_RE2"], 7.4525e-05))) exit 1; ++n } END { exit ((NR != 4) || (n != 3)) }' plink2_unit.meta

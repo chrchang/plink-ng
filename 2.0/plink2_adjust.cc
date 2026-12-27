@@ -894,7 +894,8 @@ double MetaRandomEffectsMl(const double* betas, const double* vars, uint32_t stu
     }
     const double delta = fabs(new_tau2 - tau2);
     tau2 = new_tau2;
-    if (delta < 1e-12) {
+    // Relative, so that results don't depend on the effects' units.
+    if (delta < 1e-10 * (min_var + tau2)) {
       break;
     }
   }
