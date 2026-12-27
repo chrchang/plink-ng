@@ -883,39 +883,116 @@ static double MetaMlLoglik(const double* betas, const double* vars, uint32_t stu
   return loglik;
 }
 
-// Let w_i := 1 / (var_i + tau^2), and mu := weighted mean of the effects.  This
-// returns a positive multiple of the log-likelihood's derivative with respect
-// to tau^2, which is proportional to
-//   (sum_i w_i^2 * (beta_i - mu)^2) - sum_i w_i.
-// It also sets *done_ptr to 1 if there can't be a local maximum at any larger
-// tau^2.  Letting Q := sum_i w_i * (beta_i - mu)^2, the expression above is at
-// most
-//   max(w) * (Q - sum_i w_i / max(w)).
-// Q is nonincreasing in tau^2, while sum_i w_i / max(w) is nondecreasing.  So
-// once their difference is nonpositive, it stays that way.
-static double MetaMlDeriv(const double* betas, const double* vars, uint32_t study_ct, double min_var, double tau2, uint32_t* done_ptr) {
-  // Weights are multiplied by (min_var + tau2), so that their squares can't
-  // overflow.
-  const double numer = min_var + tau2;
-  double sum_w = 0.0;
-  double sum_wbeta = 0.0;
+// The log-likelihood is analyzed as a function of
+//   x := log(min_var + tau^2)
+// because the weights w_i := 1 / (var_i + tau^2) are well-behaved then.  Let
+//   r_i := w_i / max(w), so 0 < r_i <= 1
+//   mu := weighted mean of the effects
+//   z_i := (beta_i - mu) * sqrt(max(w))
+//   R_k := sum_i r_i^k, B_k := sum_i r_i^k * z_i^2, S := sum_i r_i^2 * z_i
+// The log-likelihood's derivative with respect to x is g / 2, where
+//   g = B_2 - R_1
+// Using dr_i/dx = r_i * (1 - r_i) and dz_i/dx = S / R_1 - z_i / 2, we have
+//   g' = B_2 - 2 * B_3 + 2 * S^2 / R_1 - R_1 + R_2
+// and the following bounds:
+//   |B_2'| <= B_2, since B_2' = B_2 - 2 * B_3 + 2 * S^2 / R_1, and
+//     S^2 <= R_1 * B_3 (Cauchy-Schwarz).
+//   |g''| <= B_2 + 0.0963 * (study_ct - 1).  Defining a_i := r_i * z_i and
+//     c := S / R_1, g'' is the sum of
+//       B_2 - 6 * sum_i r_i * (1 - r_i) * (a_i - c)^2
+//     which is in [-B_2 / 2, B_2], and
+//       -sum_i r_i * (1 - r_i) * (1 - 2 * r_i)
+//     where each term's absolute value is at most sqrt(3) / 18, and the most
+//     precise study's term is zero.
+//   R_1 is nondecreasing, and is never larger than study_ct.
+//   B_1 (Cochran's Q) is nonincreasing, and is never smaller than B_2.
+typedef struct MetaMlStateStruct {
+  double g;
+  double g_deriv;
+  double b1;
+  double b2;
+  double r1;
+} MetaMlState;
+
+static void MetaMlEval(const double* betas, const double* vars, uint32_t study_ct, double min_var, double tau2, MetaMlState* statep) {
+  const double hh = min_var + tau2;
+  const double sqrt_h = sqrt(hh);
+  double r1 = 0.0;
+  double r_beta_sum = 0.0;
   for (uint32_t sidx = 0; sidx != study_ct; ++sidx) {
-    const double ww = numer / (vars[sidx] + tau2);
-    sum_w += ww;
-    sum_wbeta += ww * betas[sidx];
+    const double rr = hh / (vars[sidx] + tau2);
+    r1 += rr;
+    r_beta_sum += rr * betas[sidx];
   }
-  const double mu = sum_wbeta / sum_w;
-  double scaled_qq = 0.0;
-  double sum_w2d2 = 0.0;
+  const double mu = r_beta_sum / r1;
+  double r2 = 0.0;
+  double b1 = 0.0;
+  double b2 = 0.0;
+  double b3 = 0.0;
+  double ss = 0.0;
   for (uint32_t sidx = 0; sidx != study_ct; ++sidx) {
-    const double ww = numer / (vars[sidx] + tau2);
+    const double cur_w = 1.0 / (vars[sidx] + tau2);
+    const double rr = hh * cur_w;
     const double dxx = betas[sidx] - mu;
-    const double wd2 = ww * dxx * dxx;
-    scaled_qq += wd2;
-    sum_w2d2 += ww * wd2;
+    // r_i * z_i, computed in a way that doesn't lose the contribution of a
+    // study with a huge effect when r_i underflows.
+    const double rz = (dxx * sqrt_h) * cur_w;
+    const double r2z2 = rz * rz;
+    r2 += rr * rr;
+    b1 += dxx * dxx * cur_w;
+    b2 += r2z2;
+    b3 += rr * r2z2;
+    ss += rr * rz;
   }
-  *done_ptr = (scaled_qq <= sum_w * numer);
-  return sum_w2d2 / numer - sum_w;
+  statep->g = b2 - r1;
+  statep->g_deriv = b2 - 2 * b3 + 2 * ss * ss / r1 - r1 + r2;
+  statep->b1 = b1;
+  statep->b2 = b2;
+  statep->r1 = r1;
+}
+
+// Returns exp(distance from x to the next point to check) - 1: either g has the same
+// sign on the entire interval, g is monotonic on it, or it's so short that a
+// skipped maximum can't matter.
+static double MetaMlStep(const MetaMlState* statep, uint32_t study_ct) {
+  const double b2 = statep->b2;
+  const double study_ct_d = u31tod(study_ct);
+  // 1. Use the bound on |B_2'|.
+  if (!(b2 < 1e280)) {
+    return 1e280 / study_ct_d - 1.0;
+  }
+  const double b2_ratio = (statep->g > 0.0)? (b2 / study_ct_d) : (statep->r1 / MAXV(b2, 1e-280));
+  if (b2_ratio >= 1.6488) {
+    return b2_ratio - 1.0;
+  }
+  // 2. Use the bound on |g''|.  B_2 can't increase by more than a factor of
+  //    exp(0.5) if the step size is limited to 0.5; and it can never exceed the
+  //    current B_1.
+  double max_step = 0.5;
+  double max_b2 = 1.6488 * b2;
+  if (statep->b1 <= max_b2) {
+    max_step = DBL_MAX;
+    max_b2 = statep->b1;
+  }
+  const double g2_bound = max_b2 + 0.0963 * (study_ct_d - 1);
+  const double abs_g = fabs(statep->g);
+  const double abs_g_deriv = fabs(statep->g_deriv);
+  const double root_term = sqrt(abs_g_deriv * abs_g_deriv + 2 * g2_bound * abs_g);
+  double step;
+  if ((statep->g > 0.0) == (statep->g_deriv > 0.0)) {
+    // g is moving away from zero, and can't return to it before this.
+    step = (root_term + abs_g_deriv) / g2_bound;
+  } else {
+    // g can't reach zero before the first value, and is monotonic up to the
+    // second.
+    step = MAXV(root_term - abs_g_deriv, abs_g_deriv) / g2_bound;
+  }
+  step = MINV(step, max_step);
+  // If this minimum is reached, |g| is O(g2_bound * 10^-6) on the interval, and
+  // the log-likelihood can't vary by more than O(g2_bound * 10^-9).
+  step = MAXV(step, 0.001);
+  // This is smaller than exp(step) - 1.
+  return step * (1.0 + 0.5 * step);
 }
 
 // Han & Eskin (2011) RE2, the random-effects test their paper proposes for
@@ -930,7 +1007,9 @@ static double MetaMlDeriv(const double* betas, const double* vars, uint32_t stud
 //
 // The likelihood may have multiple local maxima (including tau^2 = 0) when
 // variances differ, so we scan for all of them, instead of using the usual
-// fixed-point iteration.
+// fixed-point iteration.  Each step is small enough that no maximum can be
+// skipped, except possibly for one which is higher than an endpoint by a
+// negligible amount.
 double MetaRandomEffectsMl(const double* betas, const double* vars, uint32_t study_ct, double* tau2_ptr) {
   double min_var = vars[0];
   for (uint32_t sidx = 1; sidx != study_ct; ++sidx) {
@@ -938,45 +1017,50 @@ double MetaRandomEffectsMl(const double* betas, const double* vars, uint32_t stu
   }
   double best_tau2 = 0.0;
   double best_loglik = -DBL_MAX;
-  uint32_t done;
   double prev_tau2 = 0.0;
-  double prev_deriv = MetaMlDeriv(betas, vars, study_ct, min_var, 0.0, &done);
-  if (prev_deriv <= 0.0) {
+  MetaMlState state;
+  MetaMlEval(betas, vars, study_ct, min_var, 0.0, &state);
+  if (state.g <= 0.0) {
     best_loglik = MetaMlLoglik(betas, vars, study_ct, min_var, 0.0);
   }
-  // The derivative is a smooth function of log(tau^2), and factor-of-2 steps
-  // have been fine enough to find the global maximum in testing.
-  for (double cur_tau2 = min_var * 0.125; (!done) && (cur_tau2 <= DBL_MAX); cur_tau2 *= 2) {
-    const double cur_deriv = MetaMlDeriv(betas, vars, study_ct, min_var, cur_tau2, &done);
-    if ((prev_deriv > 0.0) && (cur_deriv <= 0.0)) {
+  // Since B_2 <= B_1, and B_1 - R_1 is nonincreasing, g can't be positive
+  // anymore once B_1 <= R_1.
+  while (state.b1 > state.r1) {
+    const double prev_g = state.g;
+    const double cur_tau2 = prev_tau2 + (min_var + prev_tau2) * MetaMlStep(&state, study_ct);
+    if (cur_tau2 > DBL_MAX) {
+      break;
+    }
+    MetaMlEval(betas, vars, study_ct, min_var, cur_tau2, &state);
+    if ((prev_g > 0.0) && (state.g <= 0.0)) {
       // Local maximum in (prev_tau2, cur_tau2].  Use the Illinois variant of
       // regula falsi to locate it.
       double lo = prev_tau2;
-      double lo_deriv = prev_deriv;
+      double lo_g = prev_g;
       double hi = cur_tau2;
-      double hi_deriv = cur_deriv;
+      double hi_g = state.g;
       double root = hi;
       int32_t last_side = 0;
       for (uint32_t iter = 0; iter != 100; ++iter) {
         const double prev_root = root;
-        root = lo + (hi - lo) * (lo_deriv / (lo_deriv - hi_deriv));
+        root = lo + (hi - lo) * (lo_g / (lo_g - hi_g));
         if (fabs(root - prev_root) < 1e-10 * (min_var + root)) {
           break;
         }
-        uint32_t dummy;
-        const double root_deriv = MetaMlDeriv(betas, vars, study_ct, min_var, root, &dummy);
-        if (root_deriv > 0.0) {
+        MetaMlState root_state;
+        MetaMlEval(betas, vars, study_ct, min_var, root, &root_state);
+        if (root_state.g > 0.0) {
           lo = root;
-          lo_deriv = root_deriv;
+          lo_g = root_state.g;
           if (last_side == 1) {
-            hi_deriv *= 0.5;
+            hi_g *= 0.5;
           }
           last_side = 1;
         } else {
           hi = root;
-          hi_deriv = root_deriv;
+          hi_g = root_state.g;
           if (last_side == -1) {
-            lo_deriv *= 0.5;
+            lo_g *= 0.5;
           }
           last_side = -1;
         }
@@ -988,7 +1072,6 @@ double MetaRandomEffectsMl(const double* betas, const double* vars, uint32_t stu
       }
     }
     prev_tau2 = cur_tau2;
-    prev_deriv = cur_deriv;
   }
   *tau2_ptr = best_tau2;
   return best_loglik;

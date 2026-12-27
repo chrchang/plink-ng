@@ -258,3 +258,11 @@ for order in "1 2 3" "1 3 2" "2 1 3" "2 3 1" "3 1 2" "3 2 1"; do
     $BUILD/plink2 $EXTRA1 $EXTRA2 --meta-analysis tmp_near$1.txt tmp_near$2.txt tmp_near$3.txt + qt no-map --out plink2_near
     awk 'function near(x, y) { return (x > y * 0.9999) && (x < y * 1.0001) } NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } { if (!near($col["P"], ($1 == "rs1")? 1.12243e-29 : (($1 == "rs2")? 1.33595e-10 : (($1 == "rs3")? 0.563703 : (($1 == "rs4")? 3.34661e-28 : 1.12243e-29))))) exit 1; if (($1 == "rs4") && (!near($col["BETA"], 5.70177e-36))) exit 1; if (($1 == "rs5") && (($col["BETA"] != 0.5) || ($col["BETA_R"] != 0.5))) exit 1; ++n } END { exit ((NR != 6) || (n != 5)) }' plink2_near.meta
 done
+# rs1's global maximum (tau^2 = 0.11) is close to another local maximum at zero.
+# rs2's second study used to be lost to underflow.
+printf 'SNP BETA SE\nrs1 -0.7929729890967779 1\nrs2 0 1e-70\n' > tmp_scan1.txt
+printf 'SNP BETA SE\nrs1 3.0774488733856855 1.97\nrs2 1e100 1e98\n' > tmp_scan2.txt
+for files in "tmp_scan1.txt tmp_scan2.txt" "tmp_scan2.txt tmp_scan1.txt"; do
+    $BUILD/plink2 $EXTRA1 $EXTRA2 --meta-analysis $files + qt no-map re2 --out plink2_scan
+    awk 'function near(x, y) { return (x > y * 0.9999) && (x < y * 1.0001) } NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } { if ($1 == "rs1") { if ((!near($col["TAU2"], 0.11)) || (!near($col["P_RE2"], 0.996863))) exit 1 } else if ((!near($col["TAU2"], 2.4995e199)) || ($col["P_RE2"] + 0 > 1e-300)) exit 1; ++n } END { exit ((NR != 3) || (n != 2)) }' plink2_scan.meta
+done
