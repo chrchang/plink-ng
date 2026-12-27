@@ -215,12 +215,14 @@ $BUILD/plink2 $EXTRA1 $EXTRA2 --meta-analysis tmp_wcancel1.txt tmp_wcancel2.txt 
 awk 'NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } { if (($col["BETA"] != 0) || ($col["P"] != 1)) exit 1; ++n } END { exit (n != 1083) }' plink2_wcancel.meta
 # Nonzero sums must not be mistaken for rounding error, in any file order.
 # Effects are (1, -1 + 2^-50) with SE 2^-54, (1, 22.25 * 2^-52, -1) with SE
-# 2^-51, and (1, 1e-17, -1) with SE 1e-17.
-printf 'SNP BETA SE\nrs1 1 5.551115123125783e-17\nrs2 1 4.440892098500626e-16\nrs3 1 1e-17\n' > tmp_near1.txt
-printf 'SNP BETA SE\nrs1 -0.9999999999999991 5.551115123125783e-17\nrs2 4.9404924595819466e-15 4.440892098500626e-16\nrs3 1e-17 1e-17\n' > tmp_near2.txt
-printf 'SNP BETA SE\nrs2 -1 4.440892098500626e-16\nrs3 -1 1e-17\n' > tmp_near3.txt
+# 2^-51, (1, 1e-17, -1) with SE 1e-17, (1, -9, 2^-116) with SEs (1, 3, 1) *
+# 2^-120, and (2^50, -(2^50 - 1)) with SE 2^-4.  Studies have the same weights in
+# rs5's random-effects model, so BETA_R must be equal to BETA.
+printf 'SNP BETA SE\nrs1 1 5.551115123125783e-17\nrs2 1 4.440892098500626e-16\nrs3 1 1e-17\nrs4 1 7.5231638452626401e-37\nrs5 1125899906842624 0.0625\n' > tmp_near1.txt
+printf 'SNP BETA SE\nrs1 -0.9999999999999991 5.551115123125783e-17\nrs2 4.9404924595819466e-15 4.440892098500626e-16\nrs3 1e-17 1e-17\nrs4 -9 2.2569491535787920e-36\nrs5 -1125899906842623 0.0625\n' > tmp_near2.txt
+printf 'SNP BETA SE\nrs2 -1 4.440892098500626e-16\nrs3 -1 1e-17\nrs4 1.2037062152420224e-35 7.5231638452626401e-37\n' > tmp_near3.txt
 for order in "1 2 3" "1 3 2" "2 1 3" "2 3 1" "3 1 2" "3 2 1"; do
     set -- $order
     $BUILD/plink2 $EXTRA1 $EXTRA2 --meta-analysis tmp_near$1.txt tmp_near$2.txt tmp_near$3.txt + qt no-map --out plink2_near
-    awk 'function near(x, y) { return (x > y * 0.9999) && (x < y * 1.0001) } NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } { if (!near($col["P"], ($1 == "rs1")? 1.12243e-29 : (($1 == "rs2")? 1.33595e-10 : 0.563703))) exit 1; ++n } END { exit ((NR != 4) || (n != 3)) }' plink2_near.meta
+    awk 'function near(x, y) { return (x > y * 0.9999) && (x < y * 1.0001) } NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } { if (!near($col["P"], ($1 == "rs1")? 1.12243e-29 : (($1 == "rs2")? 1.33595e-10 : (($1 == "rs3")? 0.563703 : (($1 == "rs4")? 3.34661e-28 : 1.12243e-29))))) exit 1; if (($1 == "rs4") && (!near($col["BETA"], 5.70177e-36))) exit 1; if (($1 == "rs5") && (($col["BETA"] != 0.5) || ($col["BETA_R"] != 0.5))) exit 1; ++n } END { exit ((NR != 6) || (n != 5)) }' plink2_near.meta
 done

@@ -958,36 +958,58 @@ static void MetaExactAddProduct(double xx, double yy, double* partials, uint32_t
   MetaExactAdd(prod, partials, partial_ctp);
 }
 
-// Returns sum of (min_se / se)^2 * beta.  The sum is exact when all min_se / se
-// ratios are exactly representable (e.g. equal SEs); otherwise, terms have a
-// relative error of ~2^-104, and a sum that small is treated as zero.
+// Returns sum of (min_se / se)^2 * beta.
+// min_se / se is represented as a sum of up to term_ct doubles, where each term
+// is ~2^-53 times as large as the previous one.  term_ct is increased until
+// rounding error is known to be negligible.  It's sufficient unless effects
+// cancel to within a factor of ~2^-800; then 0 is returned.
 static double MetaPreciseNumer(const MetaRecord* recs, uint32_t study_ct, double min_se) {
-  double partials[64];
-  uint32_t partial_ct = 0;
-  double err_bound = 0.0;
-  for (uint32_t sidx = 0; sidx != study_ct; ++sidx) {
-    const double cur_beta = recs[sidx].beta;
-    const double cur_se = recs[sidx].se;
-    // ratio + ratio_lo is min_se / cur_se in ~double-double precision
-    const double ratio = min_se / cur_se;
-    double prod_lo;
-    const double prod = qd_two_prod(ratio, cur_se, &prod_lo);
-    const double ratio_lo = ((min_se - prod) - prod_lo) / cur_se;
-    // Multiply cur_beta by it twice.  (Its square may underflow.)
-    double wbeta_lo;
-    const double wbeta = qd_two_prod(ratio, cur_beta, &wbeta_lo);
-    MetaExactAddProduct(wbeta, ratio, partials, &partial_ct);
-    MetaExactAddProduct(wbeta_lo, ratio, partials, &partial_ct);
-    if (ratio_lo != 0.0) {
-      MetaExactAddProduct(wbeta, 2 * ratio_lo, partials, &partial_ct);
-      err_bound += fabs(wbeta * ratio) * 7.888609052210118e-31;  // 2^-100
+  int32_t min_se_exp;
+  const double min_se_frac = frexp(min_se, &min_se_exp);
+  for (uint32_t term_ct = 2; term_ct <= 16; term_ct *= 2) {
+    double partials[64];
+    uint32_t partial_ct = 0;
+    double err_bound = 0.0;
+    for (uint32_t sidx = 0; sidx != study_ct; ++sidx) {
+      int32_t se_exp;
+      const double se_frac = frexp(recs[sidx].se, &se_exp);
+      // Long division.  Each remainder is exactly representable.
+      double quotients[16];
+      double remainder = min_se_frac;
+      uint32_t quotient_ct = 0;
+      do {
+        const double cur_quotient = remainder / se_frac;
+        double prod_lo;
+        const double prod = qd_two_prod(cur_quotient, se_frac, &prod_lo);
+        remainder = (remainder - prod) - prod_lo;
+        quotients[quotient_ct++] = cur_quotient;
+      } while ((remainder != 0.0) && (quotient_ct != term_ct));
+      // Square it, and multiply by beta.
+      const double scaled_beta = ldexp(recs[sidx].beta, 2 * (min_se_exp - se_exp));
+      for (uint32_t uii = 0; uii != quotient_ct; ++uii) {
+        double prod_lo;
+        const double prod = qd_two_prod(quotients[uii], scaled_beta, &prod_lo);
+        const uint32_t ujj_stop = MINV(quotient_ct, term_ct - uii);
+        for (uint32_t ujj = 0; ujj != ujj_stop; ++ujj) {
+          MetaExactAddProduct(prod_lo, quotients[ujj], partials, &partial_ct);
+          MetaExactAddProduct(prod, quotients[ujj], partials, &partial_ct);
+        }
+      }
+      if ((remainder != 0.0) || (2 * quotient_ct > term_ct + 1)) {
+        // Omitted terms are smaller than this.
+        err_bound += ldexp(fabs(scaled_beta), 10 - 53 * S_CAST(int32_t, term_ct));
+      }
+    }
+    double numer = 0.0;
+    for (uint32_t uii = 0; uii != partial_ct; ++uii) {
+      numer += partials[uii];
+    }
+    // 2^20
+    if (fabs(numer) >= err_bound * 1048576) {
+      return numer;
     }
   }
-  double numer = 0.0;
-  for (uint32_t uii = 0; uii != partial_ct; ++uii) {
-    numer += partials[uii];
-  }
-  return (fabs(numer) <= err_bound)? 0.0 : numer;
+  return 0.0;
 }
 
 // Same as ScantokDouble(), except that *valp is correctly rounded.
@@ -1070,8 +1092,10 @@ double MetaPooledEffect(const MetaRecord* recs, uint32_t study_ct, double min_se
   double sum_w = 0.0;
   double sum_wbeta = 0.0;
   double sum_abs_wbeta = 0.0;
+  double max_se = 0.0;
   for (uint32_t sidx = 0; sidx != study_ct; ++sidx) {
     const double cur_beta = recs[sidx].beta;
+    max_se = MAXV(max_se, recs[sidx].se);
     const double scaled_se = recs[sidx].se / scale;
     double wbeta;
     if (scaled_se < 1e150) {
@@ -1088,14 +1112,19 @@ double MetaPooledEffect(const MetaRecord* recs, uint32_t study_ct, double min_se
   }
   // When effects cancel, rounding error in sum_wbeta may be many times larger
   // than a tiny SE.
-  if (tau == 0.0) {
-    if (fabs(sum_wbeta) < sum_abs_wbeta * 1e-6) {
+  if (fabs(sum_wbeta) < sum_abs_wbeta * 1e-6) {
+    if ((tau == 0.0) || (max_se == min_se)) {
       sum_wbeta = MetaPreciseNumer(recs, study_ct, min_se);
+      if (tau != 0.0) {
+        // All weights are equal.
+        sum_wbeta *= sum_w / u31tod(study_ct);
+      }
+    } else if (fabs(sum_wbeta) <= sum_abs_wbeta * u31tod(study_ct + 8) * k2m52) {
+      // Rounding error in tau has a comparable effect, so a precise sum
+      // wouldn't help.  This is tiny compared to tau, so the p-value isn't
+      // affected; just avoid reporting rounding error as a nonzero effect.
+      sum_wbeta = 0.0;
     }
-  } else if (fabs(sum_wbeta) <= sum_abs_wbeta * u31tod(study_ct + 8) * k2m52) {
-    // tau is large enough here for rounding error to have no effect on the
-    // p-value; just avoid reporting it as a nonzero effect.
-    sum_wbeta = 0.0;
   }
   const double pooled_beta = sum_wbeta / sum_w;
   *zz_ptr = (pooled_beta / scale) * sqrt(sum_w);
