@@ -187,10 +187,11 @@ for i in 1 2 3; do
 done
 $BUILD/plink2 $EXTRA1 $EXTRA2 --meta-analysis tmp_cancel1.txt tmp_cancel2.txt tmp_cancel3.txt + qt no-map --out plink2_cancel
 awk 'NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } { if (($col["BETA"] != 0) || ($col["P"] != 1) || ($col["P_R"] != 1)) exit 1; ++n } END { exit ((NR != 4) || (n != 3)) }' plink2_cancel.meta
-# Squares of effects and standard errors must not overflow, or cause NaN.
-printf 'SNP BETA SE\nrs1 1 1e200\nrs2 1e160 1\nrs3 1 1e-77\nrs4 1e78 1e-77\n' > tmp_huge1.txt
-printf 'SNP BETA SE\nrs1 2 1e200\nrs2 2e160 1\nrs3 1 1e200\nrs4 -1e78 1e-77\n' > tmp_huge2.txt
-printf 'rs1 1 1 1.5 1.5 1 0 1\nrs2 0 0.0026998 1.5e+160 1.5e+160 0 100 0\nrs3 0 0 1 1 1 0 0\nrs4 1 1 0 0 0 100 0\n' > tmp_huge_expected.txt
+# Squares of effects and standard errors must not overflow, or cause NaN, and a
+# huge effect must not affect other studies' SEs.
+printf 'SNP BETA SE\nrs1 1 1e200\nrs2 1e160 1\nrs3 1 1e-77\nrs4 1e78 1e-77\nrs5 10 1\nrs6 10 1\nrs7 0 1e-77\nrs8 1.7e308 1e300\n' > tmp_huge1.txt
+printf 'SNP BETA SE\nrs1 2 1e200\nrs2 2e160 1\nrs3 1 1e200\nrs4 -1e78 1e-77\nrs5 1e160 1e161\nrs6 1e307 1e308\nrs7 1e76 0.1\nrs8 -1.7e308 1e300\n' > tmp_huge2.txt
+printf 'rs1 1 1 1.5 1.5 1 0 1\nrs2 0 0.0026998 1.5e+160 1.5e+160 0 100 0\nrs3 0 0 1 1 1 0 0\nrs4 1 1 0 0 0 100 0\nrs5 1.52397e-23 1.52397e-23 10 10 0.920344 0 1.04057e-22\nrs6 1.52397e-23 1.52397e-23 10 10 0.920344 0 1.04057e-22\nrs7 1.52397e-23 0.317311 1e-76 5e+75 0 100 0\nrs8 1 1 0 0 0 100 0\n' > tmp_huge_expected.txt
 for files in "tmp_huge1.txt tmp_huge2.txt" "tmp_huge2.txt tmp_huge1.txt"; do
     $BUILD/plink2 $EXTRA1 $EXTRA2 --meta-analysis $files + qt no-map re2 --out plink2_huge
     awk 'NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } { print $1, $col["P"], $col["P_R"], $col["BETA"], $col["BETA_R"], $col["Q"], $col["I2"], $col["P_RE2"] }' plink2_huge.meta > tmp_huge_out.txt
