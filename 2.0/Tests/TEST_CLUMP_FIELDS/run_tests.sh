@@ -195,3 +195,10 @@ if $plink2 --pfile tmp_data --clump tmp_assoc.txt --clump-range0 tmp_ranges_rev.
     exit 1
 fi
 grep -q 'Range end position smaller than range start on line 1' tmp_range_r0.log
+
+# The --clump-kb radius is exclusive, and doesn't need to be a whole number of
+# base pairs: v2 is exactly 10000 bp from v1.
+$plink2 --pfile tmp_data --clump tmp_assoc.txt --clump-kb 10 --out tmp_kb10 > /dev/null
+test "$(awk '$3 == "v1" {print $NF}' tmp_kb10.clumps)" = "."
+$plink2 --pfile tmp_data --clump tmp_assoc.txt --clump-kb 10.0005 --out tmp_kb10b > /dev/null
+test "$(awk '$3 == "v1" {print $NF}' tmp_kb10b.clumps)" = "v2"
