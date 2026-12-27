@@ -150,6 +150,8 @@ typedef struct BgzfRawMtDecompressStreamStruct {
   uint32_t overflow_end[2];
   uint32_t consumer_parity;
   uint32_t eof;
+  // Whether the last block scheduled for decompression was empty.
+  uint32_t last_block_is_empty;
 } BgzfRawMtDecompressStream;
 
 extern const char kShortErrInvalidBgzf[];
@@ -171,6 +173,13 @@ PglErr BgzfRawMtStreamRetarget(const char* header, BgzfRawMtDecompressStream* bg
 
 HEADER_INLINE PglErr BgzfRawMtStreamRewind(BgzfRawMtDecompressStream* bgzfp, const char** errmsgp) {
   return BgzfRawMtStreamRetarget(nullptr, bgzfp, nullptr, errmsgp);
+}
+
+// BGZF writers are supposed to end the file with an empty block, so that
+// truncation at a block boundary is detectable.  Returns 1 iff we've reached
+// the end of the file, and that block wasn't there.
+HEADER_INLINE uint32_t BgzfRawMtStreamEofBlockIsMissing(const BgzfRawMtDecompressStream* bgzfp) {
+  return bgzfp->eof && (!bgzfp->last_block_is_empty);
 }
 
 void CleanupBgzfRawMtStream(BgzfRawMtDecompressStream* bgzfp);

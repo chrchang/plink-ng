@@ -618,6 +618,12 @@ HEADER_INLINE uint32_t TextIsMt(const TextStream* txs_ptr) {
   return (GET_PRIVATE(*txs_ptr, m).base.file_type == kFileBgzf);
 }
 
+// Returns 1 iff the file is BGZF-compressed, we've reached its end, and the
+// standard empty block isn't there (so the file may have been truncated).
+HEADER_INLINE uint32_t TextBgzfEofBlockIsMissing(const TextStream* txs_ptr) {
+  return TextIsMt(txs_ptr) && TextEof(txs_ptr) && BgzfRawMtStreamEofBlockIsMissing(&(GET_PRIVATE(*txs_ptr, m).rds.bgzf));
+}
+
 PglErr TextRetarget(const char* new_fname, TextStream* txs_ptr);
 
 HEADER_INLINE PglErr TextRewind(TextStream* txs_ptr) {
