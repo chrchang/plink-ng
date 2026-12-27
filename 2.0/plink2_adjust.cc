@@ -927,6 +927,33 @@ double MetaRe2LnP(double stat) {
   return ln_max + log(0.5) + log(exp(ln_p1 - ln_max) + exp(ln_p2 - ln_max));
 }
 
+// Returns inverse-variance-weighted mean effect when between-study variance is
+// tau2, and sets *se_ptr to its standard error.
+// Weights are scaled so that they're never larger than 1.  Compensated
+// summation is used since effects may cancel, and rounding error could
+// otherwise be large relative to tiny SEs.
+double MetaPooledEffect(const MetaRecord* recs, uint32_t study_ct, double min_se, double tau2, double* se_ptr) {
+  const double min_var = min_se * min_se + tau2;
+  double sum_w = 0.0;
+  double sum_wbeta = 0.0;
+  double sum_wbeta_err = 0.0;
+  for (uint32_t sidx = 0; sidx != study_ct; ++sidx) {
+    const double cur_se = recs[sidx].se;
+    const double ww = min_var / (cur_se * cur_se + tau2);
+    const double term = ww * recs[sidx].beta;
+    const double new_sum = sum_wbeta + term;
+    if (fabs(sum_wbeta) >= fabs(term)) {
+      sum_wbeta_err += (sum_wbeta - new_sum) + term;
+    } else {
+      sum_wbeta_err += (term - new_sum) + sum_wbeta;
+    }
+    sum_wbeta = new_sum;
+    sum_w += ww;
+  }
+  *se_ptr = sqrt(min_var / sum_w);
+  return (sum_wbeta + sum_wbeta_err) / sum_w;
+}
+
 PglErr MetaAnalysis(const MetaInfo* mip, uint32_t max_thread_ct, char* outname, char* outname_end) {
   unsigned char* bigstack_mark = g_bigstack_base;
   char* cswritep = nullptr;
@@ -1342,8 +1369,8 @@ PglErr MetaAnalysis(const MetaInfo* mip, uint32_t max_thread_ct, char* outname, 
       const double total_w = 1.0 + se_ratio * se_ratio * sum_w;
       // Pooled effect, minus ref_beta.
       const double beta_fe_delta = se_ratio * se_ratio * sum_wbeta / total_w;
-      const double beta_fe = ref_beta + beta_fe_delta;
-      const double se_fe = min_se / sqrt(total_w);
+      double se_fe;
+      const double beta_fe = MetaPooledEffect(group_recs, used_ct, min_se, 0.0, &se_fe);
       const double z_fe = beta_fe / se_fe;
       const double ln_p_fe = ZscoreToLnP(z_fe);
       // Cochran's Q, and the DerSimonian-Laird random-effects estimate built
@@ -1380,16 +1407,7 @@ PglErr MetaAnalysis(const MetaInfo* mip, uint32_t max_thread_ct, char* outname, 
           // to 2 * (sum of pairwise weight products) / W.
           const double tau2 = (scaled_qq - df * min_se2 * min_se2) * total_w / (2 * (sum_w + se_ratio * se_ratio * sum_ww));
           if (tau2 > 0.0) {
-            double sum_wr = 0.0;
-            double sum_wrbeta = 0.0;
-            for (uint32_t rec_idx = 0; rec_idx != used_ct; ++rec_idx) {
-              const MetaRecord* cur_rec = &(group_recs[rec_idx]);
-              const double cur_wr = 1.0 / (cur_rec->se * cur_rec->se + tau2);
-              sum_wr += cur_wr;
-              sum_wrbeta += cur_wr * cur_rec->beta;
-            }
-            beta_re = sum_wrbeta / sum_wr;
-            se_re = sqrt(1.0 / sum_wr);
+            beta_re = MetaPooledEffect(group_recs, used_ct, min_se, tau2, &se_re);
           }
         }
       }

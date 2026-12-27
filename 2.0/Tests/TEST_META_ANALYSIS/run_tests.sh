@@ -177,3 +177,10 @@ for files in "tmp_round1.txt tmp_round2.txt tmp_round3.txt" "tmp_round3.txt tmp_
     $BUILD/plink2 $EXTRA1 $EXTRA2 --meta-analysis $files + qt no-map re2 --out plink2_round
     awk 'NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } { b = $col["BETA_R"]; p = $col["P_R"]; i2 = $col["I2"]; if ($1 == "rs1") { if ((b != 0.9) || (p != 0) || (i2 != 0)) exit 1 } else if ($1 == "rs2") { if ((b != 0.1) || (p != 0) || (i2 != 0) || ($col["TAU2"] != 0)) exit 1 } else if ((b < 0.99999) || (b > 1.00001) || (p < 0.083264) || (p > 0.083265)) exit 1; ++n } END { exit ((NR != 4) || (n != 3)) }' plink2_round.meta
 done
+# Effects that cancel exactly must give P = 1 in every file order, even when
+# the SEs (2^-58) are smaller than the individual effects' rounding error.
+for i in 1 2 3; do
+    awk -v i=$i 'BEGIN { split("0.1 -0.1 0", b, " "); print "SNP BETA SE"; for (k = 0; k < 3; ++k) print "rs" (k + 1), b[(i + k - 1) % 3 + 1], "3.469446951953614e-18" }' > tmp_cancel$i.txt
+done
+$BUILD/plink2 $EXTRA1 $EXTRA2 --meta-analysis tmp_cancel1.txt tmp_cancel2.txt tmp_cancel3.txt + qt no-map --out plink2_cancel
+awk 'NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } { if (($col["BETA"] != 0) || ($col["P"] != 1) || ($col["P_R"] != 1)) exit 1; ++n } END { exit ((NR != 4) || (n != 3)) }' plink2_cancel.meta
