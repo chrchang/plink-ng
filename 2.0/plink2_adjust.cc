@@ -944,7 +944,10 @@ static void MetaMlEval(const double* betas, const double* vars, uint32_t study_c
     b3 += rr * r2z2;
     ss += rr * rz;
   }
-  statep->g = b2 - r1;
+  // B_2 <= B_1, but this may not be true after rounding.  Enforce it here, so
+  // that g is never positive when B_1 <= R_1; otherwise, a maximum at the point
+  // where the scan ends could be missed.
+  statep->g = MINV(b1, b2) - r1;
   statep->g_deriv = b2 - 2 * b3 + 2 * ss * ss / r1 - r1 + r2;
   statep->b1 = b1;
   statep->b2 = b2;
@@ -1016,13 +1019,10 @@ double MetaRandomEffectsMl(const double* betas, const double* vars, uint32_t stu
     min_var = MINV(min_var, vars[sidx]);
   }
   double best_tau2 = 0.0;
-  double best_loglik = -DBL_MAX;
+  double best_loglik = MetaMlLoglik(betas, vars, study_ct, min_var, 0.0);
   double prev_tau2 = 0.0;
   MetaMlState state;
   MetaMlEval(betas, vars, study_ct, min_var, 0.0, &state);
-  if (state.g <= 0.0) {
-    best_loglik = MetaMlLoglik(betas, vars, study_ct, min_var, 0.0);
-  }
   // Since B_2 <= B_1, and B_1 - R_1 is nonincreasing, g can't be positive
   // anymore once B_1 <= R_1.
   while (state.b1 > state.r1) {

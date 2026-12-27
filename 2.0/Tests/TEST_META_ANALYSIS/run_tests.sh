@@ -266,3 +266,16 @@ for files in "tmp_scan1.txt tmp_scan2.txt" "tmp_scan2.txt tmp_scan1.txt"; do
     $BUILD/plink2 $EXTRA1 $EXTRA2 --meta-analysis $files + qt no-map re2 --out plink2_scan
     awk 'function near(x, y) { return (x > y * 0.9999) && (x < y * 1.0001) } NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } { if ($1 == "rs1") { if ((!near($col["TAU2"], 0.11)) || (!near($col["P_RE2"], 0.996863))) exit 1 } else if ((!near($col["TAU2"], 2.4995e199)) || ($col["P_RE2"] + 0 > 1e-300)) exit 1; ++n } END { exit ((NR != 3) || (n != 2)) }' plink2_scan.meta
 done
+# Maximum exactly at the point where the scan starts (rs1: tau^2 = 0) or ends
+# (rs2-rs9: SEs are equal, so tau^2 = <mean squared deviation> - SE^2, which is
+# 2.25 * k^2 - SE^2 here).  These could be missed due to rounding error.
+i=0
+for dev in -7 -1 1 7; do
+    i=$((i+1))
+    awk -v dev=$dev 'BEGIN { print "SNP BETA SE"; print "rs1", 15 + dev, 5; for (k = 2; k < 10; ++k) print "rs" k, (15 + dev) * k * 0.3, k * 0.7 }' > tmp_edge$i.txt
+done
+for order in "1 2 3 4" "4 3 2 1" "2 4 1 3" "3 1 4 2"; do
+    set -- $order
+    $BUILD/plink2 $EXTRA1 $EXTRA2 --meta-analysis tmp_edge$1.txt tmp_edge$2.txt tmp_edge$3.txt tmp_edge$4.txt + qt no-map re2 --out plink2_edge
+    awk 'function near(x, y) { return (x > y * 0.9999) && (x < y * 1.0001) } NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } { k = substr($1, 3) + 0; if (k == 1) { if (($col["TAU2"] + 0 > 1e-9) || (!near($col["P_RE2"], 8.60158e-09))) exit 1 } else if ((!near($col["TAU2"], 1.76 * k * k)) || (!near($col["P_RE2"], 1.0783e-38))) exit 1; ++n } END { exit ((NR != 10) || (n != 9)) }' plink2_edge.meta
+done
