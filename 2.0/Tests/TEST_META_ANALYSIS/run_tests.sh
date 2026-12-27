@@ -187,6 +187,16 @@ for i in 1 2 3; do
 done
 $BUILD/plink2 $EXTRA1 $EXTRA2 --meta-analysis tmp_cancel1.txt tmp_cancel2.txt tmp_cancel3.txt + qt no-map --out plink2_cancel
 awk 'NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } { if (($col["BETA"] != 0) || ($col["P"] != 1) || ($col["P_R"] != 1)) exit 1; ++n } END { exit ((NR != 4) || (n != 3)) }' plink2_cancel.meta
+# Squares of effects and standard errors must not overflow, or cause NaN.
+printf 'SNP BETA SE\nrs1 1 1e200\nrs2 1e160 1\nrs3 1 1e-77\nrs4 1e78 1e-77\n' > tmp_huge1.txt
+printf 'SNP BETA SE\nrs1 2 1e200\nrs2 2e160 1\nrs3 1 1e200\nrs4 -1e78 1e-77\n' > tmp_huge2.txt
+printf 'rs1 1 1 1.5 1.5 1 0 1\nrs2 0 0.0026998 1.5e+160 1.5e+160 0 100 0\nrs3 0 0 1 1 1 0 0\nrs4 1 1 0 0 0 100 0\n' > tmp_huge_expected.txt
+for files in "tmp_huge1.txt tmp_huge2.txt" "tmp_huge2.txt tmp_huge1.txt"; do
+    $BUILD/plink2 $EXTRA1 $EXTRA2 --meta-analysis $files + qt no-map re2 --out plink2_huge
+    awk 'NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } { print $1, $col["P"], $col["P_R"], $col["BETA"], $col["BETA_R"], $col["Q"], $col["I2"], $col["P_RE2"] }' plink2_huge.meta > tmp_huge_out.txt
+    diff -q tmp_huge_expected.txt tmp_huge_out.txt
+done
+
 # re2 results must not depend on the effects' units: rs1-rs3 are the same
 # variant, with effects and SEs multiplied by 1, 1e-4, and 1e-8.  (An absolute
 # convergence threshold used to stop the fit early for small units.)

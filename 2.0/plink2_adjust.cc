@@ -933,6 +933,11 @@ double MetaRe2LnP(double stat) {
   return ln_max + log(0.5) + log(exp(ln_p1 - ln_max) + exp(ln_p2 - ln_max));
 }
 
+// Keeps squares of standard errors, and their reciprocals, finite.
+static inline double MetaBoundSe(double se) {
+  return MINV(MAXV(se, 1e-150), 1e150);
+}
+
 // Returns inverse-variance-weighted mean effect when between-study variance is
 // tau2, and sets *se_ptr to its standard error.
 // Weights are scaled so that they're never larger than 1.
@@ -1317,6 +1322,7 @@ PglErr MetaAnalysis(const MetaInfo* mip, uint32_t max_thread_ct, char* outname, 
       uint32_t ref_rec_idx = 0;
       double min_se = DBL_MAX;
       double min_se2 = DBL_MAX;
+      double max_abs_beta = 0.0;
       // METAL's weighted Z: each study's signed Z, weighted by the square root
       // of its effective sample size.
       double sum_wz = 0.0;
@@ -1337,6 +1343,9 @@ PglErr MetaAnalysis(const MetaInfo* mip, uint32_t max_thread_ct, char* outname, 
         } else if (cur_se < min_se2) {
           min_se2 = cur_se;
         }
+        if (fabs(cur_beta) > max_abs_beta) {
+          max_abs_beta = fabs(cur_beta);
+        }
         if (weighted_z) {
           const double abs_z = sqrt(LnPToChisq(cur_rec->ln_pval, 1));
           const double cur_z = (cur_beta > 0.0)? abs_z : (-abs_z);
@@ -1354,6 +1363,20 @@ PglErr MetaAnalysis(const MetaInfo* mip, uint32_t max_thread_ct, char* outname, 
       if ((used_ct == 1) && (!report_all)) {
         continue;
       }
+      // Change the effects' unit so that no square below can overflow, or
+      // underflow to zero.  Since the unit is a power of 2, this doesn't add
+      // rounding error.  The SE bounds only matter when the statistics are
+      // astronomically large, or the study has effectively no weight.
+      int32_t unit_exp;
+      frexp(MAXV(min_se, max_abs_beta), &unit_exp);
+      const double unit = ldexp(0.5, unit_exp);
+      for (uint32_t rec_idx = 0; rec_idx != used_ct; ++rec_idx) {
+        MetaRecord* cur_rec = &(group_recs[rec_idx]);
+        cur_rec->beta /= unit;
+        cur_rec->se = MetaBoundSe(cur_rec->se / unit);
+      }
+      min_se = MetaBoundSe(min_se / unit);
+      min_se2 = MetaBoundSe(min_se2 / unit);
       const double ref_beta = group_recs[ref_rec_idx].beta;
       const double se_ratio = min_se / min_se2;
       // These exclude the reference study.
@@ -1440,9 +1463,9 @@ PglErr MetaAnalysis(const MetaInfo* mip, uint32_t max_thread_ct, char* outname, 
       *cswritep++ = '\t';
       cswritep = lntoa_g(ln_p_re, cswritep);
       *cswritep++ = '\t';
-      cswritep = dtoa_g(qt_mode? beta_fe : exp(beta_fe), cswritep);
+      cswritep = dtoa_g(qt_mode? (beta_fe * unit) : exp(beta_fe * unit), cswritep);
       *cswritep++ = '\t';
-      cswritep = dtoa_g(qt_mode? beta_re : exp(beta_re), cswritep);
+      cswritep = dtoa_g(qt_mode? (beta_re * unit) : exp(beta_re * unit), cswritep);
       *cswritep++ = '\t';
       if (used_ct > 1) {
         // PLINK 1.x's Q column is the heterogeneity test's p-value, not the
@@ -1475,7 +1498,7 @@ PglErr MetaAnalysis(const MetaInfo* mip, uint32_t max_thread_ct, char* outname, 
             // null, so the true statistic cannot be negative.
             stat = 0.0;
           }
-          cswritep = dtoa_g(tau2, cswritep);
+          cswritep = dtoa_g(tau2 * unit * unit, cswritep);
           *cswritep++ = '\t';
           cswritep = lntoa_g(MetaRe2LnP(stat), cswritep);
         } else {
