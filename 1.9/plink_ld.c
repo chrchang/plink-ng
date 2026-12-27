@@ -12826,6 +12826,15 @@ void update_clump_histo(double pval, uintptr_t* histo) {
   }
 }
 
+// For choosing between entries of the same variant.  Ties are broken by
+// annotation, so that the result doesn't depend on row order.
+static inline uint32_t clump_entry_better(const Clump_entry* entry1, const Clump_entry* entry2, uintptr_t annot_ct) {
+  if (entry1->pval != entry2->pval) {
+    return (entry1->pval < entry2->pval);
+  }
+  return annot_ct && (strcmp(entry1->annot, entry2->annot) < 0);
+}
+
 // Reports significant variants which are absent from the main dataset, at the
 // end of outfile if it's non-null, and as warnings otherwise.  Frees the list.
 // Returns 1 on out-of-memory.
@@ -13716,7 +13725,7 @@ int32_t clump_reports(FILE* bedfile, uintptr_t bed_offset, char* outname, char* 
 	      cc_ptr->r2 = cur_r2;
 	      cc_ptr->marker_idx = marker_idx;
 	      cc_ptr->entry = clump_entry_ptr;
-	      if ((clump_entry_ptr->fidx == best_fidx_match) && ((!best_entry_ptr) || (fabs(cur_r2) > fabs(max_r2)) || ((max_r2_uidx == marker_uidx) && (dxx < best_entry_ptr->pval)))) {
+	      if ((clump_entry_ptr->fidx == best_fidx_match) && ((!best_entry_ptr) || (fabs(cur_r2) > fabs(max_r2)) || ((max_r2_uidx == marker_uidx) && clump_entry_better(clump_entry_ptr, best_entry_ptr, annot_ct)))) {
 		max_r2 = cur_r2;
 		max_r2_uidx = marker_uidx;
 		best_entry_ptr = clump_entry_ptr;
@@ -13758,8 +13767,7 @@ int32_t clump_reports(FILE* bedfile, uintptr_t bed_offset, char* outname, char* 
 	  cc_ptr->r2 = 1;
 	  cc_ptr->marker_idx = ivar_idx;
 	  cc_ptr->entry = clump_entry_ptr;
-	  // smallest p-value among the index variant's eligible entries
-	  if ((clump_entry_ptr->fidx == best_fidx_match) && ((max_r2_uidx != ivar_uidx) || (dxx < best_entry_ptr->pval))) {
+	  if ((clump_entry_ptr->fidx == best_fidx_match) && ((max_r2_uidx != ivar_uidx) || clump_entry_better(clump_entry_ptr, best_entry_ptr, annot_ct))) {
 	    max_r2 = 1;
 	    max_r2_uidx = ivar_uidx;
 	    best_entry_ptr = clump_entry_ptr;
@@ -13830,7 +13838,7 @@ int32_t clump_reports(FILE* bedfile, uintptr_t bed_offset, char* outname, char* 
 	      cc_ptr->r2 = cur_r2;
 	      cc_ptr->marker_idx = marker_idx;
 	      cc_ptr->entry = clump_entry_ptr;
-	      if ((clump_entry_ptr->fidx == best_fidx_match) && ((!best_entry_ptr) || (fabs(cur_r2) > fabs(max_r2)) || ((max_r2_uidx == marker_uidx) && (dxx < best_entry_ptr->pval)))) {
+	      if ((clump_entry_ptr->fidx == best_fidx_match) && ((!best_entry_ptr) || (fabs(cur_r2) > fabs(max_r2)) || ((max_r2_uidx == marker_uidx) && clump_entry_better(clump_entry_ptr, best_entry_ptr, annot_ct)))) {
 		max_r2 = cur_r2;
 		max_r2_uidx = marker_uidx;
 		best_entry_ptr = clump_entry_ptr;

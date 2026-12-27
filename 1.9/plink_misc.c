@@ -5519,6 +5519,37 @@ static double meta_z_to_p(double zz) {
   return (chisq == INFINITY)? 0.0 : chiprob_p(chisq, 1);
 }
 
+// Returns pooled effect when between-study variance is tau^2, and sets *zz_ptr
+// to the corresponding z-score.  Weights are scaled so that they're never
+// larger than 1.  Compensated summation is used since effects may cancel, and
+// rounding error could otherwise be large relative to tiny SEs.
+// Study #k's effect and SE (1-based k) are at cur_data[-2 * (k + weighted_z)]
+// and the following element.
+static double meta_pooled_effect(const double* cur_data, uint32_t study_ct, uint32_t weighted_z, double min_se, double tau, double* zz_ptr) {
+  const double scale = MAXV(min_se, tau);
+  const double scaled_tau = tau / scale;
+  double numer = 0.0;
+  double numer_err = 0.0;
+  double denom = 0.0;
+  for (uint32_t study_idx1 = 1; study_idx1 <= study_ct; study_idx1++) {
+    const double* cur_study = &(cur_data[-2 * ((int32_t)(study_idx1 + weighted_z))]);
+    const double scaled_se = cur_study[1] / scale;
+    const double weight = 1.0 / (scaled_se * scaled_se + scaled_tau * scaled_tau);
+    const double term = weight * cur_study[0];
+    const double new_numer = numer + term;
+    if (fabs(numer) >= fabs(term)) {
+      numer_err += (numer - new_numer) + term;
+    } else {
+      numer_err += (term - new_numer) + numer;
+    }
+    numer = new_numer;
+    denom += weight;
+  }
+  const double pooled_effect = (numer + numer_err) / denom;
+  *zz_ptr = (pooled_effect / scale) * sqrt(denom);
+  return pooled_effect;
+}
+
 // Writes the two-sided p-value of weighted-Z statistic zz in an 11-character
 // field.  This previously used 1 - 2|normdist(|zz|) - 0.5|, where normdist()
 // is PLINK 1.07's Abramowitz-Stegun approximation: it was off by ~0.4% in the
@@ -5641,11 +5672,7 @@ int32_t meta_analysis(char* input_fnames, char* chrfield_search_order, char* snp
   double denom;
   double denom2;
   double pair_sum;
-  double numer_random;
-  double denom_random;
-  double scale_random;
   double cur_df;
-  double tau2;
   double tau;
   double meta_q;
   double scaled_q;
@@ -6724,8 +6751,8 @@ int32_t meta_analysis(char* input_fnames, char* chrfield_search_order, char* snp
 	  total_weight = 1.0 + se_ratio * se_ratio * denom;
 	  // pooled effect, minus ref_beta
 	  summ_delta = se_ratio * se_ratio * numer / total_weight;
-	  summ = ref_beta + summ_delta;
-	  summtest = (summ / min_se) * sqrt(total_weight);
+	  // Working relative to ref_beta prevents rounding error in the pooled
+	  // effect from being mistaken for heterogeneity.
 	  meta_q = 0.0;
 	  scaled_q = 0.0; // meta_q * min_se2^2
 	  for (file_idx = 1; file_idx <= cur_file_ct; file_idx++) {
@@ -6739,28 +6766,23 @@ int32_t meta_analysis(char* input_fnames, char* chrfield_search_order, char* snp
 	    dxx /= min_se2;
 	    meta_q += dxx * dxx;
 	  }
+	  summ = meta_pooled_effect(cur_data_ptr, cur_file_ct, weighted_z, min_se, 0.0, &summtest);
+	  summ_random = summ;
+	  summtest_random = summtest;
 	  cur_df = (double)((int32_t)(cur_file_ct - 1));
-	  // The usual denominator, W - (sum of squared weights) / W, is equal to
-	  // 2 * (sum of pairwise weight products) / W.
-	  tau2 = (scaled_q - cur_df * min_se2 * min_se2) * total_weight / (2 * (denom + se_ratio * se_ratio * pair_sum));
-	  if (tau2 < 0.0) {
-	    tau2 = 0.0;
+	  if (meta_q > cur_df) {
+	    // The usual tau^2 denominator, W - (sum of squared weights) / W, is
+	    // equal to 2 * (sum of pairwise weight products) / W.
+	    dxx = total_weight / (2 * (denom + se_ratio * se_ratio * pair_sum));
+	    if (meta_q != INFINITY) {
+	      // avoids squaring min_se2, which may underflow
+	      tau = min_se2 * sqrt((meta_q - cur_df) * dxx);
+	    } else {
+	      // cur_df is negligible
+	      tau = sqrt(scaled_q * dxx);
+	    }
+	    summ_random = meta_pooled_effect(cur_data_ptr, cur_file_ct, weighted_z, min_se, tau, &summtest_random);
 	  }
-	  // same idea for the random-effects weights
-	  tau = sqrt(tau2);
-	  scale_random = MAXV(min_se, tau);
-	  numer_random = 0.0;
-	  denom_random = 0.0;
-	  for (file_idx = 1; file_idx <= cur_file_ct; file_idx++) {
-	    ii = ((int32_t)(file_idx + weighted_z)) * (-2);
-	    cur_se = cur_data_ptr[ii + 1] / scale_random;
-	    dxx = tau / scale_random;
-	    cur_weight = 1.0 / (cur_se * cur_se + dxx * dxx);
-	    numer_random += cur_weight * cur_data_ptr[ii];
-	    denom_random += cur_weight;
-	  }
-	  summ_random = numer_random / denom_random;
-	  summtest_random = (summ_random / scale_random) * sqrt(denom_random);
 	  p1 = meta_z_to_p(summtest);
 	  pr = meta_z_to_p(summtest_random);
 	  pq = (meta_q == INFINITY)? 0.0 : chiprob_p(meta_q, cur_df);

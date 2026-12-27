@@ -127,6 +127,13 @@ for others, psnp in ((("x .002", "x .003"), "x"), (("y .002", "y .003"), "y")):
         best = clump("--clump-best", "clumped.best")[0]
         check("one-file --clump-best " + repr(rows), best["PSNP"] == psnp and float(best["P"]) == 0.002, best)
 
+for rows in itertools.permutations(("x 1e-6 lead", "y .002 n2", "y .002 n1")):
+    write("tmp_r", "SNP P NOTE\n" + "\n".join(rows) + "\n")
+    run("--bfile tmp_g --clump tmp_r --clump-best --clump-annotate NOTE")
+    with open("tmp_out.clumped.best") as f:
+        best = f.read().split()
+    check("--clump-best annotation " + repr(rows), best[-1] == "n1", best)
+
 # --clump-verbose must describe the row that passed --clump-p2
 for order in ("y .003 yes\ny .03 no\n", "y .03 no\ny .003 yes\n"):
     write("tmp_r", "SNP P NOTE\nx 1e-6 lead\n" + order)
@@ -208,6 +215,13 @@ cases = (
     # rounding error in pooled effect larger than the SEs
     (("0.1", "0.1"), ("1e-18", "6e-18")),
     (("0.1", "0.1", "0.1"), ("7e-18", "1e-18", "6e-18")),
+    # effects cancel
+    (("0.1", "-0.1", "0"), ("3.469446951953614e-18",) * 3),
+    (("0", "-0.1", "0.1"), ("3.469446951953614e-18",) * 3),
+    (("1", "0.00000000000000001", "-1"), ("1e-17",) * 3),
+    # tau^2 underflows
+    (("0", "2e-200"), ("1e-200", "1e-200")),
+    (("1e-200", "-3e-200", "5e-200"), ("1e-200", "2e-200", "1.5e-200")),
     # squared weight ratio underflows
     (("0", "2"), ("1e-200", "1")),
     (("2", "0"), ("1", "1e-200")),
