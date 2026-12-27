@@ -1275,10 +1275,7 @@ int32_t disp_help(uint32_t param_ct, char** argv) {
 "      fields.\n"
 "    * When --extract (without 'range') is present, only variants named in the\n"
 "      --extract file are considered.\n"
-"    * Unless 'no-map' is specified, chromosome filters are also respected.\n"
-"    * As in PLINK 1.07, when effects cancel out and standard errors are less than\n"
-"      ~1e-15 times as large as the effects, the pooled estimate and p-value may\n"
-"      just reflect rounding error.  Use PLINK 2.0 --meta-analysis in that case.\n\n"
+"    * Unless 'no-map' is specified, chromosome filters are also respected.\n\n"
 	       );
     help_print("fast-epistasis\tepistasis\tset-test\tset-by-all\tcase-only\tnop\tepistasis-summary-merge", &help_ctrl, 1,
 "  --fast-epistasis [{boost | joint-effects | no-ueki}] ['case-only']\n"
