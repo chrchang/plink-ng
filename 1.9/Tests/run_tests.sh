@@ -3,7 +3,7 @@
 # Regression tests for PLINK 1.9.
 #
 # Usage: ./run_tests.sh {plink 1.9 dir} {plink2 build dir}
-#   {up to 2 plink2 args}
+#   {plink2 args}
 # plink (1.9) is taken from {plink 1.9 dir}, or from the system PATH if that
 # is empty or omitted.  Some tests use plink2 as a reference; the plink2 build
 # dir defaults to ../../2.0/build_dynamic.  Tests that compare against PLINK
@@ -30,6 +30,13 @@ if [[ -z "${2:-}" ]]; then
     d=../../../2.0/build_dynamic
 else
     d=$(subdir_path "$2")
+fi
+
+# See 2.0/Tests/run_tests.sh.
+if [[ -n "${*:3}" ]]; then
+    ../../2.0/Tests/utils/plink2_args_dir.sh "${d#../}" tmp_plink2_args "${@:3}"
+    d=../tmp_plink2_args
+    set --
 fi
 
 cd TEST_19_REVIEW_FIXES

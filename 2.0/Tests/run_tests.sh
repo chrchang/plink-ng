@@ -1,7 +1,10 @@
 #!/bin/bash
 
 # Usage: ./run_tests.sh {plink2 + pgen_compress build dir}
-#   {up to 2 args, e.g. --randmem, "--threads 1"}
+#   {plink2 args, e.g. --randmem "--memory 1024" "--threads 1"}
+# The extra args are added to every plink2 command which doesn't already contain
+# the same flag.  Note that --randmem fills the entire workspace, so it's best
+# to combine it with --memory.
 # Requires plink to be in the system PATH.
 
 set -exo pipefail
@@ -16,6 +19,17 @@ else
     else
         d=../$DIR
     fi
+fi
+
+# Suites sometimes need their own --threads, --memory, etc. values, and plink2
+# doesn't allow a flag to be repeated.  So instead of forwarding the extra
+# arguments to every suite, replace plink2 with a script that adds them to each
+# command which doesn't already have them.  (To do the same when running a
+# single suite, pass it the directory created by plink2_args_dir.sh.)
+if [[ -n "${*:2}" ]]; then
+    utils/plink2_args_dir.sh "${d#../}" tmp_plink2_args "${@:2}"
+    d=../tmp_plink2_args
+    set --
 fi
 
 cd TEST_EXTRACT_CHR
