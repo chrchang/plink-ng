@@ -922,6 +922,11 @@ double MetaRandomEffectsMl(const double* betas, const double* vars, uint32_t stu
 // of chi-square with 1 and 2 degrees of freedom, so the two tails are combined
 // in log space to stay accurate far out.
 double MetaRe2LnP(double stat) {
+  // ChisqToLnP() returns -inf when stat > ~1e154, and the subtractions below
+  // would then yield NaN.  The p-value is reported as 0 far before this cap.
+  if (stat > 1e150) {
+    stat = 1e150;
+  }
   const double ln_p1 = ChisqToLnP(stat, 1);
   const double ln_p2 = ChisqToLnP(stat, 2);
   const double ln_max = MAXV(ln_p1, ln_p2);
