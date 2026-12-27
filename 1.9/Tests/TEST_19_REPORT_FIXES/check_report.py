@@ -3,6 +3,7 @@
 Usage: python3 check_report.py {plink 1.9 executable}
 """
 
+import itertools
 import math
 import os
 import resource
@@ -120,11 +121,11 @@ write("tmp_s", "SNP P\nx .002\ny .001\n")
 rows = clump("tmp_s --clump-index-first --clump-best", "clumped.best")
 check("--clump-best same variant in second file", rows[0]["PSNP"] == "x" and rows[0]["RSQ"] == "*" and float(rows[0]["P"]) == 0.002, rows)
 # with one file, the result shouldn't depend on row order
-best = []
-for order in ("x .003\nx 1e-6\n", "x 1e-6\nx .003\n"):
-    write("tmp_r", "SNP P\n" + order + "y .001\n")
-    best.append(clump("--clump-best", "clumped.best"))
-check("one-file --clump-best row order", best[0] == best[1] and best[0][0]["PSNP"] == "x", best)
+for others, psnp in ((("x .002", "x .003"), "x"), (("y .002", "y .003"), "y")):
+    for rows in itertools.permutations(("x 1e-6",) + others):
+        write("tmp_r", "SNP P\n" + "\n".join(rows) + "\n")
+        best = clump("--clump-best", "clumped.best")[0]
+        check("one-file --clump-best " + repr(rows), best["PSNP"] == psnp and float(best["P"]) == 0.002, best)
 
 # --clump-verbose must describe the row that passed --clump-p2
 for order in ("y .003 yes\ny .03 no\n", "y .03 no\ny .003 yes\n"):
@@ -158,9 +159,10 @@ for col in good:
     with open("tmp_out.prob") as f:
         prob = f.read().split()
     check("--meta-analysis rejects %s=%s" % (col, vals[col]), len(rows) == 1 and rows[0]["N"] == "1" and prob == ["tmp_b", "x", problems[col]], (rows, prob))
-write("tmp_b", header + "1 x 1e2 A C 1 1 .3 100\n")
-rows = meta("+ qt")
-check("--meta-analysis BP=1e2", len(rows) == 1 and rows[0]["N"] == "2", rows)
+for bp in ("1e2", "+100"):
+    write("tmp_b", header + "1 x %s A C 1 1 .3 100\n" % bp)
+    rows = meta("+ qt")
+    check("--meta-analysis BP=" + bp, len(rows) == 1 and rows[0]["N"] == "2", rows)
 
 
 def meta_expected(betas, ses):
@@ -183,7 +185,15 @@ def meta_expected(betas, ses):
     df = len(bs) - 1
     tau2 = max(Fraction(0), (q - df) / (sum(ws) - sum(w * w for w in ws) / sum(ws)))
     i2 = float(max(Fraction(0), 100 * (1 - df / q))) if q else 0.0
-    return pooled(0) + pooled(tau2) + (i2,)
+    # Q column is actually the heterogeneity p-value
+    if q > 1000:
+        pq = 0.0
+    elif df == 1:
+        pq = math.erfc(math.sqrt(q / 2))
+    else:
+        assert df == 2
+        pq = math.exp(-q / 2)
+    return pooled(0) + pooled(tau2) + (pq, i2)
 
 
 cases = (
@@ -195,15 +205,28 @@ cases = (
     (("1", "1"), ("1e-200", "1e-200")),
     (("1", "2"), ("1e-200", "1e-200")),
     (("1", "2"), ("1e200", "1e200")),
+    # rounding error in pooled effect larger than the SEs
+    (("0.1", "0.1"), ("1e-18", "6e-18")),
+    (("0.1", "0.1", "0.1"), ("7e-18", "1e-18", "6e-18")),
+    # squared weight ratio underflows
+    (("0", "2"), ("1e-200", "1")),
+    (("2", "0"), ("1", "1e-200")),
+    (("0", "2", "3"), ("1e-200", "1", "0.5")),
+    (("0", "2", "3"), ("1e-200", "1e-100", "0.5")),
+    (("0.5", "-0.25", "1.5"), ("0.25", "0.125", "0.5")),
+    (("0.5", "0.25", "0.75"), ("0.5", "0.5", "0.5")),
+    (("1", "2", "4"), ("0.1", "0.1", "1e-9")),
 )
 for betas, ses in cases:
-    for fname, beta, se in zip(("tmp_a", "tmp_b"), betas, ses):
+    fnames = ("tmp_a", "tmp_b", "tmp_c")[: len(betas)]
+    for fname, beta, se in zip(fnames, betas, ses):
         write(fname, "SNP BETA SE\nx %s %s\n" % (beta, se))
-    row = meta("+ qt no-map")[0]
+    run("--meta-analysis " + " ".join(fnames) + " + qt no-map")
+    row = table("meta")[0]
     expected = meta_expected(betas, ses)
-    got = [float(row[k]) if row[k] != "NA" else math.nan for k in ("BETA", "P", "BETA(R)", "P(R)", "I")]
+    got = [float(row[k]) if row[k] != "NA" else math.nan for k in ("BETA", "P", "BETA(R)", "P(R)", "Q", "I")]
     # the report has 4 decimal places/significant digits, and 2 for I
-    ok = all(abs(g - e) <= tol for g, e, tol in zip(got, expected, (6e-5, 6e-5, 6e-5, 6e-5, 6e-3)))
+    ok = all(abs(g - e) <= tol for g, e, tol in zip(got, expected, (6e-5, 6e-5, 6e-5, 6e-5, 6e-5, 6e-3)))
     check("--meta-analysis BETA=%s SE=%s" % (betas, ses), ok, (row, expected))
 
 # --- write failures ---

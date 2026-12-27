@@ -5476,14 +5476,15 @@ static inline uint32_t uint32_decode_5_hi_uchar(const char* start) {
 // Requires the entire token to be a number.  Falls back on the slower general
 // parser when it isn't just a digit string.
 static uint32_t meta_scan_bp(const char* ss, uint32_t* bp_ptr) {
-  const char* ss_end = ss;
+  if (scan_uint_defcap(ss, bp_ptr)) {
+    return 1;
+  }
+  // leading sign is permitted
+  const char* ss_end = &(ss[1]);
   while (is_digit(*ss_end)) {
     ss_end++;
   }
-  if (is_space_or_eoln(*ss_end)) {
-    return scan_uint_defcap(ss, bp_ptr);
-  }
-  return (ss_end == ss) || scan_uint_defcapx(ss, bp_ptr);
+  return (!is_space_or_eoln(*ss_end)) && scan_uint_defcapx(ss, bp_ptr);
 }
 
 // Both --meta-analysis load passes must accept the same rows, since the first
@@ -5631,6 +5632,11 @@ int32_t meta_analysis(char* input_fnames, char* chrfield_search_order, char* snp
   double cur_se;
   double cur_weight;
   double min_se;
+  double min_se2;
+  double ref_beta;
+  double se_ratio;
+  double total_weight;
+  double summ_delta;
   double numer;
   double denom;
   double denom2;
@@ -5656,6 +5662,7 @@ int32_t meta_analysis(char* input_fnames, char* chrfield_search_order, char* snp
   uint32_t file_ct_mask;
   uint32_t file_ct64;
   uint32_t file_idx;
+  uint32_t ref_idx;
   uint32_t cur_file_ct;
   uint32_t cur_file_ct_m1;
   uint32_t fname_len;
@@ -6678,44 +6685,64 @@ int32_t meta_analysis(char* input_fnames, char* chrfield_search_order, char* snp
 	wptr = width_force(3, wptr, uint32toa(cur_file_ct, wptr));
 	if (cur_file_ct >= 2) {
 	  // and here's the actual computation.
-	  // Inverse-variance weights are scaled by the square of the smallest SE,
-	  // so they can't overflow.
-	  min_se = INFINITY;
-	  for (file_idx = 1; file_idx <= cur_file_ct; file_idx++) {
+	  // To avoid catastrophic cancellation, overflow, and underflow when
+	  // standard errors are tiny and/or very different, effects are
+	  // measured relative to the most precise study's ("reference"), and the
+	  // other studies' weights are scaled by the square of the
+	  // second-smallest SE.
+	  ref_idx = 1;
+	  min_se = cur_data_ptr[((int32_t)(1 + weighted_z)) * (-2) + 1];
+	  min_se2 = INFINITY;
+	  for (file_idx = 2; file_idx <= cur_file_ct; file_idx++) {
 	    cur_se = cur_data_ptr[((int32_t)(file_idx + weighted_z)) * (-2) + 1];
 	    if (cur_se < min_se) {
+	      min_se2 = min_se;
 	      min_se = cur_se;
+	      ref_idx = file_idx;
+	    } else if (cur_se < min_se2) {
+	      min_se2 = cur_se;
 	    }
 	  }
+	  ref_beta = cur_data_ptr[((int32_t)(ref_idx + weighted_z)) * (-2)];
+	  se_ratio = min_se / min_se2;
+	  // these sums exclude the reference study
 	  numer = 0.0;
 	  denom = 0.0;
-	  // sum of w_i * w_j over all i < j.  2 * pair_sum / denom is equal to the
-	  // usual denom - (sum of squared weights) / denom, without the
-	  // catastrophic cancellation when one weight dominates.
-	  pair_sum = 0.0;
+	  pair_sum = 0.0; // sum of w_i * w_j over all i < j
 	  for (file_idx = 1; file_idx <= cur_file_ct; file_idx++) {
+	    if (file_idx == ref_idx) {
+	      continue;
+	    }
 	    ii = ((int32_t)(file_idx + weighted_z)) * (-2);
-	    dxx = min_se / cur_data_ptr[ii + 1];
+	    dxx = min_se2 / cur_data_ptr[ii + 1];
 	    cur_weight = dxx * dxx;
-	    numer += cur_weight * cur_data_ptr[ii];
+	    numer += cur_weight * (cur_data_ptr[ii] - ref_beta);
 	    pair_sum += cur_weight * denom;
 	    denom += cur_weight;
 	  }
-	  summ = numer / denom;
-	  summtest = (summ / min_se) * sqrt(denom);
+	  // total weight, multiplied by min_se^2
+	  total_weight = 1.0 + se_ratio * se_ratio * denom;
+	  // pooled effect, minus ref_beta
+	  summ_delta = se_ratio * se_ratio * numer / total_weight;
+	  summ = ref_beta + summ_delta;
+	  summtest = (summ / min_se) * sqrt(total_weight);
 	  meta_q = 0.0;
-	  scaled_q = 0.0;
+	  scaled_q = 0.0; // meta_q * min_se2^2
 	  for (file_idx = 1; file_idx <= cur_file_ct; file_idx++) {
-	    ii = ((int32_t)(file_idx + weighted_z)) * (-2);
-	    cur_beta = cur_data_ptr[ii] - summ;
-	    cur_se = cur_data_ptr[ii + 1];
-	    dxx = cur_beta / cur_se;
-	    meta_q += dxx * dxx;
-	    dxx = cur_beta * (min_se / cur_se);
+	    if (file_idx == ref_idx) {
+	      dxx = se_ratio * numer / total_weight;
+	    } else {
+	      ii = ((int32_t)(file_idx + weighted_z)) * (-2);
+	      dxx = ((cur_data_ptr[ii] - ref_beta) - summ_delta) * (min_se2 / cur_data_ptr[ii + 1]);
+	    }
 	    scaled_q += dxx * dxx;
+	    dxx /= min_se2;
+	    meta_q += dxx * dxx;
 	  }
 	  cur_df = (double)((int32_t)(cur_file_ct - 1));
-	  tau2 = (scaled_q - cur_df * min_se * min_se) * denom / (2 * pair_sum);
+	  // The usual denominator, W - (sum of squared weights) / W, is equal to
+	  // 2 * (sum of pairwise weight products) / W.
+	  tau2 = (scaled_q - cur_df * min_se2 * min_se2) * total_weight / (2 * (denom + se_ratio * se_ratio * pair_sum));
 	  if (tau2 < 0.0) {
 	    tau2 = 0.0;
 	  }

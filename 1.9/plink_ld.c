@@ -13716,7 +13716,7 @@ int32_t clump_reports(FILE* bedfile, uintptr_t bed_offset, char* outname, char* 
 	      cc_ptr->r2 = cur_r2;
 	      cc_ptr->marker_idx = marker_idx;
 	      cc_ptr->entry = clump_entry_ptr;
-	      if ((clump_entry_ptr->fidx == best_fidx_match) && ((!best_entry_ptr) || (fabs(cur_r2) > fabs(max_r2)))) {
+	      if ((clump_entry_ptr->fidx == best_fidx_match) && ((!best_entry_ptr) || (fabs(cur_r2) > fabs(max_r2)) || ((max_r2_uidx == marker_uidx) && (dxx < best_entry_ptr->pval)))) {
 		max_r2 = cur_r2;
 		max_r2_uidx = marker_uidx;
 		best_entry_ptr = clump_entry_ptr;
@@ -13758,7 +13758,8 @@ int32_t clump_reports(FILE* bedfile, uintptr_t bed_offset, char* outname, char* 
 	  cc_ptr->r2 = 1;
 	  cc_ptr->marker_idx = ivar_idx;
 	  cc_ptr->entry = clump_entry_ptr;
-	  if (clump_entry_ptr->fidx == best_fidx_match) {
+	  // smallest p-value among the index variant's eligible entries
+	  if ((clump_entry_ptr->fidx == best_fidx_match) && ((max_r2_uidx != ivar_uidx) || (dxx < best_entry_ptr->pval))) {
 	    max_r2 = 1;
 	    max_r2_uidx = ivar_uidx;
 	    best_entry_ptr = clump_entry_ptr;
@@ -13829,7 +13830,7 @@ int32_t clump_reports(FILE* bedfile, uintptr_t bed_offset, char* outname, char* 
 	      cc_ptr->r2 = cur_r2;
 	      cc_ptr->marker_idx = marker_idx;
 	      cc_ptr->entry = clump_entry_ptr;
-	      if ((clump_entry_ptr->fidx == best_fidx_match) && ((!best_entry_ptr) || (fabs(cur_r2) > fabs(max_r2)))) {
+	      if ((clump_entry_ptr->fidx == best_fidx_match) && ((!best_entry_ptr) || (fabs(cur_r2) > fabs(max_r2)) || ((max_r2_uidx == marker_uidx) && (dxx < best_entry_ptr->pval)))) {
 		max_r2 = cur_r2;
 		max_r2_uidx = marker_uidx;
 		best_entry_ptr = clump_entry_ptr;
