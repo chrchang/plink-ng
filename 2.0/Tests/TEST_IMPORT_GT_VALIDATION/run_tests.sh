@@ -26,18 +26,23 @@ sed 's/A_1$/A_2/' tmp_dup.vcf > tmp_nodup.vcf
 $1/plink2 $2 $3 --vcf tmp_nodup.vcf --id-delim _ --make-pgen --out tmp_nodup
 $1/plink2 $2 $3 --vcf tmp_nodup.vcf --id-delim _ --iid-sid --make-pgen --out tmp_nodup
 
-# Spaces in arguments that are copied to whitespace-delimited ID columns.
-if $1/plink2 $2 $3 --vcf tmp_nodup.vcf --const-fid "a b" --out tmp_space 2> tmp_err.txt; then
-    exit 1
-fi
-grep -q "const-fid argument cannot contain spaces" tmp_err.txt
+# Empty strings, spaces, and line breaks in arguments that are copied to
+# whitespace-delimited ID columns.
+for fid in "" "a b" $'a\tb' $'a\nb' $'a\rb'; do
+    if $1/plink2 $2 $3 --vcf tmp_nodup.vcf --const-fid "$fid" --out tmp_space 2> tmp_err.txt; then
+        exit 1
+    fi
+    grep -q "const-fid argument must be nonempty" tmp_err.txt
+done
 for flag in set-missing-var-ids set-all-var-ids var-id-multi var-id-multi-nonsnp; do
     extra=""
     if [[ $flag == var-id-multi* ]]; then
         extra="--set-all-var-ids @:#"
     fi
-    if $1/plink2 $2 $3 --vcf tmp_nodup.vcf $extra --$flag '@ #' --make-pgen --out tmp_space 2> tmp_err.txt; then
-        exit 1
-    fi
-    grep -q "$flag template string cannot contain spaces" tmp_err.txt
+    for tmpl in '@ #' $'@\t#' $'@\n#' $'@:#\r'; do
+        if $1/plink2 $2 $3 --vcf tmp_nodup.vcf $extra --$flag "$tmpl" --make-pgen --out tmp_space 2> tmp_err.txt; then
+            exit 1
+        fi
+        grep -q "$flag template string cannot contain spaces" tmp_err.txt
+    done
 done
