@@ -5519,6 +5519,96 @@ static double meta_z_to_p(double zz) {
   return (chisq == INFINITY)? 0.0 : chiprob_p(chisq, 1);
 }
 
+// Splits xx into two parts with at most 26 significant bits each, so that
+// products of parts are exact.  (volatile prevents extra precision and
+// fused multiply-adds, here and in meta_exact_add().)
+static void meta_split(double xx, double* hi_ptr, double* lo_ptr) {
+  volatile double dxx = xx * 134217729.0;
+  volatile double hi = dxx - xx;
+  hi = dxx - hi;
+  if (!realnum(hi)) {
+    // xx > ~1e300
+    hi = xx;
+  }
+  *hi_ptr = hi;
+  *lo_ptr = xx - hi;
+}
+
+// Adds xx to an exact sum, represented as nonoverlapping doubles in increasing
+// order of magnitude (Shewchuk's algorithm).  These can't occupy more than ~40
+// array elements.
+static void meta_exact_add(double xx, double* partials, uint32_t* partial_ct_ptr) {
+  const uint32_t partial_ct = *partial_ct_ptr;
+  uint32_t new_ct = 0;
+  for (uint32_t uii = 0; uii < partial_ct; uii++) {
+    double yy = partials[uii];
+    if (fabs(xx) < fabs(yy)) {
+      const double dxx = xx;
+      xx = yy;
+      yy = dxx;
+    }
+    volatile double hi = xx + yy;
+    volatile double lo = hi - xx;
+    lo = yy - lo;
+    if (lo != 0.0) {
+      partials[new_ct++] = lo;
+    }
+    xx = hi;
+  }
+  partials[new_ct++] = xx;
+  *partial_ct_ptr = new_ct;
+}
+
+static void meta_exact_add_product(double xx, double yy, double* partials, uint32_t* partial_ct_ptr) {
+  double xhi;
+  double xlo;
+  double yhi;
+  double ylo;
+  meta_split(xx, &xhi, &xlo);
+  meta_split(yy, &yhi, &ylo);
+  meta_exact_add(xlo * ylo, partials, partial_ct_ptr);
+  meta_exact_add(xlo * yhi, partials, partial_ct_ptr);
+  meta_exact_add(xhi * ylo, partials, partial_ct_ptr);
+  meta_exact_add(xhi * yhi, partials, partial_ct_ptr);
+}
+
+// Returns sum of (min_se / se)^2 * effect.  The sum is exact when all min_se /
+// se ratios are exactly representable (e.g. equal SEs); otherwise, terms have a
+// relative error of ~2^-104, and a sum that small is treated as zero.
+static double meta_precise_numer(const double* cur_data, uint32_t study_ct, uint32_t weighted_z, double min_se) {
+  double partials[64];
+  uint32_t partial_ct = 0;
+  double err_bound = 0.0;
+  for (uint32_t study_idx1 = 1; study_idx1 <= study_ct; study_idx1++) {
+    const double* cur_study = &(cur_data[-2 * ((int32_t)(study_idx1 + weighted_z))]);
+    const double effect = cur_study[0];
+    const double se = cur_study[1];
+    // ratio + ratio_lo is min_se / se in ~double-double precision
+    const double ratio = min_se / se;
+    double rhi;
+    double rlo;
+    double shi;
+    double slo;
+    meta_split(ratio, &rhi, &rlo);
+    meta_split(se, &shi, &slo);
+    const double ratio_lo = ((((min_se - rhi * shi) - rhi * slo) - rlo * shi) - rlo * slo) / se;
+    // square it, and multiply by effect
+    const double cross = 2 * rhi * rlo;
+    meta_exact_add_product(rhi * rhi, effect, partials, &partial_ct);
+    meta_exact_add_product(cross, effect, partials, &partial_ct);
+    meta_exact_add_product(rlo * rlo, effect, partials, &partial_ct);
+    if (ratio_lo != 0.0) {
+      meta_exact_add_product(2 * ratio * ratio_lo, effect, partials, &partial_ct);
+      err_bound += ratio * ratio * fabs(effect) * 7.888609052210118e-31; // 2^-100
+    }
+  }
+  double numer = 0.0;
+  for (uint32_t uii = 0; uii < partial_ct; uii++) {
+    numer += partials[uii];
+  }
+  return (fabs(numer) <= err_bound)? 0.0 : numer;
+}
+
 // Returns pooled effect when between-study variance is tau^2, and sets *zz_ptr
 // to the corresponding z-score.  Weights are scaled so that they're never
 // larger than 1.
@@ -5539,11 +5629,15 @@ static double meta_pooled_effect(const double* cur_data, uint32_t study_ct, uint
     abs_numer += fabs(term);
     denom += weight;
   }
-  // When effects cancel, what's left can be nothing but rounding error, and
-  // that may be many times larger than a tiny SE.  Each term has a relative
-  // error of up to ~6 * 2^-53 (more when counting the inputs' own rounding),
-  // and summation adds up to study_ct * 2^-53.
-  if (fabs(numer) <= abs_numer * ((int32_t)(study_ct + 8)) * 2.220446049250313e-16) {
+  // When effects cancel, rounding error in numer may be many times larger than
+  // a tiny SE.
+  if (tau == 0.0) {
+    if (fabs(numer) < abs_numer * 1e-6) {
+      numer = meta_precise_numer(cur_data, study_ct, weighted_z, min_se);
+    }
+  } else if (fabs(numer) <= abs_numer * ((int32_t)(study_ct + 8)) * 2.220446049250313e-16) {
+    // tau is large enough here for rounding error to have no effect on the
+    // p-value; just avoid reporting it as a nonzero effect.
     numer = 0.0;
   }
   const double pooled_effect = numer / denom;

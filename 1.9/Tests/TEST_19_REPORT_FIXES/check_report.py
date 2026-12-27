@@ -269,6 +269,28 @@ rows = meta("+ qt no-map")
 bad = [row for row in rows if float(row["P"]) != 1 or float(row["BETA"]) != 0]
 check("--meta-analysis canceling effects", len(rows) == cancel_ct and not bad, bad[:3])
 
+# Nonzero sums must not be mistaken for rounding error, in any file order.
+near_cancel_cases = (
+    ((1.0, -1 + 2.0**-50), (2.0**-54,) * 2),
+    ((1.0, 22.25 * 2.0**-52, -1.0), (2.0**-51,) * 3),
+    ((1.0, 1e-17, -1.0), (1e-17,) * 3),
+    ((1.0, 1e-40, -1.0), (1e-40,) * 3),
+    # weights 1 and 1/9
+    ((1 + 2.0**-52, -9.0), (1e-17, 3e-17)),
+)
+for betas, ses in near_cancel_cases:
+    expected = meta_expected(betas, ses)
+    bad = []
+    for order in itertools.permutations(range(len(betas))):
+        fnames = ("tmp_a", "tmp_b", "tmp_c")[: len(betas)]
+        for fname, idx in zip(fnames, order):
+            write(fname, "SNP BETA SE\nx %r %r\n" % (betas[idx], ses[idx]))
+        run("--meta-analysis " + " ".join(fnames) + " + qt no-map")
+        row = table("meta")[0]
+        if abs(float(row["P"]) - expected[1]) > 6e-4 * expected[1]:
+            bad.append((order, row))
+    check("--meta-analysis nearly canceling BETA=%s SE=%s" % (betas, ses), not bad, (bad[:2], expected))
+
 # --- write failures ---
 
 
