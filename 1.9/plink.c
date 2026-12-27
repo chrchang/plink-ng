@@ -109,7 +109,7 @@ static const char ver_str[] =
 #else
   " 32-bit"
 #endif
-  " (25 Dec 2026)";
+  " (27 Dec 2026)";
 static const char ver_str2[] =
   // include leading space if day < 10, so character length stays the same
   ""
