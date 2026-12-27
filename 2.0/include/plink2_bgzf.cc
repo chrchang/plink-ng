@@ -185,6 +185,7 @@ PglErr BgzfReadJoinAndRespawn(unsigned char* dst_end, BgzfRawMtDecompressStream*
       next_cwd->target_capacity = target_capacity;
       uint32_t* in_offsets = next_cwd->in_offsets;
       uint32_t* out_offsets = next_cwd->out_offsets;
+      uint32_t last_out_size = UINT32_MAX;
       for (uint32_t out_tidx = 0; out_tidx != decompress_thread_ct; ++out_tidx) {
         in_offsets[out_tidx] = in_iter - in;
         out_offsets[out_tidx] = write_offset;
@@ -198,7 +199,11 @@ PglErr BgzfReadJoinAndRespawn(unsigned char* dst_end, BgzfRawMtDecompressStream*
           memcpy(&out_size, &(in_iter[in_size + 22]), 4);
           in_iter = &(in_iter[bsize_minus1 + 1]);
           write_offset += out_size;
+          last_out_size = out_size;
         }
+      }
+      if (last_out_size != UINT32_MAX) {
+        bgzfp->last_block_is_empty = (last_out_size == 0);
       }
       const uint32_t locked_end = in_iter - in;
       in_offsets[decompress_thread_ct] = locked_end;
@@ -456,6 +461,9 @@ PglErr BgzfRawMtStreamInit(const char* header, uint32_t decompress_thread_ct, FI
     bgzfp->overflow_end[1] = 0;
     bgzfp->consumer_parity = 1;
     bgzfp->eof = 0;
+    // In the move-construction case, the last block may have already been
+    // consumed; give the file the benefit of the doubt then.
+    bgzfp->last_block_is_empty = (bgzf_st_ptr != nullptr);
 
     // Bottleneck is usually decompression, so we want it to be happening in
     // the background when BgzfRawMtStreamInit() returns.  This
@@ -539,6 +547,7 @@ PglErr BgzfRawMtStreamRetarget(const char* header, BgzfRawMtDecompressStream* bg
   }
   SpawnThreads(tgp);
   bgzfp->eof = 0;
+  bgzfp->last_block_is_empty = 0;
   // Turn the crank once, for the same reason we do so during stream creation.
   return BgzfReadJoinAndRespawn(nullptr, bgzfp, nullptr, errmsgp);
 }

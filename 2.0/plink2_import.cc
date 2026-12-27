@@ -4167,6 +4167,10 @@ PglErr VcfToPgen(const char* vcfname, const char* preexisting_psamname, const ch
       WordWrapB(0);
       logputsb();
     }
+    if (unlikely(TextBgzfEofBlockIsMissing(&vcf_txs))) {
+      // Just a warning, since some BGZF writers don't generate the marker.
+      logerrputs("Warning: --vcf file is missing the usual BGZF end-of-file marker.  It may have been\ntruncated.\n");
+    }
     if ((!not_single_sample_no_nonvar) && (nonvar_nonmissing_ct >= 1000)) {
       logerrputs("Error: All genotypes in single-sample VCF contain at least one ALT allele; this\nimplies the VCF was incorrectly generated.  You probably need to backtrack and\ne.g. rerun GATK GenotypeGVCFs with the --include-non-variant-sites flag added.\n");
       goto VcfToPgen_ret_INCONSISTENT_INPUT;
@@ -9262,7 +9266,6 @@ PglErr BcfToPgen(const char* bcfname, const char* preexisting_psamname, const ch
       if (&(loadbuf[32]) != loadbuf_read_iter) {
         if (likely(loadbuf_read_iter == loadbuf)) {
           // EOF
-          // possible todo: verify empty block is present at end
           break;
         }
         goto BcfToPgen_ret_VREC_GENERIC;
@@ -9738,6 +9741,10 @@ PglErr BcfToPgen(const char* bcfname, const char* preexisting_psamname, const ch
       strcpy_k(write_iter, ".\n");
       WordWrapB(0);
       logputsb();
+    }
+    if (unlikely(BgzfRawMtStreamEofBlockIsMissing(&bgzf))) {
+      // Just a warning, since some BGZF writers don't generate the marker.
+      logerrputs("Warning: --bcf file is missing the usual BGZF end-of-file marker.  It may have been\ntruncated.\n");
     }
 
     if (allele_idx_end > 2 * variant_ct) {

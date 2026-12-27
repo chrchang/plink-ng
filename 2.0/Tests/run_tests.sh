@@ -883,4 +883,9 @@ cd TEST_CLOSE_WRITE_FAIL
 cd ..
 echo "TEST_CLOSE_WRITE_FAIL passed."
 
+cd TEST_BGZF_EOF
+./run_tests.sh $d $2 $3 > TEST_BGZF_EOF.log
+cd ..
+echo "TEST_BGZF_EOF passed."
+
 echo "All tests passed."
