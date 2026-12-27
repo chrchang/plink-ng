@@ -864,55 +864,8 @@ static PglErr MetaSetupCols(const MetaInfo* mip, const char* header_start, const
   return kPglRetSuccess;
 }
 
-// Han & Eskin (2011) RE2, the random-effects test their paper proposes for
-// genome-wide meta-analysis.  DerSimonian-Laird, which is what PLINK 1.x
-// reports, assumes heterogeneity under the null and is badly underpowered
-// here; RE2 instead tests (mu = 0, tau^2 = 0) jointly against both free, so a
-// variant with a real effect in only some studies still registers.
-//
-// Fits the random-effects model by maximum likelihood, iterating between mu
-// and tau^2, and returns the maximized log-likelihood.  tau^2 is truncated at
-// zero, which is what puts it on the boundary of its parameter space.
-double MetaRandomEffectsMl(const double* betas, const double* vars, uint32_t study_ct, double* mu_ptr, double* tau2_ptr) {
-  // Weights are multiplied by (min_var + tau2), so that their squares can't
-  // overflow.
-  double min_var = vars[0];
-  for (uint32_t sidx = 1; sidx != study_ct; ++sidx) {
-    if (vars[sidx] < min_var) {
-      min_var = vars[sidx];
-    }
-  }
-  double tau2 = 0.0;
-  double mu = 0.0;
-  for (uint32_t iter = 0; iter != 200; ++iter) {
-    double sum_w = 0.0;
-    double sum_wbeta = 0.0;
-    for (uint32_t sidx = 0; sidx != study_ct; ++sidx) {
-      const double ww = (min_var + tau2) / (vars[sidx] + tau2);
-      sum_w += ww;
-      sum_wbeta += ww * betas[sidx];
-    }
-    mu = sum_wbeta / sum_w;
-    double num = 0.0;
-    double den = 0.0;
-    for (uint32_t sidx = 0; sidx != study_ct; ++sidx) {
-      const double ww = (min_var + tau2) / (vars[sidx] + tau2);
-      const double w2 = ww * ww;
-      const double dxx = betas[sidx] - mu;
-      num += w2 * (dxx * dxx - vars[sidx]);
-      den += w2;
-    }
-    double new_tau2 = num / den;
-    if (new_tau2 < 0.0) {
-      new_tau2 = 0.0;
-    }
-    const double delta = fabs(new_tau2 - tau2);
-    tau2 = new_tau2;
-    // Relative, so that results don't depend on the effects' units.
-    if (delta < 1e-10 * (min_var + tau2)) {
-      break;
-    }
-  }
+// Returns log-likelihood for the given tau^2, maximized over the mean effect.
+static double MetaMlLoglik(const double* betas, const double* vars, uint32_t study_ct, double min_var, double tau2) {
   double sum_w = 0.0;
   double sum_wbeta = 0.0;
   for (uint32_t sidx = 0; sidx != study_ct; ++sidx) {
@@ -920,16 +873,125 @@ double MetaRandomEffectsMl(const double* betas, const double* vars, uint32_t stu
     sum_w += ww;
     sum_wbeta += ww * betas[sidx];
   }
-  mu = sum_wbeta / sum_w;
+  const double mu = sum_wbeta / sum_w;
   double loglik = 0.0;
   for (uint32_t sidx = 0; sidx != study_ct; ++sidx) {
     const double ss = vars[sidx] + tau2;
     const double dxx = betas[sidx] - mu;
     loglik -= 0.5 * log(2 * kPi * ss) + dxx * dxx / (2 * ss);
   }
-  *mu_ptr = mu;
-  *tau2_ptr = tau2;
   return loglik;
+}
+
+// Let w_i := 1 / (var_i + tau^2), and mu := weighted mean of the effects.  This
+// returns a positive multiple of the log-likelihood's derivative with respect
+// to tau^2, which is proportional to
+//   (sum_i w_i^2 * (beta_i - mu)^2) - sum_i w_i.
+// It also sets *done_ptr to 1 if there can't be a local maximum at any larger
+// tau^2.  Letting Q := sum_i w_i * (beta_i - mu)^2, the expression above is at
+// most
+//   max(w) * (Q - sum_i w_i / max(w)).
+// Q is nonincreasing in tau^2, while sum_i w_i / max(w) is nondecreasing.  So
+// once their difference is nonpositive, it stays that way.
+static double MetaMlDeriv(const double* betas, const double* vars, uint32_t study_ct, double min_var, double tau2, uint32_t* done_ptr) {
+  // Weights are multiplied by (min_var + tau2), so that their squares can't
+  // overflow.
+  const double numer = min_var + tau2;
+  double sum_w = 0.0;
+  double sum_wbeta = 0.0;
+  for (uint32_t sidx = 0; sidx != study_ct; ++sidx) {
+    const double ww = numer / (vars[sidx] + tau2);
+    sum_w += ww;
+    sum_wbeta += ww * betas[sidx];
+  }
+  const double mu = sum_wbeta / sum_w;
+  double scaled_qq = 0.0;
+  double sum_w2d2 = 0.0;
+  for (uint32_t sidx = 0; sidx != study_ct; ++sidx) {
+    const double ww = numer / (vars[sidx] + tau2);
+    const double dxx = betas[sidx] - mu;
+    const double wd2 = ww * dxx * dxx;
+    scaled_qq += wd2;
+    sum_w2d2 += ww * wd2;
+  }
+  *done_ptr = (scaled_qq <= sum_w * numer);
+  return sum_w2d2 / numer - sum_w;
+}
+
+// Han & Eskin (2011) RE2, the random-effects test their paper proposes for
+// genome-wide meta-analysis.  DerSimonian-Laird, which is what PLINK 1.x
+// reports, assumes heterogeneity under the null and is badly underpowered
+// here; RE2 instead tests (mu = 0, tau^2 = 0) jointly against both free, so a
+// variant with a real effect in only some studies still registers.
+//
+// Fits the random-effects model by maximum likelihood, and returns the maximized
+// log-likelihood.  tau^2 is truncated at zero, which is what puts it on the
+// boundary of its parameter space.
+//
+// The likelihood may have multiple local maxima (including tau^2 = 0) when
+// variances differ, so we scan for all of them, instead of using the usual
+// fixed-point iteration.
+double MetaRandomEffectsMl(const double* betas, const double* vars, uint32_t study_ct, double* tau2_ptr) {
+  double min_var = vars[0];
+  for (uint32_t sidx = 1; sidx != study_ct; ++sidx) {
+    min_var = MINV(min_var, vars[sidx]);
+  }
+  double best_tau2 = 0.0;
+  double best_loglik = -DBL_MAX;
+  uint32_t done;
+  double prev_tau2 = 0.0;
+  double prev_deriv = MetaMlDeriv(betas, vars, study_ct, min_var, 0.0, &done);
+  if (prev_deriv <= 0.0) {
+    best_loglik = MetaMlLoglik(betas, vars, study_ct, min_var, 0.0);
+  }
+  // The derivative is a smooth function of log(tau^2), and factor-of-2 steps
+  // have been fine enough to find the global maximum in testing.
+  for (double cur_tau2 = min_var * 0.125; (!done) && (cur_tau2 <= DBL_MAX); cur_tau2 *= 2) {
+    const double cur_deriv = MetaMlDeriv(betas, vars, study_ct, min_var, cur_tau2, &done);
+    if ((prev_deriv > 0.0) && (cur_deriv <= 0.0)) {
+      // Local maximum in (prev_tau2, cur_tau2].  Use the Illinois variant of
+      // regula falsi to locate it.
+      double lo = prev_tau2;
+      double lo_deriv = prev_deriv;
+      double hi = cur_tau2;
+      double hi_deriv = cur_deriv;
+      double root = hi;
+      int32_t last_side = 0;
+      for (uint32_t iter = 0; iter != 100; ++iter) {
+        const double prev_root = root;
+        root = lo + (hi - lo) * (lo_deriv / (lo_deriv - hi_deriv));
+        if (fabs(root - prev_root) < 1e-10 * (min_var + root)) {
+          break;
+        }
+        uint32_t dummy;
+        const double root_deriv = MetaMlDeriv(betas, vars, study_ct, min_var, root, &dummy);
+        if (root_deriv > 0.0) {
+          lo = root;
+          lo_deriv = root_deriv;
+          if (last_side == 1) {
+            hi_deriv *= 0.5;
+          }
+          last_side = 1;
+        } else {
+          hi = root;
+          hi_deriv = root_deriv;
+          if (last_side == -1) {
+            lo_deriv *= 0.5;
+          }
+          last_side = -1;
+        }
+      }
+      const double cur_loglik = MetaMlLoglik(betas, vars, study_ct, min_var, root);
+      if (cur_loglik > best_loglik) {
+        best_loglik = cur_loglik;
+        best_tau2 = root;
+      }
+    }
+    prev_tau2 = cur_tau2;
+    prev_deriv = cur_deriv;
+  }
+  *tau2_ptr = best_tau2;
+  return best_loglik;
 }
 
 // Returns ln(p) for the RE2 statistic.  Its asymptotic null is a 50:50 mixture
@@ -1189,9 +1251,8 @@ static double MetaRe2(const MetaRecord* recs, uint32_t study_ct, uint32_t ref_re
   for (uint32_t sidx = 0; sidx != study_ct; ++sidx) {
     betas[sidx] -= ref_beta;
   }
-  double mu;
   double tau2;
-  const double loglik_alt = MetaRandomEffectsMl(betas, vars, study_ct, &mu, &tau2);
+  const double loglik_alt = MetaRandomEffectsMl(betas, vars, study_ct, &tau2);
   *tau2_ptr = tau2 * unit * unit;
   // Difference can only be negative through roundoff; the alternative contains
   // the null.

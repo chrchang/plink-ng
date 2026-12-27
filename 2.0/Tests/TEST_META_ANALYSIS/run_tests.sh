@@ -204,6 +204,14 @@ for files in "tmp_round1.txt tmp_round2.txt tmp_round3.txt" "tmp_round3.txt tmp_
     $BUILD/plink2 $EXTRA1 $EXTRA2 --meta-analysis $files + qt no-map re2 --out plink2_round
     awk 'NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } { b = $col["BETA_R"]; p = $col["P_R"]; i2 = $col["I2"]; if ($1 == "rs1") { if ((b != 0.9) || (p != 0) || (i2 != 0)) exit 1 } else if ($1 == "rs2") { if ((b != 0.1) || (p != 0) || (i2 != 0) || ($col["TAU2"] != 0)) exit 1 } else if ((b < 0.99999) || (b > 1.00001) || (p < 0.083264) || (p > 0.083265) || ($col["P_RE2"] "" != "0")) exit 1; ++n } END { exit ((NR != 4) || (n != 3)) }' plink2_round.meta
 done
+# re2 must use the global likelihood maximum.  In rs1 and rs2, tau^2 = 0 is only
+# a local maximum, while it is the global maximum in rs3.  Expected values are
+# from a brute-force scan.
+printf 'SNP BETA SE\nrs1 3.20867 0.639182\nrs2 0.1 0.1\nrs3 1 0.2\n' > tmp_ml1.txt
+printf 'SNP BETA SE\nrs1 -0.975573 1.78114\nrs2 3 1\nrs3 1.1 0.3\n' > tmp_ml2.txt
+printf 'SNP BETA SE\nrs2 -2.5 0.9\nrs3 -3 1.2\n' > tmp_ml3.txt
+$BUILD/plink2 $EXTRA1 $EXTRA2 --meta-analysis tmp_ml1.txt tmp_ml2.txt tmp_ml3.txt + qt no-map re2 --out plink2_ml
+awk 'function near(x, y) { return (x >= y * 0.9999) && (x <= y * 1.0001) } NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } { t = ($1 == "rs1")? 2.0067 : (($1 == "rs2")? 3.7662 : 0); p = ($1 == "rs1")? 1.66607e-05 : (($1 == "rs2")? 0.0472019 : 2.94295e-08); if ((!near($col["TAU2"], t)) || (!near($col["P_RE2"], p))) exit 1; ++n } END { exit ((NR != 4) || (n != 3)) }' plink2_ml.meta
 # Effects that cancel exactly must give P = 1 in every file order, even when
 # the SEs (2^-58) are smaller than the individual effects' rounding error.
 for i in 1 2 3; do
