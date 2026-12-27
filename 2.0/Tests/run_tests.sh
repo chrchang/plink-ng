@@ -783,4 +783,9 @@ cd TEST_CLOSE_WRITE_FAIL
 cd ..
 echo "TEST_CLOSE_WRITE_FAIL passed."
 
+cd TEST_IMPORT_GT_VALIDATION
+./run_tests.sh $d $2 $3 > TEST_IMPORT_GT_VALIDATION.log
+cd ..
+echo "TEST_IMPORT_GT_VALIDATION passed."
+
 echo "All tests passed."

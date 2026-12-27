@@ -4296,11 +4296,27 @@ void GetExportfTargets(const char* const* argvk, uint32_t param_ct, ExportfFlags
   *format_param_idxs_ptr = format_param_idxs;
 }
 
+// Returns 1 iff the string contains a character that our whitespace-delimited
+// parsers treat as a delimiter or line-ending.
+uint32_t HasSpaceOrControlChar(const char* str) {
+  for (; *str; ++str) {
+    if (ctou32(*str) <= ' ') {
+      return 1;
+    }
+  }
+  return 0;
+}
+
 uint32_t VaridTemplateIsValid(const char* varid_str, const char* flagname_p) {
   const char* sptr = strchr(varid_str, '@');
   const char* sptr2 = strchr(varid_str, '#');
   if (unlikely((!sptr) || (!sptr2) || strchr(&(sptr[1]), '@') || strchr(&(sptr2[1]), '#'))) {
     logerrprintfww("Error: The --%s template string requires exactly one '@' and one '#'.\n", flagname_p);
+    return 0;
+  }
+  if (unlikely(HasSpaceOrControlChar(varid_str))) {
+    // Would corrupt .pvar/.bim.
+    logerrprintfww("Error: The --%s template string cannot contain spaces, tabs, newlines, or other control characters.\n", flagname_p);
     return 0;
   }
   // snp/nonsnp is not sufficient for assigning unique IDs to unnamed 1000
@@ -5979,6 +5995,11 @@ int main(int argc, char** argv) {
         } else if (strequal_k_unsafe(flagname_p2, "onst-fid")) {
           if (unlikely(EnforceParamCtRange(argvk[arg_idx], param_ct, 0, 1))) {
             goto main_ret_INVALID_CMDLINE_2A;
+          }
+          if (unlikely(param_ct && ((!argvk[arg_idx + 1][0]) || HasSpaceOrControlChar(argvk[arg_idx + 1])))) {
+            // Would corrupt .psam/.fam.
+            logerrputs("Error: --const-fid argument must be nonempty, and cannot contain spaces, tabs,\nnewlines, or other control characters.\n");
+            goto main_ret_INVALID_CMDLINE;
           }
           reterr = CmdlineAllocString(param_ct? argvk[arg_idx + 1] : "0", argvk[arg_idx], kMaxIdSlen, &const_fid);
           if (unlikely(reterr)) {
