@@ -930,29 +930,29 @@ double MetaRe2LnP(double stat) {
 
 // Returns inverse-variance-weighted mean effect when between-study variance is
 // tau2, and sets *se_ptr to its standard error.
-// Weights are scaled so that they're never larger than 1.  Compensated
-// summation is used since effects may cancel, and rounding error could
-// otherwise be large relative to tiny SEs.
+// Weights are scaled so that they're never larger than 1.
 double MetaPooledEffect(const MetaRecord* recs, uint32_t study_ct, double min_se, double tau2, double* se_ptr) {
   const double min_var = min_se * min_se + tau2;
   double sum_w = 0.0;
   double sum_wbeta = 0.0;
-  double sum_wbeta_err = 0.0;
+  double sum_abs_wbeta = 0.0;
   for (uint32_t sidx = 0; sidx != study_ct; ++sidx) {
     const double cur_se = recs[sidx].se;
     const double ww = min_var / (cur_se * cur_se + tau2);
-    const double term = ww * recs[sidx].beta;
-    const double new_sum = sum_wbeta + term;
-    if (fabs(sum_wbeta) >= fabs(term)) {
-      sum_wbeta_err += (sum_wbeta - new_sum) + term;
-    } else {
-      sum_wbeta_err += (term - new_sum) + sum_wbeta;
-    }
-    sum_wbeta = new_sum;
+    const double wbeta = ww * recs[sidx].beta;
+    sum_wbeta += wbeta;
+    sum_abs_wbeta += fabs(wbeta);
     sum_w += ww;
   }
   *se_ptr = sqrt(min_var / sum_w);
-  return (sum_wbeta + sum_wbeta_err) / sum_w;
+  // When effects cancel, what's left can be nothing but rounding error, and
+  // that may be many times larger than a tiny SE.  This bound covers error
+  // from the calculation above (up to ~(study_ct + 6) * 2^-53, relative to
+  // sum_abs_wbeta), and from ScantokDouble() on the inputs.
+  if (fabs(sum_wbeta) <= sum_abs_wbeta * u31tod(study_ct + 16) * k2m52) {
+    return 0.0;
+  }
+  return sum_wbeta / sum_w;
 }
 
 PglErr MetaAnalysis(const MetaInfo* mip, uint32_t max_thread_ct, char* outname, char* outname_end) {
