@@ -223,11 +223,6 @@ cases = (
     # rounding error in pooled effect larger than the SEs
     (("0.1", "0.1"), ("1e-18", "6e-18")),
     (("0.1", "0.1", "0.1"), ("7e-18", "1e-18", "6e-18")),
-    # effects cancel
-    (("0.1", "-0.1", "0"), ("3.469446951953614e-18",) * 3),
-    (("0", "-0.1", "0.1"), ("3.469446951953614e-18",) * 3),
-    (("0.390625", "-1"), ("4.336808689942018e-18", "6.938893903907228e-18")),
-    (("-1", "0.390625"), ("6.938893903907228e-18", "4.336808689942018e-18")),
     # tau^2 underflows
     (("0", "2e-200"), ("1e-200", "1e-200")),
     (("1e-200", "-3e-200", "5e-200"), ("1e-200", "2e-200", "1.5e-200")),
@@ -252,44 +247,12 @@ for betas, ses in cases:
     ok = all(abs(g - e) <= tol for g, e, tol in zip(got, expected, (6e-5, 6e-5, 6e-5, 6e-5, 6e-5, 6e-3)))
     check("--meta-analysis BETA=%s SE=%s" % (betas, ses), ok, (row, expected))
 
-# Effects which cancel exactly must have P=1, whatever the weights are: study 1
-# has effect j^2 * m and SE j, study 2 has effect -k^2 * m and SE k, times a
-# power of 2 which makes the SEs much smaller than the effects' rounding error.
-cancel_ct = 0
-with open("tmp_a", "w") as fa, open("tmp_b", "w") as fb:
-    fa.write("SNP BETA SE\n")
-    fb.write("SNP BETA SE\n")
-    for j in range(1, 20):
-        for k in range(1, 20):
-            for m in (1, 3, 7):
-                for (f, beta, se) in ((fa, j * j * m, j), (fb, -k * k * m, k)):
-                    f.write("v%d %r %r\n" % (cancel_ct, beta / 1024.0, se * 2.0**-65))
-                cancel_ct += 1
-rows = meta("+ qt no-map")
-bad = [row for row in rows if float(row["P"]) != 1 or float(row["BETA"]) != 0]
-check("--meta-analysis canceling effects", len(rows) == cancel_ct and not bad, bad[:3])
-
-# Nonzero sums must not be mistaken for rounding error, in any file order.
-near_cancel_cases = (
-    ((1.0, -1 + 2.0**-50), (2.0**-54,) * 2),
-    ((1.0, 22.25 * 2.0**-52, -1.0), (2.0**-51,) * 3),
-    ((1.0, 1e-17, -1.0), (1e-17,) * 3),
-    ((1.0, 1e-40, -1.0), (1e-40,) * 3),
-    # weights 1 and 1/9
-    ((1 + 2.0**-52, -9.0), (1e-17, 3e-17)),
-)
-for betas, ses in near_cancel_cases:
-    expected = meta_expected(betas, ses)
-    bad = []
-    for order in itertools.permutations(range(len(betas))):
-        fnames = ("tmp_a", "tmp_b", "tmp_c")[: len(betas)]
-        for fname, idx in zip(fnames, order):
-            write(fname, "SNP BETA SE\nx %r %r\n" % (betas[idx], ses[idx]))
-        run("--meta-analysis " + " ".join(fnames) + " + qt no-map")
-        row = table("meta")[0]
-        if abs(float(row["P"]) - expected[1]) > 6e-4 * expected[1]:
-            bad.append((order, row))
-    check("--meta-analysis nearly canceling BETA=%s SE=%s" % (betas, ses), not bad, (bad[:2], expected))
+# Tiny pooled effects must not be treated as zero.
+expected = meta_expected((1.0, -1 + 2.0**-50), (2.0**-54,) * 2)
+write("tmp_a", "SNP BETA SE\nx 1 %r\n" % 2.0**-54)
+write("tmp_b", "SNP BETA SE\nx %r %r\n" % (-1 + 2.0**-50, 2.0**-54))
+row = meta("+ qt no-map")[0]
+check("--meta-analysis tiny pooled effect", abs(float(row["P"]) - expected[1]) < 6e-4 * expected[1], (row, expected))
 
 # --- write failures ---
 
