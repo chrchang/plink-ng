@@ -134,6 +134,13 @@ for rows in itertools.permutations(("x 1e-6 lead", "y .002 n2", "y .002 n1")):
         best = f.read().split()
     check("--clump-best annotation " + repr(rows), best[-1] == "n1", best)
 
+for rows in itertools.permutations(("x 1e-6 n1", "x 1e-6 n2")):
+    write("tmp_r", "SNP P NOTE\n" + "\n".join(rows) + "\n")
+    run("--bfile tmp_g --clump tmp_r --clump-best --clump-annotate NOTE")
+    with open("tmp_out.clumped.best") as f:
+        best = f.read().split()
+    check("--clump-best tied index entries " + repr(rows), best[-1] == "n2", best)
+
 # --clump-verbose must describe the row that passed --clump-p2
 for order in ("y .003 yes\ny .03 no\n", "y .03 no\ny .003 yes\n"):
     write("tmp_r", "SNP P NOTE\nx 1e-6 lead\n" + order)
@@ -176,8 +183,9 @@ def meta_expected(betas, ses):
     """Direct DerSimonian-Laird calculation with exact rationals."""
     from fractions import Fraction
 
-    bs = [Fraction(b) for b in betas]
-    vs = [Fraction(s) ** 2 for s in ses]
+    # float() since plink's inputs are rounded to doubles
+    bs = [Fraction(float(b)) for b in betas]
+    vs = [Fraction(float(s)) ** 2 for s in ses]
 
     def pooled(tau2):
         ws = [1 / (v + tau2) for v in vs]
@@ -218,7 +226,8 @@ cases = (
     # effects cancel
     (("0.1", "-0.1", "0"), ("3.469446951953614e-18",) * 3),
     (("0", "-0.1", "0.1"), ("3.469446951953614e-18",) * 3),
-    (("1", "0.00000000000000001", "-1"), ("1e-17",) * 3),
+    (("0.390625", "-1"), ("4.336808689942018e-18", "6.938893903907228e-18")),
+    (("-1", "0.390625"), ("6.938893903907228e-18", "4.336808689942018e-18")),
     # tau^2 underflows
     (("0", "2e-200"), ("1e-200", "1e-200")),
     (("1e-200", "-3e-200", "5e-200"), ("1e-200", "2e-200", "1.5e-200")),
@@ -242,6 +251,23 @@ for betas, ses in cases:
     # the report has 4 decimal places/significant digits, and 2 for I
     ok = all(abs(g - e) <= tol for g, e, tol in zip(got, expected, (6e-5, 6e-5, 6e-5, 6e-5, 6e-5, 6e-3)))
     check("--meta-analysis BETA=%s SE=%s" % (betas, ses), ok, (row, expected))
+
+# Effects which cancel exactly must have P=1, whatever the weights are: study 1
+# has effect j^2 * m and SE j, study 2 has effect -k^2 * m and SE k, times a
+# power of 2 which makes the SEs much smaller than the effects' rounding error.
+cancel_ct = 0
+with open("tmp_a", "w") as fa, open("tmp_b", "w") as fb:
+    fa.write("SNP BETA SE\n")
+    fb.write("SNP BETA SE\n")
+    for j in range(1, 20):
+        for k in range(1, 20):
+            for m in (1, 3, 7):
+                for (f, beta, se) in ((fa, j * j * m, j), (fb, -k * k * m, k)):
+                    f.write("v%d %r %r\n" % (cancel_ct, beta / 1024.0, se * 2.0**-65))
+                cancel_ct += 1
+rows = meta("+ qt no-map")
+bad = [row for row in rows if float(row["P"]) != 1 or float(row["BETA"]) != 0]
+check("--meta-analysis canceling effects", len(rows) == cancel_ct and not bad, bad[:3])
 
 # --- write failures ---
 

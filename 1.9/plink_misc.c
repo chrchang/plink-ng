@@ -5521,31 +5521,32 @@ static double meta_z_to_p(double zz) {
 
 // Returns pooled effect when between-study variance is tau^2, and sets *zz_ptr
 // to the corresponding z-score.  Weights are scaled so that they're never
-// larger than 1.  Compensated summation is used since effects may cancel, and
-// rounding error could otherwise be large relative to tiny SEs.
+// larger than 1.
 // Study #k's effect and SE (1-based k) are at cur_data[-2 * (k + weighted_z)]
 // and the following element.
 static double meta_pooled_effect(const double* cur_data, uint32_t study_ct, uint32_t weighted_z, double min_se, double tau, double* zz_ptr) {
   const double scale = MAXV(min_se, tau);
   const double scaled_tau = tau / scale;
   double numer = 0.0;
-  double numer_err = 0.0;
+  double abs_numer = 0.0;
   double denom = 0.0;
   for (uint32_t study_idx1 = 1; study_idx1 <= study_ct; study_idx1++) {
     const double* cur_study = &(cur_data[-2 * ((int32_t)(study_idx1 + weighted_z))]);
     const double scaled_se = cur_study[1] / scale;
     const double weight = 1.0 / (scaled_se * scaled_se + scaled_tau * scaled_tau);
     const double term = weight * cur_study[0];
-    const double new_numer = numer + term;
-    if (fabs(numer) >= fabs(term)) {
-      numer_err += (numer - new_numer) + term;
-    } else {
-      numer_err += (term - new_numer) + numer;
-    }
-    numer = new_numer;
+    numer += term;
+    abs_numer += fabs(term);
     denom += weight;
   }
-  const double pooled_effect = (numer + numer_err) / denom;
+  // When effects cancel, what's left can be nothing but rounding error, and
+  // that may be many times larger than a tiny SE.  Each term has a relative
+  // error of up to ~6 * 2^-53 (more when counting the inputs' own rounding),
+  // and summation adds up to study_ct * 2^-53.
+  if (fabs(numer) <= abs_numer * ((int32_t)(study_ct + 8)) * 2.220446049250313e-16) {
+    numer = 0.0;
+  }
+  const double pooled_effect = numer / denom;
   *zz_ptr = (pooled_effect / scale) * sqrt(denom);
   return pooled_effect;
 }

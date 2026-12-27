@@ -13746,6 +13746,12 @@ int32_t clump_reports(FILE* bedfile, uintptr_t bed_offset, char* outname, char* 
       clump_entry_ptr = clump_entry_ptr->next;
     }
     index_entry_ptr = clump_entry_ptr;
+    // break ties within the file
+    for (clump_entry_ptr = clump_entry_ptr->next; clump_entry_ptr && (clump_entry_ptr->fidx == index_entry_ptr->fidx); clump_entry_ptr = clump_entry_ptr->next) {
+      if (clump_entry_better(clump_entry_ptr, index_entry_ptr, annot_ct)) {
+	index_entry_ptr = clump_entry_ptr;
+      }
+    }
     index_fidx = index_entry_ptr->fidx;
     if (annot_flattened) {
       annot_ptr = index_entry_ptr->annot;
