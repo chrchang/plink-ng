@@ -1423,9 +1423,11 @@ PglErr MendelErrorScan(const PedigreeIdInfo* piip, const uintptr_t* founder_info
         goto MendelErrorScan_ret_NOMEM;
       }
       CopyBitarrSubset(sex_male, trio_sample_include, sample_ct, sex_male_collapsed);
-      // bugfix (27 Dec 2026): FillInterleavedMaskVec() mixes the trailing words
-      // of the last vector into the bits corresponding to actual samples, so
-      // they must be initialized.
+      // bugfix (27 Dec 2026): FillInterleavedMaskVec() interleaves the two
+      // halves of each vector, and InterleavedSetMissing() assumes the second
+      // half of the last vector is zero when it isn't needed.  So trailing
+      // words must be initialized.  (This only affected chrY, since
+      // SetMaleHetMissing() doesn't make that assumption.)
       ZeroTrailingWords(sample_ctl, sex_male_collapsed);
       FillInterleavedMaskVec(sex_male_collapsed, sample_ctv, sex_male_collapsed_interleaved);
       CopyBitarrSubset(sex_nm, trio_sample_include, sample_ct, sex_female_collapsed);
