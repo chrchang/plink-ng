@@ -204,11 +204,22 @@ printf 'SNP BETA SE\nrs1 0 1\nrs2 0 1e-4\nrs3 0 1e-8\n' > tmp_unit1.txt
 printf 'SNP BETA SE\nrs1 10 2\nrs2 1e-3 2e-4\nrs3 1e-7 2e-8\n' > tmp_unit2.txt
 $BUILD/plink2 $EXTRA1 $EXTRA2 --meta-analysis tmp_unit1.txt tmp_unit2.txt + qt no-map re2 --out plink2_unit
 awk 'function near(x, y) { return (x > y * 0.99999) && (x < y * 1.00001) } NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } { u = ($1 == "rs1")? 1 : (($1 == "rs2")? 1e-8 : 1e-16); if ((!near($col["TAU2"], 22.4093 * u)) || (!near($col["P_RE2"], 7.4525e-05))) exit 1; ++n } END { exit ((NR != 4) || (n != 3)) }' plink2_unit.meta
-# Same for studies with different weights, and effects that ScantokDouble()
-# doesn't parse exactly: study 1 has effect j^2 * m / 1024 and SE j * 2^-65,
+# Same for studies with different weights, and effects with 17 digits (these
+# must be parsed exactly): study 1 has effect j^2 * m / 1024 and SE j * 2^-65,
 # and study 2 has effect -k^2 * m / 1024 and SE k * 2^-65.
 for i in 1 2; do
     awk -v i=$i 'BEGIN { print "SNP BETA SE"; for (j = 1; j < 20; ++j) for (k = 1; k < 20; ++k) for (m = 1; m < 8; m += 3) { x = (i == 1)? j : k; printf "rs%d_%d_%d %.17g %.17g\n", j, k, m, ((i == 1)? 1 : -1) * x * x * m / 1024, x / 36893488147419103232 } }' > tmp_wcancel$i.txt
 done
 $BUILD/plink2 $EXTRA1 $EXTRA2 --meta-analysis tmp_wcancel1.txt tmp_wcancel2.txt + qt no-map --out plink2_wcancel
 awk 'NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } { if (($col["BETA"] != 0) || ($col["P"] != 1)) exit 1; ++n } END { exit (n != 1083) }' plink2_wcancel.meta
+# Nonzero sums must not be mistaken for rounding error, in any file order.
+# Effects are (1, -1 + 2^-50) with SE 2^-54, (1, 22.25 * 2^-52, -1) with SE
+# 2^-51, and (1, 1e-17, -1) with SE 1e-17.
+printf 'SNP BETA SE\nrs1 1 5.551115123125783e-17\nrs2 1 4.440892098500626e-16\nrs3 1 1e-17\n' > tmp_near1.txt
+printf 'SNP BETA SE\nrs1 -0.9999999999999991 5.551115123125783e-17\nrs2 4.9404924595819466e-15 4.440892098500626e-16\nrs3 1e-17 1e-17\n' > tmp_near2.txt
+printf 'SNP BETA SE\nrs2 -1 4.440892098500626e-16\nrs3 -1 1e-17\n' > tmp_near3.txt
+for order in "1 2 3" "1 3 2" "2 1 3" "2 3 1" "3 1 2" "3 2 1"; do
+    set -- $order
+    $BUILD/plink2 $EXTRA1 $EXTRA2 --meta-analysis tmp_near$1.txt tmp_near$2.txt tmp_near$3.txt + qt no-map --out plink2_near
+    awk 'function near(x, y) { return (x > y * 0.9999) && (x < y * 1.0001) } NR == 1 { for (i = 1; i <= NF; ++i) col[$i] = i; next } { if (!near($col["P"], ($1 == "rs1")? 1.12243e-29 : (($1 == "rs2")? 1.33595e-10 : 0.563703))) exit 1; ++n } END { exit ((NR != 4) || (n != 3)) }' plink2_near.meta
+done

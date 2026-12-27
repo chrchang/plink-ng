@@ -25,6 +25,7 @@
 #include "plink2_compress_stream.h"
 #include "plink2_decompress.h"
 #include "include/plink2_float.h"
+#include "include/plink2_highprec.h"
 #include "include/plink2_simd.h"
 #include "include/plink2_stats.h"
 #include "include/plink2_string.h"
@@ -938,6 +939,132 @@ static inline double MetaBoundSe(double se) {
   return MINV(MAXV(se, 1e-150), 1e150);
 }
 
+// Adds xx to an exact sum, represented as nonoverlapping doubles in increasing
+// order of magnitude (Shewchuk's algorithm).  These can't occupy more than ~40
+// array elements.
+static void MetaExactAdd(double xx, double* partials, uint32_t* partial_ctp) {
+  const uint32_t partial_ct = *partial_ctp;
+  uint32_t new_ct = 0;
+  for (uint32_t uii = 0; uii != partial_ct; ++uii) {
+    double err;
+    xx = qd_two_sum(xx, partials[uii], &err);
+    if (err != 0.0) {
+      partials[new_ct++] = err;
+    }
+  }
+  partials[new_ct++] = xx;
+  *partial_ctp = new_ct;
+}
+
+static void MetaExactAddProduct(double xx, double yy, double* partials, uint32_t* partial_ctp) {
+  double err;
+  const double prod = qd_two_prod(xx, yy, &err);
+  MetaExactAdd(err, partials, partial_ctp);
+  MetaExactAdd(prod, partials, partial_ctp);
+}
+
+// Returns sum of (min_se / se)^2 * beta.  The sum is exact when all min_se / se
+// ratios are exactly representable (e.g. equal SEs); otherwise, terms have a
+// relative error of ~2^-104, and a sum that small is treated as zero.
+static double MetaPreciseNumer(const MetaRecord* recs, uint32_t study_ct, double min_se) {
+  double partials[64];
+  uint32_t partial_ct = 0;
+  double err_bound = 0.0;
+  for (uint32_t sidx = 0; sidx != study_ct; ++sidx) {
+    const double cur_beta = recs[sidx].beta;
+    const double cur_se = recs[sidx].se;
+    // ratio + ratio_lo is min_se / cur_se in ~double-double precision
+    const double ratio = min_se / cur_se;
+    double prod_lo;
+    const double prod = qd_two_prod(ratio, cur_se, &prod_lo);
+    const double ratio_lo = ((min_se - prod) - prod_lo) / cur_se;
+    // square it, and multiply by cur_beta
+    double sqr_lo;
+    const double sqr = qd_two_sqr(ratio, &sqr_lo);
+    MetaExactAddProduct(sqr, cur_beta, partials, &partial_ct);
+    MetaExactAddProduct(sqr_lo, cur_beta, partials, &partial_ct);
+    if (ratio_lo != 0.0) {
+      MetaExactAddProduct(2 * ratio * ratio_lo, cur_beta, partials, &partial_ct);
+      err_bound += sqr * fabs(cur_beta) * 7.888609052210118e-31;  // 2^-100
+    }
+  }
+  double numer = 0.0;
+  for (uint32_t uii = 0; uii != partial_ct; ++uii) {
+    numer += partials[uii];
+  }
+  return (fabs(numer) <= err_bound)? 0.0 : numer;
+}
+
+// Same as ScantokDouble(), except that *valp is correctly rounded.
+// (ScantokDouble() may be off in the last few bits, which matters when effects
+// cancel.)
+static BoolErr MetaScanDouble(const char* token, double* valp) {
+  static const double kPow10[] = {1, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
+  const char* str_iter = token;
+  const uint32_t is_negative = (*str_iter == '-');
+  if (is_negative || (*str_iter == '+')) {
+    ++str_iter;
+  }
+  // Fast path: when the digits and the power of 10 are exactly representable,
+  // there's a single rounding step.
+  const char* digits_start = str_iter;
+  uint64_t digits = 0;  // may wrap around in slow case
+  int32_t e10 = 0;
+  uint32_t cur_digit = ctou32(*str_iter) - 48;
+  while (cur_digit < 10) {
+    digits = digits * 10 + cur_digit;
+    cur_digit = ctou32(*(++str_iter)) - 48;
+  }
+  uintptr_t digit_ct = str_iter - digits_start;
+  if (*str_iter == '.') {
+    const char* decimals_start = &(str_iter[1]);
+    cur_digit = ctou32(*(++str_iter)) - 48;
+    while (cur_digit < 10) {
+      digits = digits * 10 + cur_digit;
+      cur_digit = ctou32(*(++str_iter)) - 48;
+    }
+    e10 = -S_CAST(int32_t, str_iter - decimals_start);
+    digit_ct += str_iter - decimals_start;
+  }
+  if ((!digit_ct) || (digit_ct > 15)) {
+    goto MetaScanDouble_slow;
+  }
+  if ((*str_iter == 'e') || (*str_iter == 'E')) {
+    ++str_iter;
+    const uint32_t exp_is_negative = (*str_iter == '-');
+    if (exp_is_negative || (*str_iter == '+')) {
+      ++str_iter;
+    }
+    // 1-2 digits
+    int32_t cur_exp = ctou32(*str_iter) - 48;
+    if (S_CAST(uint32_t, cur_exp) >= 10) {
+      goto MetaScanDouble_slow;
+    }
+    cur_digit = ctou32(*(++str_iter)) - 48;
+    if (cur_digit < 10) {
+      cur_exp = cur_exp * 10 + cur_digit;
+      ++str_iter;
+    }
+    e10 += exp_is_negative? (-cur_exp) : cur_exp;
+  }
+  if (IsSpaceOrEoln(*str_iter) && (e10 >= -22) && (e10 <= 22)) {
+    double dxx = S_CAST(double, S_CAST(int64_t, digits));
+    if (e10 < 0) {
+      dxx /= kPow10[-e10];
+    } else {
+      dxx *= kPow10[e10];
+    }
+    *valp = is_negative? (-dxx) : dxx;
+    return 0;
+  }
+ MetaScanDouble_slow:
+  if (!ScantokDouble(token, valp)) {
+    return 1;
+  }
+  *valp = strtod(token, nullptr);
+  return 0;
+}
+
 // Returns inverse-variance-weighted mean effect when between-study variance is
 // tau2, and sets *se_ptr to its standard error.
 // Weights are scaled so that they're never larger than 1.
@@ -955,12 +1082,16 @@ double MetaPooledEffect(const MetaRecord* recs, uint32_t study_ct, double min_se
     sum_w += ww;
   }
   *se_ptr = sqrt(min_var / sum_w);
-  // When effects cancel, what's left can be nothing but rounding error, and
-  // that may be many times larger than a tiny SE.  This bound covers error
-  // from the calculation above (up to ~(study_ct + 6) * 2^-53, relative to
-  // sum_abs_wbeta), and from ScantokDouble() on the inputs.
-  if (fabs(sum_wbeta) <= sum_abs_wbeta * u31tod(study_ct + 16) * k2m52) {
-    return 0.0;
+  // When effects cancel, rounding error in sum_wbeta may be many times larger
+  // than a tiny SE.
+  if (tau2 == 0.0) {
+    if (fabs(sum_wbeta) < sum_abs_wbeta * 1e-6) {
+      sum_wbeta = MetaPreciseNumer(recs, study_ct, min_se);
+    }
+  } else if (fabs(sum_wbeta) <= sum_abs_wbeta * u31tod(study_ct + 8) * k2m52) {
+    // tau2 is large enough here for rounding error to have no effect on the
+    // p-value; just avoid reporting it as a nonzero effect.
+    sum_wbeta = 0.0;
   }
   return sum_wbeta / sum_w;
 }
@@ -1070,11 +1201,11 @@ PglErr MetaAnalysis(const MetaInfo* mip, uint32_t max_thread_ct, char* outname, 
             goto MetaAnalysis_ret_MISSING_TOKENS;
           }
           double effect;
-          if (!ScantokDouble(token_ptrs[5], &effect)) {
+          if (MetaScanDouble(token_ptrs[5], &effect)) {
             continue;  // NA rows are skipped, as in PLINK 1.x
           }
           double se;
-          if ((!ScantokDouble(token_ptrs[6], &se)) || (se <= 0.0)) {
+          if (MetaScanDouble(token_ptrs[6], &se) || (se <= 0.0)) {
             continue;
           }
           {
