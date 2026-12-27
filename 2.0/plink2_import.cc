@@ -643,6 +643,21 @@ PglErr VcfSampleLine(const char* preexisting_psamname, const char* const_fid, Mi
       if (unlikely(fopen_checked(outname, FOPEN_WB, &psamfile))) {
         goto VcfSampleLine_ret_OPEN_FAIL;
       }
+      // Other commands error out on duplicate sample IDs, so catch them here
+      // instead of generating an unusable fileset.
+      uint32_t sample_ct_limit = 1;
+      for (const char* tab_iter = strchrnul_n(sample_line_first_id, '\t'); *tab_iter == '\t'; tab_iter = strchrnul_n(&(tab_iter[1]), '\t')) {
+        ++sample_ct_limit;
+      }
+      const uint32_t sample_id_htable_size = GetHtableMinSize(sample_ct_limit);
+      const char** sample_ids;
+      uint32_t* sample_id_htable;
+      if (unlikely(bigstack_alloc_kcp(sample_ct_limit, &sample_ids) ||
+                   bigstack_alloc_u32(sample_id_htable_size, &sample_id_htable))) {
+        goto VcfSampleLine_ret_NOMEM;
+      }
+      SetAllU32Arr(sample_id_htable_size, sample_id_htable);
+      char* sample_id_store_iter = R_CAST(char*, g_bigstack_base);
       char* write_iter = g_textbuf;
       char* textbuf_flush = &(write_iter[kMaxMediumLine]);
       *write_iter++ = '#';
@@ -656,12 +671,27 @@ PglErr VcfSampleLine(const char* preexisting_psamname, const char* const_fid, Mi
       write_iter = strcpya_k(write_iter, "\tSEX");
       AppendBinaryEoln(&write_iter);
       while (ctou32(sample_line_iter[0]) >= ' ') {
-        ++sample_ct;
         const char* token_end = NextPrespace(sample_line_iter);
+        const char* id_start = write_iter;
         reterr = ImportSampleId(sample_line_iter, token_end, &isic, &write_iter);
         if (unlikely(reterr)) {
           goto VcfSampleLine_ret_1;
         }
+        const uint32_t id_slen = write_iter - id_start;
+        if (unlikely(S_CAST(uintptr_t, R_CAST(char*, g_bigstack_end) - sample_id_store_iter) <= id_slen)) {
+          goto VcfSampleLine_ret_NOMEM;
+        }
+        char* cur_id = sample_id_store_iter;
+        sample_id_store_iter = memcpyax(cur_id, id_start, id_slen, '\0');
+        sample_ids[sample_ct] = cur_id;
+        if (unlikely(IdHtableAdd(cur_id, sample_ids, id_slen, sample_id_htable_size, sample_ct, sample_id_htable) != UINT32_MAX)) {
+          for (char* tab_ptr = strchr(cur_id, '\t'); tab_ptr; tab_ptr = strchr(tab_ptr, '\t')) {
+            *tab_ptr = ' ';
+          }
+          logerrprintfww("Error: Duplicate sample ID \"%s\" in --%ccf file.\n", cur_id, flag_char);
+          goto VcfSampleLine_ret_MALFORMED_INPUT;
+        }
+        ++sample_ct;
         // PAT/MAT/PHENO1 not required in .psam file
         // SEX now included, so that --vcf + --out has the same effect as --vcf
         // + --make-pgen + --out
@@ -753,6 +783,9 @@ PglErr VcfSampleLine(const char* preexisting_psamname, const char* const_fid, Mi
     *sample_ct_ptr = sample_ct;
   }
   while (0) {
+  VcfSampleLine_ret_NOMEM:
+    reterr = kPglRetNomem;
+    break;
   VcfSampleLine_ret_OPEN_FAIL:
     reterr = kPglRetOpenFail;
     break;
@@ -765,6 +798,7 @@ PglErr VcfSampleLine(const char* preexisting_psamname, const char* const_fid, Mi
   VcfSampleLine_ret_MALFORMED_INPUT_WW:
     WordWrapB(0);
     logerrputsb();
+  VcfSampleLine_ret_MALFORMED_INPUT:
     reterr = kPglRetMalformedInput;
     break;
   VcfSampleLine_ret_MISSING_TOKENS:
@@ -797,6 +831,80 @@ PglErr VcfSampleLine(const char* preexisting_psamname, const char* const_fid, Mi
 // indicator is skipped.
 static inline uint32_t VcfGtHasPrefix(const char* gtext) {
   return ((gtext[0] == '|') || (gtext[0] == '/')) && (gtext[-1] == '\t');
+}
+
+// Given the character after a GT value's last parsed allele index, returns 1
+// iff the GT value ends there.  This must be checked before treating a call as
+// haploid or diploid: otherwise, single-digit parsing misreads 10/10 as a
+// haploid 1, and 0/12 as 0/1.
+static inline uint32_t VcfGtIsTerminated(char cc) {
+  return (cc == ':') || (ctou32(cc) < 32);
+}
+
+// Nonzero for characters which can't directly follow the first two
+// single-digit alleles (or, if it isn't '/' or '|', the first) in a GT value.
+// '/' and '|' are omitted since polyploid GTs are handled separately.
+// The hot GT-parsing loops OR this over all samples instead of branching on
+// VcfGtIsTerminated(), since the latter was up to 20% slower.
+static const unsigned char kVcfInvalidGtEnd[256] = {
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0,
+  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1,
+  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1,
+  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1
+};
+
+// Per-field fast path for biallelic lines that VcfGtFastPrefix() can't handle
+// (e.g. multiple FORMAT fields).  By checking all of a GT value's characters,
+// including the terminator, with a single comparison, we more than make up for
+// the cost of verifying the terminator in the general path.
+// gt_term is the usual character after GT on the current line: ':' if there
+// are other FORMAT fields, '\t' otherwise.
+// If the general path must be used, UINT32_MAX is returned.  Otherwise, bits
+// 0-1 of the return value are the genotype (3 = missing), bit 2 is set iff it's
+// a phased het, and bit 3 is set iff it's 1|0.
+// Missing calls are handled without a dedicated branch, since they're often
+// unpredictable.
+static inline uint32_t VcfGtFastField(const char* gtext, const char* gtext_end, uint32_t gt_term) {
+  if (gtext_end - gtext >= 3) {
+    uint32_t uii;
+    memcpy(&uii, gtext, 4);
+    // After this, allele bytes are 0/1 for '0'/'1' and 0x1e for '.', the
+    // separator byte is 0 for '/' and 0x53 for '|', and the terminator byte
+    // should be 0.
+    uii ^= 0x302f30 | (gt_term << 24);
+    const uint32_t sep_xor = (uii >> 8) & 0xff;
+    const uint32_t nonsep = uii & 0xffff00ffU;
+    const uint32_t is_missing = (nonsep == 0x1e001e);
+    const uint32_t is_01 = !(nonsep & 0xfffe00feU);
+    const uint32_t is_pipe = (sep_xor == 0x53);
+    if ((is_missing | is_01) & (is_pipe | (!sep_xor))) {
+      const uint32_t phased_het = is_pipe & (uii ^ (uii >> 16)) & 1;
+      return ((uii + (uii >> 16)) & 3) | ((-is_missing) & 3) | (phased_het << 2) | ((phased_het & uii) << 3);
+    }
+  }
+  uint16_t usii;
+  memcpy(&usii, gtext, 2);
+  if ((usii & 0xfffe) == (0x30 | (gt_term << 8))) {
+    return 2 * (usii & 1);
+  }
+  return UINT32_MAX;
+}
+
+static inline uint32_t VcfGtTerm(const char* gtext) {
+  const char* gtext_end = FirstPrespace(gtext);
+  return memchr(gtext, ':', gtext_end - gtext)? 58 : 9;
 }
 
 // Given a pointer anywhere inside a sample field (which must be preceded by a
@@ -1359,6 +1467,7 @@ VcfParseErr VcfConvertPhasedBiallelicDosageLine(const VcfImportContext* vicp, co
   Dosage* dosage_main_iter = *dosage_main_iter_ptr;
   SDosage* dphase_delta_iter = *dphase_delta_iter_ptr;
   uint32_t inner_loop_last = kBitsPerWordD2 - 1;
+  const uint32_t gt_term = VcfGtTerm(linebuf_iter);
   uint32_t cur_gt_phased = 0;
   uint32_t is_haploid = 0;
   for (uint32_t widx = 0; ; ++widx) {
@@ -1392,6 +1501,10 @@ VcfParseErr VcfConvertPhasedBiallelicDosageLine(const VcfImportContext* vicp, co
         if (gt_exists) {
           cur_gt_phased = (linebuf_iter[1] == '|');
           is_haploid = (linebuf_iter[1] != '/') && (!cur_gt_phased);
+          // Otherwise, e.g. 10/10 would be misinterpreted as haploid.
+          if (unlikely(is_haploid && (!VcfGtIsTerminated(linebuf_iter[1])))) {
+            return kVcfParseInvalidGt;
+          }
         }
         const uint32_t shifted_bit = 1U << sample_idx_lowbits;
         DosageParseResult dpr = kDosageParseOk;
@@ -1447,7 +1560,14 @@ VcfParseErr VcfConvertPhasedBiallelicDosageLine(const VcfImportContext* vicp, co
           }
           goto VcfConvertPhasedBiallelicDosageLine_geno_done;
         }
-        if (gt_exists) {
+        uint32_t fast_result;
+        if (!gt_exists) {
+          // do nothing
+        } else if ((fast_result = VcfGtFastField(linebuf_iter, cur_gtext_end, gt_term)) != UINT32_MAX) {
+          cur_geno = fast_result & 3;
+          phasepresent_hw |= ((fast_result >> 2) & 1) << sample_idx_lowbits;
+          phaseinfo_hw |= (fast_result >> 3) << sample_idx_lowbits;
+        } else {
           cur_geno = ctow(*linebuf_iter) - 48;
           // this nasty code should be spelled out in as few places as possible
           if (cur_geno <= 1) {
@@ -1458,7 +1578,10 @@ VcfParseErr VcfConvertPhasedBiallelicDosageLine(const VcfImportContext* vicp, co
               // Update (26 Sep 2023): "x/y/." is no longer treated as "x/y".
               // If someone's depending on that behavior, add another
               // --polyploid mode for it.
-              if ((polyploid_char == '/') || (polyploid_char == '|')) {
+              if (!VcfGtIsTerminated(polyploid_char)) {
+                if (unlikely((polyploid_char != '/') && (polyploid_char != '|'))) {
+                  return kVcfParseInvalidGt;
+                }
                 if (unlikely(error_on_polyploid)) {
                   return kVcfParsePolyploidError;
                 }
@@ -1495,23 +1618,33 @@ VcfParseErr VcfConvertPhasedBiallelicDosageLine(const VcfImportContext* vicp, co
           } else if (unlikely(cur_geno != (~k0LU) * 2)) {
             // not '.'
             return kVcfParseInvalidGt;
-          } else if (halfcall_mode != kVcfHalfCallMissing) {
-            const char second_allele_char = linebuf_iter[2];
-            if ((second_allele_char != '.') && ((linebuf_iter[1] == '/') || (linebuf_iter[1] == '|'))) {
-              cur_geno = ctow(second_allele_char) - 48;
-              if (unlikely(cur_geno > 1)) {
-                return kVcfParseInvalidGt;
-              }
-              if (unlikely(halfcall_mode == kVcfHalfCallError)) {
-                return kVcfParseHalfCallError;
-              }
-              // kVcfHalfCallHaploid, kVcfHalfCallReference
-              cur_geno <<= halfcall_mode;
-            } else {
-              cur_geno = 3;
-            }
           } else {
             cur_geno = 3;
+            if (!is_haploid) {
+              // ./x
+              const char second_allele_char = linebuf_iter[2];
+              const char polyploid_char = linebuf_iter[3];
+              if (!VcfGtIsTerminated(polyploid_char)) {
+                if (unlikely((polyploid_char != '/') && (polyploid_char != '|'))) {
+                  return kVcfParseInvalidGt;
+                }
+                if (unlikely(error_on_polyploid)) {
+                  return kVcfParsePolyploidError;
+                }
+              } else if (second_allele_char != '.') {
+                const uintptr_t second_allele_idx = ctow(second_allele_char) - 48;
+                if (unlikely(second_allele_idx > 1)) {
+                  return kVcfParseInvalidGt;
+                }
+                if (unlikely(halfcall_mode == kVcfHalfCallError)) {
+                  return kVcfParseHalfCallError;
+                }
+                if (halfcall_mode != kVcfHalfCallMissing) {
+                  // kVcfHalfCallHaploid, kVcfHalfCallReference
+                  cur_geno = second_allele_idx << halfcall_mode;
+                }
+              }
+            }
           }
         }
         if (!dpr) {
@@ -1735,6 +1868,8 @@ VcfParseErr VcfConvertUnphasedBiallelicLine(const VcfImportBaseContext* vibcp, c
   const uint32_t qual_field_ct = vibcp->qual_field_ct;
 
   uint32_t inner_loop_last = kBitsPerWordD2 - 1;
+  uint32_t invalid_gt = 0;
+  const uint32_t gt_term = VcfGtTerm(linebuf_iter);
   uint32_t widx = 0;
 #ifdef __LP64__
   if (!qual_field_ct) {
@@ -1756,15 +1891,20 @@ VcfParseErr VcfConvertUnphasedBiallelicLine(const VcfImportBaseContext* vibcp, c
         return (*cur_gtext_end == '\t')? kVcfParseExtraTokens : kVcfParseMissingTokens;
       }
       uintptr_t cur_geno;
+      uint32_t fast_result;
       if (qual_field_ct && VcfCheckQuals(qual_field_skips, qual_line_mins, qual_line_maxs, linebuf_iter, cur_gtext_end, qual_field_ct)) {
         // skipping polyploid check for now
         cur_geno = 3;
+      } else if ((fast_result = VcfGtFastField(linebuf_iter, cur_gtext_end, gt_term)) != UINT32_MAX) {
+        // no need to distinguish between phased and unphased here
+        cur_geno = fast_result & 3;
       } else {
         // Still must check for '|', since phasing_flags bit is unset when all
         // entries are e.g. 0|0.  We just don't bother distinguishing it from
         // '/'.
         const uint32_t is_haploid = (linebuf_iter[1] != '/') && (linebuf_iter[1] != '|');
         cur_geno = ctow(*linebuf_iter) - 48;
+        invalid_gt |= kVcfInvalidGtEnd[ctou32(linebuf_iter[3 - 2 * is_haploid])];
         if (cur_geno <= 1) {
           if (is_haploid) {
             cur_geno *= 2;
@@ -1809,16 +1949,19 @@ VcfParseErr VcfConvertUnphasedBiallelicLine(const VcfImportBaseContext* vibcp, c
               // could perform InvalidGt check?
             } else {
               const char second_allele_char = linebuf_iter[2];
-              if ((second_allele_char != '.') && (halfcall_mode != kVcfHalfCallMissing)) {
-                cur_geno = ctow(second_allele_char) - 48;
-                if (unlikely(cur_geno > 1)) {
+              if (second_allele_char != '.') {
+                const uintptr_t second_allele_idx = ctow(second_allele_char) - 48;
+                if (unlikely(second_allele_idx > 1)) {
                   return kVcfParseInvalidGt;
                 }
-                if (unlikely(halfcall_mode == kVcfHalfCallError)) {
-                  return kVcfParseHalfCallError;
+                if (halfcall_mode != kVcfHalfCallMissing) {
+                  cur_geno = second_allele_idx;
+                  if (unlikely(halfcall_mode == kVcfHalfCallError)) {
+                    return kVcfParseHalfCallError;
+                  }
+                  // kVcfHalfCallHaploid, kVcfHalfCallReference
+                  cur_geno <<= halfcall_mode;
                 }
-                // kVcfHalfCallHaploid, kVcfHalfCallReference
-                cur_geno <<= halfcall_mode;
               }
             }
           }
@@ -1828,6 +1971,9 @@ VcfParseErr VcfConvertUnphasedBiallelicLine(const VcfImportBaseContext* vibcp, c
       linebuf_iter = &(cur_gtext_end[1]);
     }
     genovec[widx] = genovec_word;
+  }
+  if (unlikely(invalid_gt)) {
+    return kVcfParseInvalidGt;
   }
   return kVcfParseOk;
 }
@@ -1847,6 +1993,7 @@ VcfParseErr VcfConvertUnphasedMultiallelicLine(const VcfImportBaseContext* vibcp
   AlleleCode* patch_10_vals_iter = patch_10_vals;
 
   uint32_t inner_loop_last = kBitsPerWordD2 - 1;
+  uint32_t invalid_gt = 0;
   for (uint32_t widx = 0; ; ++widx) {
     if (widx >= sample_ctl2_m1) {
       if (widx > sample_ctl2_m1) {
@@ -1875,6 +2022,7 @@ VcfParseErr VcfConvertUnphasedMultiallelicLine(const VcfImportBaseContext* vibcp
         } else {
           const uint32_t is_haploid = (linebuf_iter[1] != '/') && (linebuf_iter[1] != '|');
           cur_geno = ctow(*linebuf_iter) - 48;
+          invalid_gt |= kVcfInvalidGtEnd[ctou32(linebuf_iter[3 - 2 * is_haploid])];
           if (cur_geno < allele_ct) {
             if (is_haploid) {
               if (cur_geno <= 1) {
@@ -1977,28 +2125,31 @@ VcfParseErr VcfConvertUnphasedMultiallelicLine(const VcfImportBaseContext* vibcp
                 // could perform InvalidGt check?
               } else {
                 const char second_allele_char = linebuf_iter[2];
-                if ((second_allele_char != '.') && (halfcall_mode != kVcfHalfCallMissing)) {
-                  cur_geno = ctow(second_allele_char) - 48;
-                  if (unlikely(cur_geno >= allele_ct)) {
+                if (second_allele_char != '.') {
+                  const uintptr_t second_allele_idx = ctow(second_allele_char) - 48;
+                  if (unlikely(second_allele_idx >= allele_ct)) {
                     return kVcfParseInvalidGt;
                   }
-                  if (unlikely(halfcall_mode == kVcfHalfCallError)) {
-                    return kVcfParseHalfCallError;
-                  }
-                  // kVcfHalfCallHaploid, kVcfHalfCallReference
-                  if (cur_geno <= 1) {
-                    cur_geno <<= halfcall_mode;
-                  } else {
-                    const uint32_t shifted_bit = 1U << sample_idx_lowbits;
-                    if (halfcall_mode == kVcfHalfCallReference) {
-                      patch_01_hw |= shifted_bit;
-                      *patch_01_vals_iter++ = cur_geno;
-                      cur_geno = 1;
+                  if (halfcall_mode != kVcfHalfCallMissing) {
+                    cur_geno = second_allele_idx;
+                    if (unlikely(halfcall_mode == kVcfHalfCallError)) {
+                      return kVcfParseHalfCallError;
+                    }
+                    // kVcfHalfCallHaploid, kVcfHalfCallReference
+                    if (cur_geno <= 1) {
+                      cur_geno <<= halfcall_mode;
                     } else {
-                      patch_10_hw |= shifted_bit;
-                      *patch_10_vals_iter++ = cur_geno;
-                      *patch_10_vals_iter++ = cur_geno;
-                      cur_geno = 2;
+                      const uint32_t shifted_bit = 1U << sample_idx_lowbits;
+                      if (halfcall_mode == kVcfHalfCallReference) {
+                        patch_01_hw |= shifted_bit;
+                        *patch_01_vals_iter++ = cur_geno;
+                        cur_geno = 1;
+                      } else {
+                        patch_10_hw |= shifted_bit;
+                        *patch_10_vals_iter++ = cur_geno;
+                        *patch_10_vals_iter++ = cur_geno;
+                        cur_geno = 2;
+                      }
                     }
                   }
                 }
@@ -2038,6 +2189,9 @@ VcfParseErr VcfConvertUnphasedMultiallelicLine(const VcfImportBaseContext* vibcp
             // '/' = ascii 47, '|' = ascii 124 (i.e. 48 + 76)
             const uint32_t is_haploid = (next_digit != (~k0LU)) && (next_digit != 76);
             if (is_haploid) {
+              if (unlikely(!VcfGtIsTerminated(*gt_first_nondigit))) {
+                return kVcfParseInvalidGt;
+              }
               if (cur_geno <= 1) {
                 cur_geno *= 2;
               } else {
@@ -2061,7 +2215,10 @@ VcfParseErr VcfConvertUnphasedMultiallelicLine(const VcfImportBaseContext* vibcp
                     return kVcfParseInvalidGt;
                   }
                 }
-                if ((next_digit == ~k0LU) || (next_digit == 76)) {
+                if (!VcfGtIsTerminated(*second_allele_iter)) {
+                  if (unlikely((next_digit != ~k0LU) && (next_digit != 76))) {
+                    return kVcfParseInvalidGt;
+                  }
                   if (unlikely(error_on_polyploid)) {
                     return kVcfParsePolyploidError;
                   }
@@ -2105,7 +2262,10 @@ VcfParseErr VcfConvertUnphasedMultiallelicLine(const VcfImportBaseContext* vibcp
                 return kVcfParseInvalidGt;
               } else {
                 const char polyploid_char = *second_allele_iter;
-                if ((polyploid_char == '/') || (polyploid_char == '|')) {
+                if (!VcfGtIsTerminated(polyploid_char)) {
+                  if (unlikely((polyploid_char != '/') && (polyploid_char != '|'))) {
+                    return kVcfParseInvalidGt;
+                  }
                   if (unlikely(error_on_polyploid)) {
                     return kVcfParsePolyploidError;
                   }
@@ -2140,12 +2300,19 @@ VcfParseErr VcfConvertUnphasedMultiallelicLine(const VcfImportBaseContext* vibcp
           } else {
             cur_geno = 3;
             const uint32_t is_haploid = (linebuf_iter[1] != '/') && (linebuf_iter[1] != '|');
-            if (!is_haploid) {
+            if (is_haploid) {
+              if (unlikely(!VcfGtIsTerminated(linebuf_iter[1]))) {
+                return kVcfParseInvalidGt;
+              }
+            } else {
               const char second_allele_first_char = linebuf_iter[2];
               if (second_allele_first_char == '.') {
-                if (error_on_polyploid) {
-                  const char polyploid_char = linebuf_iter[3];
-                  if (unlikely((polyploid_char == '/') || (polyploid_char == '|'))) {
+                const char polyploid_char = linebuf_iter[3];
+                if (unlikely(!VcfGtIsTerminated(polyploid_char))) {
+                  if ((polyploid_char != '/') && (polyploid_char != '|')) {
+                    return kVcfParseInvalidGt;
+                  }
+                  if (error_on_polyploid) {
                     return kVcfParsePolyploidError;
                   }
                 }
@@ -2157,7 +2324,8 @@ VcfParseErr VcfConvertUnphasedMultiallelicLine(const VcfImportBaseContext* vibcp
                   return kVcfParseInvalidGt;
                 }
                 uintptr_t next_digit;
-                for (const char* second_allele_iter = &(linebuf_iter[3]); ; ++second_allele_iter) {
+                const char* second_allele_iter = &(linebuf_iter[3]);
+                for (; ; ++second_allele_iter) {
                   next_digit = ctow(*second_allele_iter) - 48;
                   if (next_digit >= 10) {
                     break;
@@ -2167,7 +2335,10 @@ VcfParseErr VcfConvertUnphasedMultiallelicLine(const VcfImportBaseContext* vibcp
                     return kVcfParseInvalidGt;
                   }
                 }
-                if ((next_digit == ~k0LU) || (next_digit == 76)) {
+                if (!VcfGtIsTerminated(*second_allele_iter)) {
+                  if (unlikely((next_digit != ~k0LU) && (next_digit != 76))) {
+                    return kVcfParseInvalidGt;
+                  }
                   if (unlikely(error_on_polyploid)) {
                     return kVcfParsePolyploidError;
                   }
@@ -2210,6 +2381,9 @@ VcfParseErr VcfConvertUnphasedMultiallelicLine(const VcfImportBaseContext* vibcp
   }
   *patch_01_ctp = patch_01_vals_iter - patch_01_vals;
   *patch_10_ctp = S_CAST(uintptr_t, patch_10_vals_iter - patch_10_vals) / 2;
+  if (unlikely(invalid_gt)) {
+    return kVcfParseInvalidGt;
+  }
   return kVcfParseOk;
 }
 
@@ -2226,6 +2400,8 @@ VcfParseErr VcfConvertPhasedBiallelicLine(const VcfImportBaseContext* vibcp, con
   Halfword* phaseinfo_alias = R_CAST(Halfword*, phaseinfo);
 
   uint32_t inner_loop_last = kBitsPerWordD2 - 1;
+  uint32_t invalid_gt = 0;
+  const uint32_t gt_term = VcfGtTerm(linebuf_iter);
   uint32_t widx = 0;
 #ifdef __LP64__
   if (!qual_field_ct) {
@@ -2253,13 +2429,19 @@ VcfParseErr VcfConvertPhasedBiallelicLine(const VcfImportBaseContext* vibcp, con
         return (*cur_gtext_end == '\t')? kVcfParseExtraTokens : kVcfParseMissingTokens;
       }
       uintptr_t cur_geno;
+      uint32_t fast_result;
       if (qual_field_ct && VcfCheckQuals(qual_field_skips, qual_line_mins, qual_line_maxs, linebuf_iter, cur_gtext_end, qual_field_ct)) {
         // skipping polyploid check for now
         cur_geno = 3;
+      } else if ((fast_result = VcfGtFastField(linebuf_iter, cur_gtext_end, gt_term)) != UINT32_MAX) {
+        cur_geno = fast_result & 3;
+        phasepresent_hw |= ((fast_result >> 2) & 1) << sample_idx_lowbits;
+        phaseinfo_hw |= (fast_result >> 3) << sample_idx_lowbits;
       } else {
         const uint32_t is_phased = (linebuf_iter[1] == '|');
         const uint32_t is_haploid = (!is_phased) && (linebuf_iter[1] != '/');
         cur_geno = ctow(*linebuf_iter) - 48;
+        invalid_gt |= kVcfInvalidGtEnd[ctou32(linebuf_iter[3 - 2 * is_haploid])];
         if (cur_geno <= 1) {
           if (is_haploid) {
             cur_geno *= 2;
@@ -2322,20 +2504,23 @@ VcfParseErr VcfConvertPhasedBiallelicLine(const VcfImportBaseContext* vibcp, con
                 return kVcfParsePolyploidError;
               }
               // could perform InvalidGt check?
-            } else if ((second_allele_char != '.') && (halfcall_mode != kVcfHalfCallMissing)) {
-              cur_geno = ctow(second_allele_char) - 48;
-              if (unlikely(cur_geno > 1)) {
+            } else if (second_allele_char != '.') {
+              const uintptr_t second_allele_idx = ctow(second_allele_char) - 48;
+              if (unlikely(second_allele_idx > 1)) {
                 return kVcfParseInvalidGt;
               }
-              if (unlikely(halfcall_mode == kVcfHalfCallError)) {
-                return kVcfParseHalfCallError;
-              }
-              // kVcfHalfCallHaploid, kVcfHalfCallReference
-              if (is_phased && (halfcall_mode == kVcfHalfCallReference) && (cur_geno == 1)) {
-                const uint32_t shifted_bit = 1U << sample_idx_lowbits;
-                phasepresent_hw |= shifted_bit;
-              } else {
-                cur_geno <<= halfcall_mode;
+              if (halfcall_mode != kVcfHalfCallMissing) {
+                cur_geno = second_allele_idx;
+                if (unlikely(halfcall_mode == kVcfHalfCallError)) {
+                  return kVcfParseHalfCallError;
+                }
+                // kVcfHalfCallHaploid, kVcfHalfCallReference
+                if (is_phased && (halfcall_mode == kVcfHalfCallReference) && (cur_geno == 1)) {
+                  const uint32_t shifted_bit = 1U << sample_idx_lowbits;
+                  phasepresent_hw |= shifted_bit;
+                } else {
+                  cur_geno <<= halfcall_mode;
+                }
               }
             }
           }
@@ -2347,6 +2532,9 @@ VcfParseErr VcfConvertPhasedBiallelicLine(const VcfImportBaseContext* vibcp, con
     genovec[widx] = genovec_word;
     phasepresent_alias[widx] = phasepresent_hw;
     phaseinfo_alias[widx] = phaseinfo_hw;
+  }
+  if (unlikely(invalid_gt)) {
+    return kVcfParseInvalidGt;
   }
   return kVcfParseOk;
 }
@@ -2370,6 +2558,7 @@ VcfParseErr VcfConvertPhasedMultiallelicLine(const VcfImportBaseContext* vibcp, 
   Halfword* phaseinfo_alias = R_CAST(Halfword*, phaseinfo);
 
   uint32_t inner_loop_last = kBitsPerWordD2 - 1;
+  uint32_t invalid_gt = 0;
   for (uint32_t widx = 0; ; ++widx) {
     if (widx >= sample_ctl2_m1) {
       if (widx > sample_ctl2_m1) {
@@ -2404,6 +2593,7 @@ VcfParseErr VcfConvertPhasedMultiallelicLine(const VcfImportBaseContext* vibcp, 
           const uint32_t is_phased = (linebuf_iter[1] == '|');
           const uint32_t is_haploid = (!is_phased) && (linebuf_iter[1] != '/');
           cur_geno = ctow(*linebuf_iter) - 48;
+          invalid_gt |= kVcfInvalidGtEnd[ctou32(linebuf_iter[3 - 2 * is_haploid])];
           if (cur_geno < allele_ct) {
             if (is_haploid) {
               if (cur_geno <= 1) {
@@ -2520,30 +2710,33 @@ VcfParseErr VcfConvertPhasedMultiallelicLine(const VcfImportBaseContext* vibcp, 
                 // could perform InvalidGt check?
               } else {
                 const char second_allele_char = linebuf_iter[2];
-                if ((second_allele_char != '.') && (halfcall_mode != kVcfHalfCallMissing)) {
-                  cur_geno = ctow(second_allele_char) - 48;
-                  if (unlikely(cur_geno >= allele_ct)) {
+                if (second_allele_char != '.') {
+                  const uintptr_t second_allele_idx = ctow(second_allele_char) - 48;
+                  if (unlikely(second_allele_idx >= allele_ct)) {
                     return kVcfParseInvalidGt;
                   }
-                  if (unlikely(halfcall_mode == kVcfHalfCallError)) {
-                    return kVcfParseHalfCallError;
-                  }
-                  if (is_phased && (halfcall_mode == kVcfHalfCallReference) && cur_geno) {
-                    phasepresent_hw |= shifted_bit;
-                  }
-                  // kVcfHalfCallHaploid, kVcfHalfCallReference
-                  if (cur_geno <= 1) {
-                    cur_geno <<= halfcall_mode;
-                  } else {
-                    if (halfcall_mode == kVcfHalfCallReference) {
-                      patch_01_hw |= shifted_bit;
-                      *patch_01_vals_iter++ = cur_geno;
-                      cur_geno = 1;
+                  if (halfcall_mode != kVcfHalfCallMissing) {
+                    cur_geno = second_allele_idx;
+                    if (unlikely(halfcall_mode == kVcfHalfCallError)) {
+                      return kVcfParseHalfCallError;
+                    }
+                    if (is_phased && (halfcall_mode == kVcfHalfCallReference) && cur_geno) {
+                      phasepresent_hw |= shifted_bit;
+                    }
+                    // kVcfHalfCallHaploid, kVcfHalfCallReference
+                    if (cur_geno <= 1) {
+                      cur_geno <<= halfcall_mode;
                     } else {
-                      patch_10_hw |= shifted_bit;
-                      *patch_10_vals_iter++ = cur_geno;
-                      *patch_10_vals_iter++ = cur_geno;
-                      cur_geno = 2;
+                      if (halfcall_mode == kVcfHalfCallReference) {
+                        patch_01_hw |= shifted_bit;
+                        *patch_01_vals_iter++ = cur_geno;
+                        cur_geno = 1;
+                      } else {
+                        patch_10_hw |= shifted_bit;
+                        *patch_10_vals_iter++ = cur_geno;
+                        *patch_10_vals_iter++ = cur_geno;
+                        cur_geno = 2;
+                      }
                     }
                   }
                 }
@@ -2585,6 +2778,9 @@ VcfParseErr VcfConvertPhasedMultiallelicLine(const VcfImportBaseContext* vibcp, 
             const uint32_t is_phased = (next_digit == 76);
             const uint32_t is_haploid = (!is_phased) && (next_digit != (~k0LU));
             if (is_haploid) {
+              if (unlikely(!VcfGtIsTerminated(*gt_first_nondigit))) {
+                return kVcfParseInvalidGt;
+              }
               if (cur_geno <= 1) {
                 cur_geno *= 2;
               } else {
@@ -2607,7 +2803,10 @@ VcfParseErr VcfConvertPhasedMultiallelicLine(const VcfImportBaseContext* vibcp, 
                     return kVcfParseInvalidGt;
                   }
                 }
-                if ((next_digit == ~k0LU) || (next_digit == 76)) {
+                if (!VcfGtIsTerminated(*second_allele_iter)) {
+                  if (unlikely((next_digit != ~k0LU) && (next_digit != 76))) {
+                    return kVcfParseInvalidGt;
+                  }
                   if (unlikely(error_on_polyploid)) {
                     return kVcfParsePolyploidError;
                   }
@@ -2662,7 +2861,10 @@ VcfParseErr VcfConvertPhasedMultiallelicLine(const VcfImportBaseContext* vibcp, 
                 return kVcfParseInvalidGt;
               } else {
                 const char polyploid_char = *second_allele_iter;
-                if ((polyploid_char == '/') || (polyploid_char == '|')) {
+                if (!VcfGtIsTerminated(polyploid_char)) {
+                  if (unlikely((polyploid_char != '/') && (polyploid_char != '|'))) {
+                    return kVcfParseInvalidGt;
+                  }
                   if (unlikely(error_on_polyploid)) {
                     return kVcfParsePolyploidError;
                   }
@@ -2703,12 +2905,19 @@ VcfParseErr VcfConvertPhasedMultiallelicLine(const VcfImportBaseContext* vibcp, 
           } else {
             cur_geno = 3;
             const uint32_t is_haploid = (linebuf_iter[1] != '/') && (linebuf_iter[1] != '|');
-            if (!is_haploid) {
+            if (is_haploid) {
+              if (unlikely(!VcfGtIsTerminated(linebuf_iter[1]))) {
+                return kVcfParseInvalidGt;
+              }
+            } else {
               const char second_allele_first_char = linebuf_iter[2];
               if (second_allele_first_char == '.') {
-                if (error_on_polyploid) {
-                  const char polyploid_char = linebuf_iter[3];
-                  if (unlikely((polyploid_char == '/') || (polyploid_char == '|'))) {
+                const char polyploid_char = linebuf_iter[3];
+                if (unlikely(!VcfGtIsTerminated(polyploid_char))) {
+                  if ((polyploid_char != '/') && (polyploid_char != '|')) {
+                    return kVcfParseInvalidGt;
+                  }
+                  if (error_on_polyploid) {
                     return kVcfParsePolyploidError;
                   }
                 }
@@ -2720,7 +2929,8 @@ VcfParseErr VcfConvertPhasedMultiallelicLine(const VcfImportBaseContext* vibcp, 
                   return kVcfParseInvalidGt;
                 }
                 uintptr_t next_digit;
-                for (const char* second_allele_iter = &(linebuf_iter[3]); ; ++second_allele_iter) {
+                const char* second_allele_iter = &(linebuf_iter[3]);
+                for (; ; ++second_allele_iter) {
                   next_digit = ctow(*second_allele_iter) - 48;
                   if (next_digit >= 10) {
                     break;
@@ -2730,7 +2940,10 @@ VcfParseErr VcfConvertPhasedMultiallelicLine(const VcfImportBaseContext* vibcp, 
                     return kVcfParseInvalidGt;
                   }
                 }
-                if ((next_digit == ~k0LU) || (next_digit == 76)) {
+                if (!VcfGtIsTerminated(*second_allele_iter)) {
+                  if (unlikely((next_digit != ~k0LU) && (next_digit != 76))) {
+                    return kVcfParseInvalidGt;
+                  }
                   if (unlikely(error_on_polyploid)) {
                     return kVcfParsePolyploidError;
                   }
@@ -2778,6 +2991,9 @@ VcfParseErr VcfConvertPhasedMultiallelicLine(const VcfImportBaseContext* vibcp, 
   }
   *patch_01_ctp = patch_01_vals_iter - patch_01_vals;
   *patch_10_ctp = S_CAST(uintptr_t, patch_10_vals_iter - patch_10_vals) / 2;
+  if (unlikely(invalid_gt)) {
+    return kVcfParseInvalidGt;
+  }
   return kVcfParseOk;
 }
 
@@ -4730,6 +4946,7 @@ typedef struct BcfImportContextStruct {
 ENUM_U31_DEF_START()
   kBcfParseOk,
   kBcfParseMalformedGeneric,
+  kBcfParseInvalidGt,
   kBcfParseHalfCallError,
   kBcfParseInvalidDosage,
   kBcfParsePolyploidError,
@@ -5230,6 +5447,70 @@ uint32_t BcfGtHasPolyploid(const unsigned char* gt_main, uint32_t value_type, ui
       return 1;
     }
   }
+  return 0;
+}
+
+// Returns 1 iff some GT value refers to an allele that doesn't exist.  (The
+// converters treat out-of-range values the same way as END_OF_VECTOR, or cap
+// them, so this needs to be called first.)
+// A valid GT value is either 2 * (allele_idx + 1) + <phase bit>, 0 or 1
+// (missing), or a reserved value (END_OF_VECTOR, etc.) with the high bit set.
+// So, when interpreted as signed integers, the valid values are exactly those
+// <= 2 * allele_ct + 1.
+uint32_t BcfGtHasInvalidAllele(const GparseReadBcfMetadata* metap, const unsigned char* record_start, uint32_t sample_ct, uint32_t allele_ct) {
+  if (metap->gt_vec_offset == UINT32_MAX) {
+    return 0;
+  }
+  const unsigned char* gt_main = &(record_start[metap->gt_vec_offset * S_CAST(uintptr_t, kBytesPerVec)]);
+  uint32_t value_type;
+  uint32_t value_ct;
+  ScanBcfTypeAligned(&gt_main, &value_type, &value_ct);
+  const int32_t max_valid = 2 * allele_ct + 1;
+  const uintptr_t entry_ct = S_CAST(uintptr_t, sample_ct) * value_ct;
+  uintptr_t entry_idx = 0;
+  if (value_type == 1) {
+    if (max_valid >= 0x7f) {
+      return 0;
+    }
+#ifdef __LP64__
+    const VecI8 max_valid_vec = veci8_set1(max_valid);
+    VecI8 invalid_vec = veci8_setzero();
+    const uintptr_t vec_ct = entry_ct / kBytesPerVec;
+    for (uintptr_t vidx = 0; vidx != vec_ct; ++vidx) {
+      invalid_vec |= (veci8_loadu(&(gt_main[vidx * kBytesPerVec])) > max_valid_vec);
+    }
+    if (unlikely(veci8_movemask(invalid_vec))) {
+      return 1;
+    }
+    entry_idx = vec_ct * kBytesPerVec;
+#endif
+    for (; entry_idx != entry_ct; ++entry_idx) {
+      if (unlikely(S_CAST(int8_t, gt_main[entry_idx]) > max_valid)) {
+        return 1;
+      }
+    }
+  } else if (value_type == 2) {
+#ifdef __LP64__
+    const VecI16 max_valid_vec = veci16_set1(max_valid);
+    VecI16 invalid_vec = veci16_setzero();
+    const uintptr_t vec_ct = entry_ct / kInt16PerVec;
+    for (uintptr_t vidx = 0; vidx != vec_ct; ++vidx) {
+      invalid_vec |= (veci16_loadu(&(gt_main[vidx * kBytesPerVec])) > max_valid_vec);
+    }
+    if (unlikely(veci16_movemask(invalid_vec))) {
+      return 1;
+    }
+    entry_idx = vec_ct * kInt16PerVec;
+#endif
+    for (; entry_idx != entry_ct; ++entry_idx) {
+      int16_t cur_val;
+      memcpy(&cur_val, &(gt_main[entry_idx * 2]), 2);
+      if (unlikely(cur_val > max_valid)) {
+        return 1;
+      }
+    }
+  }
+  // caller reports an error on other types
   return 0;
 }
 
@@ -7633,6 +7914,9 @@ BcfParseErr BcfConvertPhasedBiallelicDosage(const BcfImportContext* bicp, const 
           // gt_first == 2 -> hom-ref (cur_geno == 0)
           // gt_first == 4 -> hom-alt (cur_geno == 2)
           // phase bit ignored (see BcfConvertBiallelicHaploidGt())
+          if (unlikely(S_CAST(int8_t, gt_raw & 0xff) > 5)) {
+            return kBcfParseInvalidGt;
+          }
           cur_geno = (gt_raw & 0xfe) - 2;
           // deliberate underflow
           if (cur_geno > 3) {
@@ -7640,6 +7924,10 @@ BcfParseErr BcfConvertPhasedBiallelicDosage(const BcfImportContext* bicp, const 
           }
         } else if ((gt_value_ct == 2) || (gt_main[sample_idx * gt_value_ct + 2] == 0x81)) {
           // diploid
+          // see BcfGtHasInvalidAllele()
+          if (unlikely((S_CAST(int8_t, gt_raw & 0xff) > 5) || (S_CAST(int8_t, gt_raw >> 8) > 5))) {
+            return kBcfParseInvalidGt;
+          }
           const uint32_t bit_8 = gt_raw & 0x100;
           uint32_t first_allele_idx_p1 = (gt_raw & 0xff) >> 1;
           if (first_allele_idx_p1 > 3) {
@@ -7786,6 +8074,11 @@ THREAD_FUNC_DECL BcfGenoToPgenThread(void* raw_arg) {
         uintptr_t* write_genovec = GparseGetPointers(record_start, sample_ct, cur_allele_ct, gparse_flags, &write_patch_01_set, &write_patch_01_vals, &write_patch_10_set, &write_patch_10_vals, &write_phasepresent, &write_phaseinfo, &write_dosage_present, &write_dosage_main, &write_dphase_present, &write_dphase_delta);
         const GparseReadBcfMetadata* metap = &(grp->metadata.read_bcf);
         if ((metap->hds_vec_offset == UINT32_MAX) && (metap->dosage_vec_offset == UINT32_MAX)) {
+          if (unlikely(BcfGtHasInvalidAllele(metap, record_start, sample_ct, cur_allele_ct))) {
+            bcf_parse_err = kBcfParseInvalidGt;
+            vrec_idx = metap->rec_idx;
+            goto BcfGenoToPgenThread_malformed;
+          }
           if (!(gparse_flags & kfGparseHphase)) {
             if (cur_allele_ct == 2) {
               bcf_parse_err = BcfConvertUnphasedBiallelic(bibcp, metap, record_start, genovec);
@@ -10074,7 +10367,12 @@ PglErr BcfToPgen(const char* bcfname, const char* preexisting_psamname, const ch
       }
     }
   BcfToPgen_ret_PARSE:
-    if (bcf_parse_err == kBcfParseHalfCallError) {
+    if (bcf_parse_err == kBcfParseInvalidGt) {
+      putc_unlocked('\n', stdout);
+      logerrprintf("Error: Variant record #%" PRIuPTR " of --bcf file has an invalid GT field.\n", vrec_idx);
+      reterr = kPglRetMalformedInput;
+      break;
+    } else if (bcf_parse_err == kBcfParseHalfCallError) {
       putc_unlocked('\n', stdout);
       logerrprintf("Error: Variant record #%" PRIuPTR " of --bcf file has a GT half-call.\n", vrec_idx);
       if (!half_call_explicit_error) {

@@ -4303,6 +4303,11 @@ uint32_t VaridTemplateIsValid(const char* varid_str, const char* flagname_p) {
     logerrprintfww("Error: The --%s template string requires exactly one '@' and one '#'.\n", flagname_p);
     return 0;
   }
+  if (unlikely(strchr(varid_str, ' ') || strchr(varid_str, '\t'))) {
+    // Would shift .pvar/.bim columns.
+    logerrprintfww("Error: The --%s template string cannot contain spaces or tabs.\n", flagname_p);
+    return 0;
+  }
   // snp/nonsnp is not sufficient for assigning unique IDs to unnamed 1000
   // Genomes phase 3 variants (see e.g. chr22:18078898).  So we now allow the
   // template string to include allele names, where '$r' = reference allele,
@@ -5979,6 +5984,11 @@ int main(int argc, char** argv) {
         } else if (strequal_k_unsafe(flagname_p2, "onst-fid")) {
           if (unlikely(EnforceParamCtRange(argvk[arg_idx], param_ct, 0, 1))) {
             goto main_ret_INVALID_CMDLINE_2A;
+          }
+          if (unlikely(param_ct && (strchr(argvk[arg_idx + 1], ' ') || strchr(argvk[arg_idx + 1], '\t')))) {
+            // Would shift .psam/.fam columns.
+            logerrputs("Error: --const-fid argument cannot contain spaces or tabs.\n");
+            goto main_ret_INVALID_CMDLINE;
           }
           reterr = CmdlineAllocString(param_ct? argvk[arg_idx + 1] : "0", argvk[arg_idx], kMaxIdSlen, &const_fid);
           if (unlikely(reterr)) {
