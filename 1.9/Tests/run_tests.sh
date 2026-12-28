@@ -217,4 +217,9 @@ cd TEST_19_REPORT_FIXES
 cd ..
 echo "TEST_19_REPORT_FIXES passed."
 
+cd TEST_19_VCF_FIXES
+./run_tests.sh "$p19" > TEST_19_VCF_FIXES.log
+cd ..
+echo "TEST_19_VCF_FIXES passed."
+
 echo "All tests passed."
