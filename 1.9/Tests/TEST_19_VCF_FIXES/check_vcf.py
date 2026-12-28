@@ -208,7 +208,11 @@ for hdr, extra, ok in [
     ("\tFORMAT", "", 1),
     ("\tFORMAT", "\tGT", 1),
     ("\tFORMAT", "\tGT\t0/1", 0),
+    ("\tFORMAT\t", "", 1),
     ("\tFORMAT\t", "\tGT", 1),
+    ("\tFORMAT\t", "\tGT\t0/1", 0),
+    ("\tFORMAT\t", "\tGT\t0/1\t1/1", 0),
+    ("\tFORMAT ", "\tGT\t0/1", 0),
     ("\tS\tT", "\t0/1\t1/1", 0),
     ("\tFORMATS\tT", "\tGT\t0/1", 0),
     ("X", "", 0),
@@ -220,7 +224,7 @@ for hdr, extra, ok in [
         if ok:
             accepts(name, "vcf", data, ["--allow-no-samples"], ids=["v"], fam=[])
         else:
-            message = "more tokens than expected" if hdr in ("", "\tFORMAT") else "header line"
+            message = "more tokens than expected" if hdr.strip() in ("", "FORMAT") else "header line"
             rejects(name, message, "vcf", data, ["--allow-no-samples"])
 for kind, data in both([row("0/0 0/1")], ["S\rX", "T"]) + both([row("0/0 0/1")], ["S", "T\rX"]):
     rejects("--%s carriage return in sample ID" % kind, "Carriage return", kind, data)

@@ -8311,7 +8311,6 @@ int32_t vcf_to_bed(char* vcfname, char* outname, char* outname_end, int32_t miss
   uintptr_t sample_idx;
   uintptr_t loadbuf_size;
   uintptr_t slen;
-  uintptr_t header_extra_tab_ct;
   uintptr_t ulii;
   uintptr_t uljj;
   uintptr_t ulkk;
@@ -8320,6 +8319,7 @@ int32_t vcf_to_bed(char* vcfname, char* outname, char* outname_end, int32_t miss
   uint32_t marker_id_len;
   uint32_t alt_idx;
   uint32_t alt_ct;
+  uint32_t format_col_present;
   uint32_t max_gt_idx;
   uint32_t ref_allele_len;
   uint32_t uii;
@@ -8416,14 +8416,14 @@ int32_t vcf_to_bed(char* vcfname, char* outname, char* outname_end, int32_t miss
       goto vcf_to_bed_ret_INVALID_FORMAT;
     }
     bufptr = &(bufptr[38]);
-    header_extra_tab_ct = count_tabs(bufptr);
+    format_col_present = !memcmp(bufptr, "\tFORMAT", 7);
     if (!memcmp(bufptr, "\tFORMAT\t", 8)) {
       retval = vcf_sample_line(outname, outname_end, missing_pheno, &(bufptr[8]), const_fid, double_id, id_delim, vcf_idspace_to, 'v', &sample_ct);
       if (retval) {
 	goto vcf_to_bed_ret_1;
       }
     } else if (allow_no_samples) {
-      if (!memcmp(bufptr, "\tFORMAT", 7)) {
+      if (format_col_present) {
 	bufptr = &(bufptr[7]);
       }
       if (!is_eoln_kns(*skip_initial_spaces(bufptr))) {
@@ -8612,15 +8612,9 @@ int32_t vcf_to_bed(char* vcfname, char* outname, char* outname_end, int32_t miss
       }
       if (!sample_ct) {
 	// make sure we aren't ignoring genotype columns
-	for (ulii = 0; ; ulii++) {
-	  bufptr2 = strchr(bufptr2, '\t');
-	  if (!bufptr2) {
-	    break;
-	  }
-	  if (ulii == header_extra_tab_ct) {
-	    goto vcf_to_bed_ret_EXTRA_TOKENS;
-	  }
-	  bufptr2++;
+	bufptr2 = strchr(bufptr2, '\t');
+	if (bufptr2 && ((!format_col_present) || strchr(&(bufptr2[1]), '\t'))) {
+	  goto vcf_to_bed_ret_EXTRA_TOKENS;
 	}
 	alt_allele_idx = 1;
 	goto vcf_to_bed_skip_genotype_write;
