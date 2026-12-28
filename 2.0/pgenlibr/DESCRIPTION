@@ -35,6 +35,7 @@ Description: A thin wrapper over 'PLINK' 2's core libraries which provides an R
     .pgen writer are also included.  Chang et al. (2015) <doi:10.1186/s13742-015-0047-8>.
 Encoding: UTF-8
 License: LGPL (>= 3)
+SystemRequirements: zlib
 Copyright: This package includes sources of the libdeflate library owned by
     Eric Biggers, sources of the SIMDe library owned by Evan Nemerson, sources
     of the Zstd library owned by Meta Platforms, Inc., and sources of the
