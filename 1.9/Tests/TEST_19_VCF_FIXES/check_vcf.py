@@ -199,6 +199,32 @@ for fmt in ["DP", "GTR"]:
         else:
             rejects(name, "fewer tokens" if n < 2 else "more tokens than expected", "vcf", data)
 
+# With --allow-no-samples, genotype columns must not be ignored.
+sites = vcf_bytes([row("")], [])
+for hdr, extra, ok in [
+    ("", "", 1),
+    ("", "\tGT", 0),
+    ("", "\tGT\t0/1\t1/1", 0),
+    ("\tFORMAT", "", 1),
+    ("\tFORMAT", "\tGT", 1),
+    ("\tFORMAT", "\tGT\t0/1", 0),
+    ("\tFORMAT\t", "\tGT", 1),
+    ("\tS\tT", "\t0/1\t1/1", 0),
+    ("\tFORMATS\tT", "\tGT\t0/1", 0),
+    ("X", "", 0),
+]:
+    text = META + COLS[: -len("\tFORMAT\t")] + hdr + "\n1\t1\tv\tA\tC\t.\tPASS\tX=1" + extra + "\n"
+    for eoln in ["\n", "\r\n"]:
+        name = "--allow-no-samples, header %r, record %r, line ending %r" % (hdr, extra, eoln)
+        data = text.replace("\n", eoln).encode()
+        if ok:
+            accepts(name, "vcf", data, ["--allow-no-samples"], ids=["v"], fam=[])
+        else:
+            message = "more tokens than expected" if hdr in ("", "\tFORMAT") else "header line"
+            rejects(name, message, "vcf", data, ["--allow-no-samples"])
+for kind, data in both([row("0/0 0/1")], ["S\rX", "T"]) + both([row("0/0 0/1")], ["S", "T\rX"]):
+    rejects("--%s carriage return in sample ID" % kind, "Carriage return", kind, data)
+
 # --- Truncated files ---
 
 two = [row("0/1", vid="v1"), row("0/1", vid="v2", pos=2)]
@@ -263,6 +289,15 @@ accepts(
     vcf_bytes([row("0/0", "AT", ref="AT"), row("0/0", "A")], ["S"]),
     alleles=[["0", "AT"], ["0", "A"]],
 )
+for alts in [".,G", "G,.", ".,.", "C,.,G", ".,.A", many + ",."]:
+    for gt in ["0/0 0/0", "0/1 1/1"]:
+        for kind, data in both([row(gt, alts)], ST):
+            for flags in [[], ["--biallelic-only"]]:
+                rejects("--%s ALT=%s, GT %s %s" % (kind, alts, gt, flags), "Missing allele code", kind, data, flags)
+for alts in [".", ""]:
+    # Explicit missing ALT allele in BCF.
+    accepts("--bcf ALT=%r" % alts, "bcf", bcf_bytes([row("0/0 ./.", alts)], ST), alleles=[["0", "A"]], geno=[[0, None]])
+    rejects("--bcf ALT=%r, GT 0/1" % alts, "GT", "bcf", bcf_bytes([row("0/0 0/1", alts)], ST))
 for gt in ["0/2", "2/0", "2", "10/10", "0/10", "10", "1x", "0/1x", "x", "0/x", "./2", "./10", "2/."]:
     for flags in [[], ["--vcf-half-call", "haploid"]]:
         rejects("--vcf invalid GT %s %s" % (gt, flags[1:]), "GT", "vcf", vcf_bytes([row(gt)], ["S"]), flags)
@@ -291,7 +326,7 @@ for gt in ["0/3", "3/0", "0/10", "10"]:
 
 # Spaces, etc. don't end a GT value.  (row() splits on them.)
 for alts in ["C", "C,G", many]:
-    for gt in ["0 /1", "1 /0", "0/1 x", "0/1 ", "1 ", "0/ 1", ". /1", "./. ", "0/1\x0b", "0/1/1 "]:
+    for gt in ["0 /1", "1 /0", "0/1 x", "0/1 ", "1 ", "0/ 1", ". /1", "./. ", "0/1\x0b", "0/1/1 ", "1\r/0", "0/1\rx"]:
         for vals in ([gt, "0/0"], ["0/0", gt]):
             for flags in [[], ["--vcf-half-call", "missing", "--biallelic-only"]]:
                 rejects(
@@ -301,6 +336,15 @@ for alts in ["C", "C,G", many]:
                     vcf_bytes([(1, "v", "A", alts.split(","), "GT", vals)], ST),
                     flags,
                 )
+
+    # A carriage return is only valid at the end of the line.
+    for gt, geno in [("0/0", 0), ("0", 0), ("./.", None)]:
+        for vals, ok in [([gt + "\r", "0/0"], 0), (["0/0", gt + "\r"], 1)]:
+            data = vcf_bytes([(1, "v", "A", alts.split(","), "GT", vals)], ST)
+            if ok:
+                accepts("--vcf GT values %r, ALT %s" % (vals, alts[:5]), "vcf", data, geno=[[0, geno]])
+            else:
+                rejects("--vcf GT values %r, ALT %s" % (vals, alts[:5]), "invalid GT", "vcf", data)
 
 # --- Filters are applied before --biallelic-only counts ALT alleles ---
 

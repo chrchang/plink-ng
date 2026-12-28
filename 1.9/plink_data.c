@@ -7894,6 +7894,11 @@ int32_t vcf_sample_line(char* outname, char* outname_end, int32_t missing_pheno,
     double_id = 1;
     id_delim = '_';
   }
+  bufptr2 = strchr(bufptr, '\r');
+  if (bufptr2 && bufptr2[1] && (bufptr2[1] != '\n')) {
+    logerrprint("Error: Carriage return in the middle of VCF/BCF2 header line.\n");
+    goto vcf_sample_line_ret_INVALID_FORMAT;
+  }
   if (id_delim != ' ') {
     bufptr2 = strchr(bufptr, ' ');
     if (bufptr2) {
@@ -8077,9 +8082,14 @@ uint32_t vcf_gp_diploid_invalid(char* bufptr, char* bufptr2, double vcf_min_gp, 
   return vcf_gp_invalid(bufptr, bufptr2, vcf_min_gp, gp_field_pos, entry_idx, is_error_ptr);
 }
 
-// Returns 1 if a GT value can't end at this character.
-HEADER_INLINE uint32_t is_invalid_gt_end(char cc) {
-  return (cc != ':') && (cc != '\t') && (cc != '\n') && (cc != '\r') && cc;
+// Returns 1 if a GT value can't end here.
+HEADER_INLINE uint32_t is_invalid_gt_end(const char* ss) {
+  if (*ss == '\r') {
+    // only valid as part of a line ending
+    ss++;
+    return (*ss != '\n') && (*ss);
+  }
+  return (*ss != ':') && (*ss != '\t') && (*ss != '\n') && (*ss);
 }
 
 HEADER_INLINE uint32_t is_gt_sep(char cc) {
@@ -8136,7 +8146,7 @@ static uint32_t vcf_parse_gt(const char* gt_iter, uint32_t max_gt_idx, uint32_t*
     }
     gt_iter++;
   }
-  if (is_invalid_gt_end(*gt_iter)) {
+  if (is_invalid_gt_end(gt_iter)) {
     return VCF_CALL_INVALID_GT;
   }
   if (ploidy > 2) {
@@ -8301,6 +8311,7 @@ int32_t vcf_to_bed(char* vcfname, char* outname, char* outname_end, int32_t miss
   uintptr_t sample_idx;
   uintptr_t loadbuf_size;
   uintptr_t slen;
+  uintptr_t header_extra_tab_ct;
   uintptr_t ulii;
   uintptr_t uljj;
   uintptr_t ulkk;
@@ -8405,12 +8416,20 @@ int32_t vcf_to_bed(char* vcfname, char* outname, char* outname_end, int32_t miss
       goto vcf_to_bed_ret_INVALID_FORMAT;
     }
     bufptr = &(bufptr[38]);
+    header_extra_tab_ct = count_tabs(bufptr);
     if (!memcmp(bufptr, "\tFORMAT\t", 8)) {
       retval = vcf_sample_line(outname, outname_end, missing_pheno, &(bufptr[8]), const_fid, double_id, id_delim, vcf_idspace_to, 'v', &sample_ct);
       if (retval) {
 	goto vcf_to_bed_ret_1;
       }
     } else if (allow_no_samples) {
+      if (!memcmp(bufptr, "\tFORMAT", 7)) {
+	bufptr = &(bufptr[7]);
+      }
+      if (!is_eoln_kns(*skip_initial_spaces(bufptr))) {
+	logerrprint("Error: Improperly formatted .vcf header line.\n");
+	goto vcf_to_bed_ret_INVALID_FORMAT;
+      }
       memcpy(outname_end, ".fam", 5);
       if (fopen_checked(outname, "w", &outfile)) {
 	goto vcf_to_bed_ret_OPEN_FAIL;
@@ -8519,6 +8538,10 @@ int32_t vcf_to_bed(char* vcfname, char* outname, char* outname_end, int32_t miss
 	  cc = *(++bufptr);
 	  // allow GATK 3.4 <*:DEL> symbolic allele
 	} while (((unsigned char)cc > ',') || (cc == '*'));
+	if ((*bufptr2 == '.') && (bufptr == &(bufptr2[1])) && ((alt_ct != 1) || (cc == ','))) {
+	  snprintf(g_logbuf, LOGBUFLEN, "Error: Missing allele code in multiallelic variant on line %" PRIuPTR " of .vcf file.\n", line_idx);
+	  goto vcf_to_bed_ret_INVALID_FORMAT_2N;
+	}
 	if (((uintptr_t)(bufptr - bufptr2) == ref_allele_len) && (!memcmp(ref_allele_ptr, bufptr2, ref_allele_len))) {
 	  if ((alt_ct != 1) || (cc == ',')) {
 	    snprintf(g_logbuf, LOGBUFLEN, "Error: ALT allele duplicates REF allele on line %" PRIuPTR " of .vcf file.\n", line_idx);
@@ -8588,6 +8611,17 @@ int32_t vcf_to_bed(char* vcfname, char* outname, char* outname_end, int32_t miss
 	bufptr2[-1] = '\t';
       }
       if (!sample_ct) {
+	// make sure we aren't ignoring genotype columns
+	for (ulii = 0; ; ulii++) {
+	  bufptr2 = strchr(bufptr2, '\t');
+	  if (!bufptr2) {
+	    break;
+	  }
+	  if (ulii == header_extra_tab_ct) {
+	    goto vcf_to_bed_ret_EXTRA_TOKENS;
+	  }
+	  bufptr2++;
+	}
 	alt_allele_idx = 1;
 	goto vcf_to_bed_skip_genotype_write;
       }
@@ -9745,6 +9779,15 @@ int32_t bcf_to_bed(char* bcfname, char* outname, char* outname_end, int32_t miss
 	    *bufptr++ = missing_geno;
 	    ujj--;
 	  } else {
+	    if (uii && ((!ukk) || ((ukk == 1) && (*bufptr == '.')))) {
+	      if (n_allele > 2) {
+		logerrprint("Error: Missing allele code in multiallelic variant in .bcf file.\n");
+		goto bcf_to_bed_ret_INVALID_FORMAT;
+	      }
+	      // same as having no ALT allele
+	      n_allele = 1;
+	      break;
+	    }
 	    allele_lens[uii] = ukk;
 	    allele_ptrs[uii] = bufptr;
 	    bufptr = &(bufptr[ukk]);
